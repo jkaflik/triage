@@ -373,7 +373,9 @@ func TestAPNSUpstreamForwarding(t *testing.T) {
 			`{"device_token":"tok-1","push_type":"alert","title":"Alert","body":"https://example.com/camera.png"}`,
 			`{"device_token":"tok-1","push_type":"alert","title":"Alert","body":"//192.0.2.10/cam"}`,
 			`{"device_token":"tok-1","push_type":"alert","title":"Alert","body":"Check 192.0.2.10:8554/live"}`,
+			`{"device_token":"tok-1","push_type":"alert","title":"Alert","body":"Camera at 192.0.2.10"}`,
 			`{"device_token":"tok-1","push_type":"alert","title":"Alert","body":"Check [2001:db8::1]/snap"}`,
+			`{"device_token":"tok-1","push_type":"alert","title":"Alert","body":"Camera at 2001:db8::1"}`,
 			`{"device_token":"tok-1","push_type":"alert","title":"Alert","body":"Hello","https://example.com/x":"1"}`,
 			`{"device_token":"tok-1","push_type":"alert","title":"Alert","body":"Hello","content_state":{"snapshot":"data:image/png;base64,AAAA"}}`,
 			`{"device_token":"tok-1","push_type":"liveactivity","event":"start","attributes_type":"TriageIncidentAttributes","attributes":{"incident_id":"inc_1","unsupported_extra":"secret"}}`,
@@ -416,6 +418,56 @@ func TestAPNSUpstreamForwarding(t *testing.T) {
 		}
 	})
 
+	t.Run("preserves empty liveactivity start attributes map when forwarding", func(t *testing.T) {
+		upstream, captured := newCaptureServer(t, func(w http.ResponseWriter, _ *http.Request) {
+			writeResult(w, http.StatusOK, apns.SendResult{OK: true, StatusCode: http.StatusOK, ApnsID: "live-start-id"})
+		})
+		handler := newTestUpstreamAPNSHandler(t, upstream.URL, "upstream-secret-token", true)
+
+		liveStartBody := `{"device_token":"tok-1","push_type":"liveactivity","event":"start","attributes_type":"TriageIncidentAttributes","attributes":{},"content_state":{"status":"triggered"}}`
+		rec := doRequest(handler, http.MethodPost, "/v1/apns/send", "relay-secret", liveStartBody)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+		}
+		got := captured()
+		if len(got) != 1 {
+			t.Fatalf("expected 1 upstream call, got %d", len(got))
+		}
+		var forwarded map[string]any
+		if err := json.Unmarshal([]byte(got[0].body), &forwarded); err != nil {
+			t.Fatalf("decode forwarded body: %v", err)
+		}
+		attrs, exists := forwarded["attributes"]
+		if !exists || attrs == nil {
+			t.Fatalf("expected empty attributes map to be preserved, got %s", string(got[0].body))
+		}
+	})
+
+	t.Run("relays legitimate status_code 0 transport error from upstream", func(t *testing.T) {
+		upstream, _ := newCaptureServer(t, func(w http.ResponseWriter, _ *http.Request) {
+			writeResult(w, http.StatusBadGateway, apns.SendResult{
+				OK:           false,
+				StatusCode:   0,
+				ApnsID:       "",
+				Reason:       "UpstreamTimeout",
+				Retryable:    true,
+				InvalidToken: false,
+			})
+		})
+		handler := newTestUpstreamAPNSHandler(t, upstream.URL, "upstream-secret-token", true)
+		rec := doRequest(handler, http.MethodPost, "/v1/apns/send", "relay-secret", validUpstreamAPNSRequestBody)
+		if rec.Code != http.StatusBadGateway {
+			t.Fatalf("expected 502, got %d: %s", rec.Code, rec.Body.String())
+		}
+		var result apns.SendResult
+		if err := json.Unmarshal(rec.Body.Bytes(), &result); err != nil {
+			t.Fatalf("decode send result: %v", err)
+		}
+		if result.OK || result.StatusCode != 0 || result.Reason != "UpstreamTimeout" || !result.Retryable || result.InvalidToken {
+			t.Fatalf("unexpected transport error relay result: %+v", result)
+		}
+	})
+
 	t.Run("rejects incomplete, contradictory, oversized, or unverified invalid_token upstream responses", func(t *testing.T) {
 		badCases := []struct {
 			name   string
@@ -423,11 +475,13 @@ func TestAPNSUpstreamForwarding(t *testing.T) {
 			body   string
 		}{
 			{name: "missing status_code", status: http.StatusOK, body: `{"ok":true}`},
-			{name: "contradictory ok with invalid_token", status: http.StatusOK, body: `{"ok":true,"status_code":200,"invalid_token":true}`},
-			{name: "contradictory ok with 500", status: http.StatusInternalServerError, body: `{"ok":true,"status_code":200}`},
-			{name: "forged invalid_token with unrecognized reason", status: http.StatusGone, body: `{"ok":false,"status_code":410,"reason":"BogusReason","invalid_token":true}`},
-			{name: "forged invalid_token with empty reason", status: http.StatusGone, body: `{"ok":false,"status_code":410,"reason":"","invalid_token":true}`},
-			{name: "oversized response", status: http.StatusOK, body: `{"ok":true,"status_code":200,"apns_id":"` + strings.Repeat("a", upstreamAPNSResponseBodyLimit+64) + `"}`},
+			{name: "incomplete SendResult missing required fields", status: http.StatusOK, body: `{"ok":true,"status_code":200}`},
+			{name: "contradictory ok with invalid_token", status: http.StatusOK, body: `{"ok":true,"status_code":200,"apns_id":"","reason":"","retryable":false,"invalid_token":true}`},
+			{name: "contradictory ok with 500", status: http.StatusInternalServerError, body: `{"ok":true,"status_code":200,"apns_id":"","reason":"","retryable":false,"invalid_token":false}`},
+			{name: "contradictory invalid_token with retryable", status: http.StatusGone, body: `{"ok":false,"status_code":410,"apns_id":"","reason":"Unregistered","retryable":true,"invalid_token":true}`},
+			{name: "forged invalid_token with unrecognized reason", status: http.StatusGone, body: `{"ok":false,"status_code":410,"apns_id":"","reason":"BogusReason","retryable":false,"invalid_token":true}`},
+			{name: "forged invalid_token with empty reason", status: http.StatusGone, body: `{"ok":false,"status_code":410,"apns_id":"","reason":"","retryable":false,"invalid_token":true}`},
+			{name: "oversized response", status: http.StatusOK, body: `{"ok":true,"status_code":200,"apns_id":"` + strings.Repeat("a", upstreamAPNSResponseBodyLimit+64) + `","reason":"","retryable":false,"invalid_token":false}`},
 		}
 		for _, tc := range badCases {
 			t.Run(tc.name, func(t *testing.T) {

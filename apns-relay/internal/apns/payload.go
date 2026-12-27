@@ -254,16 +254,18 @@ var forbiddenMediaExtensions = []string{
 }
 
 var (
-	embeddedURLPattern           = regexp.MustCompile(`(?i)\b[a-z][a-z0-9-]*\.(?:com|net|org|io|app|dev|local|internal|example|info|biz|co|me|tv|xyz|top|site|online|tech|cloud|link|ly)\b(?:[/:?#][^\s]*)?`)
-	schemeRelativeURLPattern     = regexp.MustCompile(`(?i)(?:^|[\s("'\[<{=,;])//[a-z0-9._\-\[\]:]+(?:/|$|\s)`)
-	bareIPv4EndpointPattern      = regexp.MustCompile(`(?i)(?:^|[^a-z0-9.])(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5}|/[^\s]*)`)
-	bareIPv6EndpointPattern      = regexp.MustCompile(`(?i)\[[0-9a-f:]+\](?::\d{1,5}|/[^\s]*)`)
-	genericDomainEndpointPattern = regexp.MustCompile(`(?i)\b(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}(?::\d{1,5}|/[^\s]*)`)
+	embeddedURLPattern           = regexp.MustCompile(`(?i)\b[a-z][a-z0-9-]*\.(?:com|net|org|io|app|dev|local|internal|example|info|biz|co|me|tv|xyz|top|site|online|tech|cloud|link|ly|arpa|lan|corp|home|test|invalid)\b(?:[/:?#][^\s]*)?`)
+	schemeRelativeURLPattern     = regexp.MustCompile(`(?i)(?:^|[^a-z0-9:])//[^\s/]+`)
+	bareIPv4Pattern              = regexp.MustCompile(`(?:^|[^0-9.])(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:$|[^0-9.])`)
+	bracketedIPv6Pattern         = regexp.MustCompile(`(?i)\[[0-9a-f:.]*:[0-9a-f:.]*\]`)
+	bareIPv6CompressedPattern    = regexp.MustCompile(`(?i)(?:^|[^0-9a-z:])[0-9a-f]{0,4}(?::[0-9a-f]{0,4})*::[0-9a-f]{0,4}(?::[0-9a-f]{0,4})*(?:$|[^0-9a-z:])`)
+	bareIPv6FullPattern          = regexp.MustCompile(`(?i)(?:^|[^0-9a-z:])(?:[0-9a-f]{1,4}:){7}[0-9a-f]{1,4}(?:$|[^0-9a-z:])`)
+	genericDomainEndpointPattern = regexp.MustCompile(`(?i)(?:^|[^a-z0-9.-])(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}(?::\d{1,5}|[/?#])`)
 	dataURIPattern               = regexp.MustCompile(`(?i)(^|[^a-z0-9])data:`)
 )
 
 // containsForbiddenContent rejects URL schemes, scheme-relative URLs, bare IP
-// endpoints, data URIs, and embedded domain-like URLs anywhere in a text value.
+// literals/endpoints, data URIs, and embedded domain-like URLs anywhere in text.
 func containsForbiddenContent(value string) bool {
 	if value == "" {
 		return false
@@ -276,8 +278,10 @@ func containsForbiddenContent(value string) bool {
 		strings.Contains(lower, "blob:") ||
 		dataURIPattern.MatchString(value) ||
 		schemeRelativeURLPattern.MatchString(lower) ||
-		bareIPv4EndpointPattern.MatchString(lower) ||
-		bareIPv6EndpointPattern.MatchString(lower) ||
+		bareIPv4Pattern.MatchString(lower) ||
+		bracketedIPv6Pattern.MatchString(lower) ||
+		bareIPv6CompressedPattern.MatchString(lower) ||
+		bareIPv6FullPattern.MatchString(lower) ||
 		genericDomainEndpointPattern.MatchString(lower) {
 		return true
 	}
@@ -723,6 +727,27 @@ func buildLiveActivityPayload(req SendRequest, now time.Time) (map[string]any, e
 	return aps, nil
 }
 
+type forwardSendRequest struct {
+	DeviceToken       string          `json:"device_token,omitempty"`
+	Environment       string          `json:"environment,omitempty"`
+	PushType          string          `json:"push_type,omitempty"`
+	Title             string          `json:"title,omitempty"`
+	Subtitle          string          `json:"subtitle,omitempty"`
+	Body              string          `json:"body,omitempty"`
+	IncidentID        string          `json:"incident_id,omitempty"`
+	DeviceID          string          `json:"device_id,omitempty"`
+	SourceType        string          `json:"source_type,omitempty"`
+	Severity          string          `json:"severity,omitempty"`
+	IsTest            bool            `json:"is_test,omitempty"`
+	EscalationStep    any             `json:"escalation_step,omitempty"`
+	InterruptionLevel string          `json:"interruption_level,omitempty"`
+	Event             string          `json:"event,omitempty"`
+	AttributesType    string          `json:"attributes_type,omitempty"`
+	Attributes        *map[string]any `json:"attributes,omitempty"`
+	ContentState      *map[string]any `json:"content_state,omitempty"`
+	Timestamp         int64           `json:"timestamp,omitempty"`
+}
+
 // SanitizeForForward validates req through the full local APNs privacy and
 // schema pipeline and re-encodes only canonical, validated fields so arbitrary
 // unmodeled JSON properties can never leave the local network.
@@ -732,7 +757,7 @@ func SanitizeForForward(req SendRequest, now time.Time) ([]byte, error) {
 		return nil, err
 	}
 	pushType := strings.ToLower(strings.TrimSpace(req.PushType))
-	clean := SendRequest{
+	clean := forwardSendRequest{
 		DeviceToken: prepared.DeviceToken,
 		PushType:    pushType,
 		DeviceID:    strings.TrimSpace(req.DeviceID),
@@ -763,11 +788,18 @@ func SanitizeForForward(req SendRequest, now time.Time) ([]byte, error) {
 		event := strings.ToLower(strings.TrimSpace(req.Event))
 		clean.Event = event
 		clean.IncidentID = req.IncidentID
-		clean.ContentState = req.ContentState
+		if req.ContentState != nil {
+			cs := req.ContentState
+			clean.ContentState = &cs
+		}
 		clean.Timestamp = req.Timestamp
 		if event == "start" {
 			clean.AttributesType = resolveAttributesType(req)
-			clean.Attributes = req.Attributes
+			attrs := req.Attributes
+			if attrs == nil {
+				attrs = map[string]any{}
+			}
+			clean.Attributes = &attrs
 		}
 	}
 	encoded, err := json.Marshal(clean)

@@ -124,44 +124,39 @@ func decodeUpstreamSendResult(data []byte, httpStatus int) (apns.SendResult, boo
 	}
 	rawOK, hasOK := fields["ok"]
 	rawStatusCode, hasStatusCode := fields["status_code"]
-	if !hasOK || !hasStatusCode {
-		return apns.SendResult{}, false
-	}
-
-	var okVal bool
-	if err := json.Unmarshal(rawOK, &okVal); err != nil {
-		return apns.SendResult{}, false
-	}
-	var statusCode int
-	if err := json.Unmarshal(rawStatusCode, &statusCode); err != nil || statusCode < 100 || statusCode > 599 {
+	rawApnsID, hasApnsID := fields["apns_id"]
+	rawReason, hasReason := fields["reason"]
+	rawRetryable, hasRetryable := fields["retryable"]
+	rawInvalidToken, hasInvalidToken := fields["invalid_token"]
+	if !hasOK || !hasStatusCode || !hasApnsID || !hasReason || !hasRetryable || !hasInvalidToken {
 		return apns.SendResult{}, false
 	}
 
 	var (
+		okVal        bool
+		statusCode   int
 		apnsID       string
 		reason       string
 		retryable    bool
 		invalidToken bool
 	)
-	if raw, ok := fields["apns_id"]; ok {
-		if err := json.Unmarshal(raw, &apnsID); err != nil {
-			return apns.SendResult{}, false
-		}
+	if err := json.Unmarshal(rawOK, &okVal); err != nil {
+		return apns.SendResult{}, false
 	}
-	if raw, ok := fields["reason"]; ok {
-		if err := json.Unmarshal(raw, &reason); err != nil {
-			return apns.SendResult{}, false
-		}
+	if err := json.Unmarshal(rawStatusCode, &statusCode); err != nil {
+		return apns.SendResult{}, false
 	}
-	if raw, ok := fields["retryable"]; ok {
-		if err := json.Unmarshal(raw, &retryable); err != nil {
-			return apns.SendResult{}, false
-		}
+	if err := json.Unmarshal(rawApnsID, &apnsID); err != nil {
+		return apns.SendResult{}, false
 	}
-	if raw, ok := fields["invalid_token"]; ok {
-		if err := json.Unmarshal(raw, &invalidToken); err != nil {
-			return apns.SendResult{}, false
-		}
+	if err := json.Unmarshal(rawReason, &reason); err != nil {
+		return apns.SendResult{}, false
+	}
+	if err := json.Unmarshal(rawRetryable, &retryable); err != nil {
+		return apns.SendResult{}, false
+	}
+	if err := json.Unmarshal(rawInvalidToken, &invalidToken); err != nil {
+		return apns.SendResult{}, false
 	}
 
 	if okVal {
@@ -169,7 +164,15 @@ func decodeUpstreamSendResult(data []byte, httpStatus int) (apns.SendResult, boo
 			return apns.SendResult{}, false
 		}
 	} else {
+		// Allow status_code == 0 for upstream transport/signing errors; reject
+		// other non-HTTP status codes or contradictory 2xx success statuses.
+		if statusCode < 0 || (statusCode > 0 && statusCode < 100) || statusCode > 599 {
+			return apns.SendResult{}, false
+		}
 		if httpStatus >= 200 && httpStatus < 300 && statusCode >= 200 && statusCode < 300 {
+			return apns.SendResult{}, false
+		}
+		if invalidToken && retryable {
 			return apns.SendResult{}, false
 		}
 		// Never propagate destructive invalid_token deletion unless the
