@@ -16,7 +16,7 @@ Self-hosted, open-source incident response and escalation platform inspired by [
 
 ```text
 triage/
-├── backend/       # Blood 0.0.25 workspace (core domain, bsqlite store, HTTP+MCP server)
+├── api/           # Blood 0.0.25 workspace (core domain, bsqlite store, HTTP+MCP server)
 ├── apns-relay/    # Minimal Go localhost sidecar for Apple APNs (HTTP/2 + TLS + ES256 JWT)
 ├── watchdog/      # External Dead Man's Switch monitor (Go)
 ├── web/           # Web management console (React 19 + Vite + Tailwind v4 + shadcn/ui)
@@ -26,10 +26,10 @@ triage/
 
 ## Development
 
-### Backend (Blood 0.0.25)
+### API (Blood 0.0.25)
 
 ```sh
-cd backend
+cd api
 blood check
 blood test
 blood lint

@@ -11,7 +11,7 @@ This repository is **public and open-source**. Never commit or mention any priva
 
 ## Repository Layout
 
-- `backend/` — Core incident & escalation platform written in **Blood** (`0.0.25`):
+- `api/` — Core incident & escalation platform written in **Blood** (`0.0.25`):
   - `pkg/triage/core` — Pure domain models, normalized `Signal`, `SourceAdapter` traits, incident state machine, routing/escalation engine.
   - `pkg/triage/store` — Embedded SQLite (`bsqlite` WAL) persistence, migrations, audit log.
   - `apps/triage-server` — HTTP JSON API (`/api/*`), MCP server (`/mcp`), SSE (`/events`), Prometheus metrics (`/metrics`).
@@ -28,10 +28,11 @@ This repository is **public and open-source**. Never commit or mention any priva
 - **Privacy by Design:** Outbound push notifications (APNs) and Hardware SMS carry text-only templates and incident IDs — never camera images or video clips. Media stays local behind authenticated proxy endpoints.
 - **Blood Pre-Alpha Crypto/TLS Rule:** Do not use Blood's unaudited `pkg/tls` or `pkg/jwt` for production internet-facing crypto/TLS. Inbound TLS terminates at Ingress; outbound Apple APNs TLS/HTTP/2/ES256 runs in `apns-relay`.
 - **Test Safety Guardrail:** For test incidents (`is_test = true`), the Hardware SMS adapter must enforce a low-level `test_redirect_phone` override so external contacts are never paged during drills.
+- **UI/UX Direction:** Web and iOS interfaces take creative inspiration from `incident.io` with restrained, refined red tones (never garish or loud), emphasizing clarity, calm urgency, and high visual craft.
 
 ## Common Commands
 
-- Backend (inside `backend/`):
+- API (inside `api/`):
   - `blood check`
   - `blood test`
   - `blood lint`
