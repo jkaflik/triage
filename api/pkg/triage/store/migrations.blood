@@ -17,6 +17,60 @@ priv fn run_migrations(mut store: Store) needs { std.sys.Fs } fails { Error } {
     if current < 2 {
         apply_v2(mut store.db)?
     }
+    if current < 3 {
+        apply_v3(mut store.db)?
+    }
+}
+
+priv fn table_has_column(mut db: bsqlite.Database, table: str, column: str) -> bool needs { std.sys.Fs } fails { Error } {
+    let rows = try {
+        db.query_params("PRAGMA table_info(${table})", [])?
+    } catch {
+        e => fail Error.Db(bsqlite.error_text(e)),
+    }
+    for i in 0..rows.len() {
+        if col_str(rows, i, 1u64)? == column {
+            return true
+        }
+    }
+    false
+}
+
+priv fn apply_v3(mut db: bsqlite.Database) needs { std.sys.Fs } fails { Error } {
+    let has_step_destination_col = table_has_column(mut db, "escalation_steps", "destination_id")?
+    let has_attempt_destination_col = table_has_column(mut db, "delivery_attempts", "destination_id")?
+    try {
+        db.transaction_immediate { mut tx =>
+            let _ = tx.exec("CREATE TABLE IF NOT EXISTS user_profiles (
+                owner_key TEXT PRIMARY KEY,
+                actor TEXT NOT NULL DEFAULT '',
+                display_name TEXT NOT NULL DEFAULT '',
+                avatar_data_url TEXT NOT NULL DEFAULT '',
+                updated_at_ms INTEGER NOT NULL
+            )")?
+            let _ = tx.exec("CREATE INDEX IF NOT EXISTS idx_user_profiles_actor ON user_profiles(actor)")?
+            let _ = tx.exec("CREATE TABLE IF NOT EXISTS destinations (
+                id TEXT PRIMARY KEY,
+                kind TEXT NOT NULL,
+                name TEXT NOT NULL,
+                enabled INTEGER NOT NULL,
+                config_json TEXT NOT NULL,
+                updated_at_ms INTEGER NOT NULL
+            )")?
+            if !has_step_destination_col {
+                let _ = tx.exec("ALTER TABLE escalation_steps ADD COLUMN destination_id TEXT")?
+            }
+            if !has_attempt_destination_col {
+                let _ = tx.exec("ALTER TABLE delivery_attempts ADD COLUMN destination_id TEXT")?
+            }
+            let _ = tx.exec_params(
+                "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at_ms) VALUES (?, ?, ?)",
+                [val_i64(3), val_text("v3_profiles_and_destinations"), val_i64(0)],
+            )?
+        }?
+    } catch {
+        e => fail Error.Db(bsqlite.error_text(e)),
+    }
 }
 
 priv fn apply_v2(mut db: bsqlite.Database) needs { std.sys.Fs } fails { Error } {

@@ -13,7 +13,7 @@ import { CHANNELS, checkPath, resolveStepTargets, type PathIssue } from "@/lib/d
 import { channelLabel, duration, listOf, slugify } from "@/lib/format";
 import { useDraft } from "@/lib/hooks";
 import { useI18n } from "@/lib/i18n";
-import { useCommand, useDevices, useDirectory, usePaths, useRules } from "@/lib/queries";
+import { useCommand, useDestinations, useDevices, useDirectory, usePaths, useRules } from "@/lib/queries";
 import type { EscalationPath, EscalationStep } from "@/lib/types";
 
 /** Longer waits get taller gaps, on a log scale, so the rhythm of a path is visible at a glance. */
@@ -43,7 +43,7 @@ function PathCard({ path }: { path: EscalationPath }) {
         <ol className="flex flex-col gap-3 sm:flex-row sm:gap-0">
           {path.steps.map((step, i) => {
             const Icon = CHANNEL_ICON[step.channel];
-            const { channel, names } = summarize(step);
+            const { channel, names, destinationName } = summarize(step);
             return (
               <li key={i} className="relative flex min-w-0 flex-1 gap-3 sm:flex-col sm:gap-2 sm:pr-4">
                 {i < path.steps.length - 1 && <span aria-hidden="true" className="absolute top-3 right-0 left-7 hidden h-px bg-border sm:block" />}
@@ -52,7 +52,10 @@ function PathCard({ path }: { path: EscalationPath }) {
                 </span>
                 <span className="flex min-w-0 flex-col text-sm">
                   <span className="text-xs text-muted-foreground">{offset(step.delay_sec)}</span>
-                  <span className="font-medium">{channel}</span>
+                  <span className="font-medium">
+                    {channel}
+                    {destinationName && <span className="font-normal text-muted-foreground"> · {destinationName}</span>}
+                  </span>
                   <span className="truncate text-muted-foreground">{names}</span>
                 </span>
               </li>
@@ -103,13 +106,38 @@ const newStep = (previous?: EscalationStep): EscalationStep => ({
   on_delivery_error: "AdvanceImmediately",
 });
 
+/** Switching channel keeps the template family and clears fields that no longer apply. */
+export function nextStepChannel(step: EscalationStep, channel: EscalationStep["channel"]): EscalationStep {
+  const keep = (channel === "HardwareSms") === (step.channel === "HardwareSms");
+  return {
+    ...step,
+    channel,
+    ...(keep ? {} : { template_id: "", cancel_template_id: null }),
+    ...(channel === "HardwareSms" ? {} : { destination_id: undefined }),
+  };
+}
+
+/** Omits unset optional step fields so the server reads them as "not set". */
+export function cleanStepForSave(step: EscalationStep) {
+  const { repeat_every_sec, cancel_template_id, destination_id, ...rest } = step;
+  const sms = step.channel === "HardwareSms";
+  return {
+    ...rest,
+    ...(repeat_every_sec ? { repeat_every_sec } : {}),
+    ...(cancel_template_id ? { cancel_template_id } : {}),
+    ...(sms && destination_id ? { destination_id } : {}),
+  };
+}
+
 function StepForm({ step, index, isLast, onChange }: { step: EscalationStep; index: number; isLast: boolean; onChange: (step: EscalationStep) => void }) {
   const { contacts, groups, templates } = useDirectory();
+  const destinations = useDestinations().data ?? [];
   const { locale, t } = useI18n();
   const patch = (p: Partial<EscalationStep>) => onChange({ ...step, ...p });
   const id = (name: string) => `step-${index}-${name}`;
   const fits = (sms: boolean) => templates.filter((tpl) => (tpl.channel === "HardwareSms") === sms).map((tpl) => ({ value: tpl.id, label: tpl.name }));
   const sms = step.channel === "HardwareSms";
+  const smsDestinations = destinations.filter((d) => d.kind === "hardware_sms");
   const channelDesc = {
     IosPush: t("paths.channelDescIosPush"),
     IosCritical: t("paths.channelDescIosCritical"),
@@ -133,9 +161,7 @@ function StepForm({ step, index, isLast, onChange }: { step: EscalationStep; ind
             aria-label={t("common.channel")}
             onValueChange={(v) => {
               if (!v) return;
-              const channel = v as EscalationStep["channel"];
-              const keep = (channel === "HardwareSms") === sms;
-              patch({ channel, ...(keep ? {} : { template_id: "", cancel_template_id: null }) });
+              onChange(nextStepChannel(step, v as EscalationStep["channel"]));
             }}
           >
             {CHANNELS.map((c) => (
@@ -162,6 +188,22 @@ function StepForm({ step, index, isLast, onChange }: { step: EscalationStep; ind
           <FieldDescription>{t("paths.ifFalseAlarmDesc")}</FieldDescription>
         </Field>
       </div>
+      {sms && (
+        <Field>
+          <FieldLabel htmlFor={id("destination")}>{t("paths.smsGateway")}</FieldLabel>
+          <Picker
+            id={id("destination")}
+            value={step.destination_id ?? ""}
+            none={t("paths.defaultSmsGateway")}
+            options={smsDestinations.map((destination) => ({
+              value: destination.id,
+              label: destination.enabled ? destination.name : `${destination.name} (${t("common.off")})`,
+            }))}
+            onChange={(value) => patch({ destination_id: value || undefined })}
+          />
+          <FieldDescription>{t("paths.smsGatewayDesc")}</FieldDescription>
+        </Field>
+      )}
       <SwitchField
         id={id("skip")}
         label={t("paths.skipAhead")}
@@ -247,11 +289,7 @@ function PathEditor({ saved, isNew }: { saved: EscalationPath; isNew: boolean })
     setSubmitted(true);
     if (nameError || blocked) return;
     // Absent optional fields are left out: the server reads a missing key as "not set".
-    const clean = steps.map(({ repeat_every_sec, cancel_template_id, ...s }) => ({
-      ...s,
-      ...(repeat_every_sec ? { repeat_every_sec } : {}),
-      ...(cancel_template_id ? { cancel_template_id } : {}),
-    }));
+    const clean = steps.map(cleanStepForSave);
     save.mutate({ ...draft, id, name: draft.name.trim(), steps: clean });
   };
 
@@ -314,7 +352,7 @@ function PathEditor({ saved, isNew }: { saved: EscalationPath; isNew: boolean })
         <ol className="flex flex-col">
           {steps.map((step, i) => {
             const Icon = CHANNEL_ICON[step.channel];
-            const { channel, names } = summarize(step);
+            const { channel, names, destinationName } = summarize(step);
             const own = issues.filter((x) => x.step === i);
             const open = openStep === i;
             const wait = step.delay_sec - (steps[i - 1]?.delay_sec ?? 0);
@@ -344,7 +382,15 @@ function PathEditor({ saved, isNew }: { saved: EscalationPath; isNew: boolean })
                         </span>
                         <span className="flex items-center gap-2 font-medium">
                           <Icon className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
-                          <span className="truncate">{t("channel.to", { channel, names })}</span>
+                          <span className="truncate">
+                            {t("channel.to", { channel, names })}
+                            {destinationName && (
+                              <span className="font-normal text-muted-foreground">
+                                {" · "}
+                                {t("escalation.viaDestination", { name: destinationName })}
+                              </span>
+                            )}
+                          </span>
                         </span>
                       </span>
                     </button>

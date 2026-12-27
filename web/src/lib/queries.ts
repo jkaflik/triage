@@ -9,6 +9,7 @@ import type {
   AuditEntry,
   Contact,
   ContactGroup,
+  Destination,
   Device,
   EscalationPath,
   HardwareSmsStatus,
@@ -17,9 +18,11 @@ import type {
   IncidentEvent,
   MessageTemplate,
   OperationSpec,
+  Principal,
   RoutingRule,
   SourceConfig,
   SourceHealth,
+  UserProfile,
 } from "./types";
 
 export const keys = {
@@ -128,9 +131,86 @@ export const useRules = () => useList<RoutingRule[]>("routing-rules", "/api/rout
 export const useSources = () => useList<SourceConfig[]>("sources", "/api/sources", "config:read");
 export const useSourceHealth = () => useList<SourceHealth[]>("source-health", "/api/sources/status", "config:read");
 export const useDevices = () => useList<Device[]>("devices", "/api/devices", "config:read");
+export const useDestinations = () => useList<Destination[]>("destinations", "/api/destinations", "config:read");
 export const useSmsStatus = () => useList<HardwareSmsStatus>("sms-status", "/api/channels/hardware-sms/status", "config:read");
 export const useAudit = () => useList<AuditEntry[]>("audit", "/api/audit", "config:read");
 export const useOperations = () => useList<OperationSpec[]>("operations", "/api/operations");
+/** Profiles are readable by every signed-in person so timelines and contact lists show faces. */
+export const useProfiles = () => useList<UserProfile[]>("profiles", "/api/profiles");
+export const useProfile = () => useList<UserProfile>("profile", "/api/profile");
+
+const normalizeActor = (value: string) => value.trim().toLowerCase();
+const actorLocalPart = (value: string) => {
+  const normalized = normalizeActor(value);
+  const at = normalized.indexOf("@");
+  return at > 0 ? normalized.slice(0, at) : normalized;
+};
+
+function uniqueLocalPartMatch(needle: string, candidates: readonly UserProfile[]): UserProfile | undefined {
+  const normalized = normalizeActor(needle);
+  if (!normalized || normalized.includes("@")) return undefined;
+  const matches = candidates.filter((profile) => {
+    const actorLocal = actorLocalPart(profile.actor);
+    const ownerLocal = actorLocalPart(profile.owner_key);
+    return actorLocal === normalized || ownerLocal === normalized;
+  });
+  return matches.length === 1 ? matches[0] : undefined;
+}
+
+/**
+ * Finds the profile for an actor in strict priority order:
+ * 1. exact `owner_key` (case-sensitive),
+ * 2. exact case-insensitive `actor` (plus the signed-in principal's own profile/email),
+ * 3. email local-part only when exactly one profile matches it.
+ */
+export function resolveActorProfile(
+  actor: string | null | undefined,
+  profiles: readonly UserProfile[] | null | undefined,
+  currentMe?: Pick<Principal, "actor" | "email" | "profile"> | null,
+): UserProfile | undefined {
+  const raw = (actor ?? "").trim();
+  if (!raw) return undefined;
+  const needle = raw.toLowerCase();
+  const list = profiles ?? [];
+  const meProfile = currentMe?.profile ?? undefined;
+  const freshMe = meProfile ? (list.find((p) => p.owner_key === meProfile.owner_key) ?? meProfile) : undefined;
+
+  // 1. Exact owner_key.
+  const byOwner = list.find((profile) => profile.owner_key === raw);
+  if (byOwner) return byOwner;
+  if (meProfile && meProfile.owner_key === raw) return freshMe;
+
+  // 2. Exact case-insensitive actor.
+  const byActor = list.find((profile) => profile.actor.trim().toLowerCase() === needle);
+  if (byActor) return byActor;
+  if (freshMe && freshMe.actor.trim().toLowerCase() === needle) return freshMe;
+
+  // The signed-in principal is authoritative for its own actor and email.
+  if (freshMe) {
+    if (normalizeActor(currentMe?.actor ?? "") === needle) return freshMe;
+    if (normalizeActor(currentMe?.email ?? "") === needle) return freshMe;
+  }
+
+  // 3. Email local-part, only when uniquely matched by exactly one profile.
+  const candidates = [...list];
+  if (freshMe && !list.some((profile) => profile.owner_key === freshMe.owner_key)) candidates.push(freshMe);
+  return uniqueLocalPartMatch(raw, candidates);
+}
+
+/** Profiles are keyed by actor, while contacts are keyed by id/name; match those too. */
+export function resolveContactProfile(
+  contact: Pick<Contact, "id" | "name">,
+  profiles: readonly UserProfile[] | null | undefined,
+  currentMe?: Pick<Principal, "actor" | "email" | "profile"> | null,
+): UserProfile | undefined {
+  const list = profiles ?? [];
+  const byActor = resolveActorProfile(contact.id, list, currentMe);
+  if (byActor) return byActor;
+  const name = contact.name.trim().toLowerCase();
+  if (!name) return undefined;
+  const byName = list.filter((profile) => profile.display_name.trim().toLowerCase() === name);
+  return byName.length === 1 ? byName[0] : undefined;
+}
 
 /** Link the server builds for investigating an alert. */
 export function useTroubleshootUrl(incident: Incident): string | undefined {

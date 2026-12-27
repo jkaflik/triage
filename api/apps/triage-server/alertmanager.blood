@@ -153,6 +153,43 @@ pub fn parse_alertmanager_webhook(
     out
 }
 
+@derive(Eq, Show, std.Json)
+pub struct AlertmanagerSourceConfig {
+    pub alertmanager_url: str = "",
+    pub troubleshoot_url: str = "",
+}
+
+/// Resolves effective Alertmanager and troubleshoot URLs, preferring an enabled
+/// `sources_config("alertmanager", "default")` entry over the runtime environment fallback.
+pub fn resolve_alertmanager_urls(
+    mut store: triage.store.Store,
+    fallback_alertmanager_url: str,
+    fallback_troubleshoot_url: str,
+) -> (str, str) needs { std.sys.Fs } {
+    let rec = try { store.get_source_config("alertmanager", "default")? } catch {
+        triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => .None,
+    }
+    match rec {
+        .Some(cfg) if cfg.enabled => {
+            let parsed = try { std.json.decode<AlertmanagerSourceConfig>(cfg.config_json)? } catch {
+                std.json.Bad { .. } => AlertmanagerSourceConfig {},
+            }
+            let am = if !parsed.alertmanager_url.trim().is_empty() {
+                parsed.alertmanager_url.trim()
+            } else {
+                fallback_alertmanager_url.trim()
+            }
+            let ts = if !parsed.troubleshoot_url.trim().is_empty() {
+                parsed.troubleshoot_url.trim()
+            } else {
+                fallback_troubleshoot_url.trim()
+            }
+            (am, ts)
+        },
+        _ => (fallback_alertmanager_url.trim(), fallback_troubleshoot_url.trim()),
+    }
+}
+
 /// Builds a generic Alertmanager v2 Silence payload for `POST /api/v2/silences`.
 pub fn build_alertmanager_silence_payload(
     matchers: Vec<AlertmanagerMatcher>,

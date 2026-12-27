@@ -32,12 +32,578 @@ pub struct ModemSignalMetrics {
     pub sim_ready: bool = true,
 }
 
+@derive(Eq, Show, std.Json)
+pub struct SmsDestinationConfigStored {
+    pub mode: str = "mock",
+    pub gateway_url: str = "",
+    pub test_redirect_phone: str = "",
+    pub test_prefix: str = "[TEST] ",
+    pub auth_username: str = "",
+    pub auth_secret: str = "",
+    pub auth_header: str = "Authorization",
+    pub from_number: str = "",
+    pub device_path: str = "",
+    pub baud_rate: u32 = 115200u32,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SmsDestinationConfigView {
+    pub mode: str = "mock",
+    pub gateway_url: str = "",
+    pub test_redirect_phone: str = "",
+    pub test_prefix: str = "[TEST] ",
+    pub auth_username: str = "",
+    pub has_auth_secret: bool = false,
+    pub auth_header: str = "Authorization",
+    pub from_number: str = "",
+    pub device_path: str = "",
+    pub baud_rate: u32 = 115200u32,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SmsDestinationConfigInput {
+    pub mode: str = "mock",
+    pub gateway_url: str = "",
+    pub test_redirect_phone: str = "",
+    pub test_prefix: str = "[TEST] ",
+    pub auth_username: str = "",
+    pub auth_secret: str = "",
+    pub clear_auth_secret: bool = false,
+    pub auth_header: str = "Authorization",
+    pub from_number: str = "",
+    pub device_path: str = "",
+    pub baud_rate: u32 = 115200u32,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DestinationView {
+    pub id: str,
+    pub kind: str = "hardware_sms",
+    pub name: str,
+    pub enabled: bool = true,
+    pub sms: SmsDestinationConfigView = SmsDestinationConfigView {},
+    pub effective_test_redirect_configured: bool = false,
+    pub updated_at_ms: i64 = 0,
+}
+
+@derive(Eq, Show)
+pub struct ResolvedSmsDestination {
+    pub config: SmsDestinationConfigStored,
+    pub destination_id: Option<str> = .None,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DestinationUpsertInput {
+    pub id: str,
+    pub kind: str = "hardware_sms",
+    pub name: str,
+    pub enabled: bool = true,
+    pub sms: SmsDestinationConfigInput = SmsDestinationConfigInput {},
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DestinationTestInput {
+    pub destination_id: str,
+    pub destination_phone: str,
+    pub message: str = "Triage SMS gateway self-test",
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DestinationTestOutput {
+    pub destination_id: str,
+    pub mode: str,
+    pub plan: triage.core.SmsDispatchPlan,
+    pub status: triage.core.DeliveryStatus,
+    pub error: str = "",
+}
+
+@derive(Eq, Show)
+pub struct SmsSendOutcome {
+    pub plan: triage.core.SmsDispatchPlan,
+    pub status: triage.core.DeliveryStatus,
+    pub error: str = "",
+}
+
+pub fn sms_destination_config_to_view(cfg: SmsDestinationConfigStored) -> SmsDestinationConfigView {
+    SmsDestinationConfigView {
+        mode: cfg.mode.clone(),
+        gateway_url: cfg.gateway_url.clone(),
+        test_redirect_phone: cfg.test_redirect_phone.clone(),
+        test_prefix: cfg.test_prefix.clone(),
+        auth_username: cfg.auth_username.clone(),
+        has_auth_secret: !cfg.auth_secret.trim().is_empty(),
+        auth_header: cfg.auth_header.clone(),
+        from_number: cfg.from_number.clone(),
+        device_path: cfg.device_path.clone(),
+        baud_rate: cfg.baud_rate,
+    }
+}
+
+pub fn decode_destination_config(rec: triage.store.DestinationRecord) -> Option<SmsDestinationConfigStored> {
+    try {
+        .Some(std.json.decode<SmsDestinationConfigStored>(rec.config_json)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+pub fn destination_view_from_record(
+    rec: triage.store.DestinationRecord,
+    fallback_guardrail: triage.core.SmsGuardrailConfig,
+) -> DestinationView {
+    let cfg = match decode_destination_config(rec) {
+        .Some(c) => c,
+        .None => SmsDestinationConfigStored {},
+    }
+    let effective_redirect = !cfg.test_redirect_phone.trim().is_empty()
+        || !fallback_guardrail.test_redirect_phone.trim().is_empty()
+    DestinationView {
+        id: rec.id.clone(),
+        kind: rec.kind.clone(),
+        name: rec.name.clone(),
+        enabled: rec.enabled,
+        sms: sms_destination_config_to_view(cfg),
+        effective_test_redirect_configured: effective_redirect,
+        updated_at_ms: rec.updated_at_ms,
+    }
+}
+
+pub fn legacy_sms_config_from(
+    mode: str,
+    gateway_url: str,
+    guardrail: triage.core.SmsGuardrailConfig,
+) -> SmsDestinationConfigStored {
+    SmsDestinationConfigStored {
+        mode: mode.clone(),
+        gateway_url: gateway_url.clone(),
+        test_redirect_phone: guardrail.test_redirect_phone.clone(),
+        test_prefix: if guardrail.test_prefix.is_empty() { "[TEST] " } else { guardrail.test_prefix.clone() },
+    }
+}
+
+pub fn effective_sms_guardrail(
+    cfg: SmsDestinationConfigStored,
+    fallback: triage.core.SmsGuardrailConfig,
+) -> triage.core.SmsGuardrailConfig {
+    let redirect = if !cfg.test_redirect_phone.trim().is_empty() {
+        cfg.test_redirect_phone.trim()
+    } else {
+        fallback.test_redirect_phone.trim()
+    }
+    let prefix = if !cfg.test_prefix.is_empty() {
+        cfg.test_prefix.clone()
+    } else if !fallback.test_prefix.is_empty() {
+        fallback.test_prefix.clone()
+    } else {
+        "[TEST] "
+    }
+    triage.core.SmsGuardrailConfig {
+        test_redirect_phone: redirect,
+        test_prefix: prefix,
+    }
+}
+
+pub fn resolve_sms_destination(
+    mut store: triage.store.Store,
+    destination_id: Option<str>,
+    fallback_mode: str,
+    fallback_url: str,
+    fallback_guardrail: triage.core.SmsGuardrailConfig,
+) -> (Option<ResolvedSmsDestination>, str) needs { std.sys.Fs } fails { triage.store.Error } {
+    if destination_id is .Some(raw) {
+        let did = raw.trim()
+        if !did.is_empty() {
+            let .Some(rec) = store.get_destination(did)? else {
+                return (.None, "destination not found: ${did}")
+            }
+            if rec.kind != "hardware_sms" {
+                return (.None, "unsupported destination kind: ${rec.kind}")
+            }
+            if !rec.enabled {
+                return (.None, "destination is disabled: ${did}")
+            }
+            let rec_id = rec.id.clone()
+            match decode_destination_config(rec) {
+                .Some(cfg) => return (.Some(ResolvedSmsDestination { config: cfg, destination_id: .Some(rec_id) }), ""),
+                .None => return (.None, "invalid destination configuration: ${did}"),
+            }
+        }
+    }
+    let list = store.list_destinations()?
+    if list.is_empty() {
+        return (.Some(ResolvedSmsDestination {
+            config: legacy_sms_config_from(fallback_mode, fallback_url, fallback_guardrail),
+            destination_id: .None,
+        }), "")
+    }
+    let found: Option<ResolvedSmsDestination> = for rec in list {
+        if rec.kind == "hardware_sms" && rec.enabled {
+            let rec_id = rec.id.clone()
+            match decode_destination_config(rec) {
+                .Some(cfg) => break .Some(ResolvedSmsDestination { config: cfg, destination_id: .Some(rec_id) }),
+                .None => {},
+            }
+        }
+    } else {
+        .None
+    }
+    match found {
+        .Some(res) => (.Some(res), ""),
+        .None => (.None, "no enabled hardware_sms destination"),
+    }
+}
+
+pub fn resolve_default_sms_config(
+    mut store: triage.store.Store,
+    fallback_mode: str,
+    fallback_url: str,
+    fallback_guardrail: triage.core.SmsGuardrailConfig,
+) -> SmsDestinationConfigStored needs { std.sys.Fs } fails { triage.store.Error } {
+    let list = store.list_destinations()?
+    let found: Option<SmsDestinationConfigStored> = for rec in list {
+        if rec.kind == "hardware_sms" && rec.enabled {
+            match decode_destination_config(rec) {
+                .Some(cfg) => break .Some(cfg),
+                .None => {},
+            }
+        }
+    } else {
+        .None
+    }
+    match found {
+        .Some(cfg) => cfg,
+        .None => legacy_sms_config_from(fallback_mode, fallback_url, fallback_guardrail),
+    }
+}
+
+pub fn is_valid_sms_auth_header(name: str) -> bool {
+    if name.is_empty() {
+        return false
+    }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let is_alpha = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+        let is_digit = b >= 48u8 && b <= 57u8
+        if !(is_alpha || is_digit || b == 45u8) {
+            return false
+        }
+    }
+    let lower = ascii_lower(name)
+    let forbidden = lower == "host"
+        || lower == "content-length"
+        || lower == "transfer-encoding"
+        || lower == "connection"
+        || lower == "content-type"
+        || lower == "te"
+        || lower == "trailer"
+        || lower == "upgrade"
+        || lower == "proxy-authorization"
+    !forbidden
+}
+
+pub fn validate_sms_auth_context(username: str, secret: str, auth_header: str) -> str {
+    if has_control_chars(username) || has_control_chars(secret) || has_control_chars(auth_header) {
+        return "SMS auth credentials contain invalid control characters"
+    }
+    let header = auth_header.trim()
+    if !header.is_empty() && !is_valid_sms_auth_header(header) {
+        return "sms.auth_header is invalid or forbidden"
+    }
+    ""
+}
+
+priv fn is_valid_twilio_sid_part(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for ch in s.chars() {
+        if ch <= 32u32 || ch == 127u32 || ch == 47u32 || ch == 63u32 || ch == 35u32 {
+            return false
+        }
+    }
+    true
+}
+
+/// Validates and merges destination SMS config input, preserving an existing stored secret
+/// unless explicitly cleared or replaced.
+pub fn prepare_destination_config(
+    input: SmsDestinationConfigInput,
+    existing_secret: str,
+) -> (Option<SmsDestinationConfigStored>, str) {
+    let mode = input.mode.trim()
+    let mode_ok = mode == "mock"
+        || mode == "hilink"
+        || mode == "android_sms_gateway"
+        || mode == "http_json"
+        || mode == "twilio"
+        || mode == "at_serial"
+    if !mode_ok {
+        return (.None, "sms.mode must be one of mock, hilink, android_sms_gateway, http_json, twilio, at_serial")
+    }
+    let gateway_url: str = if input.gateway_url.trim().is_empty() { "" } else { input.gateway_url.clone() }
+    if !gateway_url.is_empty() && !is_valid_http_url(gateway_url, true) {
+        return (.None, "sms.gateway_url must be a valid http:// or https:// URL without credentials or control characters")
+    }
+    if (mode == "hilink" || mode == "android_sms_gateway" || mode == "http_json") && gateway_url.is_empty() {
+        return (.None, "sms.gateway_url is required for mode ${mode}")
+    }
+    let test_redirect: str = if input.test_redirect_phone.trim().is_empty() { "" } else { input.test_redirect_phone.clone() }
+    if !test_redirect.is_empty() && !is_valid_e164_destination(test_redirect) {
+        return (.None, "sms.test_redirect_phone must be in E.164 format")
+    }
+    let from_number: str = if input.from_number.trim().is_empty() { "" } else { input.from_number.clone() }
+    if !from_number.is_empty() && !is_valid_e164_destination(from_number) {
+        return (.None, "sms.from_number must be in E.164 format")
+    }
+    let auth_err = validate_sms_auth_context(input.auth_username, input.auth_secret, input.auth_header)
+    if !auth_err.is_empty() {
+        return (.None, auth_err)
+    }
+    let auth_username = input.auth_username.trim()
+    let header_clean = input.auth_header.trim()
+    let auth_header = if header_clean.is_empty() { "Authorization" } else { header_clean }
+    if !is_valid_sms_auth_header(auth_header) {
+        return (.None, "sms.auth_header is invalid or forbidden")
+    }
+    if mode == "twilio" {
+        if !is_valid_twilio_sid_part(auth_username) {
+            return (.None, "sms.auth_username (Twilio Account SID) is required for mode twilio")
+        }
+        if from_number.is_empty() {
+            return (.None, "sms.from_number is required for mode twilio")
+        }
+    }
+    let secret: str = if input.clear_auth_secret {
+        ""
+    } else if input.auth_secret.trim().is_empty() {
+        existing_secret.clone()
+    } else {
+        input.auth_secret.clone()
+    }
+    ( .Some(SmsDestinationConfigStored {
+        mode: mode.clone(),
+        gateway_url: gateway_url.clone(),
+        test_redirect_phone: test_redirect.clone(),
+        test_prefix: input.test_prefix.clone(),
+        auth_username: auth_username.clone(),
+        auth_secret: secret,
+        auth_header: auth_header.clone(),
+        from_number: from_number.clone(),
+        device_path: input.device_path.trim().clone(),
+        baud_rate: input.baud_rate,
+    }), "" )
+}
+
+pub fn url_encode_form_component(s: str) -> str {
+    let hex = "0123456789ABCDEF"
+    let out = ""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let is_alpha = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+        let is_digit = b >= 48u8 && b <= 57u8
+        let is_mark = b == 45u8 || b == 95u8 || b == 46u8 || b == 126u8
+        if is_alpha || is_digit || is_mark {
+            std.text.push_scalar(mut out, b.to_u32())
+        } else if b == 32u8 {
+            out.push("+")
+        } else {
+            out.push("%")
+            std.text.push_scalar(mut out, hex.byte((b / 16u8).to_u64()).to_u32())
+            std.text.push_scalar(mut out, hex.byte((b % 16u8).to_u64()).to_u32())
+        }
+    }
+    out
+}
+
+priv fn sms_basic_auth_value(username: str, secret: str) -> str {
+    let raw = "${username}:${secret}"
+    "Basic ${base64_standard_encode(std.bytes.of_str(raw))}"
+}
+
+/// Unified SMS dispatch applying the hard test guardrail before any transport.
+/// HTTPS targets are routed through the local apns-relay sidecar; HTTP targets use http.Client directly.
+priv fn dispatch_sms(
+    config: SmsDestinationConfigStored,
+    guardrail: triage.core.SmsGuardrailConfig,
+    is_test: bool,
+    destination_phone: str,
+    message: str,
+    dry_run: bool,
+    apns_relay_url: str,
+    apns_relay_auth_token: str,
+) -> SmsSendOutcome needs { http.Client } fails { triage.core.SmsGuardrailError } {
+    let mode = config.mode.trim()
+    if mode == "hilink" {
+        let (plan, xml_body) = format_hilink_send_sms_xml(is_test, destination_phone, message, guardrail)?
+        let auth_err = validate_sms_auth_context(config.auth_username, config.auth_secret, config.auth_header)
+        if !auth_err.is_empty() {
+            return SmsSendOutcome { plan, status: .Failed, error: auth_err }
+        }
+        if dry_run {
+            return SmsSendOutcome { plan, status: .SkippedDryRun, error: "" }
+        }
+        let gw = config.gateway_url.trim()
+        if gw.is_empty() {
+            return SmsSendOutcome { plan, status: .SkippedDryRun, error: "" }
+        }
+        let url = "${trim_trailing_slash(gw)}/api/sms/send-sms"
+        let (ok, err) = send_sms_http_call(
+            SmsHttpCall {
+                url,
+                content_type: "application/xml",
+                auth_header: "",
+                auth_value: "",
+                body: xml_body,
+                is_hilink: true,
+            },
+            apns_relay_url,
+            apns_relay_auth_token,
+        )
+        return SmsSendOutcome {
+            plan,
+            status: if ok { .Sent } else { .Failed },
+            error: if ok { "" } else { err },
+        }
+    }
+    if mode == "at_serial" {
+        let (plan, _cmds) = format_at_send_sms_commands(is_test, destination_phone, message, guardrail)?
+        let auth_err = validate_sms_auth_context(config.auth_username, config.auth_secret, config.auth_header)
+        if !auth_err.is_empty() {
+            return SmsSendOutcome { plan, status: .Failed, error: auth_err }
+        }
+        if dry_run {
+            return SmsSendOutcome { plan, status: .SkippedDryRun, error: "" }
+        }
+        return SmsSendOutcome {
+            plan,
+            status: .Failed,
+            error: "AT serial transport requires a local modem daemon; live dispatch unavailable",
+        }
+    }
+    let plan = triage.core.apply_sms_test_guardrail(is_test, destination_phone, message, guardrail)?
+    let auth_err = validate_sms_auth_context(config.auth_username, config.auth_secret, config.auth_header)
+    if !auth_err.is_empty() {
+        return SmsSendOutcome { plan, status: .Failed, error: auth_err }
+    }
+    if dry_run || mode == "mock" {
+        return SmsSendOutcome { plan, status: .SkippedDryRun, error: "" }
+    }
+    if mode == "android_sms_gateway" {
+        let gw = config.gateway_url.trim()
+        if gw.is_empty() {
+            return SmsSendOutcome { plan, status: .Failed, error: "sms.gateway_url not configured" }
+        }
+        let url = "${trim_trailing_slash(gw)}/message"
+        let body = "{\"message\":${std.json.encode(plan.message)},\"phoneNumbers\":[${std.json.encode(plan.destination_phone)}]}"
+        let auth_header = if !config.auth_username.trim().is_empty() { "Authorization" } else { "" }
+        let auth_value = if !config.auth_username.trim().is_empty() {
+            sms_basic_auth_value(config.auth_username.trim(), config.auth_secret)
+        } else {
+            ""
+        }
+        let (ok, err) = send_sms_http_call(
+            SmsHttpCall {
+                url,
+                content_type: "application/json",
+                auth_header,
+                auth_value,
+                body,
+                is_hilink: false,
+            },
+            apns_relay_url,
+            apns_relay_auth_token,
+        )
+        return SmsSendOutcome {
+            plan,
+            status: if ok { .Sent } else { .Failed },
+            error: if ok { "" } else { err },
+        }
+    }
+    if mode == "http_json" {
+        let gw = config.gateway_url.trim()
+        if gw.is_empty() {
+            return SmsSendOutcome { plan, status: .Failed, error: "sms.gateway_url not configured" }
+        }
+        let body = "{\"to\":${std.json.encode(plan.destination_phone)},\"message\":${std.json.encode(plan.message)}}"
+        let auth_header = if !config.auth_username.trim().is_empty() {
+            "Authorization"
+        } else if !config.auth_secret.trim().is_empty() {
+            let h = config.auth_header.trim()
+            if h.is_empty() { "Authorization" } else { h }
+        } else {
+            ""
+        }
+        let auth_value = if !config.auth_username.trim().is_empty() {
+            sms_basic_auth_value(config.auth_username.trim(), config.auth_secret)
+        } else if !config.auth_secret.trim().is_empty() {
+            config.auth_secret.clone()
+        } else {
+            ""
+        }
+        let (ok, err) = send_sms_http_call(
+            SmsHttpCall {
+                url: gw.clone(),
+                content_type: "application/json",
+                auth_header,
+                auth_value,
+                body,
+                is_hilink: false,
+            },
+            apns_relay_url,
+            apns_relay_auth_token,
+        )
+        return SmsSendOutcome {
+            plan,
+            status: if ok { .Sent } else { .Failed },
+            error: if ok { "" } else { err },
+        }
+    }
+    if mode == "twilio" {
+        let base = if config.gateway_url.trim().is_empty() {
+            "https://api.twilio.com"
+        } else {
+            trim_trailing_slash(config.gateway_url.trim())
+        }
+        let url = "${base}/2010-04-01/Accounts/${config.auth_username.trim()}/Messages.json"
+        let body = "To=${url_encode_form_component(plan.destination_phone)}&From=${url_encode_form_component(config.from_number.trim())}&Body=${url_encode_form_component(plan.message)}"
+        let auth_value = sms_basic_auth_value(config.auth_username.trim(), config.auth_secret)
+        let (ok, err) = send_sms_http_call(
+            SmsHttpCall {
+                url,
+                content_type: "application/x-www-form-urlencoded",
+                auth_header: "Authorization",
+                auth_value,
+                body,
+                is_hilink: false,
+            },
+            apns_relay_url,
+            apns_relay_auth_token,
+        )
+        return SmsSendOutcome {
+            plan,
+            status: if ok { .Sent } else { .Failed },
+            error: if ok { "" } else { err },
+        }
+    }
+    SmsSendOutcome {
+        plan,
+        status: .Failed,
+        error: "unsupported sms mode: ${mode}",
+    }
+}
+
 priv fn xml_escape(s: str) -> str {
     let out = s.replace("&", "&amp;")
     out = out.replace("<", "&lt;")
     out = out.replace(">", "&gt;")
     out = out.replace("\"", "&quot;")
     out
+}
+
+pub fn build_hilink_xml_from_plan(plan: triage.core.SmsDispatchPlan) -> str {
+    let phone_xml = xml_escape(plan.destination_phone)
+    let msg_xml = xml_escape(plan.message)
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?><request><Index>-1</Index><Phones><Phone>${phone_xml}</Phone></Phones><Sca></Sca><Content>${msg_xml}</Content><Length>${plan.message.len()}</Length><Reserved>1</Reserved><Date></Date></request>"
 }
 
 /// Formats a Huawei HiLink `/api/sms/send-sms` XML payload after enforcing `apply_sms_test_guardrail`.
@@ -48,9 +614,7 @@ pub fn format_hilink_send_sms_xml(
     guardrail: triage.core.SmsGuardrailConfig,
 ) -> (triage.core.SmsDispatchPlan, str) fails { triage.core.SmsGuardrailError } {
     let plan = triage.core.apply_sms_test_guardrail(is_test, destination_phone, message, guardrail)?
-    let phone_xml = xml_escape(plan.destination_phone)
-    let msg_xml = xml_escape(plan.message)
-    let xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><request><Index>-1</Index><Phones><Phone>${phone_xml}</Phone></Phones><Sca></Sca><Content>${msg_xml}</Content><Length>${plan.message.len()}</Length><Reserved>1</Reserved><Date></Date></request>"
+    let xml = build_hilink_xml_from_plan(plan)
     (plan, xml)
 }
 
@@ -70,15 +634,7 @@ priv fn is_valid_e164_phone(phone: str) -> bool {
     true
 }
 
-/// Formats AT command sequence for USB LTE/2G modems (e.g. A7670E) after enforcing `apply_sms_test_guardrail`,
-/// strict E.164 phone validation, and modem control-character sanitization.
-pub fn format_at_send_sms_commands(
-    is_test: bool,
-    destination_phone: str,
-    message: str,
-    guardrail: triage.core.SmsGuardrailConfig,
-) -> (triage.core.SmsDispatchPlan, Vec<str>) fails { triage.core.SmsGuardrailError } {
-    let plan = triage.core.apply_sms_test_guardrail(is_test, destination_phone, message, guardrail)?
+pub fn format_at_commands_for_plan(plan: triage.core.SmsDispatchPlan) -> Vec<str> fails { triage.core.SmsGuardrailError } {
     if !is_valid_e164_phone(plan.destination_phone) {
         fail .EmptyDestinationPhone
     }
@@ -88,6 +644,19 @@ pub fn format_at_send_sms_commands(
         "AT+CMGS=\"${plan.destination_phone}\"",
         "${safe_msg}\u{001a}",
     ]
+    cmds
+}
+
+/// Formats AT command sequence for USB LTE/2G modems (e.g. A7670E) after enforcing `apply_sms_test_guardrail`,
+/// strict E.164 phone validation, and modem control-character sanitization.
+pub fn format_at_send_sms_commands(
+    is_test: bool,
+    destination_phone: str,
+    message: str,
+    guardrail: triage.core.SmsGuardrailConfig,
+) -> (triage.core.SmsDispatchPlan, Vec<str>) fails { triage.core.SmsGuardrailError } {
+    let plan = triage.core.apply_sms_test_guardrail(is_test, destination_phone, message, guardrail)?
+    let cmds = format_at_commands_for_plan(plan)?
     (plan, cmds)
 }
 

@@ -208,6 +208,19 @@ func TestPrepareAlertDefaultsAndEnvironment(t *testing.T) {
 	if _, exists := alert["subtitle"]; exists {
 		t.Fatalf("subtitle should be omitted when empty: %v", alert)
 	}
+
+	devPrepared, err := client.Prepare(SendRequest{
+		APNSToken:   "token-dev",
+		PushType:    "alert",
+		Body:        "Dev build alert",
+		Environment: "development",
+	})
+	if err != nil {
+		t.Fatalf("prepare development alert: %v", err)
+	}
+	if devPrepared.Environment != EnvironmentSandbox || !strings.HasPrefix(devPrepared.URL, "https://api.sandbox.push.apple.com/3/device/") {
+		t.Fatalf("expected development to map to sandbox URL, got env=%q url=%q", devPrepared.Environment, devPrepared.URL)
+	}
 }
 
 func TestPrepareCriticalPayload(t *testing.T) {

@@ -122,6 +122,9 @@ public final class IncidentStore {
     /// Incremented after each successful command; drives haptics.
     public private(set) var completedActions = 0
     public var actionError: String?
+    /// Names and avatars for people on this server. Older servers without profiles answer 404, which leaves
+    /// this empty without disturbing anything else.
+    public private(set) var profiles: [UserProfile] = []
 
     @ObservationIgnored public var onUnauthenticated: () -> Void = {}
     /// The server has answered, or an event stream has proven itself.
@@ -192,6 +195,46 @@ public final class IncidentStore {
         case .active: isOpenKnown
         case .all, .test: isOpenKnown && isHistoryCurrent
         }
+    }
+
+    // MARK: Profiles
+
+    /// Loads profiles for avatars and display names. Failure, including a server that doesn't know profiles
+    /// yet, is deliberately quiet: what is already known stays.
+    public func loadProfiles() async {
+        guard let listed = try? await api.with(retry: .none, timeout: 8).listProfiles() else { return }
+        guard !isInvalidated, !Task.isCancelled else { return }
+        mergeProfiles(listed)
+    }
+
+    func mergeProfiles(_ listed: [UserProfile]) {
+        var next: [UserProfile] = []
+        for incoming in listed {
+            if let known = profiles.first(where: { Self.sameIdentity($0, incoming) }), known.updatedAtMs > incoming.updatedAtMs {
+                next.append(known)
+            } else {
+                next.append(incoming)
+            }
+        }
+        // Keep a profile that isn't in the list yet, such as our own update that raced this request.
+        for known in profiles where !listed.contains(where: { Self.sameIdentity($0, known) }) {
+            next.append(known)
+        }
+        profiles = next
+    }
+
+    func upsertProfile(_ profile: UserProfile) {
+        if let index = profiles.firstIndex(where: { Self.sameIdentity($0, profile) }) {
+            if profile.updatedAtMs >= profiles[index].updatedAtMs { profiles[index] = profile }
+        } else {
+            profiles.append(profile)
+        }
+    }
+
+    private static func sameIdentity(_ a: UserProfile, _ b: UserProfile) -> Bool {
+        if !a.ownerKey.isEmpty, !b.ownerKey.isEmpty { return a.ownerKey == b.ownerKey }
+        if !a.actor.isEmpty, !b.actor.isEmpty { return a.actor.caseInsensitiveCompare(b.actor) == .orderedSame }
+        return false
     }
 
     // MARK: Syncing

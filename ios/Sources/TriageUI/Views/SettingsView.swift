@@ -9,6 +9,7 @@ public struct SettingsView: View {
     @ViewState private var testResult: String?
     @ViewState private var isTesting = false
     @ViewState private var confirmsSignOut = false
+    @ViewState private var showsEditProfile = false
     @ViewState private var signOutError: String?
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
@@ -22,6 +23,7 @@ public struct SettingsView: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 28) {
+                    profileSection
                     paging
                     connection
                     if let health = session.connected?.health { HealthSection(session: session, health: health) }
@@ -33,6 +35,7 @@ public struct SettingsView: View {
             .background(TriageTheme.background)
             .inlineNavigationTitle(L("Settings"))
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button(L("Done")) { dismiss() } } }
+            .sheet(isPresented: $showsEditProfile) { EditProfileView(session: session) }
             .task {
                 await session.refreshPaging()
                 await loadDevices()
@@ -41,6 +44,46 @@ public struct SettingsView: View {
             .task(id: session.connected?.health.watchdogConfig) { await session.connected?.health.refreshWatchdogStatus() }
         }
         .tint(TriageTheme.accentText)
+    }
+
+    private var profileSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            SectionTitle(L("Profile"))
+            Card {
+                HStack(spacing: 14) {
+                    UserAvatarView(profile: session.myProfile, fallbackName: profileName, size: 56)
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text(profileName)
+                            .font(.headline)
+                            .foregroundStyle(TriageTheme.text)
+                            .lineLimit(2)
+                            .accessibilityAddTraits(.isHeader)
+                        if let actor = session.principal?.actor, !actor.isEmpty, actor != profileName {
+                            Text(actor)
+                                .font(.footnote)
+                                .foregroundStyle(TriageTheme.textSecondary)
+                                .lineLimit(1)
+                        }
+                        if let role = session.principal?.role {
+                            Badge(text: role.label, symbol: role.symbol)
+                        }
+                    }
+                    Spacer(minLength: 0)
+                }
+            }
+            Button(L("Edit Profile")) { showsEditProfile = true }
+                .buttonStyle(.triageSecondary)
+                .disabled(session.connected == nil)
+        }
+    }
+
+    private var profileName: String {
+        if let profile = session.myProfile {
+            let shown = profile.shownName
+            if !shown.isEmpty { return shown }
+        }
+        let actor = session.principal?.actor.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return actor.isEmpty ? "—" : actor
     }
 
     private var paging: some View {
@@ -81,7 +124,8 @@ public struct SettingsView: View {
             Card {
                 VStack(alignment: .leading, spacing: 12) {
                     fact(L("Server"), session.server?.baseURL.absoluteString ?? "—")
-                    HStack(alignment: .bottom) {
+                    HStack(alignment: .bottom, spacing: 10) {
+                        UserAvatarView(profile: session.myProfile, fallbackName: profileName, size: 22)
                         fact(L("Signed in as"), session.principal?.actor ?? "—")
                         Spacer()
                         if let role = session.principal?.role { Badge(text: role.label, symbol: role.symbol) }

@@ -287,6 +287,34 @@ pub fn list_operations() -> Vec<OperationSpec> {
             is_command: true,
             input_schema_json: "{\"type\":\"object\",\"required\":[\"device_id\"],\"properties\":{\"device_id\":{\"type\":\"string\"},\"critical\":{\"type\":\"boolean\"},\"message\":{\"type\":\"string\"}}}",
         },
+        // User Profiles
+        OperationSpec {
+            operation_id: "profile_get",
+            description: "Get the authenticated user's profile.",
+            http_method: "GET",
+            http_path: "/api/profile",
+            required_scope: .IncidentsRead,
+            is_command: false,
+            input_schema_json: "{\"type\":\"object\",\"properties\":{}}",
+        },
+        OperationSpec {
+            operation_id: "profile_update",
+            description: "Update the authenticated user's display name and avatar.",
+            http_method: "PUT",
+            http_path: "/api/profile",
+            required_scope: .IncidentsRead,
+            is_command: true,
+            input_schema_json: "{\"type\":\"object\",\"properties\":{\"display_name\":{\"type\":\"string\"},\"avatar_data_url\":{\"type\":\"string\"},\"clear_avatar\":{\"type\":\"boolean\"}}}",
+        },
+        OperationSpec {
+            operation_id: "profiles_list",
+            description: "List saved user profiles.",
+            http_method: "GET",
+            http_path: "/api/profiles",
+            required_scope: .IncidentsRead,
+            is_command: false,
+            input_schema_json: "{\"type\":\"object\",\"properties\":{}}",
+        },
         // Contacts & Groups
         OperationSpec {
             operation_id: "contacts_list",
@@ -491,6 +519,61 @@ pub fn list_operations() -> Vec<OperationSpec> {
             input_schema_json: "{\"type\":\"object\",\"required\":[\"source_type\",\"config_json\"],\"properties\":{\"source_type\":{\"type\":\"string\"},\"source_id\":{\"type\":\"string\"},\"enabled\":{\"type\":\"boolean\"},\"config_json\":{\"type\":\"string\"}}}",
         },
         OperationSpec {
+            operation_id: "sources_config_delete",
+            description: "Delete configuration for an alert source.",
+            http_method: "DELETE",
+            http_path: "/api/sources/:type/:id/config",
+            required_scope: .ConfigWrite,
+            is_command: true,
+            input_schema_json: "{\"type\":\"object\",\"required\":[\"source_type\"],\"properties\":{\"source_type\":{\"type\":\"string\"},\"source_id\":{\"type\":\"string\"}}}",
+        },
+        // Destinations (SMS Gateways)
+        OperationSpec {
+            operation_id: "destinations_list",
+            description: "List configured SMS destinations with secrets redacted.",
+            http_method: "GET",
+            http_path: "/api/destinations",
+            required_scope: .ConfigRead,
+            is_command: false,
+            input_schema_json: "{\"type\":\"object\",\"properties\":{}}",
+        },
+        OperationSpec {
+            operation_id: "destinations_create",
+            description: "Create an SMS destination.",
+            http_method: "POST",
+            http_path: "/api/destinations",
+            required_scope: .ConfigWrite,
+            is_command: true,
+            input_schema_json: "{\"type\":\"object\",\"required\":[\"id\",\"name\"],\"properties\":{\"id\":{\"type\":\"string\"},\"kind\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"},\"enabled\":{\"type\":\"boolean\"},\"sms\":{\"type\":\"object\"}}}",
+        },
+        OperationSpec {
+            operation_id: "destinations_update",
+            description: "Update an SMS destination.",
+            http_method: "PUT",
+            http_path: "/api/destinations/:id",
+            required_scope: .ConfigWrite,
+            is_command: true,
+            input_schema_json: "{\"type\":\"object\",\"required\":[\"id\",\"name\"],\"properties\":{\"id\":{\"type\":\"string\"},\"kind\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"},\"enabled\":{\"type\":\"boolean\"},\"sms\":{\"type\":\"object\"}}}",
+        },
+        OperationSpec {
+            operation_id: "destinations_delete",
+            description: "Delete an SMS destination.",
+            http_method: "DELETE",
+            http_path: "/api/destinations/:id",
+            required_scope: .ConfigWrite,
+            is_command: true,
+            input_schema_json: "{\"type\":\"object\",\"required\":[\"id\"],\"properties\":{\"id\":{\"type\":\"string\"}}}",
+        },
+        OperationSpec {
+            operation_id: "destinations_test",
+            description: "Send a guarded test SMS through a configured destination.",
+            http_method: "POST",
+            http_path: "/api/destinations/:id/test",
+            required_scope: .SimulatorWrite,
+            is_command: true,
+            input_schema_json: "{\"type\":\"object\",\"required\":[\"destination_id\",\"destination_phone\"],\"properties\":{\"destination_id\":{\"type\":\"string\"},\"destination_phone\":{\"type\":\"string\"},\"message\":{\"type\":\"string\"}}}",
+        },
+        OperationSpec {
             operation_id: "hardware_sms_status",
             description: "Get Hardware SMS gateway status and test safety guardrail configuration.",
             http_method: "GET",
@@ -609,6 +692,69 @@ priv fn ok_json<T: std.Json>(status: u16, value: T) -> OperationResult {
         status,
         body_json: std.json.encode(value),
     }
+}
+
+/// Validates a source configuration payload. Returns an empty string when valid,
+/// otherwise a client-facing validation error message.
+priv fn validate_source_config(source_type: str, source_id: str, config_json: str) -> str {
+    if !is_safe_slug(source_type) || !is_safe_slug(source_id) {
+        return "source_type and source_id must match [a-z0-9_-] and be at most 64 characters"
+    }
+    if config_json.len() > 32_768u64 {
+        return "config_json exceeds maximum size of 32 KiB"
+    }
+    let parsed = try {
+        std.json.decode<std.json.Value>(config_json)?
+    } catch {
+        std.json.Bad { .. } => return "config_json must be valid JSON",
+    }
+    let .Object { keys, values } = parsed else {
+        return "config_json must be a JSON object"
+    }
+    if source_type == "alertmanager" {
+        for i in 0..keys.len() {
+            let k = keys[i].clone()
+            if k == "alertmanager_url" || k == "troubleshoot_url" {
+                match values[i].clone() {
+                    .Str { value } => {
+                        if !value.trim().is_empty() {
+                            if k == "alertmanager_url" {
+                                if !is_valid_http_url(value, false) {
+                                    return "alertmanager_url must use plain http:// on the local network/cluster"
+                                }
+                            } else if !is_valid_http_url(value, true) {
+                                return "troubleshoot_url must be a valid http:// or https:// URL without credentials or control characters"
+                            }
+                        }
+                    },
+                    .Null => {},
+                    _ => return "${k} must be a string",
+                }
+            }
+        }
+        return ""
+    }
+    if source_type == "frigate" {
+        let cfg = try {
+            std.json.decode<FrigateAdapterConfig>(config_json)?
+        } catch {
+            std.json.Bad { .. } => return "config_json is not a valid frigate configuration",
+        }
+        if !cfg.base_url.trim().is_empty() && !is_valid_http_url(cfg.base_url, true) {
+            return "base_url must be a valid http:// or https:// URL without credentials or control characters"
+        }
+        if !cfg.go2rtc_url.trim().is_empty() && !is_valid_http_url(cfg.go2rtc_url, true) {
+            return "go2rtc_url must be a valid http:// or https:// URL without credentials or control characters"
+        }
+        if !(cfg.min_score >= 0.0 && cfg.min_score <= 1.0) {
+            return "min_score must be between 0.0 and 1.0"
+        }
+        if cfg.alarm_cache_max_stale_ms < 0 {
+            return "alarm_cache_max_stale_ms must be greater than or equal to 0"
+        }
+        return ""
+    }
+    ""
 }
 
 /// Unified executor used by BOTH HTTP `/api/*` and MCP `/mcp`.
@@ -1085,6 +1231,81 @@ priv fn dispatch_op_inner(
             }
             (ok_json(200u16, dispatch), dev.id)
         },
+        // User Profiles
+        "profile_get" => {
+            let owner_key = principal.owner_key()
+            let existing = rt.store.get_user_profile(owner_key)?
+            let profile = match existing {
+                .Some(rec) => user_profile_from_record(rec),
+                .None => UserProfile {
+                    owner_key: owner_key.clone(),
+                    actor: principal.actor.clone(),
+                },
+            }
+            (ok_json(200u16, profile), owner_key)
+        },
+        "profile_update" => {
+            let input = try { std.json.decode<ProfileUpdateInput>(params_json)? } catch {
+                std.json.Bad { .. } => return (err_result(400u16, "invalid_input", "Invalid JSON for profile_update"), ""),
+            }
+            let owner_key = principal.owner_key()
+            let existing = rt.store.get_user_profile(owner_key)?
+            let existing_display = match existing {
+                .Some(rec) => rec.display_name.clone(),
+                .None => "",
+            }
+            let existing_avatar = match existing {
+                .Some(rec) => rec.avatar_data_url.clone(),
+                .None => "",
+            }
+            let display_name: str = match input.display_name {
+                .Some(raw) => {
+                    let clean = raw.trim()
+                    if !is_valid_display_name(clean) {
+                        return (err_result(400u16, "invalid_input", "display_name must be at most 80 characters without control characters"), owner_key)
+                    }
+                    clean.clone()
+                },
+                .None => existing_display.clone(),
+            }
+            let avatar_data_url: str = if input.clear_avatar {
+                ""
+            } else {
+                match input.avatar_data_url {
+                    .Some(raw) if !raw.trim().is_empty() => {
+                        if !is_valid_avatar_data_url(raw) {
+                            return (err_result(400u16, "invalid_input", "avatar_data_url must be a valid JPEG, PNG, or WebP base64 data URL within size limits"), owner_key)
+                        }
+                        raw.trim().clone()
+                    },
+                    _ => existing_avatar.clone(),
+                }
+            }
+            let rec = triage.store.UserProfileRecord {
+                owner_key: owner_key.clone(),
+                actor: principal.actor.clone(),
+                display_name: display_name.clone(),
+                avatar_data_url: avatar_data_url.clone(),
+                updated_at_ms: now_ms,
+            }
+            rt.store.upsert_user_profile(rec)?
+            let profile = UserProfile {
+                owner_key: owner_key.clone(),
+                actor: principal.actor.clone(),
+                display_name,
+                avatar_data_url,
+                updated_at_ms: now_ms,
+            }
+            (ok_json(200u16, profile), owner_key)
+        },
+        "profiles_list" => {
+            let records = rt.store.list_user_profiles()?
+            let out: Vec<UserProfile> = []
+            for rec in records {
+                out.push(user_profile_from_record(rec))
+            }
+            (ok_json(200u16, out), "")
+        },
         // Contacts & Contact Groups
         "contacts_list" => {
             let items = rt.store.list_contacts()?
@@ -1206,6 +1427,10 @@ priv fn dispatch_op_inner(
             let input = try { std.json.decode<SourceConfigUpdateInput>(params_json)? } catch {
                 std.json.Bad { .. } => return (err_result(400u16, "invalid_input", "Invalid JSON for sources_config_update"), ""),
             }
+            let validation_err = validate_source_config(input.source_type, input.source_id, input.config_json)
+            if !validation_err.is_empty() {
+                return (err_result(400u16, "invalid_input", validation_err), "${input.source_type}:${input.source_id}")
+            }
             let rec = triage.store.SourceConfigRecord {
                 source_type: input.source_type.clone(),
                 source_id: input.source_id.clone(),
@@ -1216,15 +1441,204 @@ priv fn dispatch_op_inner(
             rt.store.upsert_source_config(rec)?
             (ok_json(200u16, rec), "${input.source_type}:${input.source_id}")
         },
+        "sources_config_delete" => {
+            let input = try { std.json.decode<SourceKeyInput>(params_json)? } catch {
+                std.json.Bad { .. } => return (err_result(400u16, "invalid_input", "Invalid JSON for sources_config_delete"), ""),
+            }
+            let composite_id = "${input.source_type}:${input.source_id}"
+            if !is_safe_slug(input.source_type) || !is_safe_slug(input.source_id) {
+                return (err_result(400u16, "invalid_input", "source_type and source_id must match [a-z0-9_-] and be at most 64 characters"), composite_id)
+            }
+            let deleted = rt.store.delete_source_config(input.source_type, input.source_id)?
+            (ok_json(200u16, OkDeletedOutput { deleted, id: composite_id.clone() }), composite_id)
+        },
+        // Destinations (SMS Gateways)
+        "destinations_list" => {
+            let records = rt.store.list_destinations()?
+            let out: Vec<DestinationView> = []
+            for rec in records {
+                out.push(destination_view_from_record(rec, rt.config.sms_guardrail))
+            }
+            (ok_json(200u16, out), "")
+        },
+        "destinations_create" | "destinations_update" => {
+            let is_create = operation_id == "destinations_create"
+            let input = try { std.json.decode<DestinationUpsertInput>(params_json)? } catch {
+                std.json.Bad { .. } => return (err_result(400u16, "invalid_input", "Invalid JSON for destination"), ""),
+            }
+            if !is_safe_slug(input.id) {
+                return (err_result(400u16, "invalid_input", "Destination id must match [a-z0-9_-] and be 1-64 characters"), input.id)
+            }
+            if input.kind != "hardware_sms" {
+                return (err_result(400u16, "invalid_input", "Unsupported destination kind; expected hardware_sms"), input.id)
+            }
+            let clean_name = input.name.trim().clone()
+            if clean_name.is_empty() || clean_name.len() > 100u64 {
+                return (err_result(400u16, "invalid_input", "Destination name is required and must be at most 100 characters"), input.id)
+            }
+            let existing_rec = rt.store.get_destination(input.id)?
+            if is_create && existing_rec is .Some(_) {
+                return (err_result(409u16, "conflict", "Destination already exists: ${input.id}"), input.id)
+            }
+            if !is_create && existing_rec is .None {
+                return (err_result(404u16, "not_found", "Destination not found"), input.id)
+            }
+            let existing_cfg = match existing_rec {
+                .Some(rec) => match decode_destination_config(rec) {
+                    .Some(c) => c,
+                    .None => SmsDestinationConfigStored {},
+                },
+                .None => SmsDestinationConfigStored {},
+            }
+            let clear_secret = input.sms.clear_auth_secret
+            let incoming_secret_empty = input.sms.auth_secret.trim().is_empty()
+            let (cfg_opt, cfg_err) = prepare_destination_config(input.sms, "")
+            let .Some(candidate_cfg) = cfg_opt else {
+                return (err_result(400u16, "invalid_input", cfg_err), input.id)
+            }
+            let cfg: SmsDestinationConfigStored = if !is_create
+                && !clear_secret
+                && incoming_secret_empty
+                && !existing_cfg.auth_secret.trim().is_empty()
+            {
+                let context_changed = candidate_cfg.mode != existing_cfg.mode
+                    || candidate_cfg.gateway_url != existing_cfg.gateway_url
+                    || candidate_cfg.auth_header != existing_cfg.auth_header
+                    || candidate_cfg.auth_username != existing_cfg.auth_username
+                if context_changed {
+                    return (
+                        err_result(400u16, "invalid_input", "Changing mode, gateway URL, or auth context requires providing a new auth_secret or setting clear_auth_secret=true"),
+                        input.id,
+                    )
+                }
+                SmsDestinationConfigStored {
+                    auth_secret: existing_cfg.auth_secret.clone(),
+                    ..candidate_cfg
+                }
+            } else {
+                candidate_cfg
+            }
+            let effective_redirect = !cfg.test_redirect_phone.trim().is_empty()
+                || !rt.config.sms_guardrail.test_redirect_phone.trim().is_empty()
+            let cfg_json = std.json.encode(cfg.clone())
+            let rec = triage.store.DestinationRecord {
+                id: input.id.clone(),
+                kind: "hardware_sms",
+                name: clean_name,
+                enabled: input.enabled,
+                config_json: cfg_json,
+                updated_at_ms: now_ms,
+            }
+            rt.store.upsert_destination(rec)?
+            let view = DestinationView {
+                id: rec.id.clone(),
+                kind: rec.kind.clone(),
+                name: rec.name.clone(),
+                enabled: rec.enabled,
+                sms: sms_destination_config_to_view(cfg),
+                effective_test_redirect_configured: effective_redirect,
+                updated_at_ms: rec.updated_at_ms,
+            }
+            (ok_json(200u16, view), rec.id)
+        },
+        "destinations_delete" => {
+            let input = try { std.json.decode<DeleteByIdInput>(params_json)? } catch {
+                std.json.Bad { .. } => return (err_result(400u16, "invalid_input", "Invalid JSON for destinations_delete"), ""),
+            }
+            if !is_safe_slug(input.id) {
+                return (err_result(400u16, "invalid_input", "Destination id must match [a-z0-9_-] and be 1-64 characters"), input.id)
+            }
+            let paths = rt.store.list_escalation_paths()?
+            let refs: Vec<str> = []
+            for path in paths {
+                let uses_dest = for step in path.steps {
+                    if step.destination_id is .Some(did) {
+                        if did == input.id {
+                            break true
+                        }
+                    }
+                } else {
+                    false
+                }
+                if uses_dest {
+                    let label = "${path.name} (${path.id})"
+                    if !refs.contains(label) {
+                        refs.push(label)
+                    }
+                }
+            }
+            if !refs.is_empty() {
+                let joined = std.text.join(refs, ", ")
+                return (
+                    err_result(409u16, "conflict", "Destination '${input.id}' is referenced by escalation path(s): ${joined}"),
+                    input.id,
+                )
+            }
+            let deleted = rt.store.delete_destination(input.id)?
+            (ok_json(200u16, OkDeletedOutput { deleted, id: input.id.clone() }), input.id)
+        },
+        "destinations_test" => {
+            let input = try { std.json.decode<DestinationTestInput>(params_json)? } catch {
+                std.json.Bad { .. } => return (err_result(400u16, "invalid_input", "Invalid JSON for destinations_test"), ""),
+            }
+            let did = input.destination_id.trim().clone()
+            let .Some(rec) = rt.store.get_destination(did)? else {
+                return (err_result(404u16, "not_found", "Destination not found"), did)
+            }
+            if !rec.enabled {
+                return (err_result(400u16, "invalid_input", "Cannot send test SMS through a disabled destination"), did)
+            }
+            if rec.kind != "hardware_sms" {
+                return (err_result(400u16, "invalid_input", "Unsupported destination kind"), did)
+            }
+            let .Some(cfg) = decode_destination_config(rec) else {
+                return (err_result(400u16, "invalid_input", "Destination configuration is invalid"), did)
+            }
+            let guardrail = effective_sms_guardrail(cfg, rt.config.sms_guardrail)
+            let outcome = try {
+                dispatch_sms(
+                    cfg,
+                    guardrail,
+                    true,
+                    input.destination_phone,
+                    input.message,
+                    false,
+                    rt.config.apns_relay_url,
+                    rt.config.apns_relay_auth_token,
+                )?
+            } catch {
+                triage.core.SmsGuardrailError.MissingTestRedirectPhone => {
+                    return (err_result(412u16, "missing_test_redirect_phone", "test_redirect_phone must be configured before sending test SMS"), did)
+                },
+                triage.core.SmsGuardrailError.EmptyDestinationPhone => {
+                    return (err_result(400u16, "empty_destination_phone", "destination_phone is required"), did)
+                },
+            }
+            let out = DestinationTestOutput {
+                destination_id: did.clone(),
+                mode: cfg.mode.clone(),
+                plan: outcome.plan,
+                status: outcome.status,
+                error: outcome.error,
+            }
+            (ok_json(200u16, out), did)
+        },
         "hardware_sms_status" => {
+            let cfg = resolve_default_sms_config(
+                mut rt.store,
+                rt.config.sms_gateway_mode,
+                rt.config.sms_gateway_url,
+                rt.config.sms_guardrail,
+            )?
+            let guardrail = effective_sms_guardrail(cfg, rt.config.sms_guardrail)
             let sig_metrics = match rt.store.get_source_state("hardware_sms", "default", "signal_xml")? {
                 .Some(rec) => parse_hilink_signal_xml(rec.state_json),
                 .None => ModemSignalMetrics {},
             }
             let st = HardwareSmsStatusOutput {
-                mode: rt.config.sms_gateway_mode.clone(),
-                gateway_url_configured: !rt.config.sms_gateway_url.trim().is_empty(),
-                test_redirect_phone_configured: !rt.config.sms_guardrail.test_redirect_phone.trim().is_empty(),
+                mode: cfg.mode.clone(),
+                gateway_url_configured: !cfg.gateway_url.trim().is_empty(),
+                test_redirect_phone_configured: !guardrail.test_redirect_phone.trim().is_empty(),
                 healthy: sig_metrics.sim_ready,
                 signal: sig_metrics,
             }
@@ -1234,8 +1648,24 @@ priv fn dispatch_op_inner(
             let input = try { std.json.decode<HardwareSmsSendTestInput>(params_json)? } catch {
                 std.json.Bad { .. } => return (err_result(400u16, "invalid_input", "Invalid JSON for hardware_sms_send_test"), ""),
             }
-            let (plan, _wire_payload) = try {
-                format_hilink_send_sms_xml(true, input.destination_phone, input.message, rt.config.sms_guardrail)?
+            let cfg = resolve_default_sms_config(
+                mut rt.store,
+                rt.config.sms_gateway_mode,
+                rt.config.sms_gateway_url,
+                rt.config.sms_guardrail,
+            )?
+            let guardrail = effective_sms_guardrail(cfg, rt.config.sms_guardrail)
+            let outcome = try {
+                dispatch_sms(
+                    cfg,
+                    guardrail,
+                    true,
+                    input.destination_phone,
+                    input.message,
+                    false,
+                    rt.config.apns_relay_url,
+                    rt.config.apns_relay_auth_token,
+                )?
             } catch {
                 triage.core.SmsGuardrailError.MissingTestRedirectPhone => {
                     return (err_result(412u16, "missing_test_redirect_phone", "test_redirect_phone must be configured before sending test SMS"), "hardware_sms")
@@ -1246,18 +1676,23 @@ priv fn dispatch_op_inner(
             }
             let dispatch = DispatchedNotification {
                 channel: .HardwareSms,
-                destination: plan.destination_phone.clone(),
-                original_destination: plan.original_phone.clone(),
+                destination: outcome.plan.destination_phone.clone(),
+                original_destination: outcome.plan.original_phone.clone(),
                 title: "",
-                body: plan.message.clone(),
+                body: outcome.plan.message.clone(),
                 is_test: true,
                 is_cancel: false,
-                dry_run: rt.config.sms_gateway_mode == "mock",
-                redirected: plan.redirected,
-                status: if rt.config.sms_gateway_mode == "mock" { .SkippedDryRun } else { .Sent },
+                dry_run: outcome.status == .SkippedDryRun,
+                redirected: outcome.plan.redirected,
+                status: outcome.status,
+                error: outcome.error.clone(),
             }
             push_bounded_dispatch(mut rt.recent_dispatches, dispatch)
-            (ok_json(200u16, plan), "hardware_sms")
+            if outcome.status == .Failed {
+                let err_msg = if outcome.error.trim().is_empty() { "SMS gateway rejected test message" } else { outcome.error.clone() }
+                return (err_result(502u16, "sms_dispatch_failed", err_msg), "hardware_sms")
+            }
+            (ok_json(200u16, outcome.plan), "hardware_sms")
         },
         "alertmanager_create_silence" => {
             let input = try { std.json.decode<AlertmanagerSilenceInput>(params_json)? } catch {
@@ -1284,11 +1719,16 @@ priv fn dispatch_op_inner(
             if matchers.is_empty() {
                 return (err_result(400u16, "missing_matchers", "Provide explicit matchers or an Alertmanager incident with label matchers"), target_incident_id)
             }
-            if rt.config.alertmanager_url.trim().is_empty() {
+            let (am_url, _ts_url) = resolve_alertmanager_urls(
+                mut rt.store,
+                rt.config.alertmanager_url,
+                rt.config.troubleshoot_url,
+            )
+            if am_url.trim().is_empty() {
                 return (err_result(503u16, "alertmanager_unconfigured", "Alertmanager URL is not configured"), target_incident_id)
             }
             let payload = build_alertmanager_silence_payload(matchers, principal.actor, input.comment, input.duration_sec, now_ms)
-            let (dispatched, am_detail) = post_alertmanager_silence(rt.config.alertmanager_url, payload)
+            let (dispatched, am_detail) = post_alertmanager_silence(am_url, payload)
             if !dispatched {
                 let detail = if am_detail.trim().is_empty() {
                     "Failed to create silence in Alertmanager"
@@ -1316,7 +1756,7 @@ priv fn dispatch_op_inner(
             }
             let out = AlertmanagerSilenceOutput {
                 silence_id: sil_id,
-                alertmanager_url: rt.config.alertmanager_url.clone(),
+                alertmanager_url: am_url.clone(),
                 dispatched: true,
                 payload,
             }
@@ -1329,7 +1769,12 @@ priv fn dispatch_op_inner(
             let .Some(inc) = rt.store.get_incident(input.incident_id)? else {
                 return (err_result(404u16, "not_found", "Incident not found"), input.incident_id)
             }
-            let out = build_troubleshoot_handoff(rt.config.troubleshoot_url, inc)
+            let (_am_url, ts_url) = resolve_alertmanager_urls(
+                mut rt.store,
+                rt.config.alertmanager_url,
+                rt.config.troubleshoot_url,
+            )
+            let out = build_troubleshoot_handoff(ts_url, inc)
             (ok_json(200u16, out), input.incident_id)
         },
         // Simulator (T1.5 — strictly isolated to is_test=true)

@@ -3,6 +3,7 @@ import { cn } from "cn";
 import { ArrowLeftIcon, BellOffIcon, CheckCheckIcon, CheckIcon, ExternalLinkIcon, FastForwardIcon, FileVideoIcon, PlayIcon, Undo2Icon } from "lucide-react";
 import { useState, type FormEvent, type ReactNode } from "react";
 import { Link } from "wouter";
+import { ACTOR_TOKEN, ActorMention, interpolateActor } from "@/components/actor";
 import { Countdown, EscalationLadder, escalationState, useStepSummary } from "@/components/escalation";
 import { ActivityIndicator, SeverityLabel, StatusBadge, TestBadge, TimeAgo } from "@/components/incident-badges";
 import { CommandButton, CopyButton, EmptyState, Facts, Loaded, Page, Panel, Picker } from "@/components/kit";
@@ -308,7 +309,12 @@ function ResponsePanel({ detail }: { detail: IncidentDetail }) {
       text = state ? t("incident.allStepsRan") : t("incident.noRuleMatched");
     }
   } else if (incident.status === "Acked") {
-    title = t("incident.isHandling", { actor: incident.acked_by ?? t("common.someone") });
+    title = incident.acked_by
+      ? interpolateActor(
+          t("incident.isHandling", { actor: ACTOR_TOKEN }),
+          <ActorMention actor={incident.acked_by} />,
+        )
+      : t("incident.isHandling", { actor: t("common.someone") });
     text = (
       <>
         {t("incident.ackedPrefix")}
@@ -323,12 +329,20 @@ function ResponsePanel({ detail }: { detail: IncidentDetail }) {
       FalseAlarm: t("status.FalseAlarm"),
       AutoSuppressed: t("incident.autoSuppressedTitle"),
     }[incident.status];
+    const closedBy = incident.closed_by ? (
+      <ActorMention actor={incident.closed_by} />
+    ) : (
+      actorLabel("system:", locale)
+    );
     text = incident.closed_at_ms && (
       <>
-        {t("incident.closedByPrefix", {
-          actor: actorLabel(incident.closed_by ?? "system:", locale),
-          duration: duration(incident.closed_at_ms - incident.created_at_ms, locale),
-        })}
+        {interpolateActor(
+          t("incident.closedByPrefix", {
+            actor: ACTOR_TOKEN,
+            duration: duration(incident.closed_at_ms - incident.created_at_ms, locale),
+          }),
+          closedBy,
+        )}
         <TimeAgo ms={incident.closed_at_ms} />.
       </>
     );

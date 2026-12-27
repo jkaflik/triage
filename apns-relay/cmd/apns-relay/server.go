@@ -32,20 +32,26 @@ type serverConfig struct {
 	// transport (tests only). The 8s timeout and redirect refusal are always
 	// enforced by the dedicated HTTP client.
 	WatchdogTransport http.RoundTripper
-	// AllowInsecureHTTPForTesting permits http:// watchdog URLs in unit tests.
-	// It is never populated from environment variables.
+	// SMSTransport optionally overrides the outbound SMS relay transport (tests
+	// only). The 10s timeout and redirect refusal are always enforced by the
+	// dedicated HTTP client.
+	SMSTransport http.RoundTripper
+	// AllowInsecureHTTPForTesting permits http:// watchdog and SMS URLs in unit
+	// tests. It is never populated from environment variables.
 	AllowInsecureHTTPForTesting bool
 }
 
 type apiServer struct {
 	cfg            serverConfig
 	watchdogClient *http.Client
+	smsClient      *http.Client
 }
 
 func newHandler(cfg serverConfig) http.Handler {
 	s := &apiServer{
 		cfg:            cfg,
 		watchdogClient: newWatchdogHTTPClient(cfg.WatchdogTransport),
+		smsClient:      newSMSHTTPClient(cfg.SMSTransport, cfg.AllowInsecureHTTPForTesting),
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", s.handleHealthz)
@@ -54,6 +60,7 @@ func newHandler(cfg serverConfig) http.Handler {
 	mux.HandleFunc("POST /v1/oidc/exchange", s.requireAuth(s.handleOIDCExchange))
 	mux.HandleFunc("POST /v1/oidc/refresh", s.requireAuth(s.handleOIDCRefresh))
 	mux.HandleFunc("POST /v1/watchdog/heartbeat", s.requireAuth(s.handleWatchdogHeartbeat))
+	mux.HandleFunc("POST /v1/sms/relay", s.requireAuth(s.handleSMSRelay))
 	return mux
 }
 

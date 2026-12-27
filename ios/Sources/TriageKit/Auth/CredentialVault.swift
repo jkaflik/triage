@@ -42,6 +42,14 @@ public actor CredentialVault {
         try store.save(session)
     }
 
+    /// Remembers the account's profile for a session. Like the Watchdog, it never interrupts a token refresh:
+    /// only the credential identifies the session, so a profile changed meanwhile is not mistaken for a sign-out.
+    public func setProfile(_ profile: UserProfile?, for identity: SessionIdentity) throws {
+        guard var session = try store.load(), session.identity == identity, session.profile != profile else { return }
+        session.profile = profile
+        try store.save(session)
+    }
+
     private func cancelRefresh() {
         refreshing?.task.cancel()
         refreshing = nil

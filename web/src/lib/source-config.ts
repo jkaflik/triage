@@ -1,0 +1,347 @@
+/** Structured, schema-aware parsing and serialization for `SourceConfig.config_json`. */
+import type { Severity } from "./types";
+import { SEVERITIES } from "./domain";
+
+export type SourceKind = "alertmanager" | "frigate" | "custom";
+
+export const SOURCE_KINDS: readonly SourceKind[] = ["alertmanager", "frigate", "custom"];
+
+export function sourceKindOf(sourceType: string): SourceKind {
+  if (sourceType === "alertmanager") return "alertmanager";
+  if (sourceType === "frigate") return "frigate";
+  return "custom";
+}
+
+export interface AlertmanagerDraft {
+  kind: "alertmanager";
+  alertmanager_url: string;
+  troubleshoot_url: string;
+  /** Preserved from existing configs; the webhook endpoint is documented read-only in the UI. */
+  webhook_path: string;
+  extra: Record<string, unknown>;
+}
+
+export interface FrigateDraft {
+  kind: "frigate";
+  base_url: string;
+  go2rtc_url: string;
+  correlation_scope: string;
+  min_score: number;
+  tracked_labels: string[];
+  known_sub_labels: string[];
+  require_alarm_armed: boolean;
+  alarm_cache_max_stale_ms: number;
+  extra: Record<string, unknown>;
+}
+
+export interface AttributeRow {
+  key: string;
+  value: string;
+}
+
+export interface CustomSourceDraft {
+  kind: "custom";
+  display_name: string;
+  default_severity: Severity | "";
+  correlation_key_field: string;
+  attributes: AttributeRow[];
+  extra: Record<string, unknown>;
+}
+
+export type SourceConfigDraft = AlertmanagerDraft | FrigateDraft | CustomSourceDraft;
+
+export const FRIGATE_DEFAULTS = {
+  correlation_scope: "perimeter",
+  min_score: 0.65,
+  tracked_labels: ["person"],
+  known_sub_labels: [],
+  require_alarm_armed: true,
+  alarm_cache_max_stale_ms: 300_000,
+} as const;
+
+const ALERTMANAGER_KEYS = new Set(["alertmanager_url", "troubleshoot_url", "webhook_path", "base_url"]);
+const FRIGATE_KEYS = new Set([
+  "base_url",
+  "go2rtc_url",
+  "correlation_scope",
+  "min_score",
+  "tracked_labels",
+  "known_sub_labels",
+  "require_alarm_armed",
+  "alarm_cache_max_stale_ms",
+]);
+const CUSTOM_KEYS = new Set(["display_name", "default_severity", "correlation_key_field", "attributes"]);
+
+function parseObject(json: string): Record<string, unknown> {
+  try {
+    const value = JSON.parse(json) as unknown;
+    return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
+  } catch {
+    return {};
+  }
+}
+
+const str = (value: unknown, fallback = ""): string => (typeof value === "string" ? value : fallback);
+const bool = (value: unknown, fallback: boolean): boolean => (typeof value === "boolean" ? value : fallback);
+
+function num(value: unknown, fallback: number): number {
+  const parsed = typeof value === "number" ? value : typeof value === "string" && value.trim() !== "" ? Number(value) : Number.NaN;
+  return Number.isFinite(parsed) ? parsed : fallback;
+}
+
+function stringList(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of value) {
+    if (typeof item !== "string") continue;
+    const trimmed = item.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+  }
+  return out;
+}
+
+function extrasOf(object: Record<string, unknown>, known: Set<string>): Record<string, unknown> {
+  return Object.fromEntries(Object.entries(object).filter(([key]) => !known.has(key)));
+}
+
+export function emptyAlertmanagerDraft(): AlertmanagerDraft {
+  return { kind: "alertmanager", alertmanager_url: "", troubleshoot_url: "", webhook_path: "", extra: {} };
+}
+
+export function emptyFrigateDraft(): FrigateDraft {
+  return {
+    kind: "frigate",
+    base_url: "",
+    go2rtc_url: "",
+    correlation_scope: FRIGATE_DEFAULTS.correlation_scope,
+    min_score: FRIGATE_DEFAULTS.min_score,
+    tracked_labels: [...FRIGATE_DEFAULTS.tracked_labels],
+    known_sub_labels: [...FRIGATE_DEFAULTS.known_sub_labels],
+    require_alarm_armed: FRIGATE_DEFAULTS.require_alarm_armed,
+    alarm_cache_max_stale_ms: FRIGATE_DEFAULTS.alarm_cache_max_stale_ms,
+    extra: {},
+  };
+}
+
+export function emptyCustomDraft(): CustomSourceDraft {
+  return {
+    kind: "custom",
+    display_name: "",
+    default_severity: "",
+    correlation_key_field: "",
+    attributes: [{ key: "", value: "" }],
+    extra: {},
+  };
+}
+
+export function emptyDraftFor(kind: SourceKind): SourceConfigDraft {
+  if (kind === "alertmanager") return emptyAlertmanagerDraft();
+  if (kind === "frigate") return emptyFrigateDraft();
+  return emptyCustomDraft();
+}
+
+export function parseSourceConfig(sourceType: string, configJson: string): SourceConfigDraft {
+  const object = parseObject(configJson);
+  switch (sourceKindOf(sourceType)) {
+    case "alertmanager":
+      return {
+        kind: "alertmanager",
+        alertmanager_url: str(object.alertmanager_url) || str(object.base_url),
+        troubleshoot_url: str(object.troubleshoot_url),
+        webhook_path: str(object.webhook_path),
+        extra: extrasOf(object, ALERTMANAGER_KEYS),
+      };
+    case "frigate": {
+      const minScore = num(object.min_score, FRIGATE_DEFAULTS.min_score);
+      return {
+        kind: "frigate",
+        base_url: str(object.base_url),
+        go2rtc_url: str(object.go2rtc_url),
+        correlation_scope: str(object.correlation_scope, FRIGATE_DEFAULTS.correlation_scope),
+        min_score: Math.min(1, Math.max(0, minScore)),
+        tracked_labels: Array.isArray(object.tracked_labels) ? stringList(object.tracked_labels) : [...FRIGATE_DEFAULTS.tracked_labels],
+        known_sub_labels: stringList(object.known_sub_labels),
+        require_alarm_armed: bool(object.require_alarm_armed, FRIGATE_DEFAULTS.require_alarm_armed),
+        alarm_cache_max_stale_ms: Math.max(0, Math.round(num(object.alarm_cache_max_stale_ms, FRIGATE_DEFAULTS.alarm_cache_max_stale_ms))),
+        extra: extrasOf(object, FRIGATE_KEYS),
+      };
+    }
+    case "custom": {
+      const severity = typeof object.default_severity === "string" && (SEVERITIES as string[]).includes(object.default_severity)
+        ? (object.default_severity as Severity)
+        : "";
+      const rawAttributes = object.attributes && typeof object.attributes === "object" && !Array.isArray(object.attributes)
+        ? (object.attributes as Record<string, unknown>)
+        : {};
+      const rows = Object.entries(rawAttributes)
+        .filter(([, value]) => typeof value === "string")
+        .map(([key, value]) => ({ key, value: value as string }));
+      return {
+        kind: "custom",
+        display_name: str(object.display_name),
+        default_severity: severity,
+        correlation_key_field: str(object.correlation_key_field),
+        attributes: rows.length ? rows : [{ key: "", value: "" }],
+        extra: extrasOf(object, CUSTOM_KEYS),
+      };
+    }
+  }
+}
+
+export function clampScore(score: number): number {
+  if (!Number.isFinite(score)) return FRIGATE_DEFAULTS.min_score;
+  return Math.min(1, Math.max(0, Math.round(score * 100) / 100));
+}
+
+export function cleanTags(values: string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of values) {
+    const tag = raw.trim();
+    if (!tag || seen.has(tag)) continue;
+    seen.add(tag);
+    out.push(tag);
+  }
+  return out;
+}
+
+/** Serializes a structured draft back to the canonical `config_json` object. */
+export function serializeSourceConfig(draft: SourceConfigDraft): string {
+  if (draft.kind === "alertmanager") {
+    const out: Record<string, unknown> = { ...draft.extra, alertmanager_url: draft.alertmanager_url.trim() };
+    if (draft.troubleshoot_url.trim()) out.troubleshoot_url = draft.troubleshoot_url.trim();
+    if (draft.webhook_path.trim()) out.webhook_path = draft.webhook_path.trim();
+    return JSON.stringify(out);
+  }
+  if (draft.kind === "frigate") {
+    const out: Record<string, unknown> = {
+      ...draft.extra,
+      base_url: draft.base_url.trim(),
+      go2rtc_url: draft.go2rtc_url.trim(),
+      correlation_scope: draft.correlation_scope.trim(),
+      min_score: clampScore(draft.min_score),
+      tracked_labels: cleanTags(draft.tracked_labels),
+      known_sub_labels: cleanTags(draft.known_sub_labels),
+      require_alarm_armed: draft.require_alarm_armed,
+      alarm_cache_max_stale_ms: Math.max(0, Math.round(draft.alarm_cache_max_stale_ms)),
+    };
+    return JSON.stringify(out);
+  }
+  const out: Record<string, unknown> = { ...draft.extra };
+  if (draft.display_name.trim()) out.display_name = draft.display_name.trim();
+  if (draft.default_severity) out.default_severity = draft.default_severity;
+  if (draft.correlation_key_field.trim()) out.correlation_key_field = draft.correlation_key_field.trim();
+  const attributes: Record<string, string> = {};
+  for (const row of draft.attributes) {
+    const key = row.key.trim();
+    if (!key) continue;
+    attributes[key] = row.value.trim();
+  }
+  if (Object.keys(attributes).length) out.attributes = attributes;
+  return JSON.stringify(out);
+}
+
+export type SourceConfigIssueCode =
+  | "required"
+  | "invalid_url"
+  | "http_required"
+  | "credentials_not_allowed"
+  | "out_of_range"
+  | "empty_key"
+  | "duplicate_key";
+
+export interface SourceConfigIssues {
+  alertmanager_url?: SourceConfigIssueCode;
+  troubleshoot_url?: SourceConfigIssueCode;
+  base_url?: SourceConfigIssueCode;
+  go2rtc_url?: SourceConfigIssueCode;
+  correlation_scope?: SourceConfigIssueCode;
+  min_score?: SourceConfigIssueCode;
+  alarm_cache_max_stale_ms?: SourceConfigIssueCode;
+  attributes?: SourceConfigIssueCode;
+}
+
+function parseHttpUrl(value: string): URL | null {
+  const trimmed = value.trim();
+  if (!trimmed || /[\s\x00-\x1f\x7f]/.test(trimmed)) return null;
+  try {
+    const url = new URL(trimmed);
+    return (url.protocol === "http:" || url.protocol === "https:") && Boolean(url.hostname) ? url : null;
+  } catch {
+    return null;
+  }
+}
+
+export function isHttpUrlValue(value: string): boolean {
+  return parseHttpUrl(value) !== null;
+}
+
+function urlIssue(value: string, options?: { requireHttp?: boolean }): SourceConfigIssueCode | undefined {
+  const url = parseHttpUrl(value);
+  if (!url) return "invalid_url";
+  if (url.username || url.password) return "credentials_not_allowed";
+  if (options?.requireHttp && url.protocol !== "http:") return "http_required";
+  return undefined;
+}
+
+export function sourceConfigIssues(draft: SourceConfigDraft): SourceConfigIssues {
+  const issues: SourceConfigIssues = {};
+  if (draft.kind === "alertmanager") {
+    if (!draft.alertmanager_url.trim()) issues.alertmanager_url = "required";
+    else issues.alertmanager_url = urlIssue(draft.alertmanager_url, { requireHttp: true });
+    if (draft.troubleshoot_url.trim()) issues.troubleshoot_url = urlIssue(draft.troubleshoot_url);
+    return issues;
+  }
+  if (draft.kind === "frigate") {
+    if (!draft.base_url.trim()) issues.base_url = "required";
+    else issues.base_url = urlIssue(draft.base_url);
+    if (draft.go2rtc_url.trim()) issues.go2rtc_url = urlIssue(draft.go2rtc_url);
+    if (!draft.correlation_scope.trim()) issues.correlation_scope = "required";
+    if (!Number.isFinite(draft.min_score) || draft.min_score < 0 || draft.min_score > 1) issues.min_score = "out_of_range";
+    if (!Number.isFinite(draft.alarm_cache_max_stale_ms) || draft.alarm_cache_max_stale_ms < 0) issues.alarm_cache_max_stale_ms = "out_of_range";
+    return issues;
+  }
+  const seen = new Set<string>();
+  for (const row of draft.attributes) {
+    const key = row.key.trim();
+    if (!key) {
+      if (row.value.trim()) {
+        issues.attributes = "empty_key";
+        break;
+      }
+      continue;
+    }
+    if (seen.has(key)) {
+      issues.attributes = "duplicate_key";
+      break;
+    }
+    seen.add(key);
+  }
+  return issues;
+}
+
+export interface SourceConfigSummary {
+  primary: string;
+  detail?: string;
+}
+
+/** One-line summary of a source's structured configuration for the list row. */
+export function sourceConfigSummary(sourceType: string, configJson: string): SourceConfigSummary {
+  const draft = parseSourceConfig(sourceType, configJson);
+  if (draft.kind === "alertmanager") {
+    return { primary: draft.alertmanager_url };
+  }
+  if (draft.kind === "frigate") {
+    return {
+      primary: draft.base_url,
+      detail: draft.tracked_labels.length ? `${draft.tracked_labels.join(", ")} · ≥ ${draft.min_score.toFixed(2)}` : undefined,
+    };
+  }
+  return {
+    primary: draft.display_name || draft.correlation_key_field || draft.default_severity,
+    detail: draft.display_name && draft.default_severity ? draft.default_severity : undefined,
+  };
+}

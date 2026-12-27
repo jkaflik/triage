@@ -131,6 +131,7 @@ export interface EscalationStep {
   repeat_every_sec?: Maybe<number>;
   on_delivery_error: OnDeliveryError;
   cancel_template_id?: Maybe<string>;
+  destination_id?: Maybe<string>;
 }
 
 export interface EscalationPath {
@@ -201,11 +202,67 @@ export interface HardwareSmsStatus {
   healthy: boolean;
 }
 
+export type SmsGatewayMode = "mock" | "hilink" | "android_sms_gateway" | "http_json" | "twilio" | "at_serial";
+
+export interface SmsDestinationConfigView {
+  mode: SmsGatewayMode;
+  gateway_url: string;
+  test_redirect_phone: string;
+  test_prefix: string;
+  auth_username: string;
+  has_auth_secret: boolean;
+  auth_header: string;
+  from_number: string;
+  device_path: string;
+  baud_rate: number;
+}
+
+export interface SmsDestinationConfigInput {
+  mode: SmsGatewayMode;
+  gateway_url: string;
+  test_redirect_phone: string;
+  test_prefix: string;
+  auth_username: string;
+  auth_secret?: string;
+  clear_auth_secret?: boolean;
+  auth_header: string;
+  from_number: string;
+  device_path: string;
+  baud_rate: number;
+}
+
+export interface Destination {
+  id: string;
+  kind: "hardware_sms";
+  name: string;
+  enabled: boolean;
+  sms: SmsDestinationConfigView;
+  updated_at_ms: number;
+  /** Whether the server has an effective test redirect phone (gateway or server fallback). */
+  effective_test_redirect_configured?: boolean;
+}
+
 export interface SmsDispatchPlan {
   destination_phone: string;
   original_phone: string;
   message: string;
   redirected: boolean;
+}
+
+export interface DestinationTestResult {
+  destination_id: string;
+  mode: string;
+  plan: SmsDispatchPlan;
+  status: DeliveryStatus;
+  error: string;
+}
+
+export interface UserProfile {
+  owner_key: string;
+  actor: string;
+  display_name: string;
+  avatar_data_url: string;
+  updated_at_ms: number;
 }
 
 export interface DispatchedNotification {
@@ -270,4 +327,5 @@ export interface Principal {
   scopes: string[];
   role?: PrincipalRole;
   auth_method: string;
+  profile?: Maybe<UserProfile>;
 }

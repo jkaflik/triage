@@ -253,6 +253,14 @@ extension View {
         #endif
     }
 
+    func triageNavigationBarVisibility(_ visibility: Visibility) -> some View {
+        #if os(iOS)
+        toolbar(visibility, for: .navigationBar)
+        #else
+        self
+        #endif
+    }
+
     /// Settings for fields holding addresses and tokens.
     func machineTextInput(isURL: Bool = false) -> some View {
         #if os(iOS)

@@ -7,7 +7,7 @@ import { resolveStepTargets, scaledDelayMs } from "@/lib/domain";
 import { channelLabel, clock, deliveryLabel, duration, listOf, time } from "@/lib/format";
 import { useNow } from "@/lib/hooks";
 import { useI18n, type Locale } from "@/lib/i18n";
-import { useDirectory } from "@/lib/queries";
+import { useDestinations, useDirectory } from "@/lib/queries";
 import { useCan } from "@/lib/session";
 import type { DeliveryAttempt, EscalationPath, EscalationStep, IncidentDetail } from "@/lib/types";
 
@@ -66,13 +66,18 @@ export function Countdown({ dueMs, className }: { dueMs: number; className?: str
 /** "Critical alert to Responders and Security desk" */
 export function useStepSummary() {
   const { contactName, groupName } = useDirectory();
+  const destinations = useDestinations().data ?? [];
   const { locale, t } = useI18n();
   return (step: EscalationStep) => {
     const names = [...step.target_group_ids.map(groupName), ...step.target_contact_ids.map(contactName)];
+    const destinationName = step.destination_id
+      ? (destinations.find((d) => d.id === step.destination_id)?.name ?? step.destination_id)
+      : undefined;
     return {
       channelKind: step.channel,
       channel: channelLabel(step.channel, locale),
       names: listOf(names, locale) || t("common.nobody"),
+      destinationName,
     };
   };
 }
@@ -205,7 +210,7 @@ export function EscalationLadder({ detail }: { detail: IncidentDetail }) {
           const failed = sent.length > 0 && sent.every((a) => a.status === "Failed");
           const isNext = step === next;
           const tone: NodeTone = isNext ? "next" : failed ? "failed" : ran ? "done" : state.pending ? "waiting" : "skipped";
-          const { channel, names } = summarize(step);
+          const { channel, names, destinationName } = summarize(step);
           const Icon = CHANNEL_ICON[step.channel];
           return (
             <li key={step.step_index} className="group relative flex gap-3 pb-5 last:pb-0">
@@ -215,9 +220,17 @@ export function EscalationLadder({ detail }: { detail: IncidentDetail }) {
               </RailNode>
               <div className={cn("flex min-w-0 flex-1 flex-col gap-1.5", tone === "skipped" && "text-muted-foreground")}>
                 <div className="flex items-start justify-between gap-3">
-                  <span className="flex items-center gap-1.5 leading-6 font-medium">
+                  <span className="flex flex-wrap items-center gap-x-1.5 leading-6 font-medium">
                     <Icon className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
-                    <span>{t("channel.to", { channel, names })}</span>
+                    <span>
+                      {t("channel.to", { channel, names })}
+                      {destinationName && (
+                        <span className="font-normal text-muted-foreground">
+                          {" · "}
+                          {t("escalation.viaDestination", { name: destinationName })}
+                        </span>
+                      )}
+                    </span>
                   </span>
                   {isNext && dueMs !== null && <Countdown dueMs={dueMs} className="leading-6 text-critical" />}
                 </div>

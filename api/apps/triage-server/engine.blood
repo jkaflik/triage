@@ -568,9 +568,59 @@ priv fn Runtime.dispatch_step_to_contact(
             if !contact.sms_enabled {
                 return false
             }
-            // HARD SAFETY GUARDRAIL: always pass through format_hilink_send_sms_xml -> apply_sms_test_guardrail
-            let (plan_res, xml_body) = try {
-                format_hilink_send_sms_xml(inc.is_test, contact.phone, body, rt.config.sms_guardrail)?
+            let resolved: (Option<ResolvedSmsDestination>, str) = try {
+                resolve_sms_destination(
+                    mut rt.store,
+                    step.destination_id,
+                    rt.config.sms_gateway_mode,
+                    rt.config.sms_gateway_url,
+                    rt.config.sms_guardrail,
+                )?
+            } catch {
+                triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => (.None, "failed to resolve SMS destination"),
+            }
+            let (resolved_opt, resolve_err) = resolved
+            let .Some(resolved_dest) = resolved_opt else {
+                let dest_label = match step.destination_id {
+                    .Some(raw) if !raw.trim().is_empty() => raw.trim(),
+                    _ => "no-destination",
+                }
+                let att = triage.core.DeliveryAttempt {
+                    id: rt.next_id("del", now_ms),
+                    incident_id: inc.id.clone(),
+                    escalation_run_id: run.id.clone(),
+                    step_index: step.step_index,
+                    channel: .HardwareSms,
+                    contact_id: contact.id.clone(),
+                    destination: dest_label,
+                    template_id: step.template_id.clone(),
+                    cancel_template_id: step.cancel_template_id.clone(),
+                    destination_id: step.destination_id.clone(),
+                    is_cancel: false,
+                    status: .Failed,
+                    rendered_text: body.clone(),
+                    error_message: resolve_err,
+                    created_at_ms: now_ms,
+                }
+                rt.store.record_delivery_attempt(att)?
+                rt.metrics.deliveries_failed.inc()
+                return false
+            }
+            let resolved_dest_id = resolved_dest.destination_id
+            let cfg = resolved_dest.config
+            // HARD SAFETY GUARDRAIL: dispatch_sms always applies apply_sms_test_guardrail first
+            let guardrail = effective_sms_guardrail(cfg, rt.config.sms_guardrail)
+            let outcome = try {
+                dispatch_sms(
+                    cfg,
+                    guardrail,
+                    inc.is_test,
+                    contact.phone,
+                    body,
+                    inc.dry_run,
+                    rt.config.apns_relay_url,
+                    rt.config.apns_relay_auth_token,
+                )?
             } catch {
                 triage.core.SmsGuardrailError.MissingTestRedirectPhone => {
                     let att = triage.core.DeliveryAttempt {
@@ -583,6 +633,7 @@ priv fn Runtime.dispatch_step_to_contact(
                         destination: "blocked-missing-test-redirect",
                         template_id: step.template_id.clone(),
                         cancel_template_id: step.cancel_template_id.clone(),
+                        destination_id: resolved_dest_id.clone(),
                         is_cancel: false,
                         status: .Failed,
                         rendered_text: body.clone(),
@@ -604,6 +655,7 @@ priv fn Runtime.dispatch_step_to_contact(
                         destination: "",
                         template_id: step.template_id.clone(),
                         cancel_template_id: step.cancel_template_id.clone(),
+                        destination_id: resolved_dest_id.clone(),
                         is_cancel: false,
                         status: .Failed,
                         rendered_text: body.clone(),
@@ -615,15 +667,9 @@ priv fn Runtime.dispatch_step_to_contact(
                     return false
                 },
             }
-
-            let (status, err_msg): (triage.core.DeliveryStatus, str) = if inc.dry_run || rt.config.sms_gateway_mode == "mock" || rt.config.sms_gateway_url.trim().is_empty() {
-                (.SkippedDryRun, "")
-            } else if rt.config.sms_gateway_mode == "hilink" {
-                let (sent_ok, err) = post_hilink_sms(rt.config.sms_gateway_url, xml_body)
-                if sent_ok { (.Sent, "") } else { (.Failed, err) }
-            } else {
-                (.SkippedDryRun, "at serial transport pending local device daemon")
-            }
+            let plan_res = outcome.plan.clone()
+            let status = outcome.status
+            let err_msg = outcome.error.clone()
             let att = triage.core.DeliveryAttempt {
                 id: rt.next_id("del", now_ms),
                 incident_id: inc.id.clone(),
@@ -635,6 +681,7 @@ priv fn Runtime.dispatch_step_to_contact(
                 destination: plan_res.destination_phone.clone(),
                 template_id: step.template_id.clone(),
                 cancel_template_id: step.cancel_template_id.clone(),
+                destination_id: resolved_dest_id.clone(),
                 is_cancel: false,
                 status,
                 rendered_text: plan_res.message.clone(),
@@ -644,16 +691,16 @@ priv fn Runtime.dispatch_step_to_contact(
             rt.store.record_delivery_attempt(att)?
             push_bounded_dispatch(mut rt.recent_dispatches, DispatchedNotification {
                 channel: .HardwareSms,
-                destination: plan_res.destination_phone,
-                original_destination: plan_res.original_phone,
+                destination: plan_res.destination_phone.clone(),
+                original_destination: plan_res.original_phone.clone(),
                 title: "",
-                body: plan_res.message,
+                body: plan_res.message.clone(),
                 is_test: inc.is_test,
                 is_cancel: false,
                 dry_run: inc.dry_run,
                 redirected: plan_res.redirected,
                 status,
-                error: err_msg,
+                error: err_msg.clone(),
             })
             match status {
                 .Sent => {
@@ -694,27 +741,65 @@ pub fn Runtime.dispatch_false_alarm_cancels(
             .None => triage.core.sanitize_plain_text("FALSE ALARM: Incident ${inc.id} (${inc.title}) has been cancelled.", 160u64),
         }
 
-        let (final_dest, final_msg, redirected, ok, xml_cancel) = match plan.channel {
-            .HardwareSms => try {
-                let (sms, xml) = format_hilink_send_sms_xml(inc.is_test, plan.destination, rendered, rt.config.sms_guardrail)?
-                (sms.destination_phone, sms.message, sms.redirected, true, xml)
+        let final_dest: str = plan.destination.clone()
+        let final_msg: str = rendered.clone()
+        let redirected: bool = false
+        let status: triage.core.DeliveryStatus = .SkippedDryRun
+        let err_msg: str = ""
+        let cancel_dest_id: Option<str> = plan.destination_id.clone()
+        if plan.channel == .HardwareSms {
+            let resolved: (Option<ResolvedSmsDestination>, str) = try {
+                resolve_sms_destination(
+                    mut rt.store,
+                    plan.destination_id,
+                    rt.config.sms_gateway_mode,
+                    rt.config.sms_gateway_url,
+                    rt.config.sms_guardrail,
+                )?
             } catch {
-                triage.core.SmsGuardrailError.MissingTestRedirectPhone | triage.core.SmsGuardrailError.EmptyDestinationPhone => {
-                    ("blocked", rendered.clone(), false, false, "")
+                triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => (.None, "failed to resolve SMS destination"),
+            }
+            let (resolved_opt, resolve_err) = resolved
+            match resolved_opt {
+                .Some(resolved_dest) => {
+                    let resolved_id = resolved_dest.destination_id
+                    let cfg = resolved_dest.config
+                    let guardrail = effective_sms_guardrail(cfg, rt.config.sms_guardrail)
+                    let send_outcome: Option<SmsSendOutcome> = try {
+                        .Some(dispatch_sms(
+                            cfg,
+                            guardrail,
+                            inc.is_test,
+                            plan.destination,
+                            rendered,
+                            inc.dry_run,
+                            rt.config.apns_relay_url,
+                            rt.config.apns_relay_auth_token,
+                        )?)
+                    } catch {
+                        triage.core.SmsGuardrailError.MissingTestRedirectPhone | triage.core.SmsGuardrailError.EmptyDestinationPhone => .None,
+                    }
+                    cancel_dest_id = resolved_id
+                    match send_outcome {
+                        .Some(outcome) => {
+                            final_dest = outcome.plan.destination_phone.clone()
+                            final_msg = outcome.plan.message.clone()
+                            redirected = outcome.plan.redirected
+                            status = outcome.status
+                            err_msg = outcome.error.clone()
+                        },
+                        .None => {
+                            final_dest = "blocked"
+                            status = .Failed
+                            err_msg = "sms test guardrail blocked cancel"
+                        },
+                    }
                 },
-            },
-            .IosPush | .IosCritical => (plan.destination.clone(), rendered.clone(), false, true, ""),
-        }
-
-        let (status, err_msg): (triage.core.DeliveryStatus, str) = if !ok {
-            (.Failed, "sms test guardrail blocked cancel")
-        } else if inc.dry_run {
-            (.SkippedDryRun, "")
-        } else if plan.channel == .HardwareSms && rt.config.sms_gateway_mode == "hilink" && !rt.config.sms_gateway_url.trim().is_empty() {
-            let (sent_ok, err) = post_hilink_sms(rt.config.sms_gateway_url, xml_cancel)
-            if sent_ok { (.Sent, "") } else { (.Failed, err) }
-        } else {
-            (.SkippedDryRun, "")
+                .None => {
+                    status = .Failed
+                    err_msg = resolve_err.clone()
+                },
+            }
         }
 
         let att = triage.core.DeliveryAttempt {
@@ -727,6 +812,7 @@ pub fn Runtime.dispatch_false_alarm_cancels(
             destination: final_dest.clone(),
             template_id: plan.cancel_template_id.clone(),
             cancel_template_id: .None,
+            destination_id: cancel_dest_id.clone(),
             is_cancel: true,
             status,
             rendered_text: final_msg.clone(),
@@ -745,12 +831,13 @@ pub fn Runtime.dispatch_false_alarm_cancels(
             dry_run: inc.dry_run,
             redirected,
             status,
+            error: err_msg,
         })
-        if ok {
+        if status == .Failed {
+            rt.metrics.deliveries_failed.inc()
+        } else {
             rt.metrics.deliveries_cancelled_sent.inc()
             sent_count = sent_count + 1u64
-        } else {
-            rt.metrics.deliveries_failed.inc()
         }
     }
 

@@ -33,7 +33,12 @@ public struct IncidentDetailView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(TriageTheme.background)
         .inlineNavigationTitle(L("Incident"))
-        .task(id: incidentID) { await store.loadContext(incidentID) }
+        .triageNavigationBarVisibility(.visible)
+        .task(id: incidentID) {
+            async let profiles: Void = store.loadProfiles()
+            await store.loadContext(incidentID)
+            await profiles
+        }
     }
 
     private func content(_ incident: Incident, context: IncidentContext?) -> some View {
@@ -43,7 +48,10 @@ public struct IncidentDetailView: View {
                 if let error = store.actionError { Notice(message: error) }
                 if let error = store.contextErrors[incidentID] { Notice(message: error, symbol: "wifi.exclamationmark") }
                 if let context {
-                    EscalationCard(incident: incident, run: context.run, isBusy: store.pending[incidentID] == .escalate) {
+                    EscalationCard(
+                        incident: incident, run: context.run, profiles: store.profiles,
+                        isBusy: store.pending[incidentID] == .escalate
+                    ) {
                         confirmsEscalation = true
                     }
                 }
@@ -51,7 +59,7 @@ public struct IncidentDetailView: View {
                 if incident.isAlertmanager { AlertContextSection(incident: incident) { silence(incident, for: $0) } }
                 if let context {
                     if !context.deliveries.isEmpty { DeliverySection(deliveries: context.deliveries) }
-                    TimelineSection(events: context.timeline)
+                    TimelineSection(events: context.timeline, profiles: store.profiles)
                 } else if store.contextErrors[incidentID] == nil {
                     ProgressView().frame(maxWidth: .infinity).padding(.vertical, 24)
                 }
@@ -235,6 +243,7 @@ struct AddNoteSheet: View {
 struct EscalationCard: View {
     let incident: Incident
     let run: EscalationRun?
+    var profiles: [UserProfile] = []
     let isBusy: Bool
     let escalateNow: () -> Void
 
@@ -243,12 +252,34 @@ struct EscalationCard: View {
             Card(isUrgent: true) { countdown(run: run, due: due) }
         } else {
             Card {
-                Label { Text(summary).foregroundStyle(TriageTheme.text) } icon: {
-                    Image(systemName: summarySymbol).foregroundStyle(TriageTheme.textSecondary)
+                if let actor, actor.isHuman {
+                    HStack(spacing: 8) {
+                        UserAvatarView(profile: actor.profile, fallbackName: actor.name, size: 20)
+                        Text(summary(actorName: actor.name))
+                            .font(.subheadline)
+                            .foregroundStyle(TriageTheme.text)
+                    }
+                } else {
+                    Label { Text(summary(actorName: actor?.name)).foregroundStyle(TriageTheme.text) } icon: {
+                        Image(systemName: summarySymbol).foregroundStyle(TriageTheme.textSecondary)
+                    }
+                    .font(.subheadline)
                 }
-                .font(.subheadline)
             }
         }
+    }
+
+    private var actor: (profile: UserProfile?, name: String, isHuman: Bool)? {
+        let raw: String? = switch incident.status {
+        case .acked: incident.ackedBy
+        case .resolved, .falseAlarm: incident.closedBy
+        default: nil
+        }
+        guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
+        let isHuman = TimelineSection.isHumanActor(raw)
+        let profile = isHuman ? resolveProfile(forActor: raw, in: profiles, fallbackMe: nil) : nil
+        let name = profile?.shownName ?? TimelineSection.actor(raw)
+        return (profile, name, isHuman)
     }
 
     private func countdown(run: EscalationRun, due: Date) -> some View {
@@ -297,11 +328,15 @@ struct EscalationCard: View {
         return Duration.seconds(seconds).formatted(.time(pattern: seconds >= 3600 ? .hourMinuteSecond : .minuteSecond))
     }
 
-    private var summary: String {
+    private func summary(actorName: String?) -> String {
         switch incident.status {
-        case .acked: incident.ackedBy.map { L("Escalation stopped. Acknowledged by \($0).") } ?? L("Escalation stopped. Someone acknowledged.")
-        case .resolved: incident.closedBy.map { L("Closed by \($0).") } ?? L("Closed by the source.")
-        case .falseAlarm: incident.closedBy.map { L("Marked as a false alarm by \($0).") } ?? L("Marked as false alarm")
+        case .acked:
+            actorName.map { L("Escalation stopped. Acknowledged by \($0).") }
+                ?? L("Escalation stopped. Someone acknowledged.")
+        case .resolved:
+            actorName.map { L("Closed by \($0).") } ?? L("Closed by the source.")
+        case .falseAlarm:
+            actorName.map { L("Marked as a false alarm by \($0).") } ?? L("Marked as false alarm")
         case .autoSuppressed: L("Suppressed automatically. Nobody was paged.")
         case .new, .unknown:
             run == nil
@@ -373,6 +408,7 @@ struct DeliverySection: View {
 
 struct TimelineSection: View {
     let events: [IncidentEvent]
+    var profiles: [UserProfile] = []
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -388,18 +424,23 @@ struct TimelineSection: View {
 
     private func row(_ event: IncidentEvent, isLast: Bool) -> some View {
         let style = Self.style(event)
+        let person = Self.person(for: event.actor, profiles: profiles)
         return HStack(alignment: .top, spacing: 12) {
-            Image(systemName: style.symbol)
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(style.tint)
-                .frame(width: 28, height: 28)
-                .background(style.tint.opacity(0.12), in: .circle)
+            if let person {
+                UserAvatarView(profile: person.profile, fallbackName: person.name, size: 28)
+            } else {
+                Image(systemName: style.symbol)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(style.tint)
+                    .frame(width: 28, height: 28)
+                    .background(style.tint.opacity(0.12), in: .circle)
+            }
             VStack(alignment: .leading, spacing: 3) {
                 Text(style.title).font(.subheadline.weight(.semibold)).foregroundStyle(TriageTheme.text)
                 if let detail = style.detail {
                     Text(detail).font(.subheadline).foregroundStyle(TriageTheme.text).textSelection(.enabled)
                 }
-                Text("\(Self.actor(event.actor)) · \(event.createdAt.formatted(date: .omitted, time: .standard))")
+                Text("\(person?.name ?? Self.actor(event.actor)) · \(event.createdAt.formatted(date: .omitted, time: .standard))")
                     .font(.footnote).foregroundStyle(TriageTheme.textSecondary)
             }
             .padding(.top, 4)
@@ -410,6 +451,22 @@ struct TimelineSection: View {
             if !isLast { TriageTheme.border.frame(width: 1.5).padding(.top, 32).padding(.leading, 13.25).padding(.bottom, 4) }
         }
         .accessibilityElement(children: .combine)
+    }
+
+    /// Whether an actor is a person rather than an automatic system or alert source.
+    static func isHumanActor(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        return !trimmed.hasPrefix("system:") && !trimmed.hasPrefix("source:")
+    }
+
+    /// The resolved person behind an actor, or `nil` when the actor is a system or source.
+    static func person(for actor: String, profiles: [UserProfile]) -> (profile: UserProfile?, name: String)? {
+        guard isHumanActor(actor) else { return nil }
+        let raw = actor.trimmingCharacters(in: .whitespacesAndNewlines)
+        let profile = resolveProfile(forActor: raw, in: profiles, fallbackMe: nil)
+        let name = profile?.shownName ?? Self.actor(raw)
+        return (profile, name)
     }
 
     static func style(_ event: IncidentEvent) -> (title: String, detail: String?, symbol: String, tint: Color) {

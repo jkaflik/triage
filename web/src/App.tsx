@@ -11,6 +11,7 @@ import { ApiError } from "@/lib/http";
 import { LocaleProvider, useI18n } from "@/lib/i18n";
 import { SessionProvider, useIsAdmin, useSession } from "@/lib/session";
 import { ContactsPage } from "@/pages/contacts";
+import { DestinationsPage } from "@/pages/destinations";
 import { IncidentPage } from "@/pages/incident";
 import { IncidentsPage } from "@/pages/incidents";
 import { PathPage, PathsPage } from "@/pages/paths";
@@ -111,6 +112,11 @@ function Screens() {
         <Route path="/sources">
           <RequireAdmin>
             <SourcesPage />
+          </RequireAdmin>
+        </Route>
+        <Route path="/destinations">
+          <RequireAdmin>
+            <DestinationsPage />
           </RequireAdmin>
         </Route>
         <Route path="/audit">

@@ -22,18 +22,15 @@ public struct IncidentListView: View {
         let incidents = store.incidents(matching: filter)
         List {
             Section {
-                VStack(alignment: .leading, spacing: 14) {
-                    ConnectionStatus(
-                        state: store.connection, isStopped: store.accessProblem != nil,
-                        openCount: store.openCount(filter), hasLoaded: store.hasLoaded
-                    )
+                VStack(alignment: .leading, spacing: 12) {
+                    headerBar
                     Picker(L("Filter"), selection: $filter) {
                         ForEach(IncidentFilter.allCases) { Text($0.label).tag($0) }
                     }
                     .pickerStyle(.segmented)
                     notices
                 }
-                .plainRow(top: 0, bottom: 10)
+                .plainRow(top: 6, bottom: 10)
             }
 
             if incidents.isEmpty {
@@ -49,11 +46,7 @@ public struct IncidentListView: View {
         .background(TriageTheme.background)
         .environment(\.defaultMinListRowHeight, 0)
         .navigationTitle(L("Incidents"))
-        .toolbar {
-            ToolbarItem(placement: .primaryAction) {
-                Button { showsSettings = true } label: { Label(L("Settings"), systemImage: "gearshape") }
-            }
-        }
+        .triageNavigationBarVisibility(.hidden)
         .refreshable { await store.refresh() }
         .animation(.snappy, value: incidents)
         .animation(.snappy, value: HealthBanner.isNeeded(for: health.state))
@@ -63,6 +56,33 @@ public struct IncidentListView: View {
         .sheet(isPresented: $showsSignIn) { ReauthenticationView(session: session) }
         .falseAlarmConfirmation($confirmingFalseAlarm) { incident in
             Task { await store.perform(.falseAlarm, on: incident.id) }
+        }
+    }
+
+    private var headerBar: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(alignment: .center, spacing: 12) {
+                Text(L("Incidents"))
+                    .font(.largeTitle.weight(.bold))
+                    .foregroundStyle(TriageTheme.text)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
+                Spacer(minLength: 8)
+                Button { showsSettings = true } label: {
+                    Image(systemName: "gearshape")
+                        .font(.system(size: 17, weight: .medium))
+                        .foregroundStyle(TriageTheme.accentText)
+                        .frame(width: 38, height: 38)
+                        .background(TriageTheme.surfaceRaised, in: Circle())
+                        .overlay(Circle().strokeBorder(TriageTheme.border, lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(L("Settings"))
+            }
+            ConnectionStatus(
+                state: store.connection, isStopped: store.accessProblem != nil,
+                openCount: store.openCount(filter), hasLoaded: store.hasLoaded
+            )
         }
     }
 

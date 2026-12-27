@@ -124,6 +124,28 @@ public struct TriageAPIClient: Sendable {
         try await get(["api", "contacts"])
     }
 
+    // MARK: Profiles
+
+    public func fetchProfile() async throws -> UserProfile {
+        try await get(["api", "profile"])
+    }
+
+    public func listProfiles() async throws -> [UserProfile] {
+        try await get(["api", "profiles"])
+    }
+
+    /// Updates the signed-in account's name and avatar. Fields left out stay as they are; `clearAvatar` removes
+    /// an existing photo.
+    @discardableResult
+    public func updateProfile(
+        displayName: String?, avatarDataURL: String?, clearAvatar: Bool = false, key: IdempotencyKey? = nil
+    ) async throws -> UserProfile {
+        let body = ProfileUpdateBody(
+            displayName: displayName, avatarDataURL: clearAvatar ? nil : avatarDataURL, clearAvatar: clearAvatar
+        )
+        return try await command("PUT", ["api", "profile"], body: body, key: key)
+    }
+
     // MARK: Incidents
 
     /// The most the server returns for one list request.
@@ -281,6 +303,22 @@ public struct TriageAPIClient: Sendable {
             case incidentID = "incident_id"
             case durationSec = "duration_sec"
             case comment
+        }
+    }
+    private struct ProfileUpdateBody: Encodable, Sendable {
+        let displayName: String?
+        let avatarDataURL: String?
+        let clearAvatar: Bool?
+        enum CodingKeys: String, CodingKey {
+            case displayName = "display_name"
+            case avatarDataURL = "avatar_data_url"
+            case clearAvatar = "clear_avatar"
+        }
+        func encode(to encoder: any Encoder) throws {
+            var c = encoder.container(keyedBy: CodingKeys.self)
+            try c.encodeIfPresent(displayName, forKey: .displayName)
+            try c.encodeIfPresent(avatarDataURL, forKey: .avatarDataURL)
+            if clearAvatar == true { try c.encode(true, forKey: .clearAvatar) }
         }
     }
     private struct SilenceResult: Decodable, Sendable { let dispatched: Bool }

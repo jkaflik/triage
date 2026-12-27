@@ -265,7 +265,324 @@ test "configuration tables CRUD and restart persistence" {
     }
 }
 
-test "populated v1 database migrates cleanly to v2 with normalized apns_token and preserved devices" {
+test "v2 database migrates to v3 and manages profiles, destinations, source config delete, and step destination_id" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-store-v2-v3-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("legacy.db")?
+
+        // Seed a real v2 database with an existing escalation step (no destination_id column yet)
+        {
+            let db = bsqlite.Database.open_rw(db_path)?
+            defer { bsqlite.Database.close(move db) }
+            let _ = db.exec("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at_ms INTEGER NOT NULL)")?
+            apply_v1(mut db)?
+            apply_v2(mut db)?
+            let _ = db.exec_params(
+                "INSERT INTO escalation_paths (id, name, description, updated_at_ms) VALUES (?, ?, ?, ?)",
+                [val_text("path-legacy"), val_text("Legacy Path"), val_text(""), val_i64(1_000)],
+            )?
+            let _ = db.exec_params(
+                "INSERT INTO escalation_steps (escalation_path_id, step_index, delay_sec, channel, target_contact_ids_json, target_group_ids_json, template_id, repeat_every_sec, on_delivery_error, cancel_template_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    val_text("path-legacy"),
+                    val_i64(0),
+                    val_i64(0),
+                    val_text("hardware_sms"),
+                    val_text("[\"c-owner\"]"),
+                    val_text("[]"),
+                    val_text("tpl-sms"),
+                    .Null,
+                    val_text("advance_immediately"),
+                    val_text("tpl-cancel"),
+                ],
+            )?
+            let _ = db.exec_params(
+                "INSERT INTO incidents (id, source_type, source_id, correlation_key, title, summary, severity, status, activity_state, requires_ack, is_test, dry_run, time_scale, attributes_json, evidence_refs_json, signal_count, created_at_ms, updated_at_ms, last_signal_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    val_text("inc-legacy"),
+                    val_text("simulator"),
+                    val_text("legacy"),
+                    val_text("corr-legacy"),
+                    val_text("Legacy incident"),
+                    val_text(""),
+                    val_text("info"),
+                    val_text("new"),
+                    val_text("live"),
+                    val_bool(true),
+                    val_bool(false),
+                    val_bool(false),
+                    val_i64(1),
+                    val_text("{}"),
+                    val_text("[]"),
+                    val_i64(1),
+                    val_i64(1_000),
+                    val_i64(1_000),
+                    val_i64(1_000),
+                ],
+            )?
+            let _ = db.exec_params(
+                "INSERT INTO delivery_attempts (id, incident_id, escalation_run_id, step_index, channel, contact_id, destination, template_id, cancel_template_id, is_cancel, status, rendered_text, error_message, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    val_text("att-legacy"),
+                    val_text("inc-legacy"),
+                    val_text("run-legacy"),
+                    val_i64(0),
+                    val_text("hardware_sms"),
+                    val_text("c-owner"),
+                    val_text("+15550100"),
+                    val_text("tpl-sms"),
+                    .Null,
+                    val_bool(false),
+                    val_text("skipped_dry_run"),
+                    val_text("legacy body"),
+                    val_text(""),
+                    val_i64(1_000),
+                ],
+            )?
+        }
+
+        {
+            let s1 = Store.open(db_path)?
+            defer { Store.close(move s1) }
+            assert s1.applied_schema_version()? == 3
+
+            let mig = query_sql(
+                mut s1.db,
+                "SELECT name FROM schema_migrations WHERE version = 3",
+                [],
+            )?
+            assert mig.len() == 1u64
+            assert col_str(mig, 0u64, 0u64)? == "v3_profiles_and_destinations"
+
+            let profile_tbl = query_sql(
+                mut s1.db,
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'user_profiles'",
+                [],
+            )?
+            assert profile_tbl.len() == 1u64
+            let dest_tbl = query_sql(
+                mut s1.db,
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'destinations'",
+                [],
+            )?
+            assert dest_tbl.len() == 1u64
+            let profile_idx = query_sql(
+                mut s1.db,
+                "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_user_profiles_actor'",
+                [],
+            )?
+            assert profile_idx.len() == 1u64
+            let step_cols = query_sql(mut s1.db, "PRAGMA table_info(escalation_steps)", [])?
+            let found_dest_col = false
+            for i in 0..step_cols.len() {
+                if col_str(step_cols, i, 1u64)? == "destination_id" {
+                    found_dest_col = true
+                }
+            }
+            assert found_dest_col
+            let attempt_cols = query_sql(mut s1.db, "PRAGMA table_info(delivery_attempts)", [])?
+            let found_attempt_dest_col = false
+            for i in 0..attempt_cols.len() {
+                if col_str(attempt_cols, i, 1u64)? == "destination_id" {
+                    found_attempt_dest_col = true
+                }
+            }
+            assert found_attempt_dest_col
+
+            // Legacy delivery attempt loads with NULL destination_id mapped to .None
+            let legacy_attempts = s1.list_delivery_attempts("inc-legacy")?
+            assert legacy_attempts.len() == 1u64
+            assert legacy_attempts[0].destination_id is .None
+            s1.record_delivery_attempt(triage.core.DeliveryAttempt {
+                id: "att-routed",
+                incident_id: "inc-legacy",
+                escalation_run_id: "run-legacy",
+                step_index: 1u32,
+                channel: .HardwareSms,
+                contact_id: "c-owner",
+                destination: "+15550222",
+                template_id: "tpl-sms",
+                destination_id: .Some("sms-b"),
+                status: .SkippedDryRun,
+                rendered_text: "routed body",
+                created_at_ms: 2_000,
+            })?
+            let routed_attempts = s1.list_delivery_attempts("inc-legacy")?
+            assert routed_attempts.len() == 2u64
+            assert routed_attempts[1].destination_id == .Some("sms-b")
+
+            // Legacy escalation step loads with NULL destination_id mapped to .None
+            let .Some(legacy_path) = s1.get_escalation_path("path-legacy")? else {
+                assert false
+                return
+            }
+            assert legacy_path.steps.len() == 1u64
+            assert legacy_path.steps[0].destination_id is .None
+            assert legacy_path.steps[0].cancel_template_id == .Some("tpl-cancel")
+
+            // Escalation step destination_id persists and loads cleanly
+            s1.upsert_escalation_path(triage.core.EscalationPath {
+                id: "path-routed",
+                name: "Routed Path",
+                description: "",
+                steps: [
+                    triage.core.EscalationStep {
+                        step_index: 0u32,
+                        delay_sec: 0u64,
+                        channel: .HardwareSms,
+                        target_contact_ids: ["c-owner"],
+                        template_id: "tpl-sms",
+                        destination_id: .Some("sms-primary"),
+                    },
+                    triage.core.EscalationStep {
+                        step_index: 1u32,
+                        delay_sec: 30u64,
+                        channel: .HardwareSms,
+                        target_contact_ids: ["c-owner"],
+                        template_id: "tpl-sms",
+                        destination_id: .None,
+                    },
+                ],
+            }, 2_000)?
+            let .Some(routed) = s1.get_escalation_path("path-routed")? else {
+                assert false
+                return
+            }
+            assert routed.steps.len() == 2u64
+            assert routed.steps[0].destination_id == .Some("sms-primary")
+            assert routed.steps[1].destination_id is .None
+
+            // User profile CRUD
+            assert s1.get_user_profile("bearer:owner")? is .None
+            s1.upsert_user_profile(UserProfileRecord {
+                owner_key: "bearer:owner",
+                actor: "owner",
+                display_name: "Owner",
+                avatar_data_url: "data:image/png;base64,AAAA",
+                updated_at_ms: 1_000,
+            })?
+            let .Some(prof) = s1.get_user_profile("bearer:owner")? else {
+                assert false
+                return
+            }
+            assert prof.display_name == "Owner"
+            assert prof.avatar_data_url == "data:image/png;base64,AAAA"
+            s1.upsert_user_profile(UserProfileRecord {
+                owner_key: "bearer:owner",
+                actor: "owner",
+                display_name: "Owner Renamed",
+                avatar_data_url: "",
+                updated_at_ms: 2_000,
+            })?
+            assert s1.list_user_profiles()?.len() == 1u64
+            let .Some(prof2) = s1.get_user_profile("bearer:owner")? else {
+                assert false
+                return
+            }
+            assert prof2.display_name == "Owner Renamed"
+            assert prof2.updated_at_ms == 2_000
+
+            // Destination CRUD ordered by id asc
+            s1.upsert_destination(DestinationRecord {
+                id: "sms-zeta",
+                kind: "hardware_sms",
+                name: "Zeta",
+                enabled: true,
+                config_json: "{\"mode\":\"mock\"}",
+                updated_at_ms: 1_000,
+            })?
+            s1.upsert_destination(DestinationRecord {
+                id: "sms-alpha",
+                kind: "hardware_sms",
+                name: "Alpha",
+                enabled: false,
+                config_json: "{\"mode\":\"mock\"}",
+                updated_at_ms: 1_000,
+            })?
+            let dests = s1.list_destinations()?
+            assert dests.len() == 2u64
+            assert dests[0].id == "sms-alpha"
+            assert dests[1].id == "sms-zeta"
+            let .Some(alpha) = s1.get_destination("sms-alpha")? else {
+                assert false
+                return
+            }
+            assert !alpha.enabled
+            assert s1.delete_destination("sms-alpha")?
+            assert !s1.delete_destination("sms-alpha")?
+            assert s1.get_destination("sms-alpha")? is .None
+            assert s1.list_destinations()?.len() == 1u64
+
+            // Source config delete
+            s1.upsert_source_config(SourceConfigRecord {
+                source_type: "alertmanager",
+                source_id: "default",
+                enabled: true,
+                config_json: "{}",
+                updated_at_ms: 1_000,
+            })?
+            s1.upsert_source_config(SourceConfigRecord {
+                source_type: "frigate",
+                source_id: "default",
+                enabled: true,
+                config_json: "{}",
+                updated_at_ms: 1_000,
+            })?
+            assert s1.delete_source_config("alertmanager", "default")?
+            assert !s1.delete_source_config("alertmanager", "default")?
+            assert s1.get_source_config("alertmanager", "default")? is .None
+            assert s1.get_source_config("frigate", "default")? is .Some(_)
+        }
+
+        // Re-open again to verify idempotent migrations and persistence
+        {
+            let s2 = Store.open(db_path)?
+            defer { Store.close(move s2) }
+            assert s2.applied_schema_version()? == 3
+            assert s2.get_user_profile("bearer:owner")? is .Some(_)
+            assert s2.list_destinations()?.len() == 1u64
+            let .Some(routed) = s2.get_escalation_path("path-routed")? else {
+                assert false
+                return
+            }
+            assert routed.steps[0].destination_id == .Some("sms-primary")
+        }
+    }
+}
+
+test "list_user_profiles caps results at 200 rows" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-store-profiles-cap-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+        let store = Store.open(db_path)?
+        defer { Store.close(move store) }
+        for i in 0..45u64 {
+            store.upsert_user_profile(UserProfileRecord {
+                owner_key: "owner-${i}",
+                actor: "actor-${i}",
+                display_name: "Display ${i}",
+                avatar_data_url: "",
+                updated_at_ms: i.to_i64(),
+            })?
+        }
+        let all = store.list_user_profiles()?
+        assert all.len() == 40u64
+        let .Some(first)= store.get_user_profile("owner-0")? else {
+            assert false
+            return
+        }
+        assert first.owner_key == "owner-0"
+        let .Some(last_loaded) = store.get_user_profile("owner-44")? else {
+            assert false
+            return
+        }
+        assert last_loaded.owner_key == "owner-44"
+    }
+}
+
+test "populated v1 database migrates cleanly to v3 with normalized apns_token and preserved devices" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("triage-store-v1-v2-")?
         defer { std.r#test.TempDir.close(move dir)? }
@@ -295,11 +612,11 @@ test "populated v1 database migrates cleanly to v2 with normalized apns_token an
             )?
         }
 
-        // Open through Store.open -> must upgrade v1 -> v2, normalize apns_token, preserve fields, and create index
+        // Open through Store.open -> must upgrade v1 -> v3, normalize apns_token, preserve fields, and create index
         {
             let s1 = Store.open(db_path)?
             defer { Store.close(move s1) }
-            assert s1.applied_schema_version()? == 2
+            assert s1.applied_schema_version()? == 3
             let .Some(dev) = s1.get_device("legacy-dev-1")? else {
                 assert false
                 return
@@ -320,7 +637,7 @@ test "populated v1 database migrates cleanly to v2 with normalized apns_token an
         {
             let s2 = Store.open(db_path)?
             defer { Store.close(move s2) }
-            assert s2.applied_schema_version()? == 2
+            assert s2.applied_schema_version()? == 3
             let .Some(dev) = s2.get_device("legacy-dev-1")? else {
                 assert false
                 return

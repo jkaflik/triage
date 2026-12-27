@@ -1,0 +1,2028 @@
+namespace triage.server
+
+priv fn slice_body_str(res: http.TestRes) -> str {
+    std.text.from_utf8_lossy(res.body)
+}
+
+priv fn slice_header_val(res: http.TestRes, name: str) -> Option<str> {
+    for h in res.headers {
+        if h.0 == name {
+            return .Some(h.1.clone())
+        }
+    }
+    .None
+}
+
+priv fn slice_req_body(req: http.ClientRequest) -> str {
+    match req.body {
+        .Json { data } | .Text { data } => data.clone(),
+        .Bytes { data } => std.text.from_utf8_lossy(data),
+        .Empty => "",
+    }
+}
+
+priv fn slice_config(db_path: str) -> RuntimeConfig {
+    RuntimeConfig {
+        db_path: db_path.clone(),
+        public_base_url: "https://triage.example.com",
+        auth: AuthConfig {
+            tokens: [
+                TokenSpec { token: "tok-admin", actor: "owner", scopes: [.Admin] },
+                TokenSpec { token: "tok-admin2", actor: "owner2", scopes: [.Admin] },
+                TokenSpec { token: "tok-viewer", actor: "viewer", scopes: [.IncidentsRead, .ConfigRead] },
+            ],
+            webhook_token: "wh-secret-token",
+            cors_allowed_origin: "https://console.example.com",
+            oidc: OidcConfig {
+                enabled: true,
+                issuer_url: "https://idp.example.com/application/o/triage/",
+                client_id: "triage-web",
+                admin_groups: ["triage-admins"],
+                responder_groups: ["triage-responders"],
+                viewer_groups: ["triage-viewers"],
+            },
+            trust_proxy_headers: true,
+            allow_anonymous_dev: false,
+        },
+        sms_guardrail: triage.core.SmsGuardrailConfig {
+            test_redirect_phone: "+15550199",
+            test_prefix: "[TEST] ",
+        },
+        alertmanager_url: "http://alertmanager.example.com:9093",
+        troubleshoot_url: "https://troubleshoot.example.com/session",
+    }
+}
+
+test "profile validation, avatar magic bytes, owner isolation, and auth me projection" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-slice-profiles-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+
+        let rt = Runtime.open(slice_config(db_path))?
+        let shared = std.sync.Mutex.new(move rt)
+        defer {
+            let inner = std.sync.Mutex.into_inner(move shared)
+            Runtime.close(move inner)
+        }
+
+        let png_bytes: [u8] = [
+            0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8,
+            0u8, 0u8, 0u8, 13u8,
+            0x49u8, 0x48u8, 0x44u8, 0x52u8,
+            0u8, 0u8, 0x00u8, 0xC8u8,
+            0u8, 0u8, 0x00u8, 0x64u8,
+        ]
+        let jpeg_bytes: [u8] = [
+            0xFFu8, 0xD8u8,
+            0xFFu8, 0xC0u8, 0x00u8, 0x0Bu8, 0x08u8,
+            0x00u8, 0x64u8,
+            0x00u8, 0xC8u8,
+            0x01u8, 0x01u8, 0x11u8, 0x00u8,
+        ]
+        let webp_bytes: [u8] = [
+            0x52u8, 0x49u8, 0x46u8, 0x46u8,
+            0x16u8, 0u8, 0u8, 0u8,
+            0x57u8, 0x45u8, 0x42u8, 0x50u8,
+            0x56u8, 0x50u8, 0x38u8, 0x58u8,
+            0x0Au8, 0u8, 0u8, 0u8,
+            0u8, 0u8, 0u8, 0u8,
+            99u8, 0u8, 0u8,
+            49u8, 0u8, 0u8,
+        ]
+        let png_url = "data:image/png;base64,${base64_standard_encode(png_bytes)}"
+        let jpeg_url = "data:image/jpeg;base64,${base64_standard_encode(jpeg_bytes)}"
+        let webp_url = "data:image/webp;base64,${base64_standard_encode(webp_bytes)}"
+        assert is_valid_avatar_data_url(png_url)
+        assert is_valid_avatar_data_url(jpeg_url)
+        assert is_valid_avatar_data_url(webp_url)
+        let oversized_png: [u8] = [
+            0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8,
+            0u8, 0u8, 0u8, 13u8,
+            0x49u8, 0x48u8, 0x44u8, 0x52u8,
+            0u8, 0u8, 0x07u8, 0xD0u8,
+            0u8, 0u8, 0x07u8, 0xD0u8,
+        ]
+        assert !is_valid_avatar_data_url("data:image/png;base64,${base64_standard_encode(oversized_png)}")
+        let zero_png: [u8] = [
+            0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8,
+            0u8, 0u8, 0u8, 13u8,
+            0x49u8, 0x48u8, 0x44u8, 0x52u8,
+            0u8, 0u8, 0u8, 0u8,
+            0u8, 0u8, 0u8, 0x64u8,
+        ]
+        assert !is_valid_avatar_data_url("data:image/png;base64,${base64_standard_encode(zero_png)}")
+        let oversized_webp: [u8] = [
+            0x52u8, 0x49u8, 0x46u8, 0x46u8,
+            0x16u8, 0u8, 0u8, 0u8,
+            0x57u8, 0x45u8, 0x42u8, 0x50u8,
+            0x56u8, 0x50u8, 0x38u8, 0x58u8,
+            0x0Au8, 0u8, 0u8, 0u8,
+            0u8, 0u8, 0u8, 0u8,
+            0xE8u8, 0x03u8, 0u8,
+            49u8, 0u8, 0u8,
+        ]
+        assert !is_valid_avatar_data_url("data:image/webp;base64,${base64_standard_encode(oversized_webp)}")
+        let oversized_jpeg: [u8] = [
+            0xFFu8, 0xD8u8,
+            0xFFu8, 0xC0u8, 0x00u8, 0x0Bu8, 0x08u8,
+            0x00u8, 0x64u8,
+            0x07u8, 0xD0u8,
+            0x01u8, 0x01u8, 0x11u8, 0x00u8,
+        ]
+        assert !is_valid_avatar_data_url("data:image/jpeg;base64,${base64_standard_encode(oversized_jpeg)}")
+        let svg_url = "data:image/svg+xml;base64,${base64_standard_encode(png_bytes)}"
+        assert !is_valid_avatar_data_url(svg_url)
+        let mismatched = "data:image/png;base64,${base64_standard_encode(jpeg_bytes)}"
+        assert !is_valid_avatar_data_url(mismatched)
+        let short_png = "data:image/png;base64,${base64_standard_encode([0x89u8, 0x50u8, 0x4Eu8, 0x47u8])}"
+        assert !is_valid_avatar_data_url(short_png)
+        let huge = "data:image/png;base64,"
+        for i in 0..45_000 {
+            huge.push("AAAAAAAA")
+        }
+        assert huge.len() > 360_000u64
+        assert !is_valid_avatar_data_url(huge)
+        assert is_valid_display_name("Alice Responder")
+        assert !is_valid_display_name("bad\nname")
+        assert !is_valid_display_name("012345678901234567890123456789012345678901234567890123456789012345678901234567890")
+        let polish_eighty = ""
+        for i in 0..10 {
+            polish_eighty.push("ąćęłńóśź")
+        }
+        assert is_valid_display_name(polish_eighty)
+        let polish_long = "${polish_eighty}a"
+        assert !is_valid_display_name(polish_long)
+        assert is_valid_http_url("http://127.0.0.1:8080/path", true)
+        assert is_valid_http_url("https://example.com/a?b=1", true)
+        assert !is_valid_http_url("https://example.com", false)
+        assert !is_valid_http_url("http://user:pass@example.com", true)
+        assert !is_valid_http_url("http://:8080", true)
+        assert !is_valid_http_url("http://example.com:", true)
+        assert !is_valid_http_url("http://example.com:0", true)
+        assert !is_valid_http_url("http://example.com:65536", true)
+        assert is_valid_http_url("http://example.com:65535", true)
+        assert !is_valid_http_url("http://example.com:abc", true)
+        assert !is_valid_http_url("http://example.com bad", true)
+        assert !is_valid_http_url("http:///path", true)
+        assert is_valid_http_url("http://[::1]:8080/x", true)
+        assert !is_valid_http_url("http://localhost.evil.com@127.0.0.1", true)
+
+        provide {
+            http.DnsLookup,
+            http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+            http.SseHub.None,
+            TriageExchange(shared),
+        } {
+            let srv = http.TestServer.new()?
+
+            // Unset profile is absent from /api/auth/me but profile_get returns defaults
+            let r_me0 = srv.call(http.TestReq.get("/api/auth/me").bearer("tok-admin"))
+            assert r_me0.status == 200u16
+            let p0 = std.json.decode<Principal>(slice_body_str(r_me0))?
+            assert p0.profile is .None
+
+            let r_get0 = srv.call(http.TestReq.get("/api/profile").bearer("tok-admin"))
+            assert r_get0.status == 200u16
+            let prof0 = std.json.decode<UserProfile>(slice_body_str(r_get0))?
+            assert prof0.owner_key == "bearer:owner"
+            assert prof0.actor == "owner"
+            assert prof0.display_name == ""
+            assert prof0.avatar_data_url == ""
+
+            // Missing Idempotency-Key on command returns 400
+            let r_no_idem = srv.call(
+                http.TestReq.put("/api/profile")
+                    .bearer("tok-admin")
+                    .body_json("{\"display_name\":\"Alice\"}")
+            )
+            assert r_no_idem.status == 400u16
+
+            // Invalid avatar & display name inputs return 400 invalid_input
+            let r_svg = srv.call(
+                http.TestReq.put("/api/profile")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "prof-svg")
+                    .body_json(std.json.encode(ProfileUpdateInput { avatar_data_url: .Some(svg_url.clone()), ..ProfileUpdateInput {} }))
+            )
+            assert r_svg.status == 400u16
+            assert slice_body_str(r_svg).contains("invalid_input")
+
+            let r_bad_magic = srv.call(
+                http.TestReq.put("/api/profile")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "prof-badmagic")
+                    .body_json(std.json.encode(ProfileUpdateInput { avatar_data_url: .Some(mismatched.clone()), ..ProfileUpdateInput {} }))
+            )
+            assert r_bad_magic.status == 400u16
+
+            let oversized_url = "data:image/png;base64,${base64_standard_encode(oversized_png)}"
+            let r_oversized = srv.call(
+                http.TestReq.put("/api/profile")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "prof-oversized")
+                    .body_json(std.json.encode(ProfileUpdateInput { avatar_data_url: .Some(oversized_url.clone()), ..ProfileUpdateInput {} }))
+            )
+            assert r_oversized.status == 400u16
+
+            let long_name = ""
+            for i in 0..81 {
+                long_name.push("a")
+            }
+            let r_long = srv.call(
+                http.TestReq.put("/api/profile")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "prof-long")
+                    .body_json(std.json.encode(ProfileUpdateInput { display_name: .Some(long_name), ..ProfileUpdateInput {} }))
+            )
+            assert r_long.status == 400u16
+
+            let ctrl_name = "bad"
+            std.text.push_scalar(mut ctrl_name, 1u32)
+            let r_ctrl = srv.call(
+                http.TestReq.put("/api/profile")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "prof-ctrl")
+                    .body_json(std.json.encode(ProfileUpdateInput { display_name: .Some(ctrl_name), ..ProfileUpdateInput {} }))
+            )
+            assert r_ctrl.status == 400u16
+
+            // Valid profile update trims display_name and stores validated PNG avatar
+            let r_set = srv.call(
+                http.TestReq.put("/api/profile")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "prof-set-1")
+                    .body_json(std.json.encode(ProfileUpdateInput {
+                        display_name: .Some("  Alice Responder  "),
+                        avatar_data_url: .Some(png_url.clone()),
+                        clear_avatar: false,
+                    }))
+            )
+            assert r_set.status == 200u16
+            let prof1 = std.json.decode<UserProfile>(slice_body_str(r_set))?
+            assert prof1.owner_key == "bearer:owner"
+            assert prof1.display_name == "Alice Responder"
+            assert prof1.avatar_data_url == png_url
+            assert prof1.updated_at_ms > 0
+
+            // Replay with same idempotency key returns cached response
+            let r_replay = srv.call(
+                http.TestReq.put("/api/profile")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "prof-set-1")
+                    .body_json(std.json.encode(ProfileUpdateInput {
+                        display_name: .Some("  Alice Responder  "),
+                        avatar_data_url: .Some(png_url.clone()),
+                        clear_avatar: false,
+                    }))
+            )
+            assert r_replay.status == 200u16
+            assert slice_header_val(r_replay, "X-Idempotency-Replayed") == .Some("true")
+
+            // Auth me now includes saved profile
+            let r_me1 = srv.call(http.TestReq.get("/api/auth/me").bearer("tok-admin"))
+            let p1 = std.json.decode<Principal>(slice_body_str(r_me1))?
+            let .Some(saved_prof) = p1.profile else {
+                assert false
+                return
+            }
+            assert saved_prof.display_name == "Alice Responder"
+            assert saved_prof.avatar_data_url == png_url
+
+            // Updating only display name preserves avatar; clear_avatar clears it
+            let r_name = srv.call(
+                http.TestReq.put("/api/profile")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "prof-name-2")
+                    .body_json(std.json.encode(ProfileUpdateInput { display_name: .Some("Alice Two"), ..ProfileUpdateInput {} }))
+            )
+            assert r_name.status == 200u16
+            let prof2 = std.json.decode<UserProfile>(slice_body_str(r_name))?
+            assert prof2.display_name == "Alice Two"
+            assert prof2.avatar_data_url == png_url
+
+            let r_clear = srv.call(
+                http.TestReq.put("/api/profile")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "prof-clear-3")
+                    .body_json(std.json.encode(ProfileUpdateInput { clear_avatar: true, avatar_data_url: .Some(jpeg_url.clone()), ..ProfileUpdateInput {} }))
+            )
+            assert r_clear.status == 200u16
+            let prof3 = std.json.decode<UserProfile>(slice_body_str(r_clear))?
+            assert prof3.avatar_data_url == ""
+
+            // Unicode scalar count: 80 Polish characters fit even though UTF-8 bytes exceed 80
+            let r_polish = srv.call(
+                http.TestReq.put("/api/profile")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "prof-polish")
+                    .body_json(std.json.encode(ProfileUpdateInput { display_name: .Some(polish_eighty.clone()), ..ProfileUpdateInput {} }))
+            )
+            assert r_polish.status == 200u16
+            let prof_polish = std.json.decode<UserProfile>(slice_body_str(r_polish))?
+            assert prof_polish.display_name == polish_eighty
+
+            // Separate principal cannot overwrite owner's profile; unknown owner_key in body is ignored
+            let r_viewer = srv.call(
+                http.TestReq.put("/api/profile")
+                    .bearer("tok-viewer")
+                    .header("Idempotency-Key", "prof-viewer-1")
+                    .body_json("{\"owner_key\":\"bearer:owner\",\"display_name\":\"Viewer\"}")
+            )
+            assert r_viewer.status == 200u16
+            let prof_viewer = std.json.decode<UserProfile>(slice_body_str(r_viewer))?
+            assert prof_viewer.owner_key == "bearer:viewer"
+            assert prof_viewer.display_name == "Viewer"
+
+            let r_get_owner = srv.call(http.TestReq.get("/api/profile").bearer("tok-admin"))
+            let prof_owner = std.json.decode<UserProfile>(slice_body_str(r_get_owner))?
+            assert prof_owner.owner_key == "bearer:owner"
+            assert prof_owner.display_name == polish_eighty
+
+            let r_list = srv.call(http.TestReq.get("/api/profiles").bearer("tok-viewer"))
+            assert r_list.status == 200u16
+            let profiles = std.json.decode<Vec<UserProfile>>(slice_body_str(r_list))?
+            assert profiles.len() == 2u64
+            let found_owner = for p in profiles {
+                if p.owner_key == "bearer:owner" {
+                    break true
+                }
+            } else {
+                false
+            }
+            assert found_owner
+        }
+    }
+}
+
+test "sources config validation, delete, and Alertmanager/Frigate overrides" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-slice-sources-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+
+        let rt = Runtime.open(slice_config(db_path))?
+        let shared = std.sync.Mutex.new(move rt)
+        defer {
+            let inner = std.sync.Mutex.into_inner(move shared)
+            Runtime.close(move inner)
+        }
+
+        let stub_cfg = http.ClientStubConfig {
+            routes: [
+                http.StubRoute {
+                    method: .Some(.Post),
+                    matcher: .Exact { path: "/api/v2/silences" },
+                    reply: .Ok { status: 200u16, headers: http.ClientHeaders.new(), body: std.bytes.of_str("{\"status\":\"success\"}") },
+                },
+                http.StubRoute {
+                    method: .Some(.Get),
+                    matcher: .Exact { path: "/api/front/latest.jpg" },
+                    reply: .Ok { status: 200u16, headers: http.ClientHeaders.new(), body: std.bytes.of_str("JPEGDATA") },
+                },
+            ],
+            chunk_size: 0u64,
+            default_reply: .None,
+        }
+
+        provide {
+            http.Client.Stub(move stub_cfg),
+            http.SseHub.None,
+            TriageExchange(shared),
+        } {
+            let srv = http.TestServer.new()?
+
+            // Invalid slugs and non-object configs are rejected
+            let r_bad_slug = srv.call(
+                http.TestReq.put("/api/sources/AlertManager/default/config")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "src-bad-slug")
+                    .body_json("{\"enabled\":true,\"config_json\":\"{}\"}")
+            )
+            assert r_bad_slug.status == 400u16
+
+            let r_not_obj = srv.call(
+                http.TestReq.put("/api/sources/custom/one/config")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "src-arr")
+                    .body_json("{\"enabled\":true,\"config_json\":\"[]\"}")
+            )
+            assert r_not_obj.status == 400u16
+
+            let r_bad_json = srv.call(
+                http.TestReq.put("/api/sources/custom/one/config")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "src-badjson")
+                    .body_json("{\"enabled\":true,\"config_json\":\"{not json\"}")
+            )
+            assert r_bad_json.status == 400u16
+
+            // Alertmanager URL validation
+            let r_am_bad = srv.call(
+                http.TestReq.put("/api/sources/alertmanager/default/config")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "src-am-bad-scheme")
+                    .body_json(std.json.encode(SourceConfigUpdateInput { source_type: "alertmanager", source_id: "default", enabled: true, config_json: "{\"alertmanager_url\":\"ftp://bad.example.com\"}" }))
+            )
+            assert r_am_bad.status == 400u16
+
+            let r_am_space = srv.call(
+                http.TestReq.put("/api/sources/alertmanager/default/config")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "src-am-space")
+                    .body_json(std.json.encode(SourceConfigUpdateInput { source_type: "alertmanager", source_id: "default", enabled: true, config_json: "{\"alertmanager_url\":\"http://bad host:9093\"}" }))
+            )
+            assert r_am_space.status == 400u16
+
+            // Alertmanager URL rejects https (Blood pre-alpha TLS rule) and embedded credentials
+            let r_am_https = srv.call(
+                http.TestReq.put("/api/sources/alertmanager/default/config")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "src-am-https")
+                    .body_json(std.json.encode(SourceConfigUpdateInput { source_type: "alertmanager", source_id: "default", enabled: true, config_json: "{\"alertmanager_url\":\"https://source-am.example.com:9093\"}" }))
+            )
+            assert r_am_https.status == 400u16
+            assert slice_body_str(r_am_https).contains("alertmanager_url must use plain http:// on the local network/cluster")
+
+            let r_am_userinfo = srv.call(
+                http.TestReq.put("/api/sources/alertmanager/default/config")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "src-am-userinfo")
+                    .body_json(std.json.encode(SourceConfigUpdateInput { source_type: "alertmanager", source_id: "default", enabled: true, config_json: "{\"alertmanager_url\":\"http://user:pass@source-am.example.com:9093\"}" }))
+            )
+            assert r_am_userinfo.status == 400u16
+
+            let r_am_port = srv.call(
+                http.TestReq.put("/api/sources/alertmanager/default/config")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "src-am-port")
+                    .body_json(std.json.encode(SourceConfigUpdateInput { source_type: "alertmanager", source_id: "default", enabled: true, config_json: "{\"alertmanager_url\":\"http://source-am.example.com:70000\"}" }))
+            )
+            assert r_am_port.status == 400u16
+
+            let r_am_ts_bad = srv.call(
+                http.TestReq.put("/api/sources/alertmanager/default/config")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "src-am-ts-bad")
+                    .body_json(std.json.encode(SourceConfigUpdateInput { source_type: "alertmanager", source_id: "default", enabled: true, config_json: "{\"troubleshoot_url\":\"https://u:p@runbook.example.com/t\"}" }))
+            )
+            assert r_am_ts_bad.status == 400u16
+
+            let r_am_ts_bad_port = srv.call(
+                http.TestReq.put("/api/sources/alertmanager/default/config")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "src-am-ts-bad-port")
+                    .body_json(std.json.encode(SourceConfigUpdateInput { source_type: "alertmanager", source_id: "default", enabled: true, config_json: "{\"troubleshoot_url\":\"https://runbook.example.com:0/t\"}" }))
+            )
+            assert r_am_ts_bad_port.status == 400u16
+
+            let r_am_ok = srv.call(
+                http.TestReq.put("/api/sources/alertmanager/default/config")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "src-am-ok")
+                    .body_json(std.json.encode(SourceConfigUpdateInput {
+                        source_type: "alertmanager",
+                        source_id: "default",
+                        enabled: true,
+                        config_json: "{\"alertmanager_url\":\"http://source-am.example.com:9093\",\"troubleshoot_url\":\"https://runbook.example.com/t\"}",
+                    }))
+            )
+            assert r_am_ok.status == 200u16
+
+            // Frigate config validation
+            let r_fr_bad_url = srv.call(
+                http.TestReq.put("/api/sources/frigate/default/config")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "src-fr-badurl")
+                    .body_json(std.json.encode(SourceConfigUpdateInput { source_type: "frigate", source_id: "default", enabled: true, config_json: "{\"base_url\":\"ftp://nvr.example.com\"}" }))
+            )
+            assert r_fr_bad_url.status == 400u16
+
+            let r_fr_userinfo = srv.call(
+                http.TestReq.put("/api/sources/frigate/default/config")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "src-fr-userinfo")
+                    .body_json(std.json.encode(SourceConfigUpdateInput { source_type: "frigate", source_id: "default", enabled: true, config_json: "{\"base_url\":\"http://user:pass@nvr.example.com:5000\"}" }))
+            )
+            assert r_fr_userinfo.status == 400u16
+
+            let r_fr_bad_port = srv.call(
+                http.TestReq.put("/api/sources/frigate/default/config")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "src-fr-port")
+                    .body_json(std.json.encode(SourceConfigUpdateInput { source_type: "frigate", source_id: "default", enabled: true, config_json: "{\"go2rtc_url\":\"http://nvr.example.com:65536\"}" }))
+            )
+            assert r_fr_bad_port.status == 400u16
+
+            let r_fr_bad_score = srv.call(
+                http.TestReq.put("/api/sources/frigate/default/config")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "src-fr-score")
+                    .body_json(std.json.encode(SourceConfigUpdateInput { source_type: "frigate", source_id: "default", enabled: true, config_json: "{\"min_score\":1.5}" }))
+            )
+            assert r_fr_bad_score.status == 400u16
+
+            let r_fr_neg_stale = srv.call(
+                http.TestReq.put("/api/sources/frigate/default/config")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "src-fr-stale")
+                    .body_json(std.json.encode(SourceConfigUpdateInput { source_type: "frigate", source_id: "default", enabled: true, config_json: "{\"alarm_cache_max_stale_ms\":-1}" }))
+            )
+            assert r_fr_neg_stale.status == 400u16
+
+            let r_fr_ok = srv.call(
+                http.TestReq.put("/api/sources/frigate/default/config")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "src-fr-ok")
+                    .body_json(std.json.encode(SourceConfigUpdateInput {
+                        source_type: "frigate",
+                        source_id: "default",
+                        enabled: true,
+                        config_json: "{\"base_url\":\"http://nvr.example.com:5000\",\"go2rtc_url\":\"http://nvr.example.com:1984\",\"min_score\":0.75,\"alarm_cache_max_stale_ms\":60000}",
+                    }))
+            )
+            assert r_fr_ok.status == 200u16
+
+            // Other source types accept JSON object within size limit; reject oversized
+            let big_config = "{\"blob\":\""
+            for i in 0..5_000 {
+                big_config.push("0123456789")
+            }
+            big_config.push("\"}")
+            let r_big = srv.call(
+                http.TestReq.put("/api/sources/custom/one/config")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "src-custom-big")
+                    .body_json(std.json.encode(SourceConfigUpdateInput { source_type: "custom", source_id: "one", enabled: true, config_json: big_config }))
+            )
+            assert r_big.status == 400u16
+
+            let r_custom_ok = srv.call(
+                http.TestReq.put("/api/sources/custom/one/config")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "src-custom-ok")
+                    .body_json(std.json.encode(SourceConfigUpdateInput { source_type: "custom", source_id: "one", enabled: true, config_json: "{\"key\":\"value\"}" }))
+            )
+            assert r_custom_ok.status == 200u16
+
+            // Frigate camera proxy uses persisted source config URL
+            let r_cam = srv.call(http.TestReq.get("/sources/frigate/cameras/front/snapshot.jpg").bearer("tok-admin"))
+            assert r_cam.status == 200u16
+            assert slice_body_str(r_cam) == "JPEGDATA"
+            let reqs_after_cam = http.ClientStubCtrl.requests()
+            assert reqs_after_cam.len() == 1u64
+            assert reqs_after_cam[0].url == "http://nvr.example.com:5000/api/front/latest.jpg"
+            http.ClientStubCtrl.clear_requests()
+
+            // Create an Alertmanager incident to exercise silence + troubleshoot URL preference
+            let am_inc_id = shared.with { mut rt =>
+                let attrs: Map<str, str> = Map.new()
+                attrs.insert("alertname", "UpsOnBattery")
+                attrs.insert("instance", "ups.example.com")
+                let sig = triage.core.Signal {
+                    source_type: "alertmanager",
+                    correlation_key: "am-src-pref",
+                    kind: .Trigger,
+                    severity: .Critical,
+                    title: "UPS on battery",
+                    summary: "Power lost",
+                    attributes: attrs,
+                    occurred_at_ms: 1_767_300_000_000,
+                    is_test: false,
+                }
+                let inc = match try { rt.ingest_signal(sig, 1_767_300_000_000, false, 1u32)? } catch {
+                    triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => {
+                        assert false
+                        return ""
+                    },
+                } {
+                    .Created(i) | .Updated(i) => i,
+                    .IgnoredUnmatchedClear => {
+                        assert false
+                        return ""
+                    },
+                }
+                inc.id
+            }
+
+            let r_sil = srv.call(
+                http.TestReq.post("/api/ops/alertmanager_create_silence")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "sil-src-pref-1")
+                    .body_json("{\"incident_id\":\"${am_inc_id}\",\"duration_sec\":120}")
+            )
+            assert r_sil.status == 200u16
+            let sil_out = std.json.decode<AlertmanagerSilenceOutput>(slice_body_str(r_sil))?
+            assert sil_out.alertmanager_url == "http://source-am.example.com:9093"
+            let reqs_sil = http.ClientStubCtrl.requests()
+            assert reqs_sil.len() == 1u64
+            assert reqs_sil[0].url == "http://source-am.example.com:9093/api/v2/silences"
+
+            let r_ts = srv.call(
+                http.TestReq.post("/api/ops/alertmanager_troubleshoot")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "ts-src-pref-1")
+                    .body_json("{\"incident_id\":\"${am_inc_id}\"}")
+            )
+            assert r_ts.status == 200u16
+            let ts_out = std.json.decode<AlertmanagerTroubleshootOutput>(slice_body_str(r_ts))?
+            assert ts_out.provider_url.starts_with("https://runbook.example.com/t?")
+
+            // Disabled source config falls back to runtime env URLs
+            let r_am_disabled = srv.call(
+                http.TestReq.put("/api/sources/alertmanager/default/config")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "src-am-disabled")
+                    .body_json(std.json.encode(SourceConfigUpdateInput {
+                        source_type: "alertmanager",
+                        source_id: "default",
+                        enabled: false,
+                        config_json: "{\"alertmanager_url\":\"http://source-am.example.com:9093\"}",
+                    }))
+            )
+            assert r_am_disabled.status == 200u16
+            http.ClientStubCtrl.clear_requests()
+            let r_sil2 = srv.call(
+                http.TestReq.post("/api/ops/alertmanager_create_silence")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "sil-src-pref-2")
+                    .body_json("{\"incident_id\":\"${am_inc_id}\",\"duration_sec\":120}")
+            )
+            assert r_sil2.status == 200u16
+            let reqs_sil2 = http.ClientStubCtrl.requests()
+            assert reqs_sil2.len() == 1u64
+            assert reqs_sil2[0].url == "http://alertmanager.example.com:9093/api/v2/silences"
+
+            // Delete source config
+            let r_del = srv.call(
+                http.TestReq.delete("/api/sources/alertmanager/default/config")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "src-del-1")
+            )
+            assert r_del.status == 200u16
+            let del_out = std.json.decode<OkDeletedOutput>(slice_body_str(r_del))?
+            assert del_out.deleted
+            assert del_out.id == "alertmanager:default"
+
+            let r_get_gone = srv.call(http.TestReq.get("/api/sources/alertmanager/default/config").bearer("tok-admin"))
+            assert r_get_gone.status == 404u16
+
+            let r_del2 = srv.call(
+                http.TestReq.delete("/api/sources/alertmanager/default/config")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "src-del-2")
+            )
+            assert r_del2.status == 200u16
+            let del_out2 = std.json.decode<OkDeletedOutput>(slice_body_str(r_del2))?
+            assert !del_out2.deleted
+
+            let r_del_bad = srv.call(
+                http.TestReq.delete("/api/sources/BAD/default/config")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "src-del-bad")
+            )
+            assert r_del_bad.status == 400u16
+        }
+    }
+}
+
+test "destinations test transports, HTTPS relay rule, and hard SMS guardrail" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-slice-transports-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+
+        let cfg = slice_config(db_path)
+        cfg.apns_relay_url = "http://127.0.0.1:8091"
+        cfg.apns_relay_auth_token = "relay-secret"
+        let rt = Runtime.open(cfg)?
+        let shared = std.sync.Mutex.new(move rt)
+        defer {
+            let inner = std.sync.Mutex.into_inner(move shared)
+            Runtime.close(move inner)
+        }
+
+        let stub_cfg = http.ClientStubConfig {
+            routes: [
+                http.StubRoute {
+                    method: .Some(.Post),
+                    matcher: .Exact { path: "/api/sms/send-sms" },
+                    reply: .Ok { status: 200u16, headers: http.ClientHeaders.new(), body: std.bytes.of_str("<response><ok></response>") },
+                },
+                http.StubRoute {
+                    method: .Some(.Post),
+                    matcher: .Exact { path: "/message" },
+                    reply: .Ok { status: 200u16, headers: http.ClientHeaders.new(), body: std.bytes.of_str("{}") },
+                },
+                http.StubRoute {
+                    method: .Some(.Post),
+                    matcher: .Exact { path: "/hook" },
+                    reply: .Ok { status: 200u16, headers: http.ClientHeaders.new(), body: std.bytes.of_str("{}") },
+                },
+                http.StubRoute {
+                    method: .Some(.Post),
+                    matcher: .Exact { path: "/2010-04-01/Accounts/AC123456/Messages.json" },
+                    reply: .Ok { status: 200u16, headers: http.ClientHeaders.new(), body: std.bytes.of_str("{\"sid\":\"SM1\"}") },
+                },
+                http.StubRoute {
+                    method: .Some(.Post),
+                    matcher: .Exact { path: "/v1/sms/relay" },
+                    reply: .Ok { status: 200u16, headers: http.ClientHeaders.new(), body: std.bytes.of_str("{\"ok\":true,\"status_code\":200,\"reason\":\"\"}") },
+                },
+            ],
+            chunk_size: 0u64,
+            default_reply: .None,
+        }
+
+        provide {
+            http.Client.Stub(move stub_cfg),
+            http.SseHub.None,
+            TriageExchange(shared),
+        } {
+            let srv = http.TestServer.new()?
+
+            // Seed destinations via HTTP API
+            assert srv.call(
+                http.TestReq.post("/api/destinations")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "tr-create-android")
+                    .body_json("{\"id\":\"android-dest\",\"name\":\"Android SMS\",\"enabled\":true,\"sms\":{\"mode\":\"android_sms_gateway\",\"gateway_url\":\"http://gateway.example.com\",\"auth_username\":\"alice\",\"auth_secret\":\"s3cr3t\",\"test_redirect_phone\":\"+15550111\"}}")
+            ).status == 200u16
+            assert srv.call(
+                http.TestReq.post("/api/destinations")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "tr-create-at")
+                    .body_json("{\"id\":\"at-dest\",\"name\":\"AT Modem\",\"enabled\":true,\"sms\":{\"mode\":\"at_serial\",\"device_path\":\"/dev/ttyUSB0\",\"baud_rate\":115200,\"test_redirect_phone\":\"+15550111\"}}")
+            ).status == 200u16
+            let r_guard_fallback_create = srv.call(
+                http.TestReq.post("/api/destinations")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "tr-create-guard-fallback")
+                    .body_json("{\"id\":\"guard-fallback\",\"name\":\"Guard Fallback\",\"enabled\":true,\"sms\":{\"mode\":\"mock\",\"test_redirect_phone\":\"\"}}")
+            )
+            assert r_guard_fallback_create.status == 200u16
+            let gf_view = std.json.decode<DestinationView>(slice_body_str(r_guard_fallback_create))?
+            assert gf_view.effective_test_redirect_configured
+
+            let r_disabled_create = srv.call(
+                http.TestReq.post("/api/destinations")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "tr-create-disabled")
+                    .body_json("{\"id\":\"disabled-dest\",\"name\":\"Disabled SMS\",\"enabled\":false,\"sms\":{\"mode\":\"mock\",\"test_redirect_phone\":\"+15550111\"}}")
+            )
+            assert r_disabled_create.status == 200u16
+
+            let r_hilink_https_create = srv.call(
+                http.TestReq.post("/api/destinations")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "tr-create-hilink-https")
+                    .body_json("{\"id\":\"hilink-https\",\"name\":\"HiLink HTTPS\",\"enabled\":true,\"sms\":{\"mode\":\"hilink\",\"gateway_url\":\"https://hilink.example.com\",\"test_redirect_phone\":\"+15550111\"}}")
+            )
+            assert r_hilink_https_create.status == 200u16
+            assert srv.call(
+                http.TestReq.post("/api/destinations")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "tr-create-hilink")
+                    .body_json("{\"id\":\"hilink-dest\",\"name\":\"HiLink SMS\",\"enabled\":true,\"sms\":{\"mode\":\"hilink\",\"gateway_url\":\"http://gateway.example.com\",\"test_redirect_phone\":\"+15550111\"}}")
+            ).status == 200u16
+            assert srv.call(
+                http.TestReq.post("/api/destinations")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "tr-create-httpjson")
+                    .body_json("{\"id\":\"httpjson-dest\",\"name\":\"HTTP JSON SMS\",\"enabled\":true,\"sms\":{\"mode\":\"http_json\",\"gateway_url\":\"http://gateway.example.com/hook\",\"auth_header\":\"X-API-Key\",\"auth_secret\":\"key-123\",\"test_redirect_phone\":\"+15550111\"}}")
+            ).status == 200u16
+            assert srv.call(
+                http.TestReq.post("/api/destinations")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "tr-create-https")
+                    .body_json("{\"id\":\"https-dest\",\"name\":\"HTTPS SMS\",\"enabled\":true,\"sms\":{\"mode\":\"http_json\",\"gateway_url\":\"https://secure.example.com/hook\",\"auth_header\":\"X-API-Key\",\"auth_secret\":\"https-key\",\"test_redirect_phone\":\"+15550111\"}}")
+            ).status == 200u16
+            assert srv.call(
+                http.TestReq.post("/api/destinations")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "tr-create-mock")
+                    .body_json("{\"id\":\"mock-dest\",\"name\":\"Mock SMS\",\"enabled\":true,\"sms\":{\"mode\":\"mock\",\"test_redirect_phone\":\"+15550111\"}}")
+            ).status == 200u16
+            assert srv.call(
+                http.TestReq.post("/api/destinations")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "tr-create-twilio")
+                    .body_json("{\"id\":\"twilio-dest\",\"name\":\"Twilio SMS\",\"enabled\":true,\"sms\":{\"mode\":\"twilio\",\"gateway_url\":\"http://gateway.example.com\",\"auth_username\":\"AC123456\",\"auth_secret\":\"twsecret\",\"from_number\":\"+15550199\",\"test_redirect_phone\":\"+15550111\"}}")
+            ).status == 200u16
+
+            // Legacy status resolves first enabled destination by id ASC
+            let r_status = srv.call(http.TestReq.get("/api/channels/hardware-sms/status").bearer("tok-admin"))
+            assert r_status.status == 200u16
+            let status_out = std.json.decode<HardwareSmsStatusOutput>(slice_body_str(r_status))?
+            assert status_out.mode == "android_sms_gateway"
+            assert status_out.gateway_url_configured
+            assert status_out.test_redirect_phone_configured
+
+            // Missing destination returns 404
+            let r_missing = srv.call(
+                http.TestReq.post("/api/destinations/ghost/test")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "tr-test-missing")
+                    .body_json("{\"destination_phone\":\"+15550000\",\"message\":\"ping\"}")
+            )
+            assert r_missing.status == 404u16
+
+            // Disabled destinations cannot be tested
+            let r_disabled = srv.call(
+                http.TestReq.post("/api/destinations/disabled-dest/test")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "tr-test-disabled")
+                    .body_json("{\"destination_phone\":\"+15550000\",\"message\":\"ping\"}")
+            )
+            assert r_disabled.status == 400u16
+            assert slice_body_str(r_disabled).contains("Cannot send test SMS through a disabled destination")
+
+            // 1. mock: dry-run, zero HTTP requests
+            http.ClientStubCtrl.clear_requests()
+            let r_mock = srv.call(
+                http.TestReq.post("/api/destinations/mock-dest/test")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "tr-test-mock")
+                    .body_json("{\"destination_phone\":\"+15550000\",\"message\":\"ping\"}")
+            )
+            assert r_mock.status == 200u16
+            let mock_out = std.json.decode<DestinationTestOutput>(slice_body_str(r_mock))?
+            assert mock_out.mode == "mock"
+            assert mock_out.status == .SkippedDryRun
+            assert mock_out.error == ""
+            assert mock_out.plan.destination_phone == "+15550111"
+            assert mock_out.plan.original_phone == "+15550000"
+            assert mock_out.plan.message == "[TEST] ping"
+            assert mock_out.plan.redirected
+            assert http.ClientStubCtrl.request_count() == 0u64
+
+            // 2. hilink HTTP direct + XML
+            http.ClientStubCtrl.clear_requests()
+            let r_hilink = srv.call(
+                http.TestReq.post("/api/destinations/hilink-dest/test")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "tr-test-hilink")
+                    .body_json("{\"destination_phone\":\"+15550000\",\"message\":\"ping\"}")
+            )
+            assert r_hilink.status == 200u16
+            let hilink_out = std.json.decode<DestinationTestOutput>(slice_body_str(r_hilink))?
+            assert hilink_out.status == .Sent
+            assert hilink_out.plan.destination_phone == "+15550111"
+            let reqs_hilink = http.ClientStubCtrl.requests()
+            assert reqs_hilink.len() == 1u64
+            assert reqs_hilink[0].url == "http://gateway.example.com/api/sms/send-sms"
+            let hilink_ct = reqs_hilink[0].headers.get("Content-Type") ?? ""
+            assert hilink_ct.contains("application/xml")
+            let hilink_body = slice_req_body(reqs_hilink[0].clone())
+            assert hilink_body.contains("<Phone>+15550111</Phone>")
+            assert hilink_body.contains("<Content>[TEST] ping</Content>")
+
+            // 3. android_sms_gateway JSON + HTTP Basic Auth
+            http.ClientStubCtrl.clear_requests()
+            let r_android = srv.call(
+                http.TestReq.post("/api/destinations/android-dest/test")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "tr-test-android")
+                    .body_json("{\"destination_phone\":\"+15550000\",\"message\":\"ping\"}")
+            )
+            assert r_android.status == 200u16
+            assert !slice_body_str(r_android).contains("s3cr3t")
+            let android_out = std.json.decode<DestinationTestOutput>(slice_body_str(r_android))?
+            assert android_out.status == .Sent
+            let reqs_android = http.ClientStubCtrl.requests()
+            assert reqs_android.len() == 1u64
+            assert reqs_android[0].url == "http://gateway.example.com/message"
+            let expected_android_auth = "Basic ${base64_standard_encode(std.bytes.of_str("alice:s3cr3t"))}"
+            assert reqs_android[0].headers.get("Authorization") == .Some(expected_android_auth)
+            let android_ct = reqs_android[0].headers.get("Content-Type") ?? ""
+            assert android_ct.contains("application/json")
+            let android_body = slice_req_body(reqs_android[0].clone())
+            assert android_body.contains("\"message\":\"[TEST] ping\"")
+            assert android_body.contains("\"phoneNumbers\":[\"+15550111\"]")
+
+            // 4. http_json + custom auth header
+            http.ClientStubCtrl.clear_requests()
+            let r_json = srv.call(
+                http.TestReq.post("/api/destinations/httpjson-dest/test")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "tr-test-httpjson")
+                    .body_json("{\"destination_phone\":\"+15550000\",\"message\":\"ping\"}")
+            )
+            assert r_json.status == 200u16
+            assert !slice_body_str(r_json).contains("key-123")
+            let json_out = std.json.decode<DestinationTestOutput>(slice_body_str(r_json))?
+            assert json_out.status == .Sent
+            let reqs_json = http.ClientStubCtrl.requests()
+            assert reqs_json.len() == 1u64
+            assert reqs_json[0].url == "http://gateway.example.com/hook"
+            assert reqs_json[0].headers.get("X-API-Key") == .Some("key-123")
+            let json_body = slice_req_body(reqs_json[0].clone())
+            assert json_body.contains("\"to\":\"+15550111\"")
+            assert json_body.contains("\"message\":\"[TEST] ping\"")
+
+            // 5. twilio form-encoded + Basic Auth
+            http.ClientStubCtrl.clear_requests()
+            let r_twilio = srv.call(
+                http.TestReq.post("/api/destinations/twilio-dest/test")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "tr-test-twilio")
+                    .body_json("{\"destination_phone\":\"+15550000\",\"message\":\"ping\"}")
+            )
+            assert r_twilio.status == 200u16
+            assert !slice_body_str(r_twilio).contains("twsecret")
+            let twilio_out = std.json.decode<DestinationTestOutput>(slice_body_str(r_twilio))?
+            assert twilio_out.status == .Sent
+            let reqs_twilio = http.ClientStubCtrl.requests()
+            assert reqs_twilio.len() == 1u64
+            assert reqs_twilio[0].url == "http://gateway.example.com/2010-04-01/Accounts/AC123456/Messages.json"
+            let expected_twilio_auth = "Basic ${base64_standard_encode(std.bytes.of_str("AC123456:twsecret"))}"
+            assert reqs_twilio[0].headers.get("Authorization") == .Some(expected_twilio_auth)
+            let twilio_ct = reqs_twilio[0].headers.get("Content-Type") ?? ""
+            assert twilio_ct.contains("application/x-www-form-urlencoded")
+            let twilio_body = slice_req_body(reqs_twilio[0].clone())
+            assert twilio_body.contains("To=%2B15550111")
+            assert twilio_body.contains("From=%2B15550199")
+            assert twilio_body.contains("Body=%5BTEST%5D+ping")
+
+            // 6. at_serial: guardrail + safe AT command formatting, no HTTP transport
+            http.ClientStubCtrl.clear_requests()
+            let r_at = srv.call(
+                http.TestReq.post("/api/destinations/at-dest/test")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "tr-test-at")
+                    .body_json("{\"destination_phone\":\"+15550000\",\"message\":\"ping\"}")
+            )
+            assert r_at.status == 200u16
+            let at_out = std.json.decode<DestinationTestOutput>(slice_body_str(r_at))?
+            assert at_out.status == .Failed
+            assert at_out.error == "AT serial transport requires a local modem daemon; live dispatch unavailable"
+            assert at_out.plan.message == "[TEST] ping"
+            assert http.ClientStubCtrl.request_count() == 0u64
+
+            // Only dry_run AT serial dispatches are skipped; live dispatches fail
+            let at_cfg = SmsDestinationConfigStored {
+                mode: "at_serial",
+                device_path: "/dev/ttyUSB0",
+                baud_rate: 115200u32,
+                test_redirect_phone: "+15550111",
+            }
+            let at_guard = triage.core.SmsGuardrailConfig { test_redirect_phone: "+15550111", test_prefix: "[TEST] " }
+            let dry_at_opt: Option<SmsSendOutcome> = try {
+                .Some(dispatch_sms(at_cfg, at_guard, true, "+15550000", "ping", true, "", "")?)
+            } catch {
+                triage.core.SmsGuardrailError.MissingTestRedirectPhone | triage.core.SmsGuardrailError.EmptyDestinationPhone => .None,
+            }
+            let .Some(dry_at) = dry_at_opt else {
+                assert false
+                return
+            }
+            assert dry_at.status == .SkippedDryRun
+
+            // 7. HTTPS target routed through apns-relay /v1/sms/relay
+            http.ClientStubCtrl.clear_requests()
+            let r_https = srv.call(
+                http.TestReq.post("/api/destinations/https-dest/test")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "tr-test-https")
+                    .body_json("{\"destination_phone\":\"+15550000\",\"message\":\"ping\"}")
+            )
+            assert r_https.status == 200u16
+            assert !slice_body_str(r_https).contains("https-key")
+            let https_out = std.json.decode<DestinationTestOutput>(slice_body_str(r_https))?
+            assert https_out.status == .Sent
+            let reqs_https = http.ClientStubCtrl.requests()
+            assert reqs_https.len() == 1u64
+            assert reqs_https[0].url == "http://127.0.0.1:8091/v1/sms/relay"
+            assert reqs_https[0].headers.get("Authorization") == .Some("Bearer relay-secret")
+            let relay_body = slice_req_body(reqs_https[0].clone())
+            assert relay_body.contains("\"url\":\"https://secure.example.com/hook\"")
+            assert relay_body.contains("\"content_type\":\"application/json\"")
+            assert relay_body.contains("\"auth_header\":\"X-API-Key\"")
+            assert relay_body.contains("\"auth_value\":\"https-key\"")
+            assert relay_body.contains("\"reject_xml_error\":false")
+            assert relay_body.contains("[TEST] ping")
+
+            // 7b. HTTPS HiLink sets reject_xml_error: true in relay request
+            http.ClientStubCtrl.clear_requests()
+            let r_hilink_https = srv.call(
+                http.TestReq.post("/api/destinations/hilink-https/test")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "tr-test-hilink-https")
+                    .body_json("{\"destination_phone\":\"+15550000\",\"message\":\"ping\"}")
+            )
+            assert r_hilink_https.status == 200u16
+            let hilink_https_out = std.json.decode<DestinationTestOutput>(slice_body_str(r_hilink_https))?
+            assert hilink_https_out.status == .Sent
+            let reqs_hilink_https = http.ClientStubCtrl.requests()
+            assert reqs_hilink_https.len() == 1u64
+            assert reqs_hilink_https[0].url == "http://127.0.0.1:8091/v1/sms/relay"
+            let hilink_https_relay = slice_req_body(reqs_hilink_https[0].clone())
+            assert hilink_https_relay.contains("\"url\":\"https://hilink.example.com/api/sms/send-sms\"")
+            assert hilink_https_relay.contains("\"content_type\":\"application/xml\"")
+            assert hilink_https_relay.contains("\"reject_xml_error\":true")
+
+            // 8. HTTPS target fails closed without apns-relay
+            let _ = shared.with { mut rt =>
+                rt.config.apns_relay_url = ""
+                true
+            }
+            http.ClientStubCtrl.clear_requests()
+            let r_https_no_relay = srv.call(
+                http.TestReq.post("/api/destinations/https-dest/test")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "tr-test-https-no-relay")
+                    .body_json("{\"destination_phone\":\"+15550000\",\"message\":\"ping\"}")
+            )
+            assert r_https_no_relay.status == 200u16
+            let no_relay_out = std.json.decode<DestinationTestOutput>(slice_body_str(r_https_no_relay))?
+            assert no_relay_out.status == .Failed
+            assert no_relay_out.error == "HTTPS SMS gateway requires apns-relay sidecar"
+            assert http.ClientStubCtrl.request_count() == 0u64
+
+            // 9. Destination without test_redirect_phone falls back to runtime env guardrail
+            let r_fallback = srv.call(
+                http.TestReq.post("/api/destinations/guard-fallback/test")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "tr-test-guard-fallback")
+                    .body_json("{\"destination_phone\":\"+15550000\",\"message\":\"ping\"}")
+            )
+            assert r_fallback.status == 200u16
+            let fallback_out = std.json.decode<DestinationTestOutput>(slice_body_str(r_fallback))?
+            assert fallback_out.plan.destination_phone == "+15550199"
+            assert fallback_out.plan.redirected
+            assert fallback_out.plan.message == "[TEST] ping"
+
+            // 10. Missing guardrail everywhere blocks test sends with 412
+            let _ = shared.with { mut rt =>
+                rt.config.sms_guardrail.test_redirect_phone = ""
+                true
+            }
+            let r_guard_none = srv.call(
+                http.TestReq.post("/api/destinations")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "tr-create-guard-none")
+                    .body_json("{\"id\":\"guard-none\",\"name\":\"Guard None\",\"enabled\":true,\"sms\":{\"mode\":\"mock\",\"test_redirect_phone\":\"\"}}")
+            )
+            assert r_guard_none.status == 200u16
+            let guard_none_view = std.json.decode<DestinationView>(slice_body_str(r_guard_none))?
+            assert !guard_none_view.effective_test_redirect_configured
+            let r_blocked = srv.call(
+                http.TestReq.post("/api/destinations/guard-none/test")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "tr-test-guard-none")
+                    .body_json("{\"destination_phone\":\"+15550000\",\"message\":\"ping\"}")
+            )
+            assert r_blocked.status == 412u16
+            assert slice_body_str(r_blocked).contains("missing_test_redirect_phone")
+
+            // 11. Dispatch rejects malformed/forbidden auth context even for stored configs
+            let stored_bad = shared.with { mut rt =>
+                try {
+                    rt.store.upsert_destination(triage.store.DestinationRecord {
+                        id: "bad-auth-dest",
+                        kind: "hardware_sms",
+                        name: "Bad Auth Header",
+                        enabled: true,
+                        config_json: "{\"mode\":\"http_json\",\"gateway_url\":\"http://gateway.example.com/hook\",\"test_redirect_phone\":\"+15550111\",\"auth_header\":\"Host\",\"auth_secret\":\"secret\"}",
+                        updated_at_ms: 1_767_300_000_000,
+                    })?
+                    rt.store.upsert_destination(triage.store.DestinationRecord {
+                        id: "bad-secret-dest",
+                        kind: "hardware_sms",
+                        name: "Bad Secret",
+                        enabled: true,
+                        config_json: "{\"mode\":\"http_json\",\"gateway_url\":\"http://gateway.example.com/hook\",\"test_redirect_phone\":\"+15550111\",\"auth_header\":\"X-Key\",\"auth_secret\":\"bad\\nsecret\"}",
+                        updated_at_ms: 1_767_300_000_000,
+                    })?
+                    true
+                } catch {
+                    triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => false,
+                }
+            }
+            assert stored_bad
+            let _ = shared.with { mut rt =>
+                rt.config.sms_guardrail.test_redirect_phone = "+15550199"
+                true
+            }
+            http.ClientStubCtrl.clear_requests()
+            let r_bad_auth = srv.call(
+                http.TestReq.post("/api/destinations/bad-auth-dest/test")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "tr-test-bad-auth")
+                    .body_json("{\"destination_phone\":\"+15550000\",\"message\":\"ping\"}")
+            )
+            assert r_bad_auth.status == 200u16
+            let bad_auth_out = std.json.decode<DestinationTestOutput>(slice_body_str(r_bad_auth))?
+            assert bad_auth_out.status == .Failed
+            assert bad_auth_out.error.contains("auth_header")
+            assert http.ClientStubCtrl.request_count() == 0u64
+
+            let r_bad_secret = srv.call(
+                http.TestReq.post("/api/destinations/bad-secret-dest/test")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "tr-test-bad-secret")
+                    .body_json("{\"destination_phone\":\"+15550000\",\"message\":\"ping\"}")
+            )
+            assert r_bad_secret.status == 200u16
+            let bad_secret_out = std.json.decode<DestinationTestOutput>(slice_body_str(r_bad_secret))?
+            assert bad_secret_out.status == .Failed
+            assert bad_secret_out.error.contains("control")
+            assert http.ClientStubCtrl.request_count() == 0u64
+        }
+    }
+}
+
+test "escalation step destination_id routing, disabled/missing failures, cancel guardrail, and legacy fallback" {
+    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        let dir = std.r#test.TempDir.with_prefix("triage-slice-routing-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+
+        let rt = Runtime.open(slice_config(db_path))?
+        defer { Runtime.close(move rt) }
+        let t0: i64 = 1_767_400_000_000
+
+        rt.store.upsert_contact(triage.core.Contact {
+            id: "c-owner",
+            name: "Owner",
+            role: "owner",
+            phone: "+15550100",
+            push_enabled: false,
+            sms_enabled: true,
+        }, t0)?
+        rt.store.upsert_message_template(triage.core.MessageTemplate {
+            id: "tpl-sms",
+            name: "SMS Alert",
+            channel: .HardwareSms,
+            body_template: "ALERT {{incident_id}}: {{title}}",
+        }, t0)?
+        rt.store.upsert_message_template(triage.core.MessageTemplate {
+            id: "tpl-cancel",
+            name: "SMS Cancel",
+            channel: .HardwareSms,
+            body_template: "CANCELLED {{incident_id}}",
+        }, t0)?
+
+        rt.store.upsert_destination(triage.store.DestinationRecord {
+            id: "sms-b",
+            kind: "hardware_sms",
+            name: "SMS B",
+            enabled: true,
+            config_json: std.json.encode(SmsDestinationConfigStored { mode: "mock", test_redirect_phone: "+15550222", test_prefix: "[B] " }),
+            updated_at_ms: t0,
+        })?
+        rt.store.upsert_destination(triage.store.DestinationRecord {
+            id: "sms-a",
+            kind: "hardware_sms",
+            name: "SMS A",
+            enabled: true,
+            config_json: std.json.encode(SmsDestinationConfigStored { mode: "mock", test_redirect_phone: "+15550111", test_prefix: "[A] " }),
+            updated_at_ms: t0,
+        })?
+        rt.store.upsert_destination(triage.store.DestinationRecord {
+            id: "sms-disabled",
+            kind: "hardware_sms",
+            name: "SMS Disabled",
+            enabled: false,
+            config_json: std.json.encode(SmsDestinationConfigStored { mode: "mock", test_redirect_phone: "+15550333", test_prefix: "[D] " }),
+            updated_at_ms: t0,
+        })?
+        rt.store.upsert_destination(triage.store.DestinationRecord {
+            id: "sms-at",
+            kind: "hardware_sms",
+            name: "SMS AT",
+            enabled: true,
+            config_json: std.json.encode(SmsDestinationConfigStored { mode: "at_serial", device_path: "/dev/ttyUSB0", test_redirect_phone: "+15550444", test_prefix: "[AT] " }),
+            updated_at_ms: t0,
+        })?
+
+        rt.store.upsert_escalation_path(triage.core.EscalationPath {
+            id: "path-explicit",
+            name: "Explicit",
+            steps: [
+                triage.core.EscalationStep {
+                    step_index: 0u32,
+                    delay_sec: 0u64,
+                    channel: .HardwareSms,
+                    target_contact_ids: ["c-owner"],
+                    template_id: "tpl-sms",
+                    cancel_template_id: .Some("tpl-cancel"),
+                    destination_id: .Some("sms-b"),
+                },
+            ],
+        }, t0)?
+        rt.store.upsert_escalation_path(triage.core.EscalationPath {
+            id: "path-default",
+            name: "Default",
+            steps: [
+                triage.core.EscalationStep {
+                    step_index: 0u32,
+                    delay_sec: 0u64,
+                    channel: .HardwareSms,
+                    target_contact_ids: ["c-owner"],
+                    template_id: "tpl-sms",
+                    cancel_template_id: .Some("tpl-cancel"),
+                },
+            ],
+        }, t0)?
+        rt.store.upsert_escalation_path(triage.core.EscalationPath {
+            id: "path-disabled",
+            name: "Disabled",
+            steps: [
+                triage.core.EscalationStep {
+                    step_index: 0u32,
+                    delay_sec: 0u64,
+                    channel: .HardwareSms,
+                    target_contact_ids: ["c-owner"],
+                    template_id: "tpl-sms",
+                    destination_id: .Some("sms-disabled"),
+                },
+            ],
+        }, t0)?
+        rt.store.upsert_escalation_path(triage.core.EscalationPath {
+            id: "path-missing",
+            name: "Missing",
+            steps: [
+                triage.core.EscalationStep {
+                    step_index: 0u32,
+                    delay_sec: 0u64,
+                    channel: .HardwareSms,
+                    target_contact_ids: ["c-owner"],
+                    template_id: "tpl-sms",
+                    destination_id: .Some("sms-missing"),
+                },
+            ],
+        }, t0)?
+        rt.store.upsert_escalation_path(triage.core.EscalationPath {
+            id: "path-at",
+            name: "AT Escalation",
+            steps: [
+                triage.core.EscalationStep {
+                    step_index: 0u32,
+                    delay_sec: 0u64,
+                    channel: .HardwareSms,
+                    target_contact_ids: ["c-owner"],
+                    template_id: "tpl-sms",
+                    on_delivery_error: .AdvanceImmediately,
+                    destination_id: .Some("sms-at"),
+                },
+                triage.core.EscalationStep {
+                    step_index: 1u32,
+                    delay_sec: 0u64,
+                    channel: .HardwareSms,
+                    target_contact_ids: ["c-owner"],
+                    template_id: "tpl-sms",
+                    destination_id: .Some("sms-a"),
+                },
+            ],
+        }, t0)?
+
+        rt.store.upsert_routing_rule(triage.core.RoutingRule { id: "rule-explicit", name: "Explicit", priority: 1, source_type: "sim-explicit", escalation_path_id: "path-explicit" }, t0)?
+        rt.store.upsert_routing_rule(triage.core.RoutingRule { id: "rule-default", name: "Default", priority: 2, source_type: "sim-default", escalation_path_id: "path-default" }, t0)?
+        rt.store.upsert_routing_rule(triage.core.RoutingRule { id: "rule-disabled", name: "Disabled", priority: 3, source_type: "sim-disabled", escalation_path_id: "path-disabled" }, t0)?
+        rt.store.upsert_routing_rule(triage.core.RoutingRule { id: "rule-missing", name: "Missing", priority: 4, source_type: "sim-missing", escalation_path_id: "path-missing" }, t0)?
+        rt.store.upsert_routing_rule(triage.core.RoutingRule { id: "rule-prod", name: "Prod", priority: 5, source_type: "prod-sms", escalation_path_id: "path-default" }, t0)?
+        rt.store.upsert_routing_rule(triage.core.RoutingRule { id: "rule-legacy", name: "Legacy", priority: 6, source_type: "sim-legacy", escalation_path_id: "path-default" }, t0)?
+        rt.store.upsert_routing_rule(triage.core.RoutingRule { id: "rule-blocked", name: "Blocked", priority: 7, source_type: "sim-blocked", escalation_path_id: "path-default" }, t0)?
+        rt.store.upsert_routing_rule(triage.core.RoutingRule { id: "rule-at", name: "AT", priority: 8, source_type: "sim-at", escalation_path_id: "path-at" }, t0)?
+
+        // Explicit step destination_id overrides default first-enabled destination
+        let sig_explicit = triage.core.Signal {
+            source_type: "sim-explicit",
+            correlation_key: "corr-explicit",
+            kind: .Trigger,
+            severity: .Critical,
+            title: "Explicit drill",
+            is_test: true,
+        }
+        let .Created(inc_explicit) = rt.ingest_signal(sig_explicit, t0, false, 1u32)? else {
+            assert false
+            return
+        }
+        let _ = rt.run_due_test_escalations(t0)?
+        let exp_attempts = rt.store.list_delivery_attempts(inc_explicit.id)?
+        assert exp_attempts.len() == 1u64
+        assert exp_attempts[0].destination == "+15550222"
+        assert exp_attempts[0].destination_id == .Some("sms-b")
+        assert exp_attempts[0].rendered_text.starts_with("[B] ALERT")
+        assert exp_attempts[0].status == .SkippedDryRun
+
+        // Default step (destination_id None) uses first enabled destination by id ASC (sms-a)
+        let sig_default = triage.core.Signal {
+            source_type: "sim-default",
+            correlation_key: "corr-default",
+            kind: .Trigger,
+            severity: .Critical,
+            title: "Default drill",
+            is_test: true,
+        }
+        let .Created(inc_default) = rt.ingest_signal(sig_default, t0 + 1_000, false, 1u32)? else {
+            assert false
+            return
+        }
+        let _ = rt.run_due_test_escalations(t0 + 1_000)?
+        let def_attempts = rt.store.list_delivery_attempts(inc_default.id)?
+        assert def_attempts.len() == 1u64
+        assert def_attempts[0].destination == "+15550111"
+        assert def_attempts[0].destination_id == .Some("sms-a")
+        assert def_attempts[0].rendered_text.starts_with("[A] ALERT")
+
+        // Disabled explicit destination fails attempt with clear error
+        let sig_disabled = triage.core.Signal {
+            source_type: "sim-disabled",
+            correlation_key: "corr-disabled",
+            kind: .Trigger,
+            severity: .Critical,
+            title: "Disabled drill",
+            is_test: true,
+        }
+        let .Created(inc_disabled) = rt.ingest_signal(sig_disabled, t0 + 2_000, false, 1u32)? else {
+            assert false
+            return
+        }
+        let _ = rt.run_due_test_escalations(t0 + 2_000)?
+        let dis_attempts = rt.store.list_delivery_attempts(inc_disabled.id)?
+        assert dis_attempts.len() == 1u64
+        assert dis_attempts[0].status == .Failed
+        assert dis_attempts[0].destination == "sms-disabled"
+        assert dis_attempts[0].error_message.contains("disabled")
+
+        // Missing explicit destination fails attempt with clear error
+        let sig_missing = triage.core.Signal {
+            source_type: "sim-missing",
+            correlation_key: "corr-missing",
+            kind: .Trigger,
+            severity: .Critical,
+            title: "Missing drill",
+            is_test: true,
+        }
+        let .Created(inc_missing) = rt.ingest_signal(sig_missing, t0 + 3_000, false, 1u32)? else {
+            assert false
+            return
+        }
+        let _ = rt.run_due_test_escalations(t0 + 3_000)?
+        let mis_attempts = rt.store.list_delivery_attempts(inc_missing.id)?
+        assert mis_attempts.len() == 1u64
+        assert mis_attempts[0].status == .Failed
+        assert mis_attempts[0].destination == "sms-missing"
+        assert mis_attempts[0].error_message.contains("not found")
+
+        // Live at_serial dispatch fails (not skipped) and on_delivery_error advances to next step
+        let sig_at = triage.core.Signal {
+            source_type: "sim-at",
+            correlation_key: "corr-at",
+            kind: .Trigger,
+            severity: .Critical,
+            title: "AT drill",
+            is_test: true,
+        }
+        let .Created(inc_at) = rt.ingest_signal(sig_at, t0 + 3_500, false, 1u32)? else {
+            assert false
+            return
+        }
+        let _ = rt.run_due_test_escalations(t0 + 3_500)?
+        let at_attempts = rt.store.list_delivery_attempts(inc_at.id)?
+        assert at_attempts.len() == 1u64
+        assert at_attempts[0].status == .Failed
+        assert at_attempts[0].destination_id == .Some("sms-at")
+        assert at_attempts[0].error_message == "AT serial transport requires a local modem daemon; live dispatch unavailable"
+        let .Some(at_run) = rt.store.get_escalation_run_for_incident(inc_at.id)? else {
+            assert false
+            return
+        }
+        assert at_run.status == .Active
+        assert at_run.current_step_index == 1u32
+        assert at_run.next_step_due_at_ms == .Some(t0 + 3_500)
+        // Second tick executes the advanced step and completes the run
+        let _ = rt.run_due_test_escalations(t0 + 3_500)?
+        let after_at = rt.store.list_delivery_attempts(inc_at.id)?
+        assert after_at.len() == 2u64
+        assert after_at[1].destination_id == .Some("sms-a")
+        assert after_at[1].status == .SkippedDryRun
+
+        // Non-test production incident is NOT redirected/prefix-guarded
+        let sig_prod = triage.core.Signal {
+            source_type: "prod-sms",
+            correlation_key: "corr-prod",
+            kind: .Trigger,
+            severity: .Critical,
+            title: "Prod SMS alert",
+            is_test: false,
+        }
+        let .Created(inc_prod) = rt.ingest_signal(sig_prod, t0 + 4_000, false, 1u32)? else {
+            assert false
+            return
+        }
+        let _ = rt.run_due_escalations(t0 + 4_000)?
+        let prod_attempts = rt.store.list_delivery_attempts(inc_prod.id)?
+        assert prod_attempts.len() == 1u64
+        assert prod_attempts[0].destination == "+15550100"
+        assert prod_attempts[0].destination_id == .Some("sms-a")
+        assert prod_attempts[0].rendered_text.starts_with("ALERT ")
+        assert !prod_attempts[0].rendered_text.starts_with("[A] ")
+        assert !prod_attempts[0].rendered_text.starts_with("[TEST] ")
+
+        // H3 regression: false-alarm cancellation reuses the step's explicit secondary SMS gateway
+        let fa_exp = try { triage.core.mark_false_alarm(inc_explicit, "owner", "explicit cancel", t0 + 4_500)? } catch {
+            triage.core.TransitionError.AlreadyTerminal | triage.core.TransitionError.EmptyActor | triage.core.TransitionError.NotInGraceWindow => {
+                assert false
+                return
+            },
+        }
+        rt.store.save_incident(fa_exp.incident)?
+        let exp_cancel_count = rt.dispatch_false_alarm_cancels(fa_exp.incident, t0 + 4_500)?
+        assert exp_cancel_count == 1u64
+        let after_exp_cancel = rt.store.list_delivery_attempts(inc_explicit.id)?
+        let exp_cancel_attempt = for a in after_exp_cancel {
+            if a.is_cancel {
+                break a.clone()
+            }
+        } else {
+            assert false
+            return
+        }
+        assert exp_cancel_attempt.destination_id == .Some("sms-b")
+        assert exp_cancel_attempt.destination == "+15550222"
+        assert exp_cancel_attempt.rendered_text.starts_with("[B] CANCELLED")
+        assert exp_cancel_attempt.status == .SkippedDryRun
+
+        // False-alarm cancellation also uses destination guardrail (default gateway)
+        let fa_out = try { triage.core.mark_false_alarm(inc_default, "owner", "drill cancel", t0 + 5_000)? } catch {
+            triage.core.TransitionError.AlreadyTerminal | triage.core.TransitionError.EmptyActor | triage.core.TransitionError.NotInGraceWindow => {
+                assert false
+                return
+            },
+        }
+        rt.store.save_incident(fa_out.incident)?
+        let cancel_count = rt.dispatch_false_alarm_cancels(fa_out.incident, t0 + 5_000)?
+        assert cancel_count == 1u64
+        let after_cancel = rt.store.list_delivery_attempts(inc_default.id)?
+        let cancel_attempt = for a in after_cancel {
+            if a.is_cancel {
+                break a.clone()
+            }
+        } else {
+            assert false
+            return
+        }
+        assert cancel_attempt.destination == "+15550111"
+        assert cancel_attempt.destination_id == .Some("sms-a")
+        assert cancel_attempt.rendered_text.starts_with("[A] CANCELLED")
+        assert cancel_attempt.status == .SkippedDryRun
+
+        // With empty destinations table, legacy env config is used
+        assert rt.store.delete_destination("sms-a")?
+        assert rt.store.delete_destination("sms-b")?
+        assert rt.store.delete_destination("sms-disabled")?
+        assert rt.store.delete_destination("sms-at")?
+
+        let sig_legacy = triage.core.Signal {
+            source_type: "sim-legacy",
+            correlation_key: "corr-legacy",
+            kind: .Trigger,
+            severity: .Critical,
+            title: "Legacy drill",
+            is_test: true,
+        }
+        let .Created(inc_legacy) = rt.ingest_signal(sig_legacy, t0 + 6_000, false, 1u32)? else {
+            assert false
+            return
+        }
+        let _ = rt.run_due_test_escalations(t0 + 6_000)?
+        let legacy_attempts = rt.store.list_delivery_attempts(inc_legacy.id)?
+        assert legacy_attempts.len() == 1u64
+        assert legacy_attempts[0].destination == "+15550199"
+        assert legacy_attempts[0].destination_id is .None
+        assert legacy_attempts[0].rendered_text.starts_with("[TEST] ALERT")
+
+        // Hard guardrail: missing env redirect blocks legacy test dispatch
+        rt.config.sms_guardrail.test_redirect_phone = ""
+        let sig_blocked = triage.core.Signal {
+            source_type: "sim-blocked",
+            correlation_key: "corr-blocked",
+            kind: .Trigger,
+            severity: .Critical,
+            title: "Blocked drill",
+            is_test: true,
+        }
+        let .Created(inc_blocked) = rt.ingest_signal(sig_blocked, t0 + 7_000, false, 1u32)? else {
+            assert false
+            return
+        }
+        let _ = rt.run_due_test_escalations(t0 + 7_000)?
+        let blocked_attempts = rt.store.list_delivery_attempts(inc_blocked.id)?
+        assert blocked_attempts.len() == 1u64
+        assert blocked_attempts[0].status == .Failed
+        assert blocked_attempts[0].destination == "blocked-missing-test-redirect"
+        assert blocked_attempts[0].error_message.contains("test_redirect_phone")
+    }
+}
+
+test "destinations CRUD, secret redaction, validation, and legacy SMS compatibility" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-slice-dest-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+
+        let rt = Runtime.open(slice_config(db_path))?
+        let shared = std.sync.Mutex.new(move rt)
+        defer {
+            let inner = std.sync.Mutex.into_inner(move shared)
+            Runtime.close(move inner)
+        }
+
+        provide {
+            http.DnsLookup,
+            http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+            http.SseHub.None,
+            TriageExchange(shared),
+        } {
+            let srv = http.TestServer.new()?
+
+            let r_empty = srv.call(http.TestReq.get("/api/destinations").bearer("tok-admin"))
+            assert r_empty.status == 200u16
+            assert slice_body_str(r_empty) == "[]"
+
+            // Validation rejections
+            let bad_id = srv.call(
+                http.TestReq.post("/api/destinations")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "dest-bad-id")
+                    .body_json("{\"id\":\"Bad.Id\",\"name\":\"Bad\"}")
+            )
+            assert bad_id.status == 400u16
+
+            let bad_kind = srv.call(
+                http.TestReq.post("/api/destinations")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "dest-bad-kind")
+                    .body_json("{\"id\":\"d1\",\"kind\":\"email\",\"name\":\"Bad\"}")
+            )
+            assert bad_kind.status == 400u16
+
+            let bad_name = srv.call(
+                http.TestReq.post("/api/destinations")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "dest-bad-name")
+                    .body_json("{\"id\":\"d1\",\"name\":\"   \"}")
+            )
+            assert bad_name.status == 400u16
+
+            let bad_mode = srv.call(
+                http.TestReq.post("/api/destinations")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "dest-bad-mode")
+                    .body_json("{\"id\":\"d1\",\"name\":\"Bad\",\"sms\":{\"mode\":\"carrier_pigeon\"}}")
+            )
+            assert bad_mode.status == 400u16
+
+            let missing_url = srv.call(
+                http.TestReq.post("/api/destinations")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "dest-missing-url")
+                    .body_json("{\"id\":\"d1\",\"name\":\"Bad\",\"sms\":{\"mode\":\"hilink\"}}")
+            )
+            assert missing_url.status == 400u16
+
+            let bad_url = srv.call(
+                http.TestReq.post("/api/destinations")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "dest-bad-url")
+                    .body_json("{\"id\":\"d1\",\"name\":\"Bad\",\"sms\":{\"mode\":\"http_json\",\"gateway_url\":\"http://bad host\"}}")
+            )
+            assert bad_url.status == 400u16
+
+            let bad_phone = srv.call(
+                http.TestReq.post("/api/destinations")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "dest-bad-phone")
+                    .body_json("{\"id\":\"d1\",\"name\":\"Bad\",\"sms\":{\"mode\":\"mock\",\"test_redirect_phone\":\"12345\"}}")
+            )
+            assert bad_phone.status == 400u16
+
+            let bad_from = srv.call(
+                http.TestReq.post("/api/destinations")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "dest-bad-from")
+                    .body_json("{\"id\":\"d1\",\"name\":\"Bad\",\"sms\":{\"mode\":\"mock\",\"from_number\":\"not-e164\"}}")
+            )
+            assert bad_from.status == 400u16
+
+            let twilio_no_user = srv.call(
+                http.TestReq.post("/api/destinations")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "dest-twilio-no-user")
+                    .body_json("{\"id\":\"d1\",\"name\":\"Bad\",\"sms\":{\"mode\":\"twilio\",\"from_number\":\"+15550199\"}}")
+            )
+            assert twilio_no_user.status == 400u16
+
+            let twilio_no_from = srv.call(
+                http.TestReq.post("/api/destinations")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "dest-twilio-no-from")
+                    .body_json("{\"id\":\"d1\",\"name\":\"Bad\",\"sms\":{\"mode\":\"twilio\",\"auth_username\":\"AC123\"}}")
+            )
+            assert twilio_no_from.status == 400u16
+
+            let bad_header_host = srv.call(
+                http.TestReq.post("/api/destinations")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "dest-bad-header-host")
+                    .body_json("{\"id\":\"d1\",\"name\":\"Bad\",\"sms\":{\"mode\":\"http_json\",\"gateway_url\":\"http://gateway.example.com\",\"auth_header\":\"Host\",\"auth_secret\":\"s\"}}")
+            )
+            assert bad_header_host.status == 400u16
+
+            let bad_header_proxy = srv.call(
+                http.TestReq.post("/api/destinations")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "dest-bad-header-proxy")
+                    .body_json("{\"id\":\"d1\",\"name\":\"Bad\",\"sms\":{\"mode\":\"http_json\",\"gateway_url\":\"http://gateway.example.com\",\"auth_header\":\"proxy-authorization\",\"auth_secret\":\"s\"}}")
+            )
+            assert bad_header_proxy.status == 400u16
+
+            let bad_header_chars = srv.call(
+                http.TestReq.post("/api/destinations")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "dest-bad-header-chars")
+                    .body_json("{\"id\":\"d1\",\"name\":\"Bad\",\"sms\":{\"mode\":\"http_json\",\"gateway_url\":\"http://gateway.example.com\",\"auth_header\":\"X Bad\",\"auth_secret\":\"s\"}}")
+            )
+            assert bad_header_chars.status == 400u16
+
+            let bad_secret_ctrl = srv.call(
+                http.TestReq.post("/api/destinations")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "dest-bad-secret-ctrl")
+                    .body_json("{\"id\":\"d1\",\"name\":\"Bad\",\"sms\":{\"mode\":\"http_json\",\"gateway_url\":\"http://gateway.example.com\",\"auth_header\":\"X-Key\",\"auth_secret\":\"bad\\nsecret\"}}")
+            )
+            assert bad_secret_ctrl.status == 400u16
+
+            let bad_username_ctrl = srv.call(
+                http.TestReq.post("/api/destinations")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "dest-bad-user-ctrl")
+                    .body_json("{\"id\":\"d1\",\"name\":\"Bad\",\"sms\":{\"mode\":\"http_json\",\"gateway_url\":\"http://gateway.example.com\",\"auth_username\":\"bad\\ruser\",\"auth_secret\":\"s\"}}")
+            )
+            assert bad_username_ctrl.status == 400u16
+
+            let bad_url_userinfo = srv.call(
+                http.TestReq.post("/api/destinations")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "dest-bad-url-userinfo")
+                    .body_json("{\"id\":\"d1\",\"name\":\"Bad\",\"sms\":{\"mode\":\"http_json\",\"gateway_url\":\"https://user:pass@gateway.example.com\"}}")
+            )
+            assert bad_url_userinfo.status == 400u16
+
+            let bad_url_port = srv.call(
+                http.TestReq.post("/api/destinations")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "dest-bad-url-port")
+                    .body_json("{\"id\":\"d1\",\"name\":\"Bad\",\"sms\":{\"mode\":\"http_json\",\"gateway_url\":\"http://gateway.example.com:0\"}}")
+            )
+            assert bad_url_port.status == 400u16
+
+            // Valid create with secret: response must redact auth_secret
+            let secret = "top-secret-123"
+            let r_create = srv.call(
+                http.TestReq.post("/api/destinations")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "dest-create-primary")
+                    .body_json("{\"id\":\"sms-primary\",\"kind\":\"hardware_sms\",\"name\":\"Primary SMS\",\"enabled\":true,\"sms\":{\"mode\":\"hilink\",\"gateway_url\":\"http://gateway.example.com\",\"test_redirect_phone\":\"+15550111\",\"test_prefix\":\"[DRILL] \",\"auth_username\":\"user\",\"auth_secret\":\"top-secret-123\",\"auth_header\":\"X-API-Key\",\"from_number\":\"+15550199\",\"baud_rate\":115200}}")
+            )
+            assert r_create.status == 200u16
+            let created_body = slice_body_str(r_create)
+            assert !created_body.contains(secret)
+            assert !created_body.contains("\"auth_secret\"")
+            let created = std.json.decode<DestinationView>(created_body)?
+            assert created.id == "sms-primary"
+            assert created.name == "Primary SMS"
+            assert created.enabled
+            assert created.sms.mode == "hilink"
+            assert created.sms.gateway_url == "http://gateway.example.com"
+            assert created.sms.has_auth_secret
+            assert created.sms.auth_username == "user"
+            assert created.sms.test_redirect_phone == "+15550111"
+            assert created.sms.test_prefix == "[DRILL] "
+            assert created.effective_test_redirect_configured
+
+            // Creating with an existing id is rejected and never inherits the existing secret
+            let r_dup_create = srv.call(
+                http.TestReq.post("/api/destinations")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "dest-create-dup")
+                    .body_json("{\"id\":\"sms-primary\",\"name\":\"Hijack\",\"enabled\":true,\"sms\":{\"mode\":\"mock\"}}")
+            )
+            assert r_dup_create.status == 409u16
+            assert slice_body_str(r_dup_create).contains("conflict")
+
+            // Updating a missing destination returns 404
+            let r_upd_missing = srv.call(
+                http.TestReq.put("/api/destinations/missing-dest")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "dest-upd-missing")
+                    .body_json("{\"name\":\"Ghost\",\"enabled\":true,\"sms\":{\"mode\":\"mock\"}}")
+            )
+            assert r_upd_missing.status == 404u16
+
+            let r_create_mock = srv.call(
+                http.TestReq.post("/api/destinations")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "dest-create-mock")
+                    .body_json("{\"id\":\"sms-mock\",\"name\":\"Mock SMS\",\"enabled\":true,\"sms\":{\"mode\":\"mock\",\"test_redirect_phone\":\"+15550122\"}}")
+            )
+            assert r_create_mock.status == 200u16
+            let mock_view = std.json.decode<DestinationView>(slice_body_str(r_create_mock))?
+            assert !mock_view.sms.has_auth_secret
+
+            let r_create_https = srv.call(
+                http.TestReq.post("/api/destinations")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "dest-create-https")
+                    .body_json("{\"id\":\"sms-https\",\"name\":\"HTTPS SMS\",\"enabled\":true,\"sms\":{\"mode\":\"http_json\",\"gateway_url\":\"https://secure.example.com/hook\",\"test_redirect_phone\":\"+15550133\",\"auth_header\":\"X-API-Key\",\"auth_secret\":\"https-secret\"}}")
+            )
+            assert r_create_https.status == 200u16
+            assert !slice_body_str(r_create_https).contains("https-secret")
+
+            // List sorted by id asc and never exposes secrets
+            let r_list = srv.call(http.TestReq.get("/api/destinations").bearer("tok-admin"))
+            assert r_list.status == 200u16
+            let list_body = slice_body_str(r_list)
+            assert !list_body.contains(secret)
+            assert !list_body.contains("https-secret")
+            assert !list_body.contains("\"auth_secret\"")
+            let views = std.json.decode<Vec<DestinationView>>(list_body)?
+            assert views.len() == 3u64
+            assert views[0].id == "sms-https"
+            assert views[1].id == "sms-mock"
+            assert views[2].id == "sms-primary"
+            assert views[2].sms.has_auth_secret
+
+            // Update without secret preserves stored secret only when auth context is unchanged
+            let r_upd1 = srv.call(
+                http.TestReq.put("/api/destinations/sms-primary")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "dest-upd-1")
+                    .body_json("{\"name\":\"Primary Renamed\",\"enabled\":true,\"sms\":{\"mode\":\"hilink\",\"gateway_url\":\"http://gateway.example.com\",\"auth_username\":\"user\",\"auth_header\":\"X-API-Key\",\"auth_secret\":\"\"}}")
+            )
+            assert r_upd1.status == 200u16
+            assert !slice_body_str(r_upd1).contains(secret)
+            let upd1 = std.json.decode<DestinationView>(slice_body_str(r_upd1))?
+            assert upd1.name == "Primary Renamed"
+            assert upd1.sms.has_auth_secret
+            assert upd1.effective_test_redirect_configured
+            let stored_secret1 = shared.with { mut rt =>
+                match try { rt.store.get_destination("sms-primary")? } catch {
+                    triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => .None,
+                } {
+                    .Some(rec) => match decode_destination_config(rec) {
+                        .Some(cfg) => cfg.auth_secret,
+                        .None => "",
+                    },
+                    .None => "",
+                }
+            }
+            assert stored_secret1 == secret
+
+            // Update with new secret replaces it
+            let r_upd2 = srv.call(
+                http.TestReq.put("/api/destinations/sms-primary")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "dest-upd-2")
+                    .body_json("{\"name\":\"Primary Renamed\",\"enabled\":true,\"sms\":{\"mode\":\"hilink\",\"gateway_url\":\"http://gateway.example.com\",\"auth_secret\":\"new-secret-456\"}}")
+            )
+            assert r_upd2.status == 200u16
+            assert !slice_body_str(r_upd2).contains("new-secret-456")
+            let stored_secret2 = shared.with { mut rt =>
+                match try { rt.store.get_destination("sms-primary")? } catch {
+                    triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => .None,
+                } {
+                    .Some(rec) => match decode_destination_config(rec) {
+                        .Some(cfg) => cfg.auth_secret,
+                        .None => "",
+                    },
+                    .None => "",
+                }
+            }
+            assert stored_secret2 == "new-secret-456"
+
+            // clear_auth_secret clears even if a new auth_secret is provided
+            let r_upd3 = srv.call(
+                http.TestReq.put("/api/destinations/sms-primary")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "dest-upd-3")
+                    .body_json("{\"name\":\"Primary Renamed\",\"enabled\":true,\"sms\":{\"mode\":\"hilink\",\"gateway_url\":\"http://gateway.example.com\",\"auth_secret\":\"ignored-secret\",\"clear_auth_secret\":true}}")
+            )
+            assert r_upd3.status == 200u16
+            let upd3 = std.json.decode<DestinationView>(slice_body_str(r_upd3))?
+            assert !upd3.sms.has_auth_secret
+            let stored_secret3 = shared.with { mut rt =>
+                match try { rt.store.get_destination("sms-primary")? } catch {
+                    triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => .None,
+                } {
+                    .Some(rec) => match decode_destination_config(rec) {
+                        .Some(cfg) => cfg.auth_secret,
+                        .None => "missing",
+                    },
+                    .None => "missing",
+                }
+            }
+            assert stored_secret3 == ""
+
+            // Context changes with blank secret require a new secret or explicit clear
+            let r_ctx_create = srv.call(
+                http.TestReq.post("/api/destinations")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "dest-create-ctx")
+                    .body_json("{\"id\":\"sms-ctx\",\"name\":\"Context SMS\",\"enabled\":true,\"sms\":{\"mode\":\"mock\",\"auth_username\":\"ctxuser\",\"auth_secret\":\"ctx-secret\",\"auth_header\":\"X-Key\",\"test_redirect_phone\":\"+15550144\"}}")
+            )
+            assert r_ctx_create.status == 200u16
+            let ctx_change_msg = "Changing mode, gateway URL, or auth context requires providing a new auth_secret or setting clear_auth_secret=true"
+            let r_ctx_mode = srv.call(
+                http.TestReq.put("/api/destinations/sms-ctx")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "dest-ctx-mode")
+                    .body_json("{\"name\":\"Context SMS\",\"enabled\":true,\"sms\":{\"mode\":\"http_json\",\"gateway_url\":\"http://ctx.example.com\",\"auth_username\":\"ctxuser\",\"auth_header\":\"X-Key\",\"auth_secret\":\"\"}}")
+            )
+            assert r_ctx_mode.status == 400u16
+            assert slice_body_str(r_ctx_mode).contains("invalid_input")
+            assert slice_body_str(r_ctx_mode).contains(ctx_change_msg)
+
+            let r_ctx_gw = srv.call(
+                http.TestReq.put("/api/destinations/sms-ctx")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "dest-ctx-gw")
+                    .body_json("{\"name\":\"Context SMS\",\"enabled\":true,\"sms\":{\"mode\":\"mock\",\"gateway_url\":\"http://ctx.example.com\",\"auth_username\":\"ctxuser\",\"auth_header\":\"X-Key\",\"auth_secret\":\"\"}}")
+            )
+            assert r_ctx_gw.status == 400u16
+            assert slice_body_str(r_ctx_gw).contains(ctx_change_msg)
+
+            let r_ctx_header = srv.call(
+                http.TestReq.put("/api/destinations/sms-ctx")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "dest-ctx-header")
+                    .body_json("{\"name\":\"Context SMS\",\"enabled\":true,\"sms\":{\"mode\":\"mock\",\"auth_username\":\"ctxuser\",\"auth_header\":\"X-Other\",\"auth_secret\":\"\"}}")
+            )
+            assert r_ctx_header.status == 400u16
+            assert slice_body_str(r_ctx_header).contains(ctx_change_msg)
+
+            let r_ctx_user = srv.call(
+                http.TestReq.put("/api/destinations/sms-ctx")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "dest-ctx-user")
+                    .body_json("{\"name\":\"Context SMS\",\"enabled\":true,\"sms\":{\"mode\":\"mock\",\"auth_username\":\"other\",\"auth_header\":\"X-Key\",\"auth_secret\":\"\"}}")
+            )
+            assert r_ctx_user.status == 400u16
+            assert slice_body_str(r_ctx_user).contains(ctx_change_msg)
+
+            // Unchanged context with blank secret preserves the stored secret
+            let r_ctx_same = srv.call(
+                http.TestReq.put("/api/destinations/sms-ctx")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "dest-ctx-same")
+                    .body_json("{\"name\":\"Context Renamed\",\"enabled\":true,\"sms\":{\"mode\":\"mock\",\"auth_username\":\"ctxuser\",\"auth_header\":\"X-Key\",\"auth_secret\":\"\"}}")
+            )
+            assert r_ctx_same.status == 200u16
+            let ctx_same_view = std.json.decode<DestinationView>(slice_body_str(r_ctx_same))?
+            assert ctx_same_view.sms.has_auth_secret
+            let ctx_secret_same = shared.with { mut rt =>
+                match try { rt.store.get_destination("sms-ctx")? } catch {
+                    triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => .None,
+                } {
+                    .Some(rec) => match decode_destination_config(rec) {
+                        .Some(cfg) => cfg.auth_secret,
+                        .None => "",
+                    },
+                    .None => "",
+                }
+            }
+            assert ctx_secret_same == "ctx-secret"
+
+            // Context change is allowed when a new secret is supplied
+            let r_ctx_new = srv.call(
+                http.TestReq.put("/api/destinations/sms-ctx")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "dest-ctx-new")
+                    .body_json("{\"name\":\"Context SMS\",\"enabled\":true,\"sms\":{\"mode\":\"mock\",\"auth_username\":\"ctxuser2\",\"auth_header\":\"X-New\",\"auth_secret\":\"new-ctx-secret\"}}")
+            )
+            assert r_ctx_new.status == 200u16
+            let ctx_new_view = std.json.decode<DestinationView>(slice_body_str(r_ctx_new))?
+            assert ctx_new_view.sms.has_auth_secret
+
+            // Context change with clear_auth_secret is allowed and clears the secret
+            let r_ctx_clear = srv.call(
+                http.TestReq.put("/api/destinations/sms-ctx")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "dest-ctx-clear")
+                    .body_json("{\"name\":\"Context SMS\",\"enabled\":true,\"sms\":{\"mode\":\"mock\",\"auth_username\":\"\",\"auth_header\":\"Authorization\",\"auth_secret\":\"\",\"clear_auth_secret\":true}}")
+            )
+            assert r_ctx_clear.status == 200u16
+            let ctx_clear_view = std.json.decode<DestinationView>(slice_body_str(r_ctx_clear))?
+            assert !ctx_clear_view.sms.has_auth_secret
+
+            // Delete is blocked while an escalation path references the destination
+            let path_seeded = shared.with { mut rt =>
+                try {
+                    rt.store.upsert_escalation_path(triage.core.EscalationPath {
+                        id: "path-uses-sms",
+                        name: "Path Referencing SMS",
+                        steps: [
+                            triage.core.EscalationStep {
+                                step_index: 0u32,
+                                delay_sec: 0u64,
+                                channel: .HardwareSms,
+                                template_id: "tpl-any",
+                                destination_id: .Some("sms-primary"),
+                            },
+                        ],
+                    }, 1_767_300_000_000)?
+                    true
+                } catch {
+                    triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => false,
+                }
+            }
+            assert path_seeded
+            let r_del_referenced = srv.call(
+                http.TestReq.delete("/api/destinations/sms-primary")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "dest-del-referenced")
+            )
+            assert r_del_referenced.status == 409u16
+            let del_ref_body = slice_body_str(r_del_referenced)
+            assert del_ref_body.contains("conflict")
+            assert del_ref_body.contains("Path Referencing SMS")
+            assert del_ref_body.contains("path-uses-sms")
+
+            // Delete is idempotent
+            let r_del = srv.call(
+                http.TestReq.delete("/api/destinations/sms-mock")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "dest-del-1")
+            )
+            assert r_del.status == 200u16
+            let del_out = std.json.decode<OkDeletedOutput>(slice_body_str(r_del))?
+            assert del_out.deleted
+            assert del_out.id == "sms-mock"
+
+            let r_del2 = srv.call(
+                http.TestReq.delete("/api/destinations/sms-mock")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "dest-del-2")
+            )
+            assert r_del2.status == 200u16
+            let del_out2 = std.json.decode<OkDeletedOutput>(slice_body_str(r_del2))?
+            assert !del_out2.deleted
+
+            let r_del_bad = srv.call(
+                http.TestReq.delete("/api/destinations/Bad.Id")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "dest-del-bad")
+            )
+            assert r_del_bad.status == 400u16
+
+            // Viewer can list (config:read) but cannot mutate (config:write) or test (simulator:write)
+            let r_viewer_list = srv.call(http.TestReq.get("/api/destinations").bearer("tok-viewer"))
+            assert r_viewer_list.status == 200u16
+            let r_viewer_create = srv.call(
+                http.TestReq.post("/api/destinations")
+                    .bearer("tok-viewer")
+                    .header("Idempotency-Key", "dest-viewer-create")
+                    .body_json("{\"id\":\"denied\",\"name\":\"Denied\"}")
+            )
+            assert r_viewer_create.status == 403u16
+            let r_viewer_test = srv.call(
+                http.TestReq.post("/api/destinations/sms-primary/test")
+                    .bearer("tok-viewer")
+                    .header("Idempotency-Key", "dest-viewer-test")
+                    .body_json("{\"destination_phone\":\"+15550100\"}")
+            )
+            assert r_viewer_test.status == 403u16
+
+            // Legacy hardware_sms_send_test and hardware_sms_status resolve enabled destinations
+            let r_legacy_dest = srv.call(
+                http.TestReq.post("/api/destinations")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "dest-create-aaa")
+                    .body_json("{\"id\":\"aaa-legacy\",\"name\":\"Legacy Destination\",\"enabled\":true,\"sms\":{\"mode\":\"mock\",\"test_redirect_phone\":\"+15550222\",\"test_prefix\":\"[LEGACY] \"}}")
+            )
+            assert r_legacy_dest.status == 200u16
+
+            let r_status = srv.call(http.TestReq.get("/api/channels/hardware-sms/status").bearer("tok-admin"))
+            assert r_status.status == 200u16
+            let status_out = std.json.decode<HardwareSmsStatusOutput>(slice_body_str(r_status))?
+            assert status_out.mode == "mock"
+            assert status_out.test_redirect_phone_configured
+
+            let r_legacy_test = srv.call(
+                http.TestReq.post("/api/channels/hardware-sms/test")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "legacy-sms-test-1")
+                    .body_json("{\"destination_phone\":\"+15550100\",\"message\":\"ping\"}")
+            )
+            assert r_legacy_test.status == 200u16
+            let legacy_plan = std.json.decode<triage.core.SmsDispatchPlan>(slice_body_str(r_legacy_test))?
+            assert legacy_plan.destination_phone == "+15550222"
+            assert legacy_plan.original_phone == "+15550100"
+            assert legacy_plan.message == "[LEGACY] ping"
+            assert legacy_plan.redirected
+        }
+    }
+}

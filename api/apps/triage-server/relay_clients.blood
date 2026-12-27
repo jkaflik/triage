@@ -75,6 +75,155 @@ pub struct WatchdogRelayProxyRequest {
     pub payload: WatchdogHeartbeatPayload,
 }
 
+@derive(Eq, Show)
+pub struct SmsHttpCall {
+    pub url: str,
+    pub content_type: str,
+    pub auth_header: str = "",
+    pub auth_value: str = "",
+    pub body: str,
+    pub is_hilink: bool = false,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SmsRelayRequest {
+    pub url: str,
+    pub content_type: str,
+    pub auth_header: str = "",
+    pub auth_value: str = "",
+    pub body: str,
+    pub reject_xml_error: bool = false,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SmsRelayResponse {
+    pub ok: bool = false,
+    pub status_code: u16 = 0u16,
+    pub reason: str = "",
+    pub error: str = "",
+    pub message: str = "",
+}
+
+/// Dispatches an SMS HTTP request honoring Blood's pre-alpha TLS rule:
+/// `https://` targets go through the audited Go `apns-relay` `/v1/sms/relay` sidecar,
+/// while plain `http://` targets are sent directly via `http.Client`.
+pub fn send_sms_http_call(
+    call: SmsHttpCall,
+    apns_relay_url: str,
+    apns_relay_auth_token: str,
+) -> (bool, str) needs { http.Client } {
+    let url = call.url.trim()
+    if url.is_empty() {
+        return (false, "SMS gateway URL is not configured")
+    }
+    let auth_header_clean = call.auth_header.trim()
+    if !auth_header_clean.is_empty() || !call.auth_value.is_empty() {
+        if auth_header_clean.is_empty() || call.auth_value.is_empty() {
+            return (false, "invalid SMS authentication header")
+        }
+        if has_control_chars(call.auth_header) || has_control_chars(call.auth_value) {
+            return (false, "SMS authentication header contains invalid control characters")
+        }
+        if !is_valid_sms_auth_header(auth_header_clean) {
+            return (false, "invalid or forbidden SMS authentication header")
+        }
+    }
+    let lower_url = ascii_lower(url)
+    if lower_url.starts_with("https://") {
+        let relay_base = trim_trailing_slash(apns_relay_url.trim())
+        if !ascii_lower(relay_base).starts_with("http://") {
+            return (false, "HTTPS SMS gateway requires apns-relay sidecar")
+        }
+        let proxy_url = "${relay_base}/v1/sms/relay"
+        let relay_body = SmsRelayRequest {
+            url: url.clone(),
+            content_type: call.content_type.clone(),
+            auth_header: call.auth_header.clone(),
+            auth_value: call.auth_value.clone(),
+            body: call.body.clone(),
+            reject_xml_error: call.is_hilink,
+        }
+        let req = build_post_json_req(proxy_url, std.json.encode(relay_body), apns_relay_auth_token)
+        let resp = try { http.Client.execute(req)? } catch {
+            err => return (false, err.describe()),
+        }
+        let text = std.text.from_utf8_lossy(resp.body)
+        let parsed: Option<SmsRelayResponse> = try {
+            .Some(std.json.decode<SmsRelayResponse>(text)?)
+        } catch {
+            std.json.Bad { .. } => .None,
+        }
+        if resp.is_ok() {
+            match parsed {
+                .Some(r) => {
+                    if r.ok {
+                        return (true, "")
+                    }
+                    if !r.reason.trim().is_empty() {
+                        return (false, r.reason)
+                    }
+                    if !r.message.trim().is_empty() {
+                        return (false, r.message)
+                    }
+                    if !r.error.trim().is_empty() {
+                        return (false, r.error)
+                    }
+                    return (false, "SMS relay rejected request")
+                },
+                .None => return (false, "unexpected SMS relay response"),
+            }
+        }
+        match parsed {
+            .Some(r) => {
+                if !r.reason.trim().is_empty() {
+                    return (false, r.reason)
+                }
+                if !r.message.trim().is_empty() {
+                    return (false, r.message)
+                }
+                if !r.error.trim().is_empty() {
+                    return (false, r.error)
+                }
+            },
+            .None => {},
+        }
+        return (false, "SMS relay HTTP ${resp.status}")
+    }
+    if !lower_url.starts_with("http://") {
+        return (false, "SMS gateway URL must use http:// or https://")
+    }
+    let req = http.ClientRequest.post(url)
+        .with_text_body(call.body)
+        .with_timeout(http.ClientTimeout { connect_ms: 3_000u64, headers_ms: 5_000u64, idle_ms: 5_000u64, total_ms: 10_000u64 })
+    let req = try { req.with_header("Content-Type", call.content_type)? } catch {
+        http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => return (false, "invalid SMS Content-Type header"),
+    }
+    let req = if !auth_header_clean.is_empty() && !call.auth_value.is_empty() {
+        try { req.with_header(auth_header_clean, call.auth_value)? } catch {
+            http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => return (false, "invalid SMS authentication header"),
+        }
+    } else {
+        req
+    }
+    let resp = try { http.Client.execute(req)? } catch {
+        err => return (false, err.describe()),
+    }
+    if resp.is_ok() {
+        if call.is_hilink {
+            let text = std.text.from_utf8_lossy(resp.body)
+            if text.contains("<error>") {
+                return (false, "HiLink HTTP ${resp.status}")
+            }
+        }
+        return (true, "")
+    }
+    if call.is_hilink {
+        (false, "HiLink HTTP ${resp.status}")
+    } else {
+        (false, "SMS gateway HTTP ${resp.status}")
+    }
+}
+
 priv fn build_post_json_req(url: str, body_json: str, bearer_token: str) -> http.ClientRequest {
     let base = http.ClientRequest.post(url)
         .with_json_body(body_json)
@@ -198,6 +347,9 @@ pub fn post_alertmanager_silence(
 ) -> (bool, str) needs { http.Client } {
     if alertmanager_url.trim().is_empty() {
         return (false, "alertmanager_url not configured")
+    }
+    if !is_valid_http_url(alertmanager_url, false) {
+        return (false, "alertmanager_url must use plain http:// on the local network/cluster")
     }
     let url = "${trim_trailing_slash(alertmanager_url)}/api/v2/silences"
     let req = build_post_json_req(url, std.json.encode(payload), "")

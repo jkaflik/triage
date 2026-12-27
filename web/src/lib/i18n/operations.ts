@@ -142,6 +142,42 @@ const OPERATIONS_EN = {
     label: "Update source configuration",
     description: "Update configuration for an alert source.",
   },
+  sources_config_delete: {
+    label: "Delete source configuration",
+    description: "Delete configuration for an alert source.",
+  },
+  profile_get: {
+    label: "Get profile",
+    description: "Get the signed-in user's display name and avatar.",
+  },
+  profiles_list: {
+    label: "List profiles",
+    description: "List user profiles for showing display names and avatars.",
+  },
+  profile_update: {
+    label: "Update profile",
+    description: "Update the signed-in user's display name or profile photo.",
+  },
+  destinations_list: {
+    label: "List destinations",
+    description: "List configured notification destinations.",
+  },
+  destinations_create: {
+    label: "Create destination",
+    description: "Create a notification destination with its SMS gateway configuration.",
+  },
+  destinations_update: {
+    label: "Update destination",
+    description: "Update a notification destination and its SMS gateway configuration.",
+  },
+  destinations_delete: {
+    label: "Delete destination",
+    description: "Delete a notification destination.",
+  },
+  destinations_test: {
+    label: "Send destination test SMS",
+    description: "Send a test SMS through a destination, guarded by its test redirect phone.",
+  },
   hardware_sms_status: {
     label: "Get SMS gateway status",
     description: "Get Hardware SMS gateway status and test safety guardrail configuration.",
@@ -310,6 +346,42 @@ const OPERATIONS_PL: Record<KnownOperationId, OperationCopy> = {
   sources_config_update: {
     label: "Aktualizacja konfiguracji źródła",
     description: "Aktualizuje konfigurację źródła alertów.",
+  },
+  sources_config_delete: {
+    label: "Usunięcie konfiguracji źródła",
+    description: "Usuwa konfigurację wskazanego źródła alertów.",
+  },
+  profile_get: {
+    label: "Pobranie profilu",
+    description: "Zwraca nazwę wyświetlaną i zdjęcie zalogowanego użytkownika.",
+  },
+  profiles_list: {
+    label: "Lista profili",
+    description: "Zwraca profile użytkowników do wyświetlania nazw i zdjęć.",
+  },
+  profile_update: {
+    label: "Aktualizacja profilu",
+    description: "Aktualizuje nazwę wyświetlaną lub zdjęcie profilowe zalogowanego użytkownika.",
+  },
+  destinations_list: {
+    label: "Lista kanałów dostarczania",
+    description: "Zwraca skonfigurowane kanały dostarczania powiadomień.",
+  },
+  destinations_create: {
+    label: "Utworzenie kanału dostarczania",
+    description: "Tworzy kanał dostarczania z konfiguracją bramki SMS.",
+  },
+  destinations_update: {
+    label: "Aktualizacja kanału dostarczania",
+    description: "Aktualizuje kanał dostarczania i konfigurację jego bramki SMS.",
+  },
+  destinations_delete: {
+    label: "Usunięcie kanału dostarczania",
+    description: "Usuwa kanał dostarczania powiadomień.",
+  },
+  destinations_test: {
+    label: "Wysłanie testowego SMS-a przez kanał",
+    description: "Wysyła testowego SMS-a przez wybrany kanał z zabezpieczeniem numeru testowego.",
   },
   hardware_sms_status: {
     label: "Status bramki SMS",

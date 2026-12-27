@@ -79,6 +79,16 @@ priv const R_OPTIONS_SOURCES: u32 = 97u32
 priv const R_OPTIONS_EVENTS: u32 = 98u32
 priv const R_OPTIONS_PREFLIGHT: u32 = 99u32
 
+priv const R_PROFILE_GET: u32 = 110u32
+priv const R_PROFILE_UPDATE: u32 = 111u32
+priv const R_PROFILES_LIST: u32 = 112u32
+priv const R_SOURCES_CFG_DELETE: u32 = 113u32
+priv const R_DESTINATIONS_LIST: u32 = 114u32
+priv const R_DESTINATIONS_CREATE: u32 = 115u32
+priv const R_DESTINATIONS_UPDATE: u32 = 116u32
+priv const R_DESTINATIONS_DELETE: u32 = 117u32
+priv const R_DESTINATIONS_TEST: u32 = 118u32
+
 priv fn json_response(status: u16, body: str, cors_origin: str = "") -> http.Response {
     let r = http.Response.text(status, body.clone())
         .with_content_type("application/json; charset=utf-8")
@@ -114,17 +124,23 @@ priv fn query_param_str(req: http.Request, key: str) -> Option<str> {
 }
 
 priv fn inject_field_json(body_json: str, field: str, value: str) -> str {
-    let trimmed = body_json.trim()
     let val_enc = std.json.encode(value)
-    if trimmed.is_empty() || trimmed == "{}" {
-        return "{\"${field}\":${val_enc}}"
+    let parsed: std.json.Value = try { std.json.decode<std.json.Value>(body_json)? } catch {
+        std.json.Bad { .. } => return body_json.clone(),
     }
-    if trimmed.starts_with("{") && trimmed.ends_with("}") {
-        let inner = trimmed[1..trimmed.len() - 1u64].trim()
-        if inner.is_empty() {
-            return "{\"${field}\":${val_enc}}"
+    if parsed is .Object { keys, values } {
+        let out = "{\"${field}\":${val_enc}"
+        for i in 0..keys.len() {
+            if keys[i] == field {
+                continue
+            }
+            out.push(",")
+            out.push(std.json.encode(keys[i]))
+            out.push(":")
+            out.push(std.json.encode(values[i]))
         }
-        return "{\"${field}\":${val_enc},${inner}}"
+        out.push("}")
+        return out
     }
     body_json.clone()
 }
@@ -263,6 +279,9 @@ pub fn register_triage_routes(mut b: http.RouterBuilder) fails { http.RouteConfl
     b.add(.Post, "/api/auth/oidc/exchange", R_AUTH_OIDC_EXCHANGE)?
     b.add(.Post, "/api/auth/oidc/refresh", R_AUTH_OIDC_REFRESH)?
     b.add(.Post, "/api/ops/{operation_id}", R_GENERIC_OP)?
+    b.add(.Get, "/api/profile", R_PROFILE_GET)?
+    b.add(.Put, "/api/profile", R_PROFILE_UPDATE)?
+    b.add(.Get, "/api/profiles", R_PROFILES_LIST)?
 
     b.add(.Get, "/api/incidents", R_INCIDENTS_LIST)?
     b.add(.Get, "/api/incidents/{id}", R_INCIDENTS_GET)?
@@ -304,6 +323,12 @@ pub fn register_triage_routes(mut b: http.RouterBuilder) fails { http.RouteConfl
     b.add(.Get, "/api/sources/status", R_SOURCES_STATUS)?
     b.add(.Get, "/api/sources/{type}/{id}/config", R_SOURCES_CFG_GET)?
     b.add(.Put, "/api/sources/{type}/{id}/config", R_SOURCES_CFG_PUT)?
+    b.add(.Delete, "/api/sources/{type}/{id}/config", R_SOURCES_CFG_DELETE)?
+    b.add(.Get, "/api/destinations", R_DESTINATIONS_LIST)?
+    b.add(.Post, "/api/destinations", R_DESTINATIONS_CREATE)?
+    b.add(.Put, "/api/destinations/{id}", R_DESTINATIONS_UPDATE)?
+    b.add(.Delete, "/api/destinations/{id}", R_DESTINATIONS_DELETE)?
+    b.add(.Post, "/api/destinations/{id}/test", R_DESTINATIONS_TEST)?
     b.add(.Get, "/api/channels/hardware-sms/status", R_SMS_STATUS)?
     b.add(.Post, "/api/channels/hardware-sms/test", R_SMS_TEST)?
 
@@ -700,7 +725,7 @@ pub layer TriageExchange(runtime: view std.sync.Mutex<Runtime>): http.Exchange n
 
         if meta.route_id == R_AUTH_ME {
             let is_admin = principal.has_scope(.Admin)
-            let (eligible, watchdog_pub): (Vec<EligibleContact>, Option<WatchdogPublicConfig>) = runtime.with { mut rt =>
+            let (eligible, watchdog_pub, profile_opt): (Vec<EligibleContact>, Option<WatchdogPublicConfig>, Option<UserProfile>) = runtime.with { mut rt =>
                 let contacts = try { rt.store.list_contacts()? } catch {
                     triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => [],
                 }
@@ -717,12 +742,20 @@ pub layer TriageExchange(runtime: view std.sync.Mutex<Runtime>): http.Exchange n
                     }
                 }
                 let wd = resolve_public_watchdog(rt.config)
-                (out, wd)
+                let profile_rec = try { rt.store.get_user_profile(principal.owner_key())? } catch {
+                    triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => .None,
+                }
+                let prof: Option<UserProfile> = match profile_rec {
+                    .Some(rec) => .Some(user_profile_from_record(rec)),
+                    .None => .None,
+                }
+                (out, wd, prof)
             }
             let enriched = Principal {
                 role: derive_role(principal.scopes),
                 eligible_contacts: eligible,
                 watchdog: watchdog_pub,
+                profile: profile_opt,
                 ..principal.clone()
             }
             return .Reply(
@@ -790,6 +823,9 @@ pub layer TriageExchange(runtime: view std.sync.Mutex<Runtime>): http.Exchange n
         let p1 = req.param(1u64) ?? "default"
         let (op_id, payload) = match meta.route_id {
             R_GENERIC_OP => (p0, req_body_str(req)),
+            R_PROFILE_GET => ("profile_get", "{}"),
+            R_PROFILE_UPDATE => ("profile_update", req_body_str(req)),
+            R_PROFILES_LIST => ("profiles_list", "{}"),
             R_INCIDENTS_LIST => {
                 let st_opt = query_param_str(req, "status")
                 let inc_test = (query_param_str(req, "include_test") ?? "true") == "true"
@@ -855,6 +891,12 @@ pub layer TriageExchange(runtime: view std.sync.Mutex<Runtime>): http.Exchange n
                 let with_type = inject_field_json(req_body_str(req), "source_type", p0)
                 ("sources_config_update", inject_field_json(with_type, "source_id", p1))
             },
+            R_SOURCES_CFG_DELETE => ("sources_config_delete", "{\"source_type\":${std.json.encode(p0)},\"source_id\":${std.json.encode(p1)}}"),
+            R_DESTINATIONS_LIST => ("destinations_list", "{}"),
+            R_DESTINATIONS_CREATE => ("destinations_create", req_body_str(req)),
+            R_DESTINATIONS_UPDATE => ("destinations_update", inject_field_json(req_body_str(req), "id", p0)),
+            R_DESTINATIONS_DELETE => ("destinations_delete", "{\"id\":${std.json.encode(p0)}}"),
+            R_DESTINATIONS_TEST => ("destinations_test", inject_field_json(req_body_str(req), "destination_id", p0)),
             R_SMS_STATUS => ("hardware_sms_status", "{}"),
             R_SMS_TEST => ("hardware_sms_send_test", req_body_str(req)),
 

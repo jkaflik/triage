@@ -276,7 +276,7 @@ pub fn Store.upsert_escalation_path(mut store: Store, path: triage.core.Escalati
                     .None => .None,
                 }
                 let _ = tx.exec_params(
-                    "INSERT INTO escalation_steps (escalation_path_id, step_index, delay_sec, channel, target_contact_ids_json, target_group_ids_json, template_id, repeat_every_sec, on_delivery_error, cancel_template_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "INSERT INTO escalation_steps (escalation_path_id, step_index, delay_sec, channel, target_contact_ids_json, target_group_ids_json, template_id, repeat_every_sec, on_delivery_error, cancel_template_id, destination_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     [
                         val_text(path.id),
                         val_i64(i.to_i64()),
@@ -288,6 +288,7 @@ pub fn Store.upsert_escalation_path(mut store: Store, path: triage.core.Escalati
                         val_opt_i64(rep_val),
                         val_text(s.on_delivery_error.as_str()),
                         val_opt_text(s.cancel_template_id),
+                        val_opt_text(s.destination_id),
                     ],
                 )?
             }
@@ -305,7 +306,7 @@ pub fn Store.delete_escalation_path(mut store: Store, id: str) -> bool needs { s
 priv fn load_escalation_steps(mut db: bsqlite.Database, path_id: str) -> Vec<triage.core.EscalationStep> needs { std.sys.Fs } fails { Error } {
     let rows = query_sql(
         mut db,
-        "SELECT step_index, delay_sec, channel, target_contact_ids_json, target_group_ids_json, template_id, repeat_every_sec, on_delivery_error, cancel_template_id FROM escalation_steps WHERE escalation_path_id = ? ORDER BY step_index ASC",
+        "SELECT step_index, delay_sec, channel, target_contact_ids_json, target_group_ids_json, template_id, repeat_every_sec, on_delivery_error, cancel_template_id, destination_id FROM escalation_steps WHERE escalation_path_id = ? ORDER BY step_index ASC",
         [val_text(path_id)],
     )?
     let out: Vec<triage.core.EscalationStep> = []
@@ -340,6 +341,7 @@ priv fn load_escalation_steps(mut db: bsqlite.Database, path_id: str) -> Vec<tri
             repeat_every_sec: rep_sec,
             on_delivery_error: on_err,
             cancel_template_id: col_opt_str(rows, i, 8u64),
+            destination_id: col_opt_str(rows, i, 9u64),
         })
     }
     out
@@ -515,4 +517,132 @@ pub fn Store.list_source_configs(mut store: Store) -> Vec<SourceConfigRecord> ne
         })
     }
     out
+}
+
+pub fn Store.delete_source_config(mut store: Store, source_type: str, source_id: str) -> bool needs { std.sys.Fs } fails { Error } {
+    let n = exec_params(
+        mut store.db,
+        "DELETE FROM sources_config WHERE source_type = ? AND source_id = ?",
+        [val_text(source_type), val_text(source_id)],
+    )?
+    n > 0
+}
+
+// ---------------------------------------------------------------------------
+// User Profiles
+// ---------------------------------------------------------------------------
+
+pub fn Store.get_user_profile(mut store: Store, owner_key: str) -> Option<UserProfileRecord> needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(
+        mut store.db,
+        "SELECT owner_key, actor, display_name, avatar_data_url, updated_at_ms FROM user_profiles WHERE owner_key = ?",
+        [val_text(owner_key)],
+    )?
+    if rows.is_empty() {
+        return .None
+    }
+    .Some(UserProfileRecord {
+        owner_key: col_str(rows, 0u64, 0u64)?,
+        actor: col_str(rows, 0u64, 1u64)?,
+        display_name: col_str(rows, 0u64, 2u64)?,
+        avatar_data_url: col_str(rows, 0u64, 3u64)?,
+        updated_at_ms: col_i64_req(rows, 0u64, 4u64)?,
+    })
+}
+
+pub fn Store.upsert_user_profile(mut store: Store, rec: UserProfileRecord) needs { std.sys.Fs } fails { Error } {
+    let _ = exec_params(
+        mut store.db,
+        "INSERT INTO user_profiles (owner_key, actor, display_name, avatar_data_url, updated_at_ms) VALUES (?, ?, ?, ?, ?) ON CONFLICT(owner_key) DO UPDATE SET actor = excluded.actor, display_name = excluded.display_name, avatar_data_url = excluded.avatar_data_url, updated_at_ms = excluded.updated_at_ms",
+        [
+            val_text(rec.owner_key),
+            val_text(rec.actor),
+            val_text(rec.display_name),
+            val_text(rec.avatar_data_url),
+            val_i64(rec.updated_at_ms),
+        ],
+    )?
+}
+
+pub fn Store.list_user_profiles(mut store: Store) -> Vec<UserProfileRecord> needs { std.sys.Fs } fails { Error } {
+    // Bounded to 40 profiles so even worst-case 360 KiB avatars stay strictly under 16 MiB client response caps.
+    let rows = query_sql(
+        mut store.db,
+        "SELECT owner_key, actor, display_name, avatar_data_url, updated_at_ms FROM user_profiles ORDER BY owner_key ASC LIMIT 40",
+        [],
+    )?
+    let out: Vec<UserProfileRecord> = []
+    for i in 0..rows.len() {
+        out.push(UserProfileRecord {
+            owner_key: col_str(rows, i, 0u64)?,
+            actor: col_str(rows, i, 1u64)?,
+            display_name: col_str(rows, i, 2u64)?,
+            avatar_data_url: col_str(rows, i, 3u64)?,
+            updated_at_ms: col_i64_req(rows, i, 4u64)?,
+        })
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Destinations
+// ---------------------------------------------------------------------------
+
+pub fn Store.list_destinations(mut store: Store) -> Vec<DestinationRecord> needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(
+        mut store.db,
+        "SELECT id, kind, name, enabled, config_json, updated_at_ms FROM destinations ORDER BY id ASC",
+        [],
+    )?
+    let out: Vec<DestinationRecord> = []
+    for i in 0..rows.len() {
+        out.push(DestinationRecord {
+            id: col_str(rows, i, 0u64)?,
+            kind: col_str(rows, i, 1u64)?,
+            name: col_str(rows, i, 2u64)?,
+            enabled: col_bool(rows, i, 3u64),
+            config_json: col_str(rows, i, 4u64)?,
+            updated_at_ms: col_i64_req(rows, i, 5u64)?,
+        })
+    }
+    out
+}
+
+pub fn Store.get_destination(mut store: Store, id: str) -> Option<DestinationRecord> needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(
+        mut store.db,
+        "SELECT id, kind, name, enabled, config_json, updated_at_ms FROM destinations WHERE id = ?",
+        [val_text(id)],
+    )?
+    if rows.is_empty() {
+        return .None
+    }
+    .Some(DestinationRecord {
+        id: col_str(rows, 0u64, 0u64)?,
+        kind: col_str(rows, 0u64, 1u64)?,
+        name: col_str(rows, 0u64, 2u64)?,
+        enabled: col_bool(rows, 0u64, 3u64),
+        config_json: col_str(rows, 0u64, 4u64)?,
+        updated_at_ms: col_i64_req(rows, 0u64, 5u64)?,
+    })
+}
+
+pub fn Store.upsert_destination(mut store: Store, rec: DestinationRecord) needs { std.sys.Fs } fails { Error } {
+    let _ = exec_params(
+        mut store.db,
+        "INSERT OR REPLACE INTO destinations (id, kind, name, enabled, config_json, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?)",
+        [
+            val_text(rec.id),
+            val_text(rec.kind),
+            val_text(rec.name),
+            val_bool(rec.enabled),
+            val_text(rec.config_json),
+            val_i64(rec.updated_at_ms),
+        ],
+    )?
+}
+
+pub fn Store.delete_destination(mut store: Store, id: str) -> bool needs { std.sys.Fs } fails { Error } {
+    let n = exec_params(mut store.db, "DELETE FROM destinations WHERE id = ?", [val_text(id)])?
+    n > 0
 }

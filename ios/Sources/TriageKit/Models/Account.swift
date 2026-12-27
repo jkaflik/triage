@@ -71,9 +71,11 @@ public struct Principal: Codable, Hashable, Sendable {
     public var authMethod: String
     /// The external Watchdog that listens for this server, or `nil` if the operator has not published one.
     public var watchdog: WatchdogConfig?
+    /// This account's name and avatar, when the server supports profiles.
+    public var profile: UserProfile?
 
     enum CodingKeys: String, CodingKey {
-        case actor, email, groups, scopes, role, watchdog
+        case actor, email, groups, scopes, role, watchdog, profile
         case eligibleContacts = "eligible_contacts"
         case authMethod = "auth_method"
     }
@@ -81,7 +83,7 @@ public struct Principal: Codable, Hashable, Sendable {
     public init(
         actor: String, email: String = "", groups: [String] = [],
         scopes: [PrincipalScope], role: PrincipalRole? = nil, eligibleContacts: [Contact]? = nil, authMethod: String,
-        watchdog: WatchdogConfig? = nil
+        watchdog: WatchdogConfig? = nil, profile: UserProfile? = nil
     ) {
         self.actor = actor
         self.email = email
@@ -91,6 +93,7 @@ public struct Principal: Codable, Hashable, Sendable {
         self.eligibleContacts = eligibleContacts
         self.authMethod = authMethod
         self.watchdog = watchdog
+        self.profile = profile
     }
 
     public init(from decoder: any Decoder) throws {
@@ -104,7 +107,8 @@ public struct Principal: Codable, Hashable, Sendable {
             eligibleContacts: try c.decodeIfPresent([Contact].self, forKey: .eligibleContacts),
             authMethod: try c.value(.authMethod, default: ""),
             // An extra. Nobody may be locked out of the app because of it.
-            watchdog: try? c.decodeIfPresent(WatchdogConfig.self, forKey: .watchdog)
+            watchdog: try? c.decodeIfPresent(WatchdogConfig.self, forKey: .watchdog),
+            profile: try? c.decodeIfPresent(UserProfile.self, forKey: .profile)
         )
     }
 

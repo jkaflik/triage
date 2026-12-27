@@ -2,11 +2,13 @@ import { BellIcon, BellOffIcon, MessageSquareOffIcon, MessageSquareTextIcon, Plu
 import { useState } from "react";
 import { EditSheet, PeoplePicker, saveRecord, SwitchField, TextField } from "@/components/forms";
 import { CommandButton, ConfirmButton, EmptyState, Loaded, Page, PageHeader, Panel, Section } from "@/components/kit";
+import { UserAvatar } from "@/components/user-avatar";
 import { Button } from "@/components/ui/button";
 import { Field, FieldDescription, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { listOf, sentence, slugify } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
-import { useCommand, useContacts, useDevices, useDirectory, useGroups } from "@/lib/queries";
+import { resolveContactProfile, useCommand, useContacts, useDevices, useDirectory, useGroups, useProfiles } from "@/lib/queries";
+import { useApi } from "@/lib/session";
 import type { Contact, ContactGroup } from "@/lib/types";
 
 const newContact = (external: boolean): Contact => ({
@@ -182,6 +184,8 @@ function Reach({ on, icon: On, off: Off, label, warning }: { on: boolean; icon: 
 function ContactList({ contacts, onEdit }: { contacts: Contact[]; onEdit: (c: Contact) => void }) {
   const devices = useDevices().data;
   const { groups } = useDirectory();
+  const profiles = useProfiles().data ?? [];
+  const { me } = useApi();
   const { locale, t, tp } = useI18n();
   return (
     <Panel className="overflow-hidden">
@@ -189,14 +193,22 @@ function ContactList({ contacts, onEdit }: { contacts: Contact[]; onEdit: (c: Co
         {contacts.map((c) => {
           const phones = devices?.filter((d) => d.contact_id === c.id).length;
           const memberOf = groups.filter((g) => g.member_contact_ids.includes(c.id)).map((g) => g.name);
+          const profile = resolveContactProfile(c, profiles, me);
+          const profileName = profile?.display_name?.trim();
+          const displayName = profileName || c.name;
+          const contactNamePrefix = profileName && profileName.toLowerCase() !== c.name.trim().toLowerCase() ? `${c.name} · ` : "";
           return (
             <li key={c.id}>
               <button type="button" onClick={() => onEdit(c)} className="grid w-full grid-cols-1 items-center gap-x-6 gap-y-1.5 px-5 py-3.5 text-left outline-none transition-colors hover:bg-muted/50 focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset sm:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)_minmax(0,1fr)_minmax(0,1fr)]">
-                <span className="flex min-w-0 flex-col">
-                  <span className="truncate font-medium">{c.name}</span>
-                  <span className="truncate text-sm text-muted-foreground">
-                    {sentence(c.role)}
-                    {memberOf.length > 0 && t("contacts.inGroups", { groups: listOf(memberOf, locale) })}
+                <span className="flex min-w-0 items-center gap-3">
+                  <UserAvatar name={displayName} avatarUrl={profile?.avatar_data_url} size="sm" />
+                  <span className="flex min-w-0 flex-col">
+                    <span className="truncate font-medium">{displayName}</span>
+                    <span className="truncate text-sm text-muted-foreground">
+                      {contactNamePrefix}
+                      {sentence(c.role)}
+                      {memberOf.length > 0 && t("contacts.inGroups", { groups: listOf(memberOf, locale) })}
+                    </span>
                   </span>
                 </span>
                 <span className="text-sm">{c.phone || <span className="text-muted-foreground">{t("contacts.noPhone")}</span>}</span>

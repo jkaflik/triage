@@ -35,6 +35,8 @@ interface SessionActions {
   signOut: () => void;
   setBaseUrl: (url: string) => void;
   retry: () => void;
+  /** Re-reads `/api/auth/me` after the signed-in user edits their own profile. */
+  refreshMe: () => Promise<void>;
 }
 
 const SessionContext = createContext<(SessionActions & { state: SessionState }) | null>(null);
@@ -400,6 +402,16 @@ export function SessionProvider({ children }: { children: ReactNode }) {
         void boot();
       },
       retry: () => void boot(),
+      refreshMe: async () => {
+        if (state.phase !== "ready") return;
+        const { client, sessionId } = state;
+        const id = bootId.current;
+        const me = await client.query<Principal>("/api/auth/me");
+        if (id !== bootId.current) return;
+        setState((prev) =>
+          prev.phase === "ready" && prev.sessionId === sessionId && prev.client === client ? { ...prev, me } : prev,
+        );
+      },
     }),
     [state, baseUrl, boot, disposeRevalidator, queryClient],
   );

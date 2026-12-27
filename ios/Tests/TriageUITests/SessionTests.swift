@@ -1527,6 +1527,202 @@ private func makeStore(_ server: FakeServer) throws -> IncidentStore {
     }
 }
 
+@MainActor @Suite(.language("en")) struct TriageProfileSessionTests {
+    private let server = FakeServer()
+    private let defaults = UserDefaults(suiteName: "triage-profile-tests-\(UUID().uuidString)")!
+    private let home = try! ServerConfiguration(userInput: "triage.example.com")
+
+    private func session(_ credentials: InMemoryCredentialStore = .init()) -> TriageSession {
+        TriageSession(
+            credentials: credentials, transport: server,
+            pushSystem: PushSystem(
+                supportsCriticalAlerts: false,
+                permissions: {
+                    PushPermissions(isDetermined: true, isAllowed: true, timeSensitive: .enabled, criticalAlerts: .notSupported)
+                },
+                requestAuthorization: {}, requestDeviceToken: {}, stopNotifications: {}
+            ),
+            network: AlwaysOnline(), environment: .development, defaults: defaults
+        )
+    }
+
+    private func profileJSON(
+        ownerKey: String = "owner", actor: String = "owner", displayName: String,
+        avatarDataURL: String = "", updatedAtMs: Int64
+    ) -> String {
+        #"{"owner_key":"\#(ownerKey)","actor":"\#(actor)","display_name":"\#(displayName)","avatar_data_url":"\#(avatarDataURL)","updated_at_ms":\#(updatedAtMs)}"#
+    }
+
+    private func meJSON(profile: String) -> String {
+        "{\"actor\":\"owner\",\"scopes\":[\"Admin\"],\"auth_method\":\"bearer\",\"profile\":\(profile)}"
+    }
+
+    @Test func updateMyProfileUpdatesPrincipalCacheAndStoredSession() async throws {
+        let credentials = InMemoryCredentialStore()
+        let owner = profileJSON(displayName: "Owner", updatedAtMs: 100)
+        let other = profileJSON(ownerKey: "other", actor: "other@example.com", displayName: "Other", updatedAtMs: 50)
+        server.set("GET /api/auth/me", 200, meJSON(profile: owner))
+        server.set("GET /api/contacts", 200, #"[{"id":"owner","name":"Primary responder","push_enabled":true}]"#)
+        server.set("GET /api/profiles", 200, "[\(owner),\(other)]")
+        let session = session(credentials)
+        try await session.signIn(server: home, apiToken: "token")
+        await session.refreshPaging()
+        #expect(session.profiles.map(\.actor) == ["owner", "other@example.com"])
+        #expect(session.myProfile?.displayName == "Owner")
+
+        let avatar = "data:image/png;base64,iVBORw0KGgo="
+        server.set("PUT /api/profile", 200, profileJSON(displayName: "Jane Rivera", avatarDataURL: avatar, updatedAtMs: 200))
+        let saved = try await session.updateMyProfile(displayName: "  Jane Rivera  ", avatarDataURL: avatar, clearAvatar: false)
+        #expect(saved.displayName == "Jane Rivera")
+        let body = try #require(server.body("PUT /api/profile"))
+        #expect(body["display_name"] as? String == "Jane Rivera")
+        #expect(body["avatar_data_url"] as? String == avatar)
+        #expect(body["clear_avatar"] == nil)
+        #expect(session.principal?.profile?.displayName == "Jane Rivera")
+        #expect(session.myProfile?.displayName == "Jane Rivera")
+        #expect(session.profile(forActor: "owner")?.displayName == "Jane Rivera")
+        #expect(session.profiles.map(\.displayName) == ["Jane Rivera", "Other"])
+        #expect(credentials.load()?.profile?.displayName == "Jane Rivera")
+        #expect(credentials.load()?.profile?.avatarDataURL == avatar)
+        #expect(!session.needsSignIn)
+
+        server.set("PUT /api/profile", 200, profileJSON(displayName: "Jane Rivera", updatedAtMs: 300))
+        _ = try await session.updateMyProfile(displayName: "Jane Rivera", avatarDataURL: nil, clearAvatar: true)
+        let clearBody = try #require(server.body("PUT /api/profile"))
+        #expect(clearBody["clear_avatar"] as? Bool == true)
+        #expect(clearBody["avatar_data_url"] == nil)
+        #expect(session.principal?.profile?.avatarDataURL == "")
+        #expect(session.myProfile?.avatarDataURL == "")
+        #expect(credentials.load()?.profile?.avatarDataURL == "")
+        #expect(session.profiles.count == 2)
+    }
+
+    @Test func profilesTolerateServersWithoutProfileRoutes() async throws {
+        let credentials = InMemoryCredentialStore()
+        let owner = profileJSON(displayName: "Owner", updatedAtMs: 1)
+        server.set("GET /api/auth/me", 200, meJSON(profile: owner))
+        server.set("GET /api/contacts", 200, "[]")
+        // No /api/profile or /api/profiles routes: an older server answers 404.
+        let session = session(credentials)
+        try await session.signIn(server: home, apiToken: "token")
+        await session.refreshPaging()
+        #expect(session.connected != nil && !session.needsSignIn)
+        #expect(server.count("GET /api/profiles") >= 1)
+        #expect(session.profiles.map(\.displayName) == ["Owner"])
+        #expect(session.myProfile?.displayName == "Owner")
+        #expect(session.profile(forActor: "owner")?.displayName == "Owner")
+        #expect(session.profile(forActor: "system:escalation") == nil)
+        #expect(credentials.load()?.profile?.displayName == "Owner")
+    }
+
+    @Test func myProfileNeverFallsBackToAnotherUser() async throws {
+        // A restored sign-in without a stored profile must not wear someone else's avatar from the directory.
+        let restored = session(InMemoryCredentialStore(StoredSession(server: home, credential: .apiToken("token"))))
+        #expect(restored.connected != nil && restored.principal == nil)
+        let other = profileJSON(ownerKey: "other", actor: "other@example.com", displayName: "Other", updatedAtMs: 5)
+        server.set("GET /api/profiles", 200, "[\(other)]")
+        await restored.connected?.store.loadProfiles()
+        #expect(restored.profiles.map(\.displayName) == ["Other"])
+        #expect(restored.myProfile == nil)
+
+        // Even with a known actor, a shared email local part is not proof of identity.
+        server.set("GET /api/auth/me", 200, #"{"actor":"owner@example.com","email":"owner@example.com","scopes":["Admin"],"auth_method":"bearer"}"#)
+        server.set("GET /api/contacts", 200, "[]")
+        let decoy = profileJSON(
+            ownerKey: "owner-elsewhere", actor: "owner@different.example", displayName: "Decoy", updatedAtMs: 6
+        )
+        server.set("GET /api/profiles", 200, "[\(other),\(decoy)]")
+        let signedIn = session()
+        try await signedIn.signIn(server: home, apiToken: "token")
+        await signedIn.refreshPaging()
+        #expect(signedIn.principal?.profile == nil)
+        #expect(signedIn.profiles.map(\.displayName) == ["Other", "Decoy"])
+        #expect(signedIn.myProfile == nil)
+
+        // A profile stored with this sign-in is verified and remains usable before /api/auth/me answers.
+        let stored = UserProfile(ownerKey: "owner", actor: "owner@example.com", displayName: "Stored Me", updatedAtMs: 3)
+        let withStored = session(
+            InMemoryCredentialStore(StoredSession(server: home, credential: .apiToken("token"), profile: stored))
+        )
+        server.set("GET /api/profiles", 200, "[\(other)]")
+        await withStored.connected?.store.loadProfiles()
+        #expect(withStored.profiles.contains(where: { $0.actor == "other@example.com" }))
+        #expect(withStored.myProfile == stored)
+    }
+
+    @Test func changingProfileDuringTokenRefreshDoesNotEndTheSession() async throws {
+        let oldProfile = UserProfile(ownerKey: "owner", actor: "owner", displayName: "Old Name", updatedAtMs: 10)
+        let newProfile = UserProfile(
+            ownerKey: "owner", actor: "owner", displayName: "New Name",
+            avatarDataURL: "data:image/png;base64,AAAA", updatedAtMs: 20
+        )
+        let tokens = OIDCTokens(
+            bearerToken: "stale", refreshToken: "rt", expiresAt: Date().addingTimeInterval(-60),
+            tokenEndpoint: home.baseURL.appending(path: "api/auth/oidc/refresh"), exchangeMode: .server,
+            clientID: "triage-ios", issuer: "https://auth.example.com"
+        )
+        let stored = StoredSession(server: home, sessionID: "s1", credential: .oidc(tokens), profile: oldProfile)
+        let credentials = InMemoryCredentialStore(stored)
+        let session = session(credentials)
+        #expect(session.connected != nil && session.myProfile == oldProfile)
+
+        server.refuse(bearer: "stale")
+        let gate = Gate()
+        server.hold("POST /api/auth/oidc/refresh", gate)
+        server.set("POST /api/auth/oidc/refresh", 200, #"{"access_token":"fresh","refresh_token":"rt2","expires_in":300}"#)
+        server.set(
+            "GET /api/auth/me", 200,
+            #"{"actor":"owner","scopes":["Admin"],"auth_method":"oidc","profile":{"owner_key":"owner","actor":"owner","display_name":"New Name","avatar_data_url":"data:image/png;base64,AAAA","updated_at_ms":20}}"#
+        )
+        server.set("GET /api/contacts", 200, "[]")
+        server.set("GET /api/profiles", 200, "[]")
+
+        let refreshing = Task { await session.refreshPaging() }
+        await eventually("the refresh starts") { server.count("POST /api/auth/oidc/refresh") == 1 }
+        // A profile save lands while the token refresh is in flight.
+        var during = try #require(credentials.load())
+        during.profile = newProfile
+        credentials.save(during)
+        gate.open()
+        await refreshing.value
+
+        #expect(!session.needsSignIn)
+        let now = try #require(credentials.load())
+        #expect(now.profile == newProfile)
+        guard case .oidc(let fresh) = now.credential else { Issue.record("credential was not refreshed"); return }
+        #expect(fresh.bearerToken == "fresh")
+        #expect(session.principal?.profile?.displayName == "New Name")
+        #expect(session.myProfile?.displayName == "New Name")
+        #expect(session.profiles.map(\.displayName) == ["New Name"])
+        #expect(server.bearers.contains("Bearer fresh"))
+    }
+}
+
+@MainActor @Suite(.language("en")) struct IncidentStoreProfileTests {
+    @Test func loadsProfilesAndKeepsTheNewerUpdate() async throws {
+        let server = FakeServer()
+        let store = try makeStore(server)
+        await store.loadProfiles() // 404 is quiet
+        #expect(store.profiles.isEmpty)
+
+        let owner = #"{"owner_key":"owner","actor":"owner","display_name":"Owner","updated_at_ms":10}"#
+        let other = #"{"owner_key":"other","actor":"other@example.com","display_name":"Other","updated_at_ms":5}"#
+        server.set("GET /api/profiles", 200, "[\(owner),\(other)]")
+        await store.loadProfiles()
+        #expect(store.profiles.map(\.displayName) == ["Owner", "Other"])
+
+        store.upsertProfile(UserProfile(ownerKey: "owner", actor: "owner", displayName: "New Name", updatedAtMs: 20))
+        #expect(store.profiles.map(\.displayName) == ["New Name", "Other"])
+        // A stale list never overwrites the newer local profile.
+        await store.loadProfiles()
+        #expect(store.profiles.map(\.displayName) == ["New Name", "Other"])
+
+        server.set("GET /api/profiles", 500, "")
+        await store.loadProfiles()
+        #expect(store.profiles.map(\.displayName) == ["New Name", "Other"])
+    }
+}
+
 @MainActor @Suite(.language("en")) struct PresentationTests {
     @Test func formatsCountdown() {
         #expect(EscalationCard.clock(179.2) == "3:00")
@@ -1557,5 +1753,15 @@ private func makeStore(_ server: FakeServer) throws -> IncidentStore {
         let alarm = IncidentEvent(id: "2", incidentID: "i", eventType: "incident_false_alarm", actor: "owner", message: "Marked as false alarm by owner: Courier", createdAtMs: 0)
         #expect(TimelineSection.style(alarm).detail == "Courier")
         #expect(TimelineSection.actor("source:frigate") == "Frigate" && TimelineSection.actor("owner") == "owner")
+    }
+
+    @Test func resolvesPeopleForTimelineRows() {
+        let profile = UserProfile(ownerKey: "owner", actor: "owner", displayName: "Jane Rivera", updatedAtMs: 1)
+        #expect(TimelineSection.isHumanActor("owner") && TimelineSection.isHumanActor("sam@example.com"))
+        #expect(!TimelineSection.isHumanActor("system:escalation") && !TimelineSection.isHumanActor("source:frigate"))
+        #expect(TimelineSection.person(for: "owner", profiles: [profile])?.name == "Jane Rivera")
+        #expect(TimelineSection.person(for: "stranger", profiles: [profile])?.name == "stranger")
+        #expect(TimelineSection.person(for: "system:escalation", profiles: [profile]) == nil)
+        #expect(UserProfile(ownerKey: "o", actor: "handle", displayName: "  ").shownName == "handle")
     }
 }

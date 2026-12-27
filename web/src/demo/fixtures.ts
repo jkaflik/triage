@@ -2,11 +2,13 @@
 import type {
   Contact,
   ContactGroup,
+  Destination,
   Device,
   EscalationPath,
   EscalationStep,
   MessageTemplate,
   RoutingRule,
+  UserProfile,
 } from "@/lib/types";
 
 export const contacts: Contact[] = [
@@ -45,8 +47,8 @@ export const paths: EscalationPath[] = [
     steps: [
       step({ step_index: 0, delay_sec: 0, channel: "IosPush", template_id: "push-standard", target_contact_ids: ["primary-on-call"] }),
       step({ step_index: 1, delay_sec: 60, channel: "IosCritical", template_id: "push-critical", target_group_ids: ["responders"] }),
-      step({ step_index: 2, delay_sec: 180, channel: "HardwareSms", template_id: "sms-page", target_group_ids: ["responders"], cancel_template_id: "sms-cancel" }),
-      step({ step_index: 3, delay_sec: 480, channel: "HardwareSms", template_id: "sms-help", target_group_ids: ["on-site-help"], cancel_template_id: "sms-cancel", on_delivery_error: "WaitNormal", repeat_every_sec: 900 }),
+      step({ step_index: 2, delay_sec: 180, channel: "HardwareSms", template_id: "sms-page", target_group_ids: ["responders"], cancel_template_id: "sms-cancel", destination_id: "sms-primary" }),
+      step({ step_index: 3, delay_sec: 480, channel: "HardwareSms", template_id: "sms-help", target_group_ids: ["on-site-help"], cancel_template_id: "sms-cancel", destination_id: "sms-primary", on_delivery_error: "WaitNormal", repeat_every_sec: 900 }),
     ],
   },
   {
@@ -78,5 +80,34 @@ export const rules: RoutingRule[] = [
 export const devices = (now: number): Device[] => [
   { id: "phone-primary", contact_id: "primary-on-call", name: "Primary phone", platform: "ios", environment: "production", critical_alerts_enabled: true, live_activities_enabled: true, registered_at_ms: now - 40 * 86_400_000, last_seen_at_ms: now - 6 * 60_000 },
   { id: "phone-secondary", contact_id: "secondary-on-call", name: "Secondary phone", platform: "ios", environment: "production", critical_alerts_enabled: true, live_activities_enabled: false, registered_at_ms: now - 31 * 86_400_000, last_seen_at_ms: now - 3 * 3_600_000 },
-  { id: "phone-facilities", contact_id: "facilities-lead", name: "Facilities phone", platform: "ios", environment: "production", critical_alerts_enabled: false, live_activities_enabled: false, registered_at_ms: now - 12 * 86_400_000, last_seen_at_ms: now - 4 * 86_400_000 },
+  { id: "phone-facilities", contact_id: "facilities-lead", name: "Facilities phone", platform: "ios", environment: "production", critical_alerts_enabled: false, live_activities_enabled: false, registered_at_ms: now - 12 * 86_400_000, last_seen_at_ms: now - 4 * 3_600_000 },
+];
+
+export const profiles = (now: number): UserProfile[] => [
+  { owner_key: "demo-operator", actor: "demo-operator", display_name: "Demo Operator", avatar_data_url: "", updated_at_ms: now - 3 * 86_400_000 },
+  { owner_key: "primary-on-call", actor: "primary-on-call", display_name: "Alex Morgan", avatar_data_url: "", updated_at_ms: now - 12 * 86_400_000 },
+  { owner_key: "secondary-on-call", actor: "secondary-on-call", display_name: "Sam Taylor", avatar_data_url: "", updated_at_ms: now - 8 * 86_400_000 },
+];
+
+export const destinations = (now: number): Destination[] => [
+  {
+    id: "sms-primary",
+    kind: "hardware_sms",
+    name: "Primary SMS gateway",
+    enabled: true,
+    sms: {
+      mode: "mock",
+      gateway_url: "",
+      test_redirect_phone: "+15550199",
+      test_prefix: "[TEST] ",
+      auth_username: "",
+      has_auth_secret: false,
+      auth_header: "Authorization",
+      from_number: "",
+      device_path: "/dev/ttyUSB2",
+      baud_rate: 115200,
+    },
+    updated_at_ms: now - 20 * 86_400_000,
+    effective_test_redirect_configured: true,
+  },
 ];

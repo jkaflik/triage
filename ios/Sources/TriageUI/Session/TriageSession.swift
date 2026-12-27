@@ -54,6 +54,50 @@ public final class TriageSession {
     /// Incident ids on the navigation stack.
     public var path: [String] = []
 
+    /// Names and avatars of people on this server, loaded with the session's refresh and when an incident opens.
+    public var profiles: [UserProfile] { connected?.store.profiles ?? [] }
+    /// The profile persisted with this sign-in, verified when it was saved from the server.
+    private var storedProfile: UserProfile?
+
+    /// The signed-in account's own profile. Never another person's: only the server's own answer for `me`, an
+    /// exact owner-key/actor match for `me`, or the profile stored with this sign-in is returned.
+    public var myProfile: UserProfile? {
+        if let profile = principal?.profile { return profile }
+        var candidates: [UserProfile] = []
+        if let me = principal {
+            candidates.append(contentsOf: profiles.filter { Self.belongsTo($0, principal: me) })
+        }
+        if let storedProfile { candidates.append(storedProfile) }
+        var best: UserProfile?
+        for candidate in candidates {
+            if let current = best {
+                if candidate.updatedAtMs > current.updatedAtMs { best = candidate }
+            } else {
+                best = candidate
+            }
+        }
+        return best
+    }
+
+    private static func belongsTo(_ profile: UserProfile, principal me: Principal) -> Bool {
+        let actor = me.actor.trimmingCharacters(in: .whitespacesAndNewlines)
+        let email = me.email.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !profile.ownerKey.isEmpty {
+            if !actor.isEmpty, profile.ownerKey == actor { return true }
+            if !email.isEmpty, profile.ownerKey == email { return true }
+        }
+        if !profile.actor.isEmpty {
+            if !actor.isEmpty, profile.actor.caseInsensitiveCompare(actor) == .orderedSame { return true }
+            if !email.isEmpty, profile.actor.caseInsensitiveCompare(email) == .orderedSame { return true }
+        }
+        return false
+    }
+
+    /// Finds a person's profile for an incident or timeline actor.
+    public func profile(forActor actor: String) -> UserProfile? {
+        resolveProfile(forActor: actor, in: profiles, fallbackMe: principal)
+    }
+
     @ObservationIgnored public weak var activitySink: (any IncidentActivitySink)? {
         didSet { connected?.store.activitySink = activitySink }
     }
@@ -230,6 +274,9 @@ public final class TriageSession {
         let store = IncidentStore(api: api)
         store.activitySink = activitySink
         store.account = account
+        // This stored profile belongs to the session just connected, never to a previous one.
+        storedProfile = session.profile
+        if let profile = session.profile { store.upsertProfile(profile) }
         store.onUnauthenticated = { [weak self] in self?.needsSignIn = true }
         let health = APIHealthMonitor(
             api: api, transport: transport, network: network, watchdog: session.watchdog,
@@ -253,6 +300,8 @@ public final class TriageSession {
     public func refreshPaging() async {
         guard let connected else { return }
         let number = connected.push.beginRefresh()
+        // Profiles are an extra: never let them delay or fail the paging setup.
+        async let listedProfiles: Void = connected.store.loadProfiles()
         let me = try? await connected.api.fetchMe()
         guard connected.push === self.connected?.push, !Task.isCancelled else { return }
         if me != nil { connected.health.recordContact() }
@@ -265,10 +314,43 @@ public final class TriageSession {
             connected.store.account = account
             connected.health.setWatchdog(me.watchdog)
             await storeWatchdog(of: connected)
+            if let profile = me.profile, connected.push === self.connected?.push {
+                storedProfile = profile
+                connected.store.upsertProfile(profile)
+                try? await vault.setProfile(profile, for: connected.identity)
+            }
         } else if hasStaleWatchdog(connected.identity) {
             await storeWatchdog(of: connected)
         }
         await connected.push.refresh(principal: me, number: number)
+        await listedProfiles
+        // A refresh may have brought a newer own profile through the list after the answer above.
+        if let profile = principal?.profile, connected.push === self.connected?.push {
+            connected.store.upsertProfile(profile)
+        }
+    }
+
+    // MARK: Profile
+
+    /// Changes the signed-in account's name and avatar on the server, then reflects the reply everywhere.
+    @discardableResult
+    public func updateMyProfile(
+        displayName: String, avatarDataURL: String?, clearAvatar: Bool
+    ) async throws -> UserProfile {
+        guard let connected else { throw TriageAPIError.unauthenticated }
+        let name = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let profile = try await connected.api.updateProfile(
+            displayName: name, avatarDataURL: clearAvatar ? nil : avatarDataURL, clearAvatar: clearAvatar
+        )
+        guard connected.push === self.connected?.push else { throw CancellationError() }
+        if var me = principal {
+            me.profile = profile
+            principal = me
+        }
+        storedProfile = profile
+        connected.store.upsertProfile(profile)
+        try? await vault.setProfile(profile, for: connected.identity)
+        return profile
     }
 
     /// Shows the system prompt if iOS still allows it.
@@ -433,6 +515,7 @@ public final class TriageSession {
     ) async throws {
         var session = session
         session.watchdog = me.watchdog // from the new account's own reply, never what the last one left
+        session.profile = me.profile
         do {
             try checkCurrent(attempt)
             if startsOver {
@@ -495,6 +578,7 @@ public final class TriageSession {
         connected?.invalidate()
         connected = nil
         principal = nil
+        storedProfile = nil
         server = nil
         needsSignIn = false
         isSetUp = false

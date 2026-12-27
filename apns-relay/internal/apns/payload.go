@@ -333,10 +333,12 @@ func normalizeEnvironment(env, defaultEnv string) (string, error) {
 		normalized = EnvironmentProduction
 	}
 	switch normalized {
-	case EnvironmentProduction, EnvironmentSandbox:
-		return normalized, nil
+	case EnvironmentProduction:
+		return EnvironmentProduction, nil
+	case EnvironmentSandbox, "development":
+		return EnvironmentSandbox, nil
 	default:
-		return "", fmt.Errorf("environment must be %q or %q", EnvironmentProduction, EnvironmentSandbox)
+		return "", fmt.Errorf("environment must be %q, %q, or %q", EnvironmentProduction, EnvironmentSandbox, "development")
 	}
 }
 

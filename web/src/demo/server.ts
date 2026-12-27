@@ -3,6 +3,8 @@
  * same engine rules (routing, grace, escalation, exact-once cancels, idempotency, audit), holds
  * everything in memory and sends nothing anywhere.
  */
+import { isSafeAvatarUrl } from "@/lib/avatar";
+import { pathsReferencingDestination } from "@/lib/destinations";
 import { evaluateRouting, isClosed, minuteOfDayUtc, planCancels, renderTemplate, resolveStepTargets, sanitizePlainText, scaledDelayMs, severityRank, snake } from "@/lib/domain";
 import { ApiError, type ApiRequest, type StreamHandlers, type Transport } from "@/lib/http";
 import { tStatic } from "@/lib/i18n";
@@ -12,6 +14,8 @@ import type {
   Contact,
   ContactGroup,
   DeliveryAttempt,
+  DeliveryStatus,
+  Destination,
   DispatchedNotification,
   EscalationPath,
   EscalationRun,
@@ -22,7 +26,12 @@ import type {
   RoutingRule,
   Severity,
   SignalKind,
+  SmsDestinationConfigInput,
+  SmsDestinationConfigView,
+  SmsDispatchPlan,
+  SmsGatewayMode,
   SourceConfig,
+  UserProfile,
 } from "@/lib/types";
 import * as fixtures from "./fixtures";
 import catalog from "./operations.json";
@@ -67,15 +76,56 @@ class DemoServer {
   private paths = new Map(fixtures.paths.map((p) => [p.id, p]));
   private rules = new Map(fixtures.rules.map((r) => [r.id, r]));
   private devices = new Map(fixtures.devices(Date.now()).map((d) => [d.id, d]));
+  private profiles = new Map(fixtures.profiles(Date.now()).map((p) => [p.owner_key, p]));
+  private destinations = new Map(fixtures.destinations(Date.now()).map((d) => [d.id, d]));
   private sources: SourceConfig[];
   private listeners = new Set<StreamHandlers>();
 
   constructor() {
     const now = Date.now();
     this.sources = [
-      { source_type: "alertmanager", source_id: "default", enabled: true, config_json: '{"base_url":"https://alertmanager.example.com"}', updated_at_ms: now - 20 * 86_400_000 },
-      { source_type: "frigate", source_id: "default", enabled: true, config_json: '{"base_url":"https://nvr.example.com","min_score":0.75}', updated_at_ms: now - 9 * 86_400_000 },
-      { source_type: "frigate", source_id: "annex", enabled: false, config_json: '{"base_url":"https://annex-nvr.example.com"}', updated_at_ms: now - 2 * 86_400_000 },
+      {
+        source_type: "alertmanager",
+        source_id: "default",
+        enabled: true,
+        config_json: JSON.stringify({
+          alertmanager_url: "http://alertmanager.example.com:9093",
+          troubleshoot_url: "https://runbooks.example.com",
+        }),
+        updated_at_ms: now - 20 * 86_400_000,
+      },
+      {
+        source_type: "frigate",
+        source_id: "default",
+        enabled: true,
+        config_json: JSON.stringify({
+          base_url: "https://nvr.example.com",
+          go2rtc_url: "https://nvr.example.com:1984",
+          correlation_scope: "camera",
+          min_score: 0.75,
+          tracked_labels: ["person", "car"],
+          known_sub_labels: ["delivery-driver"],
+          require_alarm_armed: false,
+          alarm_cache_max_stale_ms: 300_000,
+        }),
+        updated_at_ms: now - 9 * 86_400_000,
+      },
+      {
+        source_type: "frigate",
+        source_id: "annex",
+        enabled: false,
+        config_json: JSON.stringify({
+          base_url: "https://annex-nvr.example.com",
+          go2rtc_url: "https://annex-nvr.example.com:1984",
+          correlation_scope: "camera",
+          min_score: 0.8,
+          tracked_labels: ["person"],
+          known_sub_labels: [],
+          require_alarm_armed: true,
+          alarm_cache_max_stale_ms: 120_000,
+        }),
+        updated_at_ms: now - 2 * 86_400_000,
+      },
     ];
     this.seed(now);
     setInterval(() => this.runDue(Date.now()), 500);
@@ -301,7 +351,7 @@ class DemoServer {
     contact: Contact,
     { title, body, step, now }: { title: string; body: string; step: EscalationPath["steps"][number]; now: number },
   ): boolean {
-    const attempt = (destination: string, text: string, error = "") => {
+    const attempt = (destination: string, text: string, error = "", redirectTo?: string) => {
       const status = error ? "Failed" : inc.dry_run ? "SkippedDryRun" : "Sent";
       this.attempts.push({
         id: this.id("del", now),
@@ -323,7 +373,7 @@ class DemoServer {
       const redirected = channel === "HardwareSms" && inc.is_test;
       this.dispatches.push({
         channel,
-        destination: redirected ? REDIRECT_PHONE : destination,
+        destination: redirected ? (redirectTo || REDIRECT_PHONE) : destination,
         original_destination: destination,
         title: channel === "HardwareSms" ? "" : title,
         body: text,
@@ -336,9 +386,19 @@ class DemoServer {
     };
     if (channel === "HardwareSms") {
       if (!contact.sms_enabled) return false;
-      const text = inc.is_test && !body.startsWith("[TEST] ") ? `[TEST] ${body}` : body;
+      const selected =
+        (step.destination_id ? this.destinations.get(step.destination_id) : undefined) ??
+        [...this.destinations.values()].find((d) => d.kind === "hardware_sms" && d.enabled) ??
+        [...this.destinations.values()][0];
+      const prefix = selected?.sms.test_prefix || "[TEST] ";
+      const text = inc.is_test && !body.startsWith(prefix) ? `${prefix}${body}` : body;
       const reachable = Boolean(contact.phone.trim());
-      attempt(contact.phone, text, reachable ? "" : tStatic("demo.errEmptyPhone"));
+      attempt(
+        contact.phone,
+        text,
+        reachable ? "" : tStatic("demo.errEmptyPhone"),
+        inc.is_test ? selected?.sms.test_redirect_phone.trim() || REDIRECT_PHONE : undefined,
+      );
       return reachable;
     }
     if (!contact.push_enabled) return false;
@@ -495,6 +555,57 @@ class DemoServer {
 
   // --- API -------------------------------------------------------------------------------------
 
+  private profileFor(actor: string, now: number): UserProfile {
+    const existing = this.profiles.get(actor);
+    if (existing) return existing;
+    const created: UserProfile = { owner_key: actor, actor, display_name: actor, avatar_data_url: "", updated_at_ms: now };
+    this.profiles.set(actor, created);
+    return created;
+  }
+
+  private destinationView(destination: Destination): Destination {
+    return {
+      ...destination,
+      effective_test_redirect_configured: Boolean(destination.sms.test_redirect_phone.trim() || REDIRECT_PHONE),
+    };
+  }
+
+  private credentialContextChanged(input: Partial<SmsDestinationConfigInput>, existing: Destination): boolean {
+    const mode = input.mode ?? existing.sms.mode;
+    const gatewayUrl = typeof input.gateway_url === "string" ? input.gateway_url.trim() : existing.sms.gateway_url.trim();
+    const authHeader =
+      (typeof input.auth_header === "string" ? input.auth_header.trim() || "Authorization" : existing.sms.auth_header.trim() || "Authorization");
+    const authUsername = typeof input.auth_username === "string" ? input.auth_username.trim() : existing.sms.auth_username.trim();
+    return (
+      mode !== existing.sms.mode ||
+      gatewayUrl !== existing.sms.gateway_url.trim() ||
+      authHeader !== (existing.sms.auth_header.trim() || "Authorization") ||
+      authUsername !== existing.sms.auth_username.trim()
+    );
+  }
+
+  private resolveSmsView(input: Partial<SmsDestinationConfigInput>, existing?: Destination): SmsDestinationConfigView | null {
+    const modes: SmsGatewayMode[] = ["mock", "hilink", "android_sms_gateway", "http_json", "twilio", "at_serial"];
+    const mode = (input.mode ?? existing?.sms.mode ?? "mock") as SmsGatewayMode;
+    if (!modes.includes(mode)) return null;
+    const previous = existing?.sms;
+    let hasAuthSecret = previous?.has_auth_secret ?? false;
+    if (input.clear_auth_secret === true) hasAuthSecret = false;
+    else if (typeof input.auth_secret === "string" && input.auth_secret.length > 0) hasAuthSecret = true;
+    return {
+      mode,
+      gateway_url: typeof input.gateway_url === "string" ? input.gateway_url : (previous?.gateway_url ?? ""),
+      test_redirect_phone: typeof input.test_redirect_phone === "string" ? input.test_redirect_phone : (previous?.test_redirect_phone ?? ""),
+      test_prefix: typeof input.test_prefix === "string" ? input.test_prefix : (previous?.test_prefix ?? "[TEST] "),
+      auth_username: typeof input.auth_username === "string" ? input.auth_username : (previous?.auth_username ?? ""),
+      has_auth_secret: hasAuthSecret,
+      auth_header: typeof input.auth_header === "string" ? input.auth_header : (previous?.auth_header ?? "Authorization"),
+      from_number: typeof input.from_number === "string" ? input.from_number : (previous?.from_number ?? ""),
+      device_path: typeof input.device_path === "string" ? input.device_path : (previous?.device_path ?? "/dev/ttyUSB2"),
+      baud_rate: typeof input.baud_rate === "number" && Number.isFinite(input.baud_rate) ? input.baud_rate : (previous?.baud_rate ?? 115200),
+    };
+  }
+
   private log(operation: string, actor: string, target: string, outcome: string, now: number, key?: string) {
     const spec = operations.find((o) => o.operation_id === operation);
     this.audit.unshift({
@@ -516,7 +627,15 @@ class DemoServer {
     if (url.pathname === "/api/operations") return ok(operations);
     if (url.pathname === "/api/audit") return ok(this.audit.slice(0, 100));
     if (url.pathname === "/api/auth/me") {
-      return ok({ actor: ACTOR, email: "operator@example.com", groups: ["triage-admins"], scopes: ["Admin"], role: "admin", auth_method: "demo" });
+      return ok({
+        actor: ACTOR,
+        email: "operator@example.com",
+        groups: ["triage-admins"],
+        scopes: ["Admin"],
+        role: "admin",
+        auth_method: "demo",
+        profile: this.profileFor(ACTOR, now),
+      });
     }
 
     const parts = url.pathname.split("/");
@@ -608,9 +727,33 @@ class DemoServer {
             .slice(0, 100),
         );
       }
+      case "profile_get":
+        return ok(this.profileFor(ACTOR, now));
+      case "profiles_list":
+        return ok([...this.profiles.values()].sort((a, b) => a.display_name.localeCompare(b.display_name) || a.actor.localeCompare(b.actor)));
+      case "profile_update": {
+        const current = this.profileFor(ACTOR, now);
+        let display_name = current.display_name;
+        if (typeof body.display_name === "string") {
+          const trimmed = body.display_name.trim();
+          if ([...trimmed].length > 80) return fail(400, "invalid_input", tStatic("settings.profileNameTooLong"));
+          display_name = trimmed;
+        }
+        let avatar_data_url = current.avatar_data_url;
+        if (body.clear_avatar === true) avatar_data_url = "";
+        if (typeof body.avatar_data_url === "string") {
+          if (body.avatar_data_url !== "" && !isSafeAvatarUrl(body.avatar_data_url)) {
+            return fail(400, "invalid_input", tStatic("demo.errProfileAvatarInvalid"));
+          }
+          avatar_data_url = body.avatar_data_url;
+        }
+        const updated: UserProfile = { ...current, display_name, avatar_data_url, updated_at_ms: now };
+        this.profiles.set(ACTOR, updated);
+        return ok(updated);
+      }
       case "alertmanager_create_silence": {
         this.record(String(body.incident_id), "alertmanager_silence_created", ACTOR, `Created Alertmanager silence for ${String(body.duration_sec)}s`, now);
-        return ok({ silence_id: this.id("sil", now), alertmanager_url: "https://alertmanager.example.com", dispatched: true });
+        return ok({ silence_id: this.id("sil", now), alertmanager_url: "http://alertmanager.example.com:9093", dispatched: true });
       }
       case "alertmanager_troubleshoot":
         return ok({ incident_id: body.incident_id, provider_url: `https://runbooks.example.com?incident_id=${String(body.incident_id)}`, prompt: "" });
@@ -670,6 +813,93 @@ class DemoServer {
         const same = (s: SourceConfig) => s.source_type === record.source_type && s.source_id === record.source_id;
         this.sources = this.sources.some(same) ? this.sources.map((s) => (same(s) ? record : s)) : [...this.sources, record];
         return ok(record);
+      }
+      case "sources_config_delete": {
+        const before = this.sources.length;
+        const source_id = params[1] ?? "default";
+        this.sources = this.sources.filter((s) => !(s.source_type === id && s.source_id === source_id));
+        return ok({ deleted: this.sources.length < before, source_type: id, source_id });
+      }
+      case "destinations_list":
+        return ok(
+          [...this.destinations.values()]
+            .map((destination) => this.destinationView(destination))
+            .sort((a, b) => a.name.localeCompare(b.name)),
+        );
+      case "destinations_create": {
+        const destinationId = String(body.id ?? "").trim();
+        const name = String(body.name ?? "").trim();
+        if (!destinationId || !name) return fail(400, "invalid_input", tStatic("demo.errDestinationInvalid"));
+        if (this.destinations.has(destinationId)) return fail(409, "already_exists", tStatic("demo.errDestinationExists"));
+        const view = this.resolveSmsView((body.sms ?? {}) as Partial<SmsDestinationConfigInput>);
+        if (!view) return fail(400, "invalid_input", tStatic("demo.errDestinationInvalid"));
+        const destination: Destination = {
+          id: destinationId,
+          kind: "hardware_sms",
+          name,
+          enabled: body.enabled !== false,
+          sms: view,
+          updated_at_ms: now,
+        };
+        this.destinations.set(destinationId, destination);
+        return ok(this.destinationView(destination), 201);
+      }
+      case "destinations_update": {
+        const existing = this.destinations.get(id);
+        if (!existing) return fail(404, "not_found", tStatic("demo.errDestinationNotFound"));
+        const name = typeof body.name === "string" ? body.name.trim() : existing.name;
+        if (!name) return fail(400, "invalid_input", tStatic("demo.errDestinationInvalid"));
+        const smsInput = (body.sms ?? {}) as Partial<SmsDestinationConfigInput>;
+        if (existing.sms.has_auth_secret) {
+          const providesSecret = typeof smsInput.auth_secret === "string" && smsInput.auth_secret.trim().length > 0;
+          if (this.credentialContextChanged(smsInput, existing) && smsInput.clear_auth_secret !== true && !providesSecret) {
+            return fail(400, "invalid_input", tStatic("demo.errSecretContextChanged"));
+          }
+        }
+        const view = this.resolveSmsView(smsInput, existing);
+        if (!view) return fail(400, "invalid_input", tStatic("demo.errDestinationInvalid"));
+        const updated: Destination = {
+          ...existing,
+          name,
+          enabled: typeof body.enabled === "boolean" ? body.enabled : existing.enabled,
+          sms: view,
+          updated_at_ms: now,
+        };
+        this.destinations.set(id, updated);
+        return ok(this.destinationView(updated));
+      }
+      case "destinations_delete": {
+        if (pathsReferencingDestination(id, [...this.paths.values()]).length > 0) {
+          return fail(409, "conflict", tStatic("demo.errDestinationInUse"));
+        }
+        return ok({ deleted: this.destinations.delete(id), id });
+      }
+      case "destinations_test": {
+        const destination = this.destinations.get(String(body.destination_id ?? id) || id);
+        if (!destination) return fail(404, "not_found", tStatic("demo.errDestinationNotFound"));
+        if (!destination.enabled) return fail(400, "invalid_input", tStatic("demo.errDestinationDisabled"));
+        const phone = String(body.destination_phone ?? "").trim();
+        const message = String(body.message ?? "").trim();
+        if (!phone) return fail(400, "invalid_input", tStatic("demo.errEmptyPhone"));
+        const redirect = destination.sms.test_redirect_phone.trim() || REDIRECT_PHONE;
+        const prefix = destination.sms.test_prefix || "[TEST] ";
+        const plan: SmsDispatchPlan = {
+          destination_phone: redirect,
+          original_phone: phone,
+          message: `${prefix}${message}`,
+          redirected: redirect !== phone,
+        };
+        let status: DeliveryStatus;
+        let error = "";
+        if (destination.sms.mode === "mock") {
+          status = "SkippedDryRun";
+        } else if (destination.sms.mode === "at_serial") {
+          status = "SkippedDryRun";
+          error = tStatic("demo.errAtSerialUnavailable");
+        } else {
+          status = "Sent";
+        }
+        return ok({ destination_id: destination.id, mode: destination.sms.mode, plan, status, error });
       }
       case "hardware_sms_status":
         return ok({ mode: "mock", gateway_url_configured: false, test_redirect_phone_configured: true, healthy: true });

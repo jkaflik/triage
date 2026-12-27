@@ -59,15 +59,18 @@ public struct StoredSession: Codable, Hashable, Sendable {
     public var credential: Credential
     /// Kept here because it is needed when the server is down, holds a token, and must go when the session goes.
     public var watchdog: WatchdogConfig?
+    /// The account's own name and avatar, so it can be shown before the server answers after a relaunch.
+    public var profile: UserProfile?
 
     public init(
         server: ServerConfiguration, sessionID: String = UUID().uuidString, credential: Credential,
-        watchdog: WatchdogConfig? = nil
+        watchdog: WatchdogConfig? = nil, profile: UserProfile? = nil
     ) {
         self.server = server
         self.sessionID = sessionID
         self.credential = credential
         self.watchdog = watchdog
+        self.profile = profile
     }
 
     public var identity: SessionIdentity { SessionIdentity(server: server, sessionID: sessionID) }

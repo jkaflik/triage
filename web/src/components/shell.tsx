@@ -10,6 +10,7 @@ import {
   RouteIcon,
   ScrollTextIcon,
   SearchIcon,
+  SendIcon,
   Settings2Icon,
   UsersIcon,
   type LucideIcon,
@@ -17,13 +18,14 @@ import {
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { Link, useLocation } from "wouter";
 import { SeverityMeter } from "@/components/incident-badges";
+import { UserAvatar } from "@/components/user-avatar";
 import { Button } from "@/components/ui/button";
 import { CommandDialog, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList } from "@/components/ui/command";
 import { Sheet, SheetContent, SheetDescription, SheetTitle, SheetTrigger } from "@/components/ui/sheet";
 import { statusLabel } from "@/lib/format";
 import type { ConnectionState } from "@/lib/http";
 import { useI18n, type TranslationKey } from "@/lib/i18n";
-import { useCappedIncidents, useIncidents, useLiveUpdates } from "@/lib/queries";
+import { resolveActorProfile, useCappedIncidents, useIncidents, useLiveUpdates, useProfiles } from "@/lib/queries";
 import { ConnectionContext, useApi, useConnection, useIsAdmin, useSession } from "@/lib/session";
 
 interface NavItem {
@@ -58,6 +60,7 @@ const NAV: NavGroup[] = [
     headingKey: "nav.headingSystem",
     items: [
       { href: "/sources", labelKey: "nav.sources", icon: PlugIcon, adminOnly: true },
+      { href: "/destinations", labelKey: "nav.destinations", icon: SendIcon, adminOnly: true },
       { href: "/audit", labelKey: "nav.audit", icon: ScrollTextIcon, adminOnly: true },
       { href: "/operations", labelKey: "nav.operations", icon: BlocksIcon, adminOnly: true },
       { href: "/settings", labelKey: "nav.settings", icon: Settings2Icon },
@@ -115,6 +118,9 @@ function Sidebar({ onNavigate }: { onNavigate?: () => void }) {
   const admin = useIsAdmin();
   const nav = useVisibleNav();
   const { t, tp } = useI18n();
+  const profiles = useProfiles().data ?? [];
+  const profile = resolveActorProfile(me.actor, profiles, me) ?? me.profile ?? undefined;
+  const displayName = profile?.display_name?.trim() || me.actor;
   const waiting = useIncidents().data?.filter((i) => i.status === "New" && !i.is_test).length ?? 0;
   const more = useCappedIncidents()?.new ? "+" : "";
   return (
@@ -171,9 +177,13 @@ function Sidebar({ onNavigate }: { onNavigate?: () => void }) {
           href="/settings"
           onClick={onNavigate}
           title={t("shell.signedInAs", { actor: me.actor })}
-          className="flex items-center justify-between gap-2 border-t border-sidebar-border px-2 pt-4 text-xs text-sidebar-muted hover:text-sidebar-strong"
+          className="flex items-center gap-2.5 border-t border-sidebar-border px-2 pt-4 text-xs text-sidebar-muted hover:text-sidebar-strong"
         >
-          <span className="truncate">{me.actor}</span>
+          <UserAvatar name={displayName} avatarUrl={profile?.avatar_data_url} size="sm" />
+          <span className="flex min-w-0 flex-1 flex-col">
+            <span className="truncate text-sm leading-5 font-medium text-sidebar-strong">{displayName}</span>
+            {displayName !== me.actor && <span className="truncate text-sidebar-muted">{me.actor}</span>}
+          </span>
           <span
             className={cn(
               "shrink-0 rounded px-1.5 py-0.5 text-[0.6875rem]/4 font-medium tracking-[0.01em]",

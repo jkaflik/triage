@@ -13,10 +13,11 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import { useState, type ReactNode } from "react";
+import { ACTOR_TOKEN, ActorMention, interpolateActor } from "@/components/actor";
 import { CHANNEL_ICON, TimeAgo } from "@/components/incident-badges";
 import { Badge } from "@/components/ui/badge";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
-import { actorLabel, channelLabel, day, deliveryLabel, duration, sentence, time } from "@/lib/format";
+import { channelLabel, day, deliveryLabel, duration, sentence, time } from "@/lib/format";
 import { useI18n, type I18nContextValue } from "@/lib/i18n";
 import { useDirectory } from "@/lib/queries";
 import type { ChannelKind, DeliveryAttempt, IncidentEvent } from "@/lib/types";
@@ -42,50 +43,33 @@ function parse(json: string): Record<string, unknown> {
 
 const CHANNEL_BY_NAME: Record<string, ChannelKind> = { ios_push: "IosPush", ios_critical: "IosCritical", hardware_sms: "HardwareSms" };
 
-const ACTOR_TOKEN = "__ACTOR__";
-
-function renderActorTemplate(template: string, actor: ReactNode): ReactNode {
-  const parts = template.split(ACTOR_TOKEN);
-  if (parts.length === 1) return template;
-  return (
-    <>
-      {parts.map((part, idx) => (
-        <span key={idx}>
-          {idx > 0 && actor}
-          {part}
-        </span>
-      ))}
-    </>
-  );
-}
-
 function describe(event: IncidentEvent, i18n: I18nContextValue): Omit<Entry, "id" | "at"> {
   const { locale, t } = i18n;
-  const actor = <strong className="font-semibold">{actorLabel(event.actor, locale)}</strong>;
+  const actor = <ActorMention actor={event.actor} />;
   const payload = parse(event.payload_json);
   // "Resolved by someone: the reason" keeps the reason only in the message.
   const reason = event.message.includes(": ") ? event.message.slice(event.message.indexOf(": ") + 2) : undefined;
   const summary = typeof payload.summary === "string" && payload.summary ? payload.summary : undefined;
   switch (event.event_type) {
     case "incident_created":
-      return { icon: SirenIcon, tone: "critical", text: renderActorTemplate(t("timeline.opened", { actor: ACTOR_TOKEN }), actor), body: summary };
+      return { icon: SirenIcon, tone: "critical", text: interpolateActor(t("timeline.opened", { actor: ACTOR_TOKEN }), actor), body: summary };
     case "signal_trigger":
     case "signal_update":
-      return { icon: RadioIcon, text: renderActorTemplate(t("timeline.reportedAgain", { actor: ACTOR_TOKEN, message: event.message }), actor), body: summary };
+      return { icon: RadioIcon, text: interpolateActor(t("timeline.reportedAgain", { actor: ACTOR_TOKEN, message: event.message }), actor), body: summary };
     case "signal_clear_quiet":
-      return { icon: CircleDotIcon, text: renderActorTemplate(t("timeline.wentQuiet", { actor: ACTOR_TOKEN }), actor) };
+      return { icon: CircleDotIcon, text: interpolateActor(t("timeline.wentQuiet", { actor: ACTOR_TOKEN }), actor) };
     case "signal_clear_resolved":
-      return { icon: CheckIcon, tone: "ok", text: renderActorTemplate(t("timeline.clearedResolved", { actor: ACTOR_TOKEN }), actor) };
+      return { icon: CheckIcon, tone: "ok", text: interpolateActor(t("timeline.clearedResolved", { actor: ACTOR_TOKEN }), actor) };
     case "signal_suppress_late":
-      return { icon: BellOffIcon, text: renderActorTemplate(t("timeline.suppressLate", { actor: ACTOR_TOKEN }), actor) };
+      return { icon: BellOffIcon, text: interpolateActor(t("timeline.suppressLate", { actor: ACTOR_TOKEN }), actor) };
     case "auto_suppressed":
-      return { icon: BellOffIcon, text: renderActorTemplate(t("timeline.autoSuppressed", { actor: ACTOR_TOKEN }), actor) };
+      return { icon: BellOffIcon, text: interpolateActor(t("timeline.autoSuppressed", { actor: ACTOR_TOKEN }), actor) };
     case "incident_acked":
-      return { icon: CheckIcon, tone: "acked", text: renderActorTemplate(t("timeline.acknowledged", { actor: ACTOR_TOKEN }), actor) };
+      return { icon: CheckIcon, tone: "acked", text: interpolateActor(t("timeline.acknowledged", { actor: ACTOR_TOKEN }), actor) };
     case "incident_resolved":
-      return { icon: CheckIcon, tone: "ok", text: renderActorTemplate(t("timeline.resolved", { actor: ACTOR_TOKEN }), actor), quote: reason };
+      return { icon: CheckIcon, tone: "ok", text: interpolateActor(t("timeline.resolved", { actor: ACTOR_TOKEN }), actor), quote: reason };
     case "incident_false_alarm":
-      return { icon: Undo2Icon, text: renderActorTemplate(t("timeline.falseAlarm", { actor: ACTOR_TOKEN }), actor), quote: reason };
+      return { icon: Undo2Icon, text: interpolateActor(t("timeline.falseAlarm", { actor: ACTOR_TOKEN }), actor), quote: reason };
     case "operator_note":
       return { icon: MessageCircleIcon, text: actor, quote: event.message };
     case "escalation_step_executed": {
@@ -109,7 +93,7 @@ function describe(event: IncidentEvent, i18n: I18nContextValue): Omit<Entry, "id
       const seconds = /for (\d+)s/.exec(event.message)?.[1];
       return {
         icon: BellOffIcon,
-        text: renderActorTemplate(
+        text: interpolateActor(
           seconds
             ? t("timeline.silenceRequestedFor", { actor: ACTOR_TOKEN, duration: duration(Number(seconds) * 1000, locale) })
             : t("timeline.silenceRequested", { actor: ACTOR_TOKEN }),

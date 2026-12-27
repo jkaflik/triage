@@ -77,6 +77,69 @@ export function SwitchField({ id, label, description, checked, onChange, disable
   );
 }
 
+/** Editable list of tags shown as removable chips with an inline add input. */
+export function TagListField({ id, label, description, values, onChange, error, placeholder }: {
+  id: string;
+  label: string;
+  description?: ReactNode;
+  values: string[];
+  onChange: (next: string[]) => void;
+  error?: string;
+  placeholder?: string;
+}) {
+  const { t } = useI18n();
+  const [draft, setDraft] = useState("");
+  const add = () => {
+    const tag = draft.trim();
+    if (!tag) return;
+    if (!values.includes(tag)) onChange([...values, tag]);
+    setDraft("");
+  };
+  return (
+    <Field data-invalid={Boolean(error)}>
+      <FieldLabel htmlFor={id}>{label}</FieldLabel>
+      {values.length > 0 && (
+        <div className="flex flex-wrap gap-1.5">
+          {values.map((value) => (
+            <span key={value} className="inline-flex h-7 items-center gap-1.5 rounded-md bg-secondary pr-1 pl-2.5 text-sm font-medium">
+              {value}
+              <button
+                type="button"
+                onClick={() => onChange(values.filter((item) => item !== value))}
+                aria-label={t("forms.removeTag", { tag: value })}
+                className="grid size-5 place-items-center rounded-sm text-muted-foreground hover:bg-foreground/10 hover:text-foreground"
+              >
+                <XIcon className="size-3.5" />
+              </button>
+            </span>
+          ))}
+        </div>
+      )}
+      <div className="flex gap-2">
+        <Input
+          id={id}
+          value={draft}
+          placeholder={placeholder}
+          aria-invalid={Boolean(error)}
+          className="bg-card"
+          onChange={(e) => setDraft(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") {
+              e.preventDefault();
+              add();
+            }
+          }}
+        />
+        <Button type="button" variant="outline" size="sm" className="h-9 shrink-0" onClick={add} disabled={!draft.trim()}>
+          <PlusIcon data-icon="inline-start" />
+          {t("forms.addTag")}
+        </Button>
+      </div>
+      {error ? <FieldError>{error}</FieldError> : description && <FieldDescription>{description}</FieldDescription>}
+    </Field>
+  );
+}
+
 const UNITS = [
   { value: "1", keys: { one: "forms.secondOne", few: "forms.secondFew", many: "forms.secondMany" } },
   { value: "60", keys: { one: "forms.minuteOne", few: "forms.minuteFew", many: "forms.minuteMany" } },

@@ -162,8 +162,8 @@ export function ConfirmButton({ scope, title, description, confirm, onConfirm, i
 
 export function CopyButton({ text, label }: { text: string; label: string }) {
   const [copied, setCopied] = useState(false);
-  // The clipboard API needs HTTPS or localhost.
-  if (!navigator.clipboard) return null;
+  // The clipboard API needs HTTPS or localhost, and server rendering has no navigator.
+  if (typeof navigator === "undefined" || !navigator.clipboard) return null;
   return (
     <Button
       variant="ghost"
