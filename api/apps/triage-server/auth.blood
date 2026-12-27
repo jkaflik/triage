@@ -1,0 +1,289 @@
+namespace triage.server
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum Scope {
+    IncidentsRead,
+    IncidentsWrite,
+    DevicesWrite,
+    ConfigRead,
+    ConfigWrite,
+    SimulatorWrite,
+    Admin,
+}
+
+pub fn Scope.as_str(s: Scope) -> str {
+    match s {
+        .IncidentsRead => "incidents:read",
+        .IncidentsWrite => "incidents:write",
+        .DevicesWrite => "devices:write",
+        .ConfigRead => "config:read",
+        .ConfigWrite => "config:write",
+        .SimulatorWrite => "simulator:write",
+        .Admin => "admin",
+    }
+}
+
+pub fn scope_from_str(s: str) -> Option<Scope> {
+    match s.trim() {
+        "incidents:read" => .Some(.IncidentsRead),
+        "incidents:write" => .Some(.IncidentsWrite),
+        "devices:write" => .Some(.DevicesWrite),
+        "config:read" => .Some(.ConfigRead),
+        "config:write" => .Some(.ConfigWrite),
+        "simulator:write" => .Some(.SimulatorWrite),
+        "admin" | "*" => .Some(.Admin),
+        _ => .None,
+    }
+}
+
+@derive(Eq, Show)
+pub struct TokenSpec {
+    pub token: str,
+    pub actor: str,
+    pub scopes: Vec<Scope>,
+}
+
+/// Public OIDC discovery settings exposed to Web UI and iOS clients via `GET /api/auth/config`.
+@derive(Eq, Show, std.Json)
+pub struct OidcPublicConfig {
+    pub enabled: bool = false,
+    pub issuer_url: str = "",
+    pub client_id: str = "",
+    pub scopes: str = "openid profile email groups",
+    pub proxy_auth_enabled: bool = false,
+}
+
+@derive(Eq, Show)
+pub struct OidcConfig {
+    pub enabled: bool = false,
+    pub issuer_url: str = "",
+    pub client_id: str = "",
+    pub scopes: str = "openid profile email groups",
+    pub verify_relay_url: str = "",
+    pub admin_groups: Vec<str> = ["triage-admins", "admins"],
+    pub responder_groups: Vec<str> = ["triage-responders", "responders"],
+    pub viewer_groups: Vec<str> = ["triage-viewers", "viewers"],
+}
+
+@derive(Eq, Show)
+pub struct AuthConfig {
+    pub tokens: Vec<TokenSpec> = [],
+    /// Shared secret required on all webhook ingestion endpoints (`/webhooks/*`).
+    /// Fail-closed: if empty, webhooks reject unauthenticated callers with 401.
+    pub webhook_token: str = "",
+    /// Explicit CORS allowed origin (empty = no wildcard `*` header emitted).
+    pub cors_allowed_origin: str = "",
+    pub oidc: OidcConfig = OidcConfig {},
+    /// When true, trusts reverse-proxy OIDC identity headers (`X-Auth-Request-User`, `X-Auth-Request-Email`, `X-Auth-Request-Groups`).
+    /// Disabled by default; enable only behind an authenticating Ingress/proxy that strips client-supplied headers.
+    pub trust_proxy_headers: bool = false,
+    /// When true and no tokens/OIDC are configured, allows unauthenticated local dev access.
+    pub allow_anonymous_dev: bool = false,
+}
+
+pub fn AuthConfig.public_oidc(cfg: AuthConfig) -> OidcPublicConfig {
+    OidcPublicConfig {
+        enabled: cfg.oidc.enabled,
+        issuer_url: cfg.oidc.issuer_url.clone(),
+        client_id: cfg.oidc.client_id.clone(),
+        scopes: cfg.oidc.scopes.clone(),
+        proxy_auth_enabled: cfg.trust_proxy_headers,
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Principal {
+    pub actor: str,
+    pub email: str = "",
+    pub groups: Vec<str> = [],
+    pub scopes: Vec<Scope>,
+    pub auth_method: str,
+}
+
+pub fn Principal.has_scope(p: Principal, required: Scope) -> bool {
+    for s in p.scopes {
+        if s == .Admin || s == required {
+            return true
+        }
+    }
+    false
+}
+
+@derive(Copy, Eq, Show)
+pub enum AuthError {
+    Unauthenticated,
+    Forbidden,
+}
+
+pub fn parse_csv_list(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if raw.trim().is_empty() {
+        return out
+    }
+    for part in raw.split(",") {
+        let t = part.trim()
+        if !t.is_empty() {
+            out.push(t)
+        }
+    }
+    out
+}
+
+/// Parses `TRIAGE_API_TOKENS` formatted as semicolon-separated 3-field entries:
+/// `secret_token=actor_name=incidents:read,incidents:write;admin_tok=owner=admin`
+/// Entries missing explicit scopes are rejected (fail-closed, never defaulted to Admin).
+pub fn parse_tokens_env(raw: str) -> Vec<TokenSpec> {
+    let out: Vec<TokenSpec> = []
+    if raw.trim().is_empty() {
+        return out
+    }
+    let entries = raw.split(";")
+    for entry in entries {
+        let trimmed = entry.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        let sep = if trimmed.contains("|") { "|" } else { "=" }
+        let parts = trimmed.split(sep)
+        if parts.len() < 3u64 {
+            // Require explicit scopes; never default to Admin
+            continue
+        }
+        let tok = parts[0].trim()
+        let actor = parts[1].trim()
+        if tok.is_empty() || actor.is_empty() {
+            continue
+        }
+        let scopes: Vec<Scope> = []
+        let raw_scopes = parts[2].split(",")
+        for rs in raw_scopes {
+            if scope_from_str(rs) is .Some(sc) {
+                push_unique_scope(mut scopes, sc)
+            }
+        }
+        if scopes.is_empty() {
+            continue
+        }
+        out.push(TokenSpec { token: tok, actor, scopes })
+    }
+    out
+}
+
+priv fn push_unique_scope(mut scopes: Vec<Scope>, s: Scope) {
+    if !scopes.contains(s) {
+        scopes.push(s)
+    }
+}
+
+/// Maps OIDC groups strictly to Triage RBAC scopes according to `OidcConfig`.
+/// Fail-closed: missing or unrecognized groups yield ZERO scopes (403 Forbidden).
+pub fn scopes_from_oidc_groups(oidc: OidcConfig, groups: [str]) -> Vec<Scope> {
+    let scopes: Vec<Scope> = []
+    for i in 0..groups.len() {
+        let g = groups[i]
+        if oidc.admin_groups.contains(g) {
+            push_unique_scope(mut scopes, .Admin)
+        }
+        if oidc.responder_groups.contains(g) {
+            push_unique_scope(mut scopes, .IncidentsRead)
+            push_unique_scope(mut scopes, .IncidentsWrite)
+            push_unique_scope(mut scopes, .DevicesWrite)
+            push_unique_scope(mut scopes, .ConfigRead)
+            push_unique_scope(mut scopes, .SimulatorWrite)
+        }
+        if oidc.viewer_groups.contains(g) {
+            push_unique_scope(mut scopes, .IncidentsRead)
+            push_unique_scope(mut scopes, .ConfigRead)
+        }
+    }
+    scopes
+}
+
+/// Constant-time-style byte-for-byte token comparison (checks every byte).
+pub fn constant_time_eq(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let diff: u8 = 0u8
+    for i in 0..a.len() {
+        let ba = a.byte(i)
+        let bb = b.byte(i)
+        diff = diff | (ba ^ bb)
+    }
+    diff == 0u8
+}
+
+/// Verifies a webhook Bearer token against the configured `webhook_token` (fail-closed).
+pub fn verify_webhook_token(config: AuthConfig, bearer_token: Option<str>) fails { AuthError } {
+    let expected = config.webhook_token.trim()
+    if expected.is_empty() {
+        fail .Unauthenticated
+    }
+    let .Some(provided) = bearer_token else {
+        fail .Unauthenticated
+    }
+    if !constant_time_eq(expected, provided.trim()) {
+        fail .Unauthenticated
+    }
+}
+
+pub fn authenticate(
+    config: AuthConfig,
+    bearer_token: Option<str>,
+    proxy_user: Option<str>,
+    proxy_email: Option<str>,
+    proxy_groups_header: Option<str>,
+) -> Principal fails { AuthError } {
+    if bearer_token is .Some(tok) {
+        let clean = tok.trim()
+        if !clean.is_empty() {
+            for spec in config.tokens {
+                if constant_time_eq(spec.token, clean) {
+                    return Principal {
+                        actor: spec.actor.clone(),
+                        scopes: spec.scopes.clone(),
+                        auth_method: "bearer",
+                    }
+                }
+            }
+            fail .Unauthenticated
+        }
+    }
+
+    if config.trust_proxy_headers {
+        if proxy_user is .Some(user) {
+            let clean_user = user.trim()
+            if !clean_user.is_empty() {
+                let email = match proxy_email {
+                    .Some(e) => e.trim(),
+                    .None => "",
+                }
+                let groups = match proxy_groups_header {
+                    .Some(gh) => parse_csv_list(gh),
+                    .None => [],
+                }
+                let scopes = scopes_from_oidc_groups(config.oidc, groups)
+                if scopes.is_empty() {
+                    fail .Forbidden
+                }
+                return Principal {
+                    actor: clean_user,
+                    email,
+                    groups,
+                    scopes,
+                    auth_method: "oidc_proxy",
+                }
+            }
+        }
+    }
+
+    if config.allow_anonymous_dev && config.tokens.is_empty() && !config.oidc.enabled {
+        return Principal {
+            actor: "dev-local",
+            scopes: [.Admin],
+            auth_method: "anonymous_dev",
+        }
+    }
+
+    fail .Unauthenticated
+}

@@ -1,0 +1,123 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { DemoTransport } from "@/demo/server";
+import { ApiClient, ApiError, HttpTransport, type ApiRequest, type Transport } from "./http";
+import { loadIncidents } from "./queries";
+import { SseParser } from "./sse";
+import type { FalseAlarmResult, Incident, IncidentDetail, TickResult } from "./types";
+
+describe("SseParser", () => {
+  it("survives any chunking, CRLF, comments and multi-line data", () => {
+    const stream = ": hello\r\nevent: incident.created\r\nid: 1\r\ndata: {\"a\":\r\ndata: 1}\r\n\r\nevent: escalation.step\ndata: x\n\n";
+    for (const size of [1, 2, 3, 7, stream.length]) {
+      const seen: [string, string][] = [];
+      const parser = new SseParser((name, data) => seen.push([name, data]));
+      for (let i = 0; i < stream.length; i += size) parser.push(stream.slice(i, i + size));
+      expect(seen).toEqual([["incident.created", '{"a":\n1}'], ["escalation.step", "x"]]);
+    }
+  });
+});
+
+describe("ApiClient", () => {
+  const client = (answers: (() => { status: number; body: unknown })[]) => {
+    const requests: ApiRequest[] = [];
+    const expired = vi.fn();
+    const transport: Transport = {
+      mode: "live",
+      subscribe: () => () => {},
+      send: async (req) => {
+        requests.push(req);
+        return answers[requests.length - 1]!();
+      },
+    };
+    return { api: new ApiClient(transport, expired), requests, expired };
+  };
+  const lost = () => {
+    throw new ApiError(0, "unreachable", "lost");
+  };
+
+  it("retries a lost command with the same idempotency key", async () => {
+    const { api, requests } = client([lost, () => ({ status: 200, body: "ok" })]);
+    await expect(api.command("POST", "/x")).resolves.toBe("ok");
+    expect(requests).toHaveLength(2);
+    expect(requests[0]!.idempotencyKey).toMatch(/^[0-9a-f-]{36}$/);
+    expect(requests[1]!.idempotencyKey).toBe(requests[0]!.idempotencyKey);
+  });
+  it("does not retry an answer, and reports an expired session", async () => {
+    const { api, requests, expired } = client([() => ({ status: 401, body: { error: "unauthenticated", message: "no" } })]);
+    await expect(api.command("POST", "/x")).rejects.toMatchObject({ status: 401, message: "no" });
+    expect(requests).toHaveLength(1);
+    expect(expired).toHaveBeenCalledOnce();
+  });
+});
+
+describe("event stream", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+  const open = (status: number) => {
+    vi.useFakeTimers();
+    const fetched = vi.fn(async () => new Response("{}", { status }));
+    vi.stubGlobal("fetch", fetched);
+    const onDenied = vi.fn();
+    const stop = new ApiClient(new HttpTransport("", async () => "t"), onDenied).subscribe({ onEvent: () => {}, onState: () => {} });
+    return { fetched, onDenied, stop };
+  };
+  it.each([401, 403])("stops on %i and ends the session once", async (status) => {
+    const { fetched, onDenied } = open(status);
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(fetched).toHaveBeenCalledOnce();
+    expect(onDenied.mock.calls).toEqual([[status]]);
+  });
+  it("keeps retrying other failures", async () => {
+    const { fetched, onDenied, stop } = open(502);
+    await vi.advanceTimersByTimeAsync(60_000);
+    stop();
+    expect(fetched.mock.calls.length).toBeGreaterThan(3);
+    expect(onDenied).not.toHaveBeenCalled();
+  });
+});
+
+describe("loadIncidents", () => {
+  const load = (counts: Record<string, number>) =>
+    loadIncidents({
+      query: async (path: string) => {
+        const status = /status=(\w+)/.exec(path)?.[1] ?? "recent";
+        return Array.from({ length: counts[status] ?? 0 }, (_, i) => ({ id: `${status}_${i}`, created_at_ms: i, updated_at_ms: i }));
+      },
+    } as unknown as ApiClient);
+  it("reports which requests came back full", async () => {
+    expect(await load({ new: 100, acked: 99, recent: 100 })).toMatchObject({ capped: { new: true, acked: false, recent: true } });
+    expect((await load({ new: 2, acked: 1, recent: 5 })).capped).toEqual({ new: false, acked: false, recent: false });
+  });
+});
+
+describe("demo server", () => {
+  const api = new ApiClient(new DemoTransport(), () => {});
+  const start = () => api.command<Incident>("POST", "/api/test-incidents/start", { source_type: "simulator", correlation_key: `t-${Math.random()}`, severity: "Critical", title: "Drill", dry_run: true, time_scale: 1 });
+  const detail = (id: string) => api.query<IncidentDetail>(`/api/incidents/${id}`);
+
+  it("starts with incidents in every state", async () => {
+    const statuses = new Set((await api.query<Incident[]>("/api/incidents?include_test=true")).map((i) => i.status));
+    expect([...statuses].sort()).toEqual(["Acked", "AutoSuppressed", "FalseAlarm", "New", "Resolved"]);
+  });
+  it("stops paging on acknowledgement", async () => {
+    const inc = await start();
+    await api.command("POST", `/api/incidents/${inc.id}/ack`, {});
+    const tick = await api.command<TickResult>("POST", "/api/test-incidents/tick", { advance_ms: 3_600_000 });
+    expect(tick.steps_executed).toBe(0);
+    expect((await detail(inc.id)).escalation_run).toMatchObject({ status: "Acked", next_step_due_at_ms: null });
+  });
+  it("sends false alarm notices exactly once, and never fast-forwards real incidents", async () => {
+    const real = (await api.query<Incident[]>("/api/incidents?status=new")).filter((i) => !i.is_test);
+    const before = await Promise.all(real.map((i) => detail(i.id)));
+    const inc = await start();
+    for (const s of [61, 181]) await api.command("POST", "/api/test-incidents/tick", { advance_ms: s * 1000 });
+    const first = await api.command<FalseAlarmResult>("POST", `/api/incidents/${inc.id}/false-alarm`, {});
+    const second = await api.command<FalseAlarmResult>("POST", `/api/incidents/${inc.id}/false-alarm`, {});
+    expect([first.cancels_dispatched, second.cancels_dispatched]).toEqual([2, 0]);
+    expect((await detail(inc.id)).delivery_attempts.filter((a) => a.is_cancel).every((a) => a.rendered_text.startsWith("[TEST] "))).toBe(true);
+    const after = await Promise.all(real.map((i) => detail(i.id)));
+    expect(after.map((d) => d.delivery_attempts.length)).toEqual(before.map((d) => d.delivery_attempts.length));
+  });
+});

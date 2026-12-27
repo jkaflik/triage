@@ -1,0 +1,1328 @@
+namespace triage.server
+
+/// Metadata describing one registered business operation exposed identically over HTTP `/api/*` and MCP `/mcp`.
+@derive(Eq, Show, std.Json)
+pub struct OperationSpec {
+    pub operation_id: str,
+    pub description: str,
+    pub http_method: str,
+    pub http_path: str,
+    pub required_scope: Scope,
+    pub is_command: bool,
+    pub input_schema_json: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct OperationResult {
+    pub status: u16,
+    pub body_json: str,
+    pub replayed: bool = false,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ErrorBody {
+    pub error: str,
+    pub message: str,
+}
+
+// ---------------------------------------------------------------------------
+// Operation Request / Response DTOs
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show, std.Json)
+pub struct IncidentsListInput {
+    pub status: Option<str> = .None,
+    pub include_test: bool = true,
+    pub limit: u64 = 100u64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct IncidentIdInput {
+    pub incident_id: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct IncidentActionInput {
+    pub incident_id: str,
+    pub note: str = "",
+}
+
+@derive(Eq, Show, std.Json)
+pub struct IncidentAddNoteInput {
+    pub incident_id: str,
+    pub note: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct IncidentDetailOutput {
+    pub incident: triage.core.Incident,
+    pub escalation_run: Option<triage.core.EscalationRun>,
+    pub delivery_attempts: Vec<triage.core.DeliveryAttempt>,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DeviceRegisterInput {
+    pub id: str,
+    pub contact_id: str,
+    pub name: str,
+    pub platform: str = "ios",
+    pub apns_token: str,
+    pub environment: str = "production",
+    pub critical_alerts_enabled: bool = false,
+    pub live_activities_enabled: bool = false,
+    pub push_to_start_token: str = "",
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DeviceIdInput {
+    pub device_id: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DevicesListInput {
+    pub contact_id: Option<str> = .None,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DeviceTestPushInput {
+    pub device_id: str,
+    pub critical: bool = false,
+    pub message: str = "Triage test push notification",
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DeleteByIdInput {
+    pub id: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SourceKeyInput {
+    pub source_type: str,
+    pub source_id: str = "default",
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SourceConfigUpdateInput {
+    pub source_type: str,
+    pub source_id: str = "default",
+    pub enabled: bool = true,
+    pub config_json: str = "{}",
+}
+
+@derive(Eq, Show, std.Json)
+pub struct HardwareSmsSendTestInput {
+    pub destination_phone: str,
+    pub message: str = "Triage Hardware SMS self-test",
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TestIncidentStartInput {
+    pub source_type: str = "simulator",
+    pub correlation_key: str = "sim-drill",
+    pub severity: triage.core.Severity = .Critical,
+    pub title: str = "Simulated incident drill",
+    pub summary: str = "Triggered via Triage incident simulator",
+    pub attributes: Map<str, str> = Map.new(),
+    pub dry_run: bool = true,
+    pub time_scale: u32 = 10u32,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TestIncidentInjectSignalInput {
+    pub incident_id: str,
+    pub kind: triage.core.SignalKind,
+    pub severity: triage.core.Severity = .Critical,
+    pub title: str = "Simulated follow-up signal",
+    pub summary: str = "",
+    pub attributes: Map<str, str> = Map.new(),
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct TestIncidentTickInput {
+    pub advance_ms: i64 = 0,
+    pub at_ms: Option<i64> = .None,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TickOutput {
+    pub now_ms: i64,
+    pub steps_executed: u64,
+    pub dispatches: Vec<DispatchedNotification>,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct OkDeletedOutput {
+    pub deleted: bool,
+    pub id: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct FalseAlarmOutput {
+    pub incident: triage.core.Incident,
+    pub cancels_dispatched: u64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct HardwareSmsStatusOutput {
+    pub mode: str,
+    pub gateway_url_configured: bool,
+    pub test_redirect_phone_configured: bool,
+    pub healthy: bool,
+    pub signal: ModemSignalMetrics = ModemSignalMetrics {},
+}
+
+// ---------------------------------------------------------------------------
+// Canonical OperationRegistry Catalog
+// ---------------------------------------------------------------------------
+
+pub fn list_operations() -> Vec<OperationSpec> {
+    [
+        // Incidents
+        OperationSpec {
+            operation_id: "incidents_list",
+            description: "List incidents filtered by optional status and test flag.",
+            http_method: "GET",
+            http_path: "/api/incidents",
+            required_scope: .IncidentsRead,
+            is_command: false,
+            input_schema_json: "{\"type\":\"object\",\"properties\":{\"status\":{\"type\":\"string\"},\"include_test\":{\"type\":\"boolean\"},\"limit\":{\"type\":\"integer\"}}}",
+        },
+        OperationSpec {
+            operation_id: "incidents_get",
+            description: "Get full incident details including escalation run and delivery attempts.",
+            http_method: "GET",
+            http_path: "/api/incidents/:id",
+            required_scope: .IncidentsRead,
+            is_command: false,
+            input_schema_json: "{\"type\":\"object\",\"required\":[\"incident_id\"],\"properties\":{\"incident_id\":{\"type\":\"string\"}}}",
+        },
+        OperationSpec {
+            operation_id: "incidents_timeline",
+            description: "Get ordered timeline events for an incident.",
+            http_method: "GET",
+            http_path: "/api/incidents/:id/timeline",
+            required_scope: .IncidentsRead,
+            is_command: false,
+            input_schema_json: "{\"type\":\"object\",\"required\":[\"incident_id\"],\"properties\":{\"incident_id\":{\"type\":\"string\"}}}",
+        },
+        OperationSpec {
+            operation_id: "incidents_ack",
+            description: "Acknowledge an active incident and stop further escalation steps.",
+            http_method: "POST",
+            http_path: "/api/incidents/:id/ack",
+            required_scope: .IncidentsWrite,
+            is_command: true,
+            input_schema_json: "{\"type\":\"object\",\"required\":[\"incident_id\"],\"properties\":{\"incident_id\":{\"type\":\"string\"},\"note\":{\"type\":\"string\"}}}",
+        },
+        OperationSpec {
+            operation_id: "incidents_mark_false_alarm",
+            description: "Mark an incident as FALSE_ALARM, trigger source callback, and dispatch exact-once cancellation notices.",
+            http_method: "POST",
+            http_path: "/api/incidents/:id/false-alarm",
+            required_scope: .IncidentsWrite,
+            is_command: true,
+            input_schema_json: "{\"type\":\"object\",\"required\":[\"incident_id\"],\"properties\":{\"incident_id\":{\"type\":\"string\"},\"note\":{\"type\":\"string\"}}}",
+        },
+        OperationSpec {
+            operation_id: "incidents_escalate_now",
+            description: "Force immediate execution of the next pending escalation step for an incident.",
+            http_method: "POST",
+            http_path: "/api/incidents/:id/escalate",
+            required_scope: .IncidentsWrite,
+            is_command: true,
+            input_schema_json: "{\"type\":\"object\",\"required\":[\"incident_id\"],\"properties\":{\"incident_id\":{\"type\":\"string\"},\"note\":{\"type\":\"string\"}}}",
+        },
+        OperationSpec {
+            operation_id: "incidents_resolve",
+            description: "Resolve an incident and stop any remaining escalation.",
+            http_method: "POST",
+            http_path: "/api/incidents/:id/resolve",
+            required_scope: .IncidentsWrite,
+            is_command: true,
+            input_schema_json: "{\"type\":\"object\",\"required\":[\"incident_id\"],\"properties\":{\"incident_id\":{\"type\":\"string\"},\"note\":{\"type\":\"string\"}}}",
+        },
+        OperationSpec {
+            operation_id: "incidents_add_note",
+            description: "Append an operator note to an incident timeline.",
+            http_method: "POST",
+            http_path: "/api/incidents/:id/notes",
+            required_scope: .IncidentsWrite,
+            is_command: true,
+            input_schema_json: "{\"type\":\"object\",\"required\":[\"incident_id\",\"note\"],\"properties\":{\"incident_id\":{\"type\":\"string\"},\"note\":{\"type\":\"string\"}}}",
+        },
+        // Devices
+        OperationSpec {
+            operation_id: "devices_register",
+            description: "Register or update an iOS device APNs token and capabilities.",
+            http_method: "POST",
+            http_path: "/api/devices",
+            required_scope: .DevicesWrite,
+            is_command: true,
+            input_schema_json: "{\"type\":\"object\",\"required\":[\"id\",\"contact_id\",\"name\",\"apns_token\"],\"properties\":{\"id\":{\"type\":\"string\"},\"contact_id\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"},\"apns_token\":{\"type\":\"string\"},\"environment\":{\"type\":\"string\"},\"critical_alerts_enabled\":{\"type\":\"boolean\"},\"live_activities_enabled\":{\"type\":\"boolean\"},\"push_to_start_token\":{\"type\":\"string\"}}}",
+        },
+        OperationSpec {
+            operation_id: "devices_unregister",
+            description: "Remove a registered iOS device.",
+            http_method: "DELETE",
+            http_path: "/api/devices/:id",
+            required_scope: .DevicesWrite,
+            is_command: true,
+            input_schema_json: "{\"type\":\"object\",\"required\":[\"device_id\"],\"properties\":{\"device_id\":{\"type\":\"string\"}}}",
+        },
+        OperationSpec {
+            operation_id: "devices_list",
+            description: "List registered iOS devices.",
+            http_method: "GET",
+            http_path: "/api/devices",
+            required_scope: .ConfigRead,
+            is_command: false,
+            input_schema_json: "{\"type\":\"object\",\"properties\":{\"contact_id\":{\"type\":\"string\"}}}",
+        },
+        OperationSpec {
+            operation_id: "devices_test_push",
+            description: "Send a text-only test APNs push notification to a registered device.",
+            http_method: "POST",
+            http_path: "/api/devices/:id/test-push",
+            required_scope: .DevicesWrite,
+            is_command: true,
+            input_schema_json: "{\"type\":\"object\",\"required\":[\"device_id\"],\"properties\":{\"device_id\":{\"type\":\"string\"},\"critical\":{\"type\":\"boolean\"},\"message\":{\"type\":\"string\"}}}",
+        },
+        // Contacts & Groups
+        OperationSpec {
+            operation_id: "contacts_list",
+            description: "List configured responder contacts.",
+            http_method: "GET",
+            http_path: "/api/contacts",
+            required_scope: .ConfigRead,
+            is_command: false,
+            input_schema_json: "{\"type\":\"object\",\"properties\":{}}",
+        },
+        OperationSpec {
+            operation_id: "contacts_create",
+            description: "Create a responder contact.",
+            http_method: "POST",
+            http_path: "/api/contacts",
+            required_scope: .ConfigWrite,
+            is_command: true,
+            input_schema_json: "{\"type\":\"object\",\"required\":[\"id\",\"name\"],\"properties\":{\"id\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"},\"role\":{\"type\":\"string\"},\"phone\":{\"type\":\"string\"},\"push_enabled\":{\"type\":\"boolean\"},\"sms_enabled\":{\"type\":\"boolean\"},\"is_external\":{\"type\":\"boolean\"}}}",
+        },
+        OperationSpec {
+            operation_id: "contacts_update",
+            description: "Update an existing responder contact.",
+            http_method: "PUT",
+            http_path: "/api/contacts/:id",
+            required_scope: .ConfigWrite,
+            is_command: true,
+            input_schema_json: "{\"type\":\"object\",\"required\":[\"id\",\"name\"],\"properties\":{\"id\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"},\"role\":{\"type\":\"string\"},\"phone\":{\"type\":\"string\"},\"push_enabled\":{\"type\":\"boolean\"},\"sms_enabled\":{\"type\":\"boolean\"},\"is_external\":{\"type\":\"boolean\"}}}",
+        },
+        OperationSpec {
+            operation_id: "contacts_delete",
+            description: "Delete a responder contact.",
+            http_method: "DELETE",
+            http_path: "/api/contacts/:id",
+            required_scope: .ConfigWrite,
+            is_command: true,
+            input_schema_json: "{\"type\":\"object\",\"required\":[\"id\"],\"properties\":{\"id\":{\"type\":\"string\"}}}",
+        },
+        OperationSpec {
+            operation_id: "contact_groups_list",
+            description: "List contact groups.",
+            http_method: "GET",
+            http_path: "/api/contact-groups",
+            required_scope: .ConfigRead,
+            is_command: false,
+            input_schema_json: "{\"type\":\"object\",\"properties\":{}}",
+        },
+        OperationSpec {
+            operation_id: "contact_groups_create",
+            description: "Create or update a contact group.",
+            http_method: "POST",
+            http_path: "/api/contact-groups",
+            required_scope: .ConfigWrite,
+            is_command: true,
+            input_schema_json: "{\"type\":\"object\",\"required\":[\"id\",\"name\"],\"properties\":{\"id\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"},\"member_contact_ids\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}}}",
+        },
+        // Message Templates
+        OperationSpec {
+            operation_id: "message_templates_list",
+            description: "List text-only notification message templates.",
+            http_method: "GET",
+            http_path: "/api/templates",
+            required_scope: .ConfigRead,
+            is_command: false,
+            input_schema_json: "{\"type\":\"object\",\"properties\":{}}",
+        },
+        OperationSpec {
+            operation_id: "message_templates_create",
+            description: "Create a text-only notification template.",
+            http_method: "POST",
+            http_path: "/api/templates",
+            required_scope: .ConfigWrite,
+            is_command: true,
+            input_schema_json: "{\"type\":\"object\",\"required\":[\"id\",\"name\",\"channel\",\"body_template\"],\"properties\":{\"id\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"},\"channel\":{\"type\":\"string\"},\"title_template\":{\"type\":\"string\"},\"body_template\":{\"type\":\"string\"},\"max_length\":{\"type\":\"integer\"}}}",
+        },
+        OperationSpec {
+            operation_id: "message_templates_update",
+            description: "Update a text-only notification template.",
+            http_method: "PUT",
+            http_path: "/api/templates/:id",
+            required_scope: .ConfigWrite,
+            is_command: true,
+            input_schema_json: "{\"type\":\"object\",\"required\":[\"id\",\"name\",\"channel\",\"body_template\"],\"properties\":{\"id\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"},\"channel\":{\"type\":\"string\"},\"title_template\":{\"type\":\"string\"},\"body_template\":{\"type\":\"string\"},\"max_length\":{\"type\":\"integer\"}}}",
+        },
+        OperationSpec {
+            operation_id: "message_templates_delete",
+            description: "Delete a message template.",
+            http_method: "DELETE",
+            http_path: "/api/templates/:id",
+            required_scope: .ConfigWrite,
+            is_command: true,
+            input_schema_json: "{\"type\":\"object\",\"required\":[\"id\"],\"properties\":{\"id\":{\"type\":\"string\"}}}",
+        },
+        // Escalation Paths
+        OperationSpec {
+            operation_id: "escalation_paths_list",
+            description: "List configured multi-step escalation paths.",
+            http_method: "GET",
+            http_path: "/api/escalation-paths",
+            required_scope: .ConfigRead,
+            is_command: false,
+            input_schema_json: "{\"type\":\"object\",\"properties\":{}}",
+        },
+        OperationSpec {
+            operation_id: "escalation_paths_create",
+            description: "Create an escalation path with ordered steps.",
+            http_method: "POST",
+            http_path: "/api/escalation-paths",
+            required_scope: .ConfigWrite,
+            is_command: true,
+            input_schema_json: "{\"type\":\"object\",\"required\":[\"id\",\"name\",\"steps\"],\"properties\":{\"id\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"},\"description\":{\"type\":\"string\"},\"steps\":{\"type\":\"array\"}}}",
+        },
+        OperationSpec {
+            operation_id: "escalation_paths_update",
+            description: "Update an escalation path and its steps.",
+            http_method: "PUT",
+            http_path: "/api/escalation-paths/:id",
+            required_scope: .ConfigWrite,
+            is_command: true,
+            input_schema_json: "{\"type\":\"object\",\"required\":[\"id\",\"name\",\"steps\"],\"properties\":{\"id\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"},\"description\":{\"type\":\"string\"},\"steps\":{\"type\":\"array\"}}}",
+        },
+        OperationSpec {
+            operation_id: "escalation_paths_delete",
+            description: "Delete an escalation path.",
+            http_method: "DELETE",
+            http_path: "/api/escalation-paths/:id",
+            required_scope: .ConfigWrite,
+            is_command: true,
+            input_schema_json: "{\"type\":\"object\",\"required\":[\"id\"],\"properties\":{\"id\":{\"type\":\"string\"}}}",
+        },
+        // Routing Rules
+        OperationSpec {
+            operation_id: "routing_rules_list",
+            description: "List signal routing rules ordered by priority.",
+            http_method: "GET",
+            http_path: "/api/routing-rules",
+            required_scope: .ConfigRead,
+            is_command: false,
+            input_schema_json: "{\"type\":\"object\",\"properties\":{}}",
+        },
+        OperationSpec {
+            operation_id: "routing_rules_create",
+            description: "Create a signal routing rule.",
+            http_method: "POST",
+            http_path: "/api/routing-rules",
+            required_scope: .ConfigWrite,
+            is_command: true,
+            input_schema_json: "{\"type\":\"object\",\"required\":[\"id\",\"name\",\"escalation_path_id\"],\"properties\":{\"id\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"},\"priority\":{\"type\":\"integer\"},\"enabled\":{\"type\":\"boolean\"},\"source_type\":{\"type\":\"string\"},\"escalation_path_id\":{\"type\":\"string\"}}}",
+        },
+        OperationSpec {
+            operation_id: "routing_rules_update",
+            description: "Update a signal routing rule.",
+            http_method: "PUT",
+            http_path: "/api/routing-rules/:id",
+            required_scope: .ConfigWrite,
+            is_command: true,
+            input_schema_json: "{\"type\":\"object\",\"required\":[\"id\",\"name\",\"escalation_path_id\"],\"properties\":{\"id\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"},\"priority\":{\"type\":\"integer\"},\"enabled\":{\"type\":\"boolean\"},\"source_type\":{\"type\":\"string\"},\"escalation_path_id\":{\"type\":\"string\"}}}",
+        },
+        OperationSpec {
+            operation_id: "routing_rules_delete",
+            description: "Delete a signal routing rule.",
+            http_method: "DELETE",
+            http_path: "/api/routing-rules/:id",
+            required_scope: .ConfigWrite,
+            is_command: true,
+            input_schema_json: "{\"type\":\"object\",\"required\":[\"id\"],\"properties\":{\"id\":{\"type\":\"string\"}}}",
+        },
+        // Sources & Hardware SMS Diagnostics
+        OperationSpec {
+            operation_id: "sources_list",
+            description: "List configured alert sources.",
+            http_method: "GET",
+            http_path: "/api/sources",
+            required_scope: .ConfigRead,
+            is_command: false,
+            input_schema_json: "{\"type\":\"object\",\"properties\":{}}",
+        },
+        OperationSpec {
+            operation_id: "sources_status",
+            description: "Get health status of configured alert sources.",
+            http_method: "GET",
+            http_path: "/api/sources/status",
+            required_scope: .IncidentsRead,
+            is_command: false,
+            input_schema_json: "{\"type\":\"object\",\"properties\":{}}",
+        },
+        OperationSpec {
+            operation_id: "sources_config_get",
+            description: "Get configuration for a specific alert source.",
+            http_method: "GET",
+            http_path: "/api/sources/:type/:id/config",
+            required_scope: .ConfigRead,
+            is_command: false,
+            input_schema_json: "{\"type\":\"object\",\"required\":[\"source_type\"],\"properties\":{\"source_type\":{\"type\":\"string\"},\"source_id\":{\"type\":\"string\"}}}",
+        },
+        OperationSpec {
+            operation_id: "sources_config_update",
+            description: "Update configuration for an alert source.",
+            http_method: "PUT",
+            http_path: "/api/sources/:type/:id/config",
+            required_scope: .ConfigWrite,
+            is_command: true,
+            input_schema_json: "{\"type\":\"object\",\"required\":[\"source_type\",\"config_json\"],\"properties\":{\"source_type\":{\"type\":\"string\"},\"source_id\":{\"type\":\"string\"},\"enabled\":{\"type\":\"boolean\"},\"config_json\":{\"type\":\"string\"}}}",
+        },
+        OperationSpec {
+            operation_id: "hardware_sms_status",
+            description: "Get Hardware SMS gateway status and test safety guardrail configuration.",
+            http_method: "GET",
+            http_path: "/api/channels/hardware-sms/status",
+            required_scope: .ConfigRead,
+            is_command: false,
+            input_schema_json: "{\"type\":\"object\",\"properties\":{}}",
+        },
+        OperationSpec {
+            operation_id: "hardware_sms_send_test",
+            description: "Send a test SMS strictly through the test_redirect_phone safety guardrail.",
+            http_method: "POST",
+            http_path: "/api/channels/hardware-sms/test",
+            required_scope: .SimulatorWrite,
+            is_command: true,
+            input_schema_json: "{\"type\":\"object\",\"required\":[\"destination_phone\"],\"properties\":{\"destination_phone\":{\"type\":\"string\"},\"message\":{\"type\":\"string\"}}}",
+        },
+        OperationSpec {
+            operation_id: "alertmanager_create_silence",
+            description: "Create a Prometheus Alertmanager silence for an incident or explicit label matchers.",
+            http_method: "POST",
+            http_path: "/api/ops/alertmanager_create_silence",
+            required_scope: .IncidentsWrite,
+            is_command: true,
+            input_schema_json: "{\"type\":\"object\",\"properties\":{\"incident_id\":{\"type\":\"string\"},\"matchers\":{\"type\":\"array\"},\"duration_sec\":{\"type\":\"integer\"},\"comment\":{\"type\":\"string\"}}}",
+        },
+        OperationSpec {
+            operation_id: "alertmanager_troubleshoot",
+            description: "Generate a troubleshoot prompt and external provider link for an alert incident.",
+            http_method: "POST",
+            http_path: "/api/ops/alertmanager_troubleshoot",
+            required_scope: .IncidentsRead,
+            is_command: false,
+            input_schema_json: "{\"type\":\"object\",\"required\":[\"incident_id\"],\"properties\":{\"incident_id\":{\"type\":\"string\"}}}",
+        },
+        // Simulator (T1.5)
+        OperationSpec {
+            operation_id: "test_incidents_start",
+            description: "Start a test incident (is_test=true) with dry_run and time_scale acceleration.",
+            http_method: "POST",
+            http_path: "/api/test-incidents/start",
+            required_scope: .SimulatorWrite,
+            is_command: true,
+            input_schema_json: "{\"type\":\"object\",\"properties\":{\"source_type\":{\"type\":\"string\"},\"correlation_key\":{\"type\":\"string\"},\"severity\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},\"summary\":{\"type\":\"string\"},\"attributes\":{\"type\":\"object\"},\"dry_run\":{\"type\":\"boolean\"},\"time_scale\":{\"type\":\"integer\"}}}",
+        },
+        OperationSpec {
+            operation_id: "test_incidents_inject_signal",
+            description: "Inject a follow-up signal (UPDATE, CLEAR, SUPPRESS) into an active test incident.",
+            http_method: "POST",
+            http_path: "/api/test-incidents/:id/signals",
+            required_scope: .SimulatorWrite,
+            is_command: true,
+            input_schema_json: "{\"type\":\"object\",\"required\":[\"incident_id\",\"kind\"],\"properties\":{\"incident_id\":{\"type\":\"string\"},\"kind\":{\"type\":\"string\"},\"severity\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},\"summary\":{\"type\":\"string\"},\"attributes\":{\"type\":\"object\"}}}",
+        },
+        OperationSpec {
+            operation_id: "test_incidents_tick",
+            description: "Advance and run due escalations strictly for simulator test incidents (is_test=true).",
+            http_method: "POST",
+            http_path: "/api/test-incidents/tick",
+            required_scope: .SimulatorWrite,
+            is_command: true,
+            input_schema_json: "{\"type\":\"object\",\"properties\":{\"advance_ms\":{\"type\":\"integer\"},\"at_ms\":{\"type\":\"integer\"}}}",
+        },
+    ]
+}
+
+pub fn find_operation(operation_id: str) -> Option<OperationSpec> {
+    let ops = list_operations()
+    for op in ops {
+        if op.operation_id == operation_id {
+            return .Some(op.clone())
+        }
+    }
+    .None
+}
+
+/// Deterministic FNV-1a 64-bit request fingerprint for idempotency conflict detection.
+priv fn request_fingerprint(operation_id: str, params_json: str) -> str {
+    let h: u64 = 14695981039346656037u64
+    let prime: u64 = 1099511628211u64
+    for i in 0..operation_id.len() {
+        h = (h ^ operation_id.byte(i).to_u64()).wrapping_mul(prime)
+    }
+    h = (h ^ 58u64).wrapping_mul(prime)
+    for i in 0..params_json.len() {
+        h = (h ^ params_json.byte(i).to_u64()).wrapping_mul(prime)
+    }
+    "fnv1a:${h}"
+}
+
+priv fn err_result(status: u16, code: str, message: str) -> OperationResult {
+    OperationResult {
+        status,
+        body_json: std.json.encode(ErrorBody { error: code.clone(), message: message.clone() }),
+    }
+}
+
+priv fn redact_secret_tail(s: str) -> str {
+    if s.len() <= 6u64 {
+        return "***"
+    }
+    let start = s.len() - 6u64
+    "***${s[start..s.len()]}"
+}
+
+priv fn redact_device(d: triage.store.DeviceRecord) -> triage.store.DeviceRecord {
+    triage.store.DeviceRecord {
+        apns_token: redact_secret_tail(d.apns_token),
+        push_to_start_token: if d.push_to_start_token.is_empty() { "" } else { redact_secret_tail(d.push_to_start_token) },
+        ..d.clone()
+    }
+}
+
+priv fn ok_json<T: std.Json>(status: u16, value: T) -> OperationResult {
+    OperationResult {
+        status,
+        body_json: std.json.encode(value),
+    }
+}
+
+/// Unified executor used by BOTH HTTP `/api/*` and MCP `/mcp`.
+/// Guarantees identical validation, scope authorization, idempotency, and audit logging.
+pub fn execute_operation(
+    mut rt: Runtime,
+    principal: Principal,
+    operation_id: str,
+    params_json: str,
+    idempotency_key: Option<str>,
+    now_ms: i64,
+) -> OperationResult needs { std.sys.Fs, http.Client } {
+    let .Some(spec) = find_operation(operation_id) else {
+        return err_result(404u16, "unknown_operation", "Unknown operation_id: ${operation_id}")
+    }
+
+    // 1. Scope authorization
+    if !principal.has_scope(spec.required_scope) {
+        let _ = try {
+            rt.store.append_audit(triage.store.AuditEntry {
+                id: rt.next_id("aud", now_ms),
+                operation_id: operation_id.clone(),
+                actor: principal.actor.clone(),
+                scope: spec.required_scope.as_str(),
+                target_id: "",
+                idempotency_key: idempotency_key.clone(),
+                outcome: "forbidden",
+                detail_json: "{\"required_scope\":\"${spec.required_scope.as_str()}\"}",
+                created_at_ms: now_ms,
+            })?
+            true
+        } catch {
+            triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => false,
+        }
+        return err_result(403u16, "forbidden", "Missing required scope: ${spec.required_scope.as_str()}")
+    }
+
+    let clean_params = if params_json.trim().is_empty() { "{}" } else { params_json.clone() }
+    let req_hash = request_fingerprint(operation_id, clean_params)
+
+    // 2. Idempotency check for commands
+    let clean_idem: Option<str> = match idempotency_key {
+        .Some(k) if !k.trim().is_empty() => .Some(k.trim()),
+        _ => .None,
+    }
+    if spec.is_command {
+        let .Some(ikey) = clean_idem else {
+            return err_result(400u16, "idempotency_key_required", "Command '${operation_id}' requires an Idempotency-Key")
+        }
+        let existing_idem = try { rt.store.get_idempotency(principal.actor, operation_id, ikey)? } catch {
+            e => return err_result(500u16, "store_error", "Idempotency lookup failed: $e"),
+        }
+        if existing_idem is .Some(rec) {
+            if rec.request_hash != req_hash {
+                return err_result(409u16, "idempotency_conflict", "Idempotency key '${ikey}' already used with a different payload")
+            }
+            rt.metrics.operations_idempotent_replays.inc()
+            return OperationResult {
+                status: rec.status_code.to_u16(),
+                body_json: rec.response_json,
+                replayed: true,
+            }
+        }
+    }
+
+    // 3. Dispatch operation
+    rt.metrics.operations_executed.inc()
+    let (res, target_id) = try {
+        dispatch_op_inner(mut rt, principal, operation_id, clean_params, now_ms)?
+    } catch {
+        e => (err_result(500u16, "store_error", "Operation failed: $e"), ""),
+    }
+
+    // 4. Persist idempotency key (for successful or client-error deterministic commands) and audit entry
+    if spec.is_command && res.status < 500u16 {
+        if clean_idem is .Some(ikey) {
+            let _ = try {
+                rt.store.save_idempotency(triage.store.IdempotencyRecord {
+                    key: ikey.clone(),
+                    operation_id: operation_id.clone(),
+                    actor: principal.actor.clone(),
+                    request_hash: req_hash,
+                    response_json: res.body_json.clone(),
+                    status_code: res.status.to_i64(),
+                    created_at_ms: now_ms,
+                })?
+                true
+            } catch {
+                triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => false,
+            }
+        }
+    }
+
+    if spec.is_command {
+        let outcome_str = if res.status < 400u16 { "ok" } else { "error_${res.status}" }
+        let _ = try {
+            rt.store.append_audit(triage.store.AuditEntry {
+                id: rt.next_id("aud", now_ms),
+                operation_id: operation_id.clone(),
+                actor: principal.actor.clone(),
+                scope: spec.required_scope.as_str(),
+                target_id,
+                idempotency_key: clean_idem,
+                outcome: outcome_str,
+                detail_json: "{}",
+                created_at_ms: now_ms,
+            })?
+            true
+        } catch {
+            triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => false,
+        }
+    }
+
+    res
+}
+
+priv fn dispatch_op_inner(
+    mut rt: Runtime,
+    principal: Principal,
+    operation_id: str,
+    params_json: str,
+    now_ms: i64,
+) -> (OperationResult, str) needs { std.sys.Fs, http.Client } fails { triage.store.Error } {
+    match operation_id {
+        "incidents_list" => {
+            let input = try { std.json.decode<IncidentsListInput>(params_json)? } catch {
+                std.json.Bad { .. } => return (err_result(400u16, "invalid_input", "Invalid JSON for incidents_list"), ""),
+            }
+            let items = rt.store.list_incidents(input.status, input.include_test, input.limit)?
+            (ok_json(200u16, items), "")
+        },
+        "incidents_get" => {
+            let input = try { std.json.decode<IncidentIdInput>(params_json)? } catch {
+                std.json.Bad { .. } => return (err_result(400u16, "invalid_input", "Invalid JSON for incidents_get"), ""),
+            }
+            let .Some(inc) = rt.store.get_incident(input.incident_id)? else {
+                return (err_result(404u16, "not_found", "Incident not found"), input.incident_id)
+            }
+            let run = rt.store.get_escalation_run_for_incident(inc.id)?
+            let attempts = rt.store.list_delivery_attempts(inc.id)?
+            (ok_json(200u16, IncidentDetailOutput { incident: inc, escalation_run: run, delivery_attempts: attempts }), input.incident_id)
+        },
+        "incidents_timeline" => {
+            let input = try { std.json.decode<IncidentIdInput>(params_json)? } catch {
+                std.json.Bad { .. } => return (err_result(400u16, "invalid_input", "Invalid JSON for incidents_timeline"), ""),
+            }
+            let events = rt.store.list_incident_events(input.incident_id)?
+            (ok_json(200u16, events), input.incident_id)
+        },
+        "incidents_ack" => {
+            let input = try { std.json.decode<IncidentActionInput>(params_json)? } catch {
+                std.json.Bad { .. } => return (err_result(400u16, "invalid_input", "Invalid JSON for incidents_ack"), ""),
+            }
+            let .Some(inc) = rt.store.get_incident(input.incident_id)? else {
+                return (err_result(404u16, "not_found", "Incident not found"), input.incident_id)
+            }
+            let outcome = try { triage.core.ack_incident(inc, principal.actor, now_ms)? } catch {
+                triage.core.TransitionError.AlreadyTerminal => return (err_result(409u16, "already_terminal", "Incident is already closed"), input.incident_id),
+                triage.core.TransitionError.EmptyActor => return (err_result(400u16, "invalid_actor", "Actor cannot be empty"), input.incident_id),
+                triage.core.TransitionError.NotInGraceWindow => return (err_result(409u16, "invalid_state", "Invalid state transition"), input.incident_id),
+            }
+            let next_run: Option<triage.core.EscalationRun> = match rt.store.get_escalation_run_for_incident(inc.id)? {
+                .Some(r) => .Some(triage.core.EscalationRun {
+                    status: .Acked,
+                    next_step_due_at_ms: .None,
+                    updated_at_ms: now_ms,
+                    ..r
+                }),
+                .None => .None,
+            }
+            if outcome.changed {
+                let ev = triage.core.IncidentEvent {
+                    id: rt.next_id("ev", now_ms),
+                    incident_id: inc.id.clone(),
+                    event_type: outcome.event_type,
+                    actor: principal.actor.clone(),
+                    message: outcome.event_message,
+                    created_at_ms: now_ms,
+                }
+                rt.store.commit_incident_transition(outcome.incident, ev, next_run, .None, .None)?
+                rt.metrics.incidents_acked.inc()
+                if outcome.callback is .Some(cb_kind) {
+                    rt.record_source_callback(outcome.incident, cb_kind, principal.actor, input.note)
+                }
+                rt.queue_sse("incident.acked", std.json.encode(outcome.incident), now_ms)
+            }
+            (ok_json(200u16, outcome.incident), input.incident_id)
+        },
+        "incidents_mark_false_alarm" => {
+            let input = try { std.json.decode<IncidentActionInput>(params_json)? } catch {
+                std.json.Bad { .. } => return (err_result(400u16, "invalid_input", "Invalid JSON for incidents_mark_false_alarm"), ""),
+            }
+            let .Some(inc) = rt.store.get_incident(input.incident_id)? else {
+                return (err_result(404u16, "not_found", "Incident not found"), input.incident_id)
+            }
+            let outcome = try { triage.core.mark_false_alarm(inc, principal.actor, input.note, now_ms)? } catch {
+                triage.core.TransitionError.AlreadyTerminal => return (err_result(409u16, "already_terminal", "Incident is already closed"), input.incident_id),
+                triage.core.TransitionError.EmptyActor => return (err_result(400u16, "invalid_actor", "Actor cannot be empty"), input.incident_id),
+                triage.core.TransitionError.NotInGraceWindow => return (err_result(409u16, "invalid_state", "Invalid state transition"), input.incident_id),
+            }
+            let next_run: Option<triage.core.EscalationRun> = match rt.store.get_escalation_run_for_incident(inc.id)? {
+                .Some(r) => .Some(triage.core.EscalationRun {
+                    status: .Cancelled,
+                    next_step_due_at_ms: .None,
+                    updated_at_ms: now_ms,
+                    ..r
+                }),
+                .None => .None,
+            }
+            if outcome.changed {
+                let ev = triage.core.IncidentEvent {
+                    id: rt.next_id("ev", now_ms),
+                    incident_id: inc.id.clone(),
+                    event_type: outcome.event_type,
+                    actor: principal.actor.clone(),
+                    message: outcome.event_message,
+                    created_at_ms: now_ms,
+                }
+                rt.store.commit_incident_transition(outcome.incident, ev, next_run, .None, .None)?
+                rt.metrics.incidents_false_alarm.inc()
+                rt.metrics.active_incidents.dec()
+                if outcome.callback is .Some(cb_kind) {
+                    rt.record_source_callback(outcome.incident, cb_kind, principal.actor, input.note)
+                }
+                rt.queue_sse("incident.false_alarm", std.json.encode(outcome.incident), now_ms)
+            }
+            let cancels_sent = rt.dispatch_false_alarm_cancels(outcome.incident, now_ms)?
+            (ok_json(200u16, FalseAlarmOutput { incident: outcome.incident, cancels_dispatched: cancels_sent }), input.incident_id)
+        },
+        "incidents_escalate_now" => {
+            let input = try { std.json.decode<IncidentActionInput>(params_json)? } catch {
+                std.json.Bad { .. } => return (err_result(400u16, "invalid_input", "Invalid JSON for incidents_escalate_now"), ""),
+            }
+            let .Some(inc) = rt.store.get_incident(input.incident_id)? else {
+                return (err_result(404u16, "not_found", "Incident not found"), input.incident_id)
+            }
+            if inc.status != .New {
+                return (err_result(409u16, "not_escalatable", "Only NEW incidents can be escalated"), input.incident_id)
+            }
+            let .Some(run) = rt.store.get_escalation_run_for_incident(inc.id)? else {
+                return (err_result(409u16, "no_escalation_run", "Incident has no escalation path attached"), input.incident_id)
+            }
+            rt.store.save_escalation_run(triage.core.EscalationRun {
+                status: .Active,
+                next_step_due_at_ms: .Some(now_ms),
+                updated_at_ms: now_ms,
+                ..run
+            })?
+            let steps = rt.run_due_escalations(now_ms)?
+            let refreshed_run = rt.store.get_escalation_run_for_incident(inc.id)?
+            let attempts = rt.store.list_delivery_attempts(inc.id)?
+            let _ = steps
+            (ok_json(200u16, IncidentDetailOutput { incident: inc, escalation_run: refreshed_run, delivery_attempts: attempts }), input.incident_id)
+        },
+        "incidents_resolve" => {
+            let input = try { std.json.decode<IncidentActionInput>(params_json)? } catch {
+                std.json.Bad { .. } => return (err_result(400u16, "invalid_input", "Invalid JSON for incidents_resolve"), ""),
+            }
+            let .Some(inc) = rt.store.get_incident(input.incident_id)? else {
+                return (err_result(404u16, "not_found", "Incident not found"), input.incident_id)
+            }
+            let outcome = try { triage.core.resolve_incident(inc, principal.actor, input.note, now_ms)? } catch {
+                triage.core.TransitionError.AlreadyTerminal => return (err_result(409u16, "already_terminal", "Incident is already closed"), input.incident_id),
+                triage.core.TransitionError.EmptyActor => return (err_result(400u16, "invalid_actor", "Actor cannot be empty"), input.incident_id),
+                triage.core.TransitionError.NotInGraceWindow => return (err_result(409u16, "invalid_state", "Invalid state transition"), input.incident_id),
+            }
+            let next_run: Option<triage.core.EscalationRun> = match rt.store.get_escalation_run_for_incident(inc.id)? {
+                .Some(r) => .Some(triage.core.EscalationRun {
+                    status: .Cancelled,
+                    next_step_due_at_ms: .None,
+                    updated_at_ms: now_ms,
+                    ..r
+                }),
+                .None => .None,
+            }
+            if outcome.changed {
+                let ev = triage.core.IncidentEvent {
+                    id: rt.next_id("ev", now_ms),
+                    incident_id: inc.id.clone(),
+                    event_type: outcome.event_type,
+                    actor: principal.actor.clone(),
+                    message: outcome.event_message,
+                    created_at_ms: now_ms,
+                }
+                rt.store.commit_incident_transition(outcome.incident, ev, next_run, .None, .None)?
+                rt.metrics.incidents_resolved.inc()
+                rt.metrics.active_incidents.dec()
+                if outcome.callback is .Some(cb_kind) {
+                    rt.record_source_callback(outcome.incident, cb_kind, principal.actor, input.note)
+                }
+                rt.queue_sse("incident.resolved", std.json.encode(outcome.incident), now_ms)
+            }
+            (ok_json(200u16, outcome.incident), input.incident_id)
+        },
+        "incidents_add_note" => {
+            let input = try { std.json.decode<IncidentAddNoteInput>(params_json)? } catch {
+                std.json.Bad { .. } => return (err_result(400u16, "invalid_input", "Invalid JSON for incidents_add_note"), ""),
+            }
+            if input.note.trim().is_empty() {
+                return (err_result(400u16, "empty_note", "Note cannot be empty"), input.incident_id)
+            }
+            let .Some(_) = rt.store.get_incident(input.incident_id)? else {
+                return (err_result(404u16, "not_found", "Incident not found"), input.incident_id)
+            }
+            let ev = triage.core.IncidentEvent {
+                id: rt.next_id("ev", now_ms),
+                incident_id: input.incident_id.clone(),
+                event_type: "operator_note",
+                actor: principal.actor.clone(),
+                message: input.note.trim(),
+                created_at_ms: now_ms,
+            }
+            rt.store.append_incident_event(ev)?
+            rt.queue_sse("incident.note", std.json.encode(ev), now_ms)
+            (ok_json(201u16, ev), input.incident_id)
+        },
+        // Devices
+        "devices_register" => {
+            let input = try { std.json.decode<DeviceRegisterInput>(params_json)? } catch {
+                std.json.Bad { .. } => return (err_result(400u16, "invalid_input", "Invalid JSON for devices_register"), ""),
+            }
+            if input.id.trim().is_empty() || input.apns_token.trim().is_empty() {
+                return (err_result(400u16, "invalid_input", "Device id and apns_token are required"), input.id)
+            }
+            if !principal.has_scope(.Admin) && input.contact_id != principal.actor {
+                return (err_result(403u16, "forbidden", "Responders may only register devices for their own contact_id"), input.id)
+            }
+            let dev = triage.store.DeviceRecord {
+                id: input.id.clone(),
+                contact_id: input.contact_id,
+                name: input.name,
+                platform: input.platform,
+                apns_token: input.apns_token,
+                environment: input.environment,
+                critical_alerts_enabled: input.critical_alerts_enabled,
+                live_activities_enabled: input.live_activities_enabled,
+                push_to_start_token: input.push_to_start_token,
+                registered_at_ms: now_ms,
+                last_seen_at_ms: now_ms,
+            }
+            rt.store.upsert_device(dev)?
+            (ok_json(200u16, redact_device(dev)), input.id)
+        },
+        "devices_unregister" => {
+            let input = try { std.json.decode<DeviceIdInput>(params_json)? } catch {
+                std.json.Bad { .. } => return (err_result(400u16, "invalid_input", "Invalid JSON for devices_unregister"), ""),
+            }
+            if !principal.has_scope(.Admin) {
+                let devs = rt.store.list_devices(.None)?
+                let allowed = for d in devs {
+                    if d.id == input.device_id {
+                        break d.contact_id == principal.actor
+                    }
+                } else {
+                    false
+                }
+                if !allowed {
+                    return (err_result(403u16, "forbidden", "Cannot unregister a device owned by another contact"), input.device_id)
+                }
+            }
+            let deleted = rt.store.delete_device(input.device_id)?
+            (ok_json(200u16, OkDeletedOutput { deleted, id: input.device_id.clone() }), input.device_id)
+        },
+        "devices_list" => {
+            let input = try { std.json.decode<DevicesListInput>(params_json)? } catch {
+                std.json.Bad { .. } => return (err_result(400u16, "invalid_input", "Invalid JSON for devices_list"), ""),
+            }
+            let items = rt.store.list_devices(input.contact_id)?
+            let redacted: Vec<triage.store.DeviceRecord> = []
+            for d in items {
+                redacted.push(redact_device(d))
+            }
+            (ok_json(200u16, redacted), "")
+        },
+        "devices_test_push" => {
+            let input = try { std.json.decode<DeviceTestPushInput>(params_json)? } catch {
+                std.json.Bad { .. } => return (err_result(400u16, "invalid_input", "Invalid JSON for devices_test_push"), ""),
+            }
+            let devices = rt.store.list_devices(.None)?
+            let found: Option<triage.store.DeviceRecord> = for d in devices {
+                if d.id == input.device_id {
+                    break .Some(d.clone())
+                }
+            } else {
+                .None
+            }
+            let .Some(dev) = found else {
+                return (err_result(404u16, "not_found", "Device not found"), input.device_id)
+            }
+            let ch: triage.core.ChannelKind = if input.critical { .IosCritical } else { .IosPush }
+            let clean_msg = triage.core.sanitize_plain_text("[TEST] ${input.message}", 256u64)
+            let dispatch = DispatchedNotification {
+                channel: ch,
+                destination: dev.id.clone(),
+                original_destination: dev.id.clone(),
+                title: "[TEST] Triage Push Test",
+                body: clean_msg,
+                is_test: true,
+                is_cancel: false,
+                dry_run: rt.config.apns_relay_url.is_empty(),
+                redirected: false,
+                status: if rt.config.apns_relay_url.is_empty() { .SkippedDryRun } else { .Sent },
+            }
+            push_bounded_dispatch(mut rt.recent_dispatches, dispatch.clone())
+            (ok_json(200u16, dispatch), dev.id)
+        },
+        // Contacts & Contact Groups
+        "contacts_list" => {
+            let items = rt.store.list_contacts()?
+            (ok_json(200u16, items), "")
+        },
+        "contacts_create" | "contacts_update" => {
+            let input = try { std.json.decode<triage.core.Contact>(params_json)? } catch {
+                std.json.Bad { .. } => return (err_result(400u16, "invalid_input", "Invalid JSON for contact"), ""),
+            }
+            if input.id.trim().is_empty() || input.name.trim().is_empty() {
+                return (err_result(400u16, "invalid_input", "Contact id and name are required"), input.id)
+            }
+            rt.store.upsert_contact(input, now_ms)?
+            (ok_json(200u16, input), input.id)
+        },
+        "contacts_delete" => {
+            let input = try { std.json.decode<DeleteByIdInput>(params_json)? } catch {
+                std.json.Bad { .. } => return (err_result(400u16, "invalid_input", "Invalid JSON for contacts_delete"), ""),
+            }
+            let deleted = rt.store.delete_contact(input.id)?
+            (ok_json(200u16, OkDeletedOutput { deleted, id: input.id.clone() }), input.id)
+        },
+        "contact_groups_list" => {
+            let items = rt.store.list_contact_groups()?
+            (ok_json(200u16, items), "")
+        },
+        "contact_groups_create" => {
+            let input = try { std.json.decode<triage.core.ContactGroup>(params_json)? } catch {
+                std.json.Bad { .. } => return (err_result(400u16, "invalid_input", "Invalid JSON for contact_group"), ""),
+            }
+            rt.store.upsert_contact_group(input, now_ms)?
+            (ok_json(200u16, input), input.id)
+        },
+        // Message Templates
+        "message_templates_list" => {
+            let items = rt.store.list_message_templates()?
+            (ok_json(200u16, items), "")
+        },
+        "message_templates_create" | "message_templates_update" => {
+            let input = try { std.json.decode<triage.core.MessageTemplate>(params_json)? } catch {
+                std.json.Bad { .. } => return (err_result(400u16, "invalid_input", "Invalid JSON for message_template"), ""),
+            }
+            rt.store.upsert_message_template(input, now_ms)?
+            (ok_json(200u16, input), input.id)
+        },
+        "message_templates_delete" => {
+            let input = try { std.json.decode<DeleteByIdInput>(params_json)? } catch {
+                std.json.Bad { .. } => return (err_result(400u16, "invalid_input", "Invalid JSON for message_templates_delete"), ""),
+            }
+            let deleted = rt.store.delete_message_template(input.id)?
+            (ok_json(200u16, OkDeletedOutput { deleted, id: input.id.clone() }), input.id)
+        },
+        // Escalation Paths
+        "escalation_paths_list" => {
+            let items = rt.store.list_escalation_paths()?
+            (ok_json(200u16, items), "")
+        },
+        "escalation_paths_create" | "escalation_paths_update" => {
+            let input = try { std.json.decode<triage.core.EscalationPath>(params_json)? } catch {
+                std.json.Bad { .. } => return (err_result(400u16, "invalid_input", "Invalid JSON for escalation_path"), ""),
+            }
+            rt.store.upsert_escalation_path(input, now_ms)?
+            (ok_json(200u16, input), input.id)
+        },
+        "escalation_paths_delete" => {
+            let input = try { std.json.decode<DeleteByIdInput>(params_json)? } catch {
+                std.json.Bad { .. } => return (err_result(400u16, "invalid_input", "Invalid JSON for escalation_paths_delete"), ""),
+            }
+            let deleted = rt.store.delete_escalation_path(input.id)?
+            (ok_json(200u16, OkDeletedOutput { deleted, id: input.id.clone() }), input.id)
+        },
+        // Routing Rules
+        "routing_rules_list" => {
+            let items = rt.store.list_routing_rules()?
+            (ok_json(200u16, items), "")
+        },
+        "routing_rules_create" | "routing_rules_update" => {
+            let input = try { std.json.decode<triage.core.RoutingRule>(params_json)? } catch {
+                std.json.Bad { .. } => return (err_result(400u16, "invalid_input", "Invalid JSON for routing_rule"), ""),
+            }
+            rt.store.upsert_routing_rule(input, now_ms)?
+            (ok_json(200u16, input), input.id)
+        },
+        "routing_rules_delete" => {
+            let input = try { std.json.decode<DeleteByIdInput>(params_json)? } catch {
+                std.json.Bad { .. } => return (err_result(400u16, "invalid_input", "Invalid JSON for routing_rules_delete"), ""),
+            }
+            let deleted = rt.store.delete_routing_rule(input.id)?
+            (ok_json(200u16, OkDeletedOutput { deleted, id: input.id.clone() }), input.id)
+        },
+        // Sources & Hardware SMS Diagnostics
+        "sources_list" => {
+            let items = rt.store.list_source_configs()?
+            (ok_json(200u16, items), "")
+        },
+        "sources_status" => {
+            let configs = rt.store.list_source_configs()?
+            let healths: Vec<triage.core.SourceHealth> = []
+            for cfg in configs {
+                healths.push(triage.core.SourceHealth {
+                    source_type: cfg.source_type.clone(),
+                    source_id: cfg.source_id.clone(),
+                    healthy: cfg.enabled,
+                    status_message: if cfg.enabled { "enabled" } else { "disabled" },
+                })
+            }
+            (ok_json(200u16, healths), "")
+        },
+        "sources_config_get" => {
+            let input = try { std.json.decode<SourceKeyInput>(params_json)? } catch {
+                std.json.Bad { .. } => return (err_result(400u16, "invalid_input", "Invalid JSON for sources_config_get"), ""),
+            }
+            let .Some(cfg) = rt.store.get_source_config(input.source_type, input.source_id)? else {
+                return (err_result(404u16, "not_found", "Source configuration not found"), input.source_type)
+            }
+            (ok_json(200u16, cfg), "${input.source_type}:${input.source_id}")
+        },
+        "sources_config_update" => {
+            let input = try { std.json.decode<SourceConfigUpdateInput>(params_json)? } catch {
+                std.json.Bad { .. } => return (err_result(400u16, "invalid_input", "Invalid JSON for sources_config_update"), ""),
+            }
+            let rec = triage.store.SourceConfigRecord {
+                source_type: input.source_type.clone(),
+                source_id: input.source_id.clone(),
+                enabled: input.enabled,
+                config_json: input.config_json,
+                updated_at_ms: now_ms,
+            }
+            rt.store.upsert_source_config(rec)?
+            (ok_json(200u16, rec), "${input.source_type}:${input.source_id}")
+        },
+        "hardware_sms_status" => {
+            let sig_metrics = match rt.store.get_source_state("hardware_sms", "default", "signal_xml")? {
+                .Some(rec) => parse_hilink_signal_xml(rec.state_json),
+                .None => ModemSignalMetrics {},
+            }
+            let st = HardwareSmsStatusOutput {
+                mode: rt.config.sms_gateway_mode.clone(),
+                gateway_url_configured: !rt.config.sms_gateway_url.trim().is_empty(),
+                test_redirect_phone_configured: !rt.config.sms_guardrail.test_redirect_phone.trim().is_empty(),
+                healthy: sig_metrics.sim_ready,
+                signal: sig_metrics,
+            }
+            (ok_json(200u16, st), "hardware_sms")
+        },
+        "hardware_sms_send_test" => {
+            let input = try { std.json.decode<HardwareSmsSendTestInput>(params_json)? } catch {
+                std.json.Bad { .. } => return (err_result(400u16, "invalid_input", "Invalid JSON for hardware_sms_send_test"), ""),
+            }
+            let (plan, _wire_payload) = try {
+                format_hilink_send_sms_xml(true, input.destination_phone, input.message, rt.config.sms_guardrail)?
+            } catch {
+                triage.core.SmsGuardrailError.MissingTestRedirectPhone => {
+                    return (err_result(412u16, "missing_test_redirect_phone", "test_redirect_phone must be configured before sending test SMS"), "hardware_sms")
+                },
+                triage.core.SmsGuardrailError.EmptyDestinationPhone => {
+                    return (err_result(400u16, "empty_destination_phone", "destination_phone is required"), "hardware_sms")
+                },
+            }
+            let dispatch = DispatchedNotification {
+                channel: .HardwareSms,
+                destination: plan.destination_phone.clone(),
+                original_destination: plan.original_phone.clone(),
+                title: "",
+                body: plan.message.clone(),
+                is_test: true,
+                is_cancel: false,
+                dry_run: rt.config.sms_gateway_mode == "mock",
+                redirected: plan.redirected,
+                status: if rt.config.sms_gateway_mode == "mock" { .SkippedDryRun } else { .Sent },
+            }
+            push_bounded_dispatch(mut rt.recent_dispatches, dispatch)
+            (ok_json(200u16, plan), "hardware_sms")
+        },
+        "alertmanager_create_silence" => {
+            let input = try { std.json.decode<AlertmanagerSilenceInput>(params_json)? } catch {
+                std.json.Bad { .. } => return (err_result(400u16, "invalid_input", "Invalid JSON for alertmanager_create_silence"), ""),
+            }
+            let matchers = input.matchers.clone()
+            if matchers.is_empty() && !input.incident_id.trim().is_empty() {
+                if rt.store.get_incident(input.incident_id)? is .Some(inc) {
+                    if inc.attributes.lookup("alertname") is .Some(aname) {
+                        matchers.push(AlertmanagerMatcher { name: "alertname", value: aname })
+                    }
+                    if inc.attributes.lookup("instance") is .Some(inst) {
+                        matchers.push(AlertmanagerMatcher { name: "instance", value: inst })
+                    }
+                    if matchers.is_empty() {
+                        matchers.push(AlertmanagerMatcher { name: "alertname", value: inc.title })
+                    }
+                }
+            }
+            if matchers.is_empty() {
+                return (err_result(400u16, "missing_matchers", "Provide matchers or a valid incident_id"), input.incident_id)
+            }
+            let payload = build_alertmanager_silence_payload(matchers, principal.actor, input.comment, input.duration_sec, now_ms)
+            let sil_id = rt.next_id("sil", now_ms)
+            if !input.incident_id.trim().is_empty() {
+                let _ = try {
+                    rt.store.append_incident_event(triage.core.IncidentEvent {
+                        id: rt.next_id("ev", now_ms),
+                        incident_id: input.incident_id.clone(),
+                        event_type: "alertmanager_silence_created",
+                        actor: principal.actor.clone(),
+                        message: "Created Alertmanager silence ${sil_id} for ${input.duration_sec}s",
+                        payload_json: std.json.encode(payload),
+                        created_at_ms: now_ms,
+                    })?
+                    true
+                } catch {
+                    triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => false,
+                }
+            }
+            let (dispatched, _am_detail) = if !rt.config.alertmanager_url.trim().is_empty() {
+                post_alertmanager_silence(rt.config.alertmanager_url, payload)
+            } else {
+                (false, "")
+            }
+            let out = AlertmanagerSilenceOutput {
+                silence_id: sil_id,
+                alertmanager_url: rt.config.alertmanager_url.clone(),
+                dispatched,
+                payload,
+            }
+            (ok_json(200u16, out), input.incident_id)
+        },
+        "alertmanager_troubleshoot" => {
+            let input = try { std.json.decode<AlertmanagerTroubleshootInput>(params_json)? } catch {
+                std.json.Bad { .. } => return (err_result(400u16, "invalid_input", "Invalid JSON for alertmanager_troubleshoot"), ""),
+            }
+            let .Some(inc) = rt.store.get_incident(input.incident_id)? else {
+                return (err_result(404u16, "not_found", "Incident not found"), input.incident_id)
+            }
+            let out = build_troubleshoot_handoff(rt.config.troubleshoot_url, inc)
+            (ok_json(200u16, out), input.incident_id)
+        },
+        // Simulator (T1.5 — strictly isolated to is_test=true)
+        "test_incidents_start" => {
+            let input = try { std.json.decode<TestIncidentStartInput>(params_json)? } catch {
+                std.json.Bad { .. } => return (err_result(400u16, "invalid_input", "Invalid JSON for test_incidents_start"), ""),
+            }
+            let sig = triage.core.Signal {
+                source_type: input.source_type,
+                source_id: "simulator",
+                correlation_key: input.correlation_key,
+                kind: .Trigger,
+                severity: input.severity,
+                title: input.title,
+                summary: input.summary,
+                attributes: input.attributes,
+                occurred_at_ms: now_ms,
+                is_test: true,
+            }
+            let inc = match rt.ingest_signal(sig, now_ms, input.dry_run, input.time_scale)? {
+                .Created(i) | .Updated(i) => i,
+                .IgnoredUnmatchedClear => return (err_result(400u16, "invalid_signal", "Start signal did not create incident"), ""),
+            }
+            // Immediately run any T+0s due test-only step
+            let _ = rt.run_due_test_escalations(now_ms)?
+            (ok_json(201u16, inc), inc.id)
+        },
+        "test_incidents_inject_signal" => {
+            let input = try { std.json.decode<TestIncidentInjectSignalInput>(params_json)? } catch {
+                std.json.Bad { .. } => return (err_result(400u16, "invalid_input", "Invalid JSON for test_incidents_inject_signal"), ""),
+            }
+            let .Some(existing) = rt.store.get_incident(input.incident_id)? else {
+                return (err_result(404u16, "not_found", "Test incident not found"), input.incident_id)
+            }
+            if !existing.is_test {
+                return (err_result(400u16, "not_a_test_incident", "Cannot inject simulated signal into a production incident"), input.incident_id)
+            }
+            let sig = triage.core.Signal {
+                source_type: existing.source_type.clone(),
+                source_id: existing.source_id.clone(),
+                correlation_key: existing.correlation_key.clone(),
+                kind: input.kind,
+                severity: input.severity,
+                title: input.title,
+                summary: input.summary,
+                attributes: input.attributes,
+                occurred_at_ms: now_ms,
+                is_test: true,
+            }
+            let inc = match rt.ingest_signal(sig, now_ms, existing.dry_run, existing.time_scale)? {
+                .Created(i) | .Updated(i) => i,
+                .IgnoredUnmatchedClear => existing,
+            }
+            (ok_json(200u16, inc), inc.id)
+        },
+        "test_incidents_tick" => {
+            let input = try { std.json.decode<TestIncidentTickInput>(params_json)? } catch {
+                std.json.Bad { .. } => return (err_result(400u16, "invalid_input", "Invalid JSON for test_incidents_tick"), ""),
+            }
+            let tick_now = match input.at_ms {
+                .Some(t) => t,
+                .None => now_ms + input.advance_ms,
+            }
+            let before_len = rt.recent_dispatches.len()
+            // Strictly runs ONLY is_test=1 escalations; production runs are never touched
+            let steps = rt.run_due_test_escalations(tick_now)?
+            let new_dispatches: Vec<DispatchedNotification> = []
+            for i in before_len..rt.recent_dispatches.len() {
+                if rt.recent_dispatches[i].is_test {
+                    new_dispatches.push(rt.recent_dispatches[i].clone())
+                }
+            }
+            (ok_json(200u16, TickOutput { now_ms: tick_now, steps_executed: steps, dispatches: new_dispatches }), "")
+        },
+        _ => (err_result(404u16, "unknown_operation", "Unknown operation: ${operation_id}"), ""),
+    }
+}

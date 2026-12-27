@@ -5,11 +5,11 @@ Self-hosted, open-source incident response and escalation platform inspired by [
 ## Highlights
 
 - **Source-agnostic core (`SourceAdapter`)** — Normalizes incoming signals (`TRIGGER`, `UPDATE`, `CLEAR`, `SUPPRESS`) and drives two-way lifecycle callbacks (`on_ack`, `on_false_alarm`, `on_resolve`).
-  - Built-in adapters planned: **Prometheus Alertmanager** (webhook, fingerprint deduplication, Silence management) and **Frigate NVR** (MQTT/REST correlation, optional alarm panel integration, local live camera proxy).
-- **Configurable escalation engine** — Rule-based routing and multi-step escalation paths (`ios_push` → `ios_critical` → `hardware_sms`) with persistent schedules and automatic cancellation SMS on false alarms.
-- **Native iOS app (`ios/`)** — Direct APNs delivery (`time-sensitive` and Critical Alerts that bypass Silent/Focus modes), lock-screen actions, Live Activities, and local-only camera viewing.
-- **Offline Hardware SMS fallback** — Local LTE/2G gateway support (HTTP HiLink / AT modems) with two-way SMS ACK so critical alerts still reach responders when internet connectivity is down.
-- **Unified HTTP + MCP API** — Every business operation is registered once and served over both `/api/*` and `/mcp` with identical validation, scopes, idempotency, and audit logging.
+  - Built-in adapters: **Prometheus Alertmanager** (v4 webhook, fingerprint deduplication, Silence management) and **Frigate NVR** (MQTT/HTTP correlation, optional alarm panel fail-safe cache, authenticated local camera snapshot/stream proxy).
+- **Configurable escalation engine** — Rule-based routing and multi-step escalation paths (`ios_push` → `ios_critical` → `hardware_sms`) with persistent schedules, crash-safe recovery, and automatic cancellation SMS on false alarms.
+- **Native iOS app (`ios/`)** — Direct APNs delivery (`time-sensitive` and Critical Alerts that bypass Silent/Focus modes), lock-screen actions, Live Activities, OIDC PKCE login, and local-only camera viewing.
+- **Offline Hardware SMS fallback** — Local LTE/2G gateway support (HTTP HiLink / AT modems) with two-way SMS ACK and hard `test_redirect_phone` drill isolation so critical alerts still reach responders when internet connectivity is down.
+- **Unified HTTP + MCP API with OIDC & OAuth 2.1 DCR** — Every business operation is registered once (`OperationRegistry`) and served over both `/api/*` and `/mcp` with identical validation, scopes, actor-scoped idempotency, and audit logging. Supports OIDC (verified via audited Go JWKS relay) and MCP OAuth 2.1 Dynamic Client Registration (RFC 9728 / RFC 8414 / RFC 7591 + PKCE S256).
 - **Privacy by design** — Outbound APNs and SMS payloads contain text only; camera snapshots and live streams never leave your private network.
 
 ## Repository Structure
@@ -17,11 +17,11 @@ Self-hosted, open-source incident response and escalation platform inspired by [
 ```text
 triage/
 ├── api/           # Blood 0.0.25 workspace (core domain, bsqlite store, HTTP+MCP server)
-├── apns-relay/    # Minimal Go localhost sidecar for Apple APNs (HTTP/2 + TLS + ES256 JWT)
+├── apns-relay/    # Minimal Go localhost sidecar for Apple APNs (HTTP/2+ES256) & OIDC JWKS verification
 ├── watchdog/      # External Dead Man's Switch monitor (Go)
 ├── web/           # Web management console (React 19 + Vite + Tailwind v4 + shadcn/ui)
-├── ios/           # Native SwiftUI iOS application
-└── deploy/        # Generic Dockerfiles and Helm chart (deploy/chart/triage)
+├── ios/           # Native SwiftUI iOS application (SwiftPM packages + XcodeGen project)
+└── deploy/        # Generic Dockerfiles and Helm charts (triage + triage-watchdog)
 ```
 
 ## Development
@@ -43,10 +43,28 @@ cd apns-relay && go test -race ./...
 cd watchdog && go test -race ./...
 ```
 
-### Helm Chart
+### Web Console
+
+```sh
+cd web
+pnpm install --frozen-lockfile
+pnpm test
+pnpm typecheck
+pnpm dev
+```
+
+### iOS (SwiftPM)
+
+```sh
+cd ios
+swift test
+```
+
+### Helm Charts
 
 ```sh
 helm lint deploy/chart/triage
+helm lint deploy/chart/triage-watchdog
 ```
 
 ## License

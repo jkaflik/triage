@@ -1,0 +1,669 @@
+namespace triage.server
+
+priv fn test_config(db_path: str) -> RuntimeConfig {
+    RuntimeConfig {
+        db_path: db_path.clone(),
+        public_base_url: "https://triage.example.com",
+        auth: AuthConfig {
+            tokens: [
+                TokenSpec { token: "tok-admin", actor: "owner", scopes: [.Admin] },
+                TokenSpec { token: "tok-admin2", actor: "owner2", scopes: [.Admin] },
+                TokenSpec { token: "tok-viewer", actor: "viewer", scopes: [.IncidentsRead, .ConfigRead] },
+            ],
+            webhook_token: "wh-secret-token",
+            cors_allowed_origin: "https://console.example.com",
+            oidc: OidcConfig {
+                enabled: true,
+                issuer_url: "https://idp.example.com/application/o/triage/",
+                client_id: "triage-web",
+                admin_groups: ["triage-admins"],
+                responder_groups: ["triage-responders"],
+                viewer_groups: ["triage-viewers"],
+            },
+            trust_proxy_headers: true,
+            allow_anonymous_dev: false,
+        },
+        sms_guardrail: triage.core.SmsGuardrailConfig {
+            test_redirect_phone: "+15550199",
+            test_prefix: "[TEST] ",
+        },
+        alertmanager_url: "http://alertmanager.example.com:9093",
+        troubleshoot_url: "https://troubleshoot.example.com/session",
+    }
+}
+
+priv fn body_str(res: http.TestRes) -> str {
+    std.text.from_utf8_lossy(res.body)
+}
+
+priv fn header_val(res: http.TestRes, name: str) -> Option<str> {
+    for h in res.headers {
+        if h.0 == name {
+            return .Some(h.1.clone())
+        }
+    }
+    .None
+}
+
+test "HTTP and MCP OperationRegistry parity, actor-scoped idempotency, webhook auth, and OIDC fail-closed RBAC" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-srv-parity-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+
+        let rt = Runtime.open(test_config(db_path))?
+        let mtx = std.sync.Mutex.new(move rt)
+        defer {
+            let inner = std.sync.Mutex.into_inner(move mtx)
+            Runtime.close(move inner)
+        }
+
+        provide {
+            http.DnsLookup,
+            http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+            http.SseHub.None,
+            TriageExchange(mtx),
+        } {
+            let srv = http.TestServer.new()?
+
+            // 1. Health & OIDC public config are accessible without auth
+            let r_health = srv.get("/healthz")
+            assert r_health.status == 200u16
+            assert body_str(r_health).contains("triage-server")
+
+            let r_auth_cfg = srv.get("/api/auth/config")
+            assert r_auth_cfg.status == 200u16
+            assert body_str(r_auth_cfg).contains("idp.example.com")
+
+            // 2. Unauthenticated webhooks MUST fail closed with 401
+            assert srv.call(http.TestReq.post("/webhooks/alertmanager").body_json("{}")).status == 401u16
+            assert srv.call(http.TestReq.post("/webhooks/frigate").body_json("{}")).status == 401u16
+            assert srv.call(http.TestReq.post("/webhooks/sms-inbound").body_json("{}")).status == 401u16
+            assert srv.call(http.TestReq.post("/webhooks/mqtt-frame").body_bytes([0xC0u8, 0x00u8])).status == 401u16
+
+            // 3. Unauthenticated /api/* returns 401; /mcp returns 401 + WWW-Authenticate resource_metadata
+            assert srv.get("/api/incidents").status == 401u16
+            let r_unauth_mcp = srv.call(http.TestReq.post("/mcp").body_json("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}"))
+            assert r_unauth_mcp.status == 401u16
+            let www = header_val(r_unauth_mcp, "WWW-Authenticate") ?? ""
+            assert www.contains("oauth-protected-resource")
+
+            // 4. OIDC proxy headers: recognized group succeeds, missing/unknown groups fail closed (403)
+            let r_oidc_ok = srv.call(
+                http.TestReq.get("/api/auth/me")
+                    .header("X-Auth-Request-User", "alice")
+                    .header("X-Auth-Request-Email", "alice@example.com")
+                    .header("X-Auth-Request-Groups", "triage-responders")
+            )
+            assert r_oidc_ok.status == 200u16
+            assert body_str(r_oidc_ok).contains("IncidentsWrite")
+
+            let r_oidc_no_groups = srv.call(
+                http.TestReq.get("/api/auth/me")
+                    .header("X-Auth-Request-User", "mallory")
+                    .header("X-Triage-Scopes", "admin")
+            )
+            assert r_oidc_no_groups.status == 403u16
+
+            let r_oidc_unknown_group = srv.call(
+                http.TestReq.get("/api/auth/me")
+                    .header("X-Auth-Request-User", "mallory")
+                    .header("X-Auth-Request-Groups", "random-group")
+            )
+            assert r_oidc_unknown_group.status == 403u16
+
+            // 5. Token parser rejects 2-field tokens missing explicit scopes (never defaults to Admin)
+            assert parse_tokens_env("secret=actor_without_scopes").is_empty()
+            assert parse_tokens_env("secret=actor=incidents:read").len() == 1u64
+
+            // 6. Viewer token cannot execute write command (403); missing Idempotency-Key returns 400
+            let r_forbid = srv.call(
+                http.TestReq.post("/api/contacts")
+                    .bearer("tok-viewer")
+                    .header("Idempotency-Key", "k-forbid-1")
+                    .body_json("{\"id\":\"c1\",\"name\":\"Owner\"}")
+            )
+            assert r_forbid.status == 403u16
+
+            let r_no_idem = srv.call(
+                http.TestReq.post("/api/contacts")
+                    .bearer("tok-admin")
+                    .body_json("{\"id\":\"c1\",\"name\":\"Owner\"}")
+            )
+            assert r_no_idem.status == 400u16
+
+            // 7. Create contact via HTTP, replay same actor -> replayed; different actor with same key -> isolated!
+            let r_create = srv.call(
+                http.TestReq.post("/api/contacts")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "k-shared")
+                    .body_json("{\"id\":\"c1\",\"name\":\"Primary Responder\",\"phone\":\"+15550101\"}")
+            )
+            assert r_create.status == 200u16
+
+            let r_replay = srv.call(
+                http.TestReq.post("/api/contacts")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "k-shared")
+                    .body_json("{\"id\":\"c1\",\"name\":\"Primary Responder\",\"phone\":\"+15550101\"}")
+            )
+            assert r_replay.status == 200u16
+            assert header_val(r_replay, "X-Idempotency-Replayed") == .Some("true")
+
+            // Actor 2 using the exact same Idempotency-Key does NOT replay Actor 1's cached response!
+            let r_actor2 = srv.call(
+                http.TestReq.post("/api/contacts")
+                    .bearer("tok-admin2")
+                    .header("Idempotency-Key", "k-shared")
+                    .body_json("{\"id\":\"c2\",\"name\":\"Second Responder\",\"phone\":\"+15550102\"}")
+            )
+            assert r_actor2.status == 200u16
+            assert header_val(r_actor2, "X-Idempotency-Replayed") is .None
+
+            // Same actor reusing key with different payload -> 409 Conflict
+            let r_conflict = srv.call(
+                http.TestReq.post("/api/contacts")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "k-shared")
+                    .body_json("{\"id\":\"c1\",\"name\":\"Changed Name\",\"phone\":\"+15550101\"}")
+            )
+            assert r_conflict.status == 409u16
+
+            // 8. MCP initialize + tools/list + tools/call parity
+            let r_mcp_init = srv.call(
+                http.TestReq.post("/mcp")
+                    .bearer("tok-admin")
+                    .body_json("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}")
+            )
+            assert r_mcp_init.status == 200u16
+            assert body_str(r_mcp_init).contains("protocolVersion")
+
+            let r_mcp_call = srv.call(
+                http.TestReq.post("/mcp")
+                    .bearer("tok-admin")
+                    .body_json("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"contacts_list\",\"arguments\":{}}}")
+            )
+            assert r_mcp_call.status == 200u16
+            assert body_str(r_mcp_call).contains("Primary Responder")
+
+            // 9. Prometheus /metrics exports counters
+            let r_metrics = srv.get("/metrics")
+            assert r_metrics.status == 200u16
+            let prom = body_str(r_metrics)
+            assert prom.contains("triage_operations_executed_total")
+            assert prom.contains("triage_operations_idempotent_replays_total")
+        }
+    }
+}
+
+test "MCP OAuth 2.1 Dynamic Client Registration, explicit consent, RFC 7636 S256 vector, and security bounds" {
+    // Official RFC 7636 Appendix B known-answer vector for PKCE S256
+    let rfc_verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+    let rfc_expected = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+    assert sha256_base64url(rfc_verifier) == rfc_expected
+    assert verify_pkce_s256("S256", rfc_expected, rfc_verifier)
+    assert !verify_pkce_s256("plain", rfc_verifier, rfc_verifier)
+
+    // Strict redirect URI validation rejects spoofed loopback & unknown schemes
+    assert is_valid_redirect_uri("http://127.0.0.1:43123/callback")
+    assert is_valid_redirect_uri("http://localhost:8080/cb")
+    assert is_valid_redirect_uri("https://client.example.com/cb")
+    assert is_valid_redirect_uri("triage://oauth/callback")
+    assert !is_valid_redirect_uri("http://localhost.evil.com/cb")
+    assert !is_valid_redirect_uri("http://127.0.0.1.evil.com/cb")
+    assert !is_valid_redirect_uri("javascript://alert(1)")
+    assert !is_valid_redirect_uri("https://user@evil.example.com/cb")
+
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-srv-oauth-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+
+        let rt = Runtime.open(test_config(db_path))?
+        let mtx = std.sync.Mutex.new(move rt)
+        defer {
+            let inner = std.sync.Mutex.into_inner(move mtx)
+            Runtime.close(move inner)
+        }
+
+        provide {
+            http.DnsLookup,
+            http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+            http.SseHub.None,
+            TriageExchange(mtx),
+        } {
+            let srv = http.TestServer.new()?
+
+            // 1. Discovery metadata advertises S256 only
+            let r_pr = srv.get("/.well-known/oauth-protected-resource")
+            assert r_pr.status == 200u16
+            assert body_str(r_pr).contains("https://triage.example.com/mcp")
+
+            let r_as = srv.get("/.well-known/oauth-authorization-server")
+            assert r_as.status == 200u16
+            assert body_str(r_as).contains("/oauth/register")
+            assert !body_str(r_as).contains("\"plain\"")
+
+            // 2. RFC 7591 Dynamic Client Registration (rejects bad redirect URI, accepts valid loopback)
+            let r_bad_reg = srv.call(
+                http.TestReq.post("/oauth/register")
+                    .body_json("{\"client_name\":\"Evil\",\"redirect_uris\":[\"http://localhost.evil.com/cb\"]}")
+            )
+            assert r_bad_reg.status == 400u16
+
+            let r_reg = srv.call(
+                http.TestReq.post("/oauth/register")
+                    .body_json("{\"client_name\":\"OpenCode MCP\",\"redirect_uris\":[\"http://127.0.0.1:43123/callback\"]}")
+            )
+            assert r_reg.status == 201u16
+            let reg = std.json.decode<OAuthRegisterResponse>(body_str(r_reg))?
+            assert reg.client_id.starts_with("triage_dcr_")
+
+            // 3. GET /oauth/authorize MUST NOT auto-redirect; returns explicit consent challenge
+            let auth_url = "/oauth/authorize?response_type=code&client_id=${reg.client_id}&redirect_uri=http%3A%2F%2F127.0.0.1%3A43123%2Fcallback&code_challenge=${rfc_expected}&code_challenge_method=S256&state=a%26b"
+            let r_prompt = srv.call(
+                http.TestReq.get(auth_url)
+                    .header("X-Auth-Request-User", "alice")
+                    .header("X-Auth-Request-Groups", "triage-admins")
+            )
+            assert r_prompt.status == 200u16
+            let consent = std.json.decode<OAuthConsentChallenge>(body_str(r_prompt))?
+            assert consent.consent_nonce.starts_with("triage_consent_")
+
+            // 4. POST /oauth/authorize with explicit approval from same user issues code + URL-encoded state
+            let r_approve = srv.call(
+                http.TestReq.post("/oauth/authorize")
+                    .header("X-Auth-Request-User", "alice")
+                    .header("X-Auth-Request-Groups", "triage-admins")
+                    .body_json("{\"consent_nonce\":\"${consent.consent_nonce}\",\"decision\":\"approve\"}")
+            )
+            assert r_approve.status == 302u16
+            let loc = header_val(r_approve, "Location") ?? ""
+            assert loc.contains("code=triage_code_")
+            assert loc.contains("state=a%26b")
+
+            let q_idx = loc.find("?")?
+            let q_map = parse_form_urlencoded(loc[q_idx + 1u64..loc.len()].clone())
+            let code = q_map.lookup("code") ?? ""
+
+            // 5. Wrong PKCE verifier fails WITHOUT burning the code; right verifier succeeds with Cache-Control: no-store
+            let r_wrong_pkce = srv.call(
+                http.TestReq.post("/oauth/token")
+                    .header("Content-Type", "application/json")
+                    .body_json("{\"grant_type\":\"authorization_code\",\"code\":\"${code}\",\"redirect_uri\":\"http://127.0.0.1:43123/callback\",\"client_id\":\"${reg.client_id}\",\"code_verifier\":\"wrong-verifier-01234567890123456789012345678901234\"}")
+            )
+            assert r_wrong_pkce.status == 400u16
+
+            let r_tok = srv.call(
+                http.TestReq.post("/oauth/token")
+                    .header("Content-Type", "application/json")
+                    .body_json("{\"grant_type\":\"authorization_code\",\"code\":\"${code}\",\"redirect_uri\":\"http://127.0.0.1:43123/callback\",\"client_id\":\"${reg.client_id}\",\"code_verifier\":\"${rfc_verifier}\"}")
+            )
+            assert r_tok.status == 200u16
+            assert header_val(r_tok, "Cache-Control") == .Some("no-store")
+            let tok_resp = std.json.decode<OAuthTokenResponse>(body_str(r_tok))?
+            assert tok_resp.access_token.starts_with("triage_at_")
+
+            // 6. Code replay fails; OAuth Bearer token works on /mcp; OAuth Bearer CANNOT re-authorize new OAuth clients!
+            let r_replay = srv.call(
+                http.TestReq.post("/oauth/token")
+                    .header("Content-Type", "application/json")
+                    .body_json("{\"grant_type\":\"authorization_code\",\"code\":\"${code}\",\"redirect_uri\":\"http://127.0.0.1:43123/callback\",\"client_id\":\"${reg.client_id}\",\"code_verifier\":\"${rfc_verifier}\"}")
+            )
+            assert r_replay.status == 400u16
+
+            let r_mcp = srv.call(
+                http.TestReq.post("/mcp")
+                    .bearer(tok_resp.access_token)
+                    .body_json("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/list\"}")
+            )
+            assert r_mcp.status == 200u16
+            assert body_str(r_mcp).contains("incidents_list")
+
+            let r_redelegate = srv.call(
+                http.TestReq.get(auth_url).bearer(tok_resp.access_token)
+            )
+            assert r_redelegate.status == 403u16
+        }
+    }
+}
+
+test "simulator isolation from production, 10x time_scale, test_redirect_phone, and crash-safe DB restart cancel recovery" {
+    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        let dir = std.r#test.TempDir.with_prefix("triage-srv-sim-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+
+        let admin = Principal { actor: "owner", scopes: [.Admin], auth_method: "bearer" }
+        let t0: i64 = 1_700_000_000_000
+        let sim_inc_id = ""
+        let prod_inc_id = ""
+
+        {
+            let rt = Runtime.open(test_config(db_path))?
+            defer { Runtime.close(move rt) }
+
+            rt.store.upsert_contact(triage.core.Contact {
+                id: "c-owner",
+                name: "Owner",
+                role: "owner",
+                phone: "+15550199",
+                push_enabled: true,
+                sms_enabled: true,
+                is_external: false,
+            }, t0)?
+            rt.store.upsert_contact(triage.core.Contact {
+                id: "c-ext",
+                name: "External Contact",
+                role: "external",
+                phone: "+15550155",
+                push_enabled: false,
+                sms_enabled: true,
+                is_external: true,
+            }, t0)?
+            rt.store.upsert_device(triage.store.DeviceRecord {
+                id: "iphone-1",
+                contact_id: "c-owner",
+                name: "Primary iPhone",
+                apns_token: "aabbccdd112233",
+                critical_alerts_enabled: true,
+                registered_at_ms: t0,
+                last_seen_at_ms: t0,
+            })?
+            rt.store.upsert_message_template(triage.core.MessageTemplate {
+                id: "tpl-sms",
+                name: "SMS Alert",
+                channel: .HardwareSms,
+                body_template: "ALERT {{incident_id}}: {{title}}",
+            }, t0)?
+            rt.store.upsert_message_template(triage.core.MessageTemplate {
+                id: "tpl-cancel",
+                name: "SMS Cancel",
+                channel: .HardwareSms,
+                body_template: "CANCELLED {{incident_id}}: False alarm",
+            }, t0)?
+            rt.store.upsert_escalation_path(triage.core.EscalationPath {
+                id: "path-drill",
+                name: "Drill Path",
+                steps: [
+                    triage.core.EscalationStep {
+                        step_index: 0u32,
+                        delay_sec: 0u64,
+                        channel: .IosPush,
+                        target_contact_ids: ["c-owner"],
+                        template_id: "tpl-sms",
+                    },
+                    triage.core.EscalationStep {
+                        step_index: 1u32,
+                        delay_sec: 60u64,
+                        channel: .IosCritical,
+                        target_contact_ids: ["c-owner"],
+                        template_id: "tpl-sms",
+                    },
+                    triage.core.EscalationStep {
+                        step_index: 2u32,
+                        delay_sec: 120u64,
+                        channel: .HardwareSms,
+                        target_contact_ids: ["c-ext"],
+                        template_id: "tpl-sms",
+                        cancel_template_id: .Some("tpl-cancel"),
+                    },
+                ],
+            }, t0)?
+            rt.store.upsert_routing_rule(triage.core.RoutingRule {
+                id: "rule-all",
+                name: "All Rule",
+                priority: 1,
+                source_type: "",
+                escalation_path_id: "path-drill",
+            }, t0)?
+
+            // Create a REAL production incident (is_test=false) whose step 0 is due at t0
+            let prod_sig = triage.core.Signal {
+                source_type: "alertmanager",
+                correlation_key: "prod-1",
+                kind: .Trigger,
+                severity: .Critical,
+                title: "Production Alert",
+                is_test: false,
+            }
+            let prod_out = rt.ingest_signal(prod_sig, t0, false, 1u32)?
+            let .Created(prod_inc) = prod_out else {
+                assert false
+                return
+            }
+            prod_inc_id = prod_inc.id.clone()
+
+            // Start simulator drill (is_test=true, time_scale=10)
+            let start_res = execute_operation(
+                mut rt,
+                admin,
+                "test_incidents_start",
+                "{\"source_type\":\"simulator\",\"title\":\"Perimeter drill\",\"dry_run\":false,\"time_scale\":10}",
+                .Some("idem-sim-start"),
+                t0,
+            )
+            assert start_res.status == 201u16
+            let sim_inc = std.json.decode<triage.core.Incident>(start_res.body_json)?
+            sim_inc_id = sim_inc.id.clone()
+            assert sim_inc.is_test
+
+            // Advance simulator via test_incidents_tick far into the future:
+            // ONLY simulator escalates; production incident MUST remain untouched at step 0!
+            let tick1 = execute_operation(
+                mut rt,
+                admin,
+                "test_incidents_tick",
+                "{\"at_ms\":${t0 + 6_000}}",
+                .Some("idem-tick-1"),
+                t0 + 1_000,
+            )
+            assert tick1.status == 200u16
+            let tick2 = execute_operation(
+                mut rt,
+                admin,
+                "test_incidents_tick",
+                "{\"at_ms\":${t0 + 12_000}}",
+                .Some("idem-tick-2"),
+                t0 + 2_000,
+            )
+            assert tick2.status == 200u16
+
+            // Production incident MUST have ZERO delivery attempts!
+            assert rt.store.list_delivery_attempts(prod_inc_id)?.is_empty()
+
+            // Simulator SMS MUST have been redirected to test_redirect_phone (+15550199)
+            let sim_attempts = rt.store.list_delivery_attempts(sim_inc_id)?
+            assert sim_attempts.len() == 3u64
+            assert sim_attempts[2].channel == .HardwareSms
+            assert sim_attempts[2].destination == "+15550199"
+            assert sim_attempts[2].rendered_text.starts_with("[TEST] ")
+
+            // Simulate a crash right AFTER persisting FALSE_ALARM status BEFORE cancel dispatch
+            let fa_out = try { triage.core.mark_false_alarm(sim_inc, "owner", "crash drill", t0 + 13_000)? } catch {
+                triage.core.TransitionError.AlreadyTerminal | triage.core.TransitionError.EmptyActor | triage.core.TransitionError.NotInGraceWindow => {
+                    assert false
+                    return
+                },
+            }
+            rt.store.save_incident(fa_out.incident)?
+        }
+
+        // REAL PROCESS RESTART: reopen SQLite DB from disk and run startup crash recovery!
+        {
+            let rt2 = Runtime.open(test_config(db_path))?
+            defer { Runtime.close(move rt2) }
+
+            let recovered = rt2.reconcile_pending_cancels(t0 + 15_000)?
+            assert recovered == 1u64
+            assert rt2.recent_dispatches.len() == 1u64
+            assert rt2.recent_dispatches[0].is_cancel
+            assert rt2.recent_dispatches[0].destination == "+15550199"
+            assert rt2.recent_dispatches[0].body.starts_with("[TEST] ")
+
+            // Second reconciliation on restart dispatches ZERO duplicates (exact-once!)
+            let second = rt2.reconcile_pending_cancels(t0 + 16_000)?
+            assert second == 0u64
+        }
+    }
+}
+
+test "Alertmanager webhook, unmatched CLEAR ignored, Frigate fail-safe HA cache, MQTT 3.1.1 codec, and 2-way offline SMS ACK" {
+    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        let dir = std.r#test.TempDir.with_prefix("triage-srv-adapters-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+
+        let rt = Runtime.open(test_config(db_path))?
+        defer { Runtime.close(move rt) }
+        let t0: i64 = 1_700_000_000_000
+
+        // 1. Unmatched CLEAR NEVER opens a new incident
+        let stray_clear = triage.core.Signal {
+            source_type: "alertmanager",
+            correlation_key: "fp-never-seen",
+            kind: .Clear,
+            severity: .Critical,
+            title: "Resolved ghost alert",
+        }
+        let clear_res = rt.ingest_signal(stray_clear, t0, false, 1u32)?
+        assert clear_res is .IgnoredUnmatchedClear
+        assert rt.store.list_incidents(.None, true, 10u64)?.is_empty()
+
+        // 2. MQTT 3.1.1 packet round-trip
+        let pub_bytes = encode_mqtt_publish("frigate/events", std.bytes.of_str("{\"type\":\"new\"}"), 1u8, false, .Some(42u16))
+        let (pkt, consumed) = decode_mqtt_packet(pub_bytes)?
+        assert consumed == pub_bytes.len()
+        assert pkt is .Publish { .. }
+
+        // 3. Fail-safe HA alarm cache
+        assert is_alarm_armed_fail_safe(.None, t0, 300_000)
+        let disarmed_fresh = AlarmPanelCache { state: "disarmed", updated_at_ms: t0 - 10_000, fail_safe_armed: true }
+        assert !is_alarm_armed_fail_safe(.Some(disarmed_fresh), t0, 300_000)
+        let disarmed_stale = AlarmPanelCache { state: "disarmed", updated_at_ms: t0 - 600_000, fail_safe_armed: true }
+        assert is_alarm_armed_fail_safe(.Some(disarmed_stale), t0, 300_000)
+
+        // 4. Frigate strict camera ID allowlist & normalization
+        assert is_safe_camera_id("front_gate-1")
+        assert !is_safe_camera_id("../etc/passwd")
+        assert !is_safe_camera_id("cam%2f1")
+        assert !is_safe_camera_id("cam&foo=bar")
+
+        let fcfg = FrigateAdapterConfig {
+            known_sub_labels: ["Resident"],
+            require_alarm_armed: true,
+        }
+        let armed = AlarmPanelCache { state: "armed_away", updated_at_ms: t0 - 1_000, fail_safe_armed: true }
+        let ev_stranger = FrigateMqttEvent {
+            r#type: "new",
+            after: FrigateDetection { id: "fr-1", camera: "front_gate", label: "person", top_score: 0.91 },
+        }
+        let .Some(s1) = normalize_frigate_event(ev_stranger, fcfg, .Some(armed.clone()), "default", t0) else {
+            assert false
+            return
+        }
+        assert s1.kind == .Trigger
+        assert s1.severity == .Critical
+
+        let ev_known = FrigateMqttEvent {
+            r#type: "update",
+            after: FrigateDetection { id: "fr-1", camera: "front_gate", label: "person", sub_label: .Some("Resident"), top_score: 0.92 },
+        }
+        let .Some(s2) = normalize_frigate_event(ev_known, fcfg, .Some(armed), "default", t0 + 5_000) else {
+            assert false
+            return
+        }
+        assert s2.kind == .Suppress
+
+        // 5. Alertmanager v4 webhook -> ingest -> 2-way offline Hardware SMS ACK
+        rt.store.upsert_contact(triage.core.Contact {
+            id: "c-owner",
+            name: "Owner",
+            phone: "+15550199",
+            sms_enabled: true,
+        }, t0)?
+
+        let labels: Map<str, str> = Map.new()
+        labels.insert("alertname", "UPSOnBattery")
+        labels.insert("severity", "critical")
+        let hook = AlertmanagerWebhook {
+            receiver: "triage",
+            alerts: [
+                AlertmanagerAlert {
+                    status: "firing",
+                    labels,
+                    fingerprint: "fp-ups-1",
+                    generatorURL: "http://prometheus.example.com:9090/graph",
+                },
+            ],
+        }
+        let am_sigs = parse_alertmanager_webhook(hook, "default", t0)
+        assert am_sigs.len() == 1u64
+        let .Created(inc) = rt.ingest_signal(am_sigs[0], t0, false, 1u32)? else {
+            assert false
+            return
+        }
+        assert inc.status == .New
+
+        let (sms_plan, xml) = format_hilink_send_sms_xml(true, "+15550155", "UPS alert", rt.config.sms_guardrail)?
+        assert sms_plan.destination_phone == "+15550199"
+        assert xml.contains("[TEST] UPS alert")
+        let sig_metrics = parse_hilink_signal_xml("<response><rsrp>-89dBm</rsrp><sinr>14dB</sinr><rssi>-65dBm</rssi></response>")
+        assert sig_metrics.rsrp_dbm == .Some(-89)
+        assert sig_metrics.sinr_db == .Some(14)
+
+        let sms_ack = handle_inbound_sms(
+            mut rt,
+            InboundSmsInput { message_id: "sim-msg-1", sender_phone: "+15550199", body: "ACK ${inc.id}" },
+            t0 + 2_000,
+        )
+        assert sms_ack.status == 200u16
+        let .Some(after_ack) = rt.store.get_incident(inc.id)? else {
+            assert false
+            return
+        }
+        assert after_ack.status == .Acked
+        assert after_ack.acked_by == .Some("sms:c-owner")
+    }
+}
+
+test "frigate camera proxy urls and persisted source config" {
+    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        let dir = std.r#test.TempDir.with_prefix("triage-cam-proxy-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+        let rt = Runtime.open(test_config(db_path))?
+        defer { Runtime.close(move rt) }
+        let t0: i64 = 1_767_000_000_000
+
+        // Unconfigured sources default to enabled
+        assert is_source_enabled(mut rt.store, "alertmanager", "default")
+        let (en_def, cfg_def) = load_frigate_config(mut rt.store, "default")
+        assert en_def
+        assert build_frigate_snapshot_upstream_url(cfg_def, "front_door") == .Some("http://frigate.example.com:5000/api/front_door/latest.jpg")
+        assert build_frigate_stream_upstream_url(cfg_def, "front_door") == .Some("http://frigate.example.com:1984/api/frame.jpeg?src=front_door")
+
+        // Unsafe camera IDs are rejected
+        assert build_frigate_snapshot_upstream_url(cfg_def, "../secret") == .None
+        assert build_frigate_snapshot_upstream_url(cfg_def, "cam%2F1") == .None
+        assert build_frigate_stream_upstream_url(cfg_def, "cam&extra=1") == .None
+
+        // Persisted source config overrides URLs and enabled flag
+        let custom_cfg = FrigateAdapterConfig {
+            base_url: "http://nvr.local.example:5000/",
+            go2rtc_url: "http://nvr.local.example:1984/",
+            correlation_scope: "yard",
+        }
+        rt.store.upsert_source_config(triage.store.SourceConfigRecord {
+            source_type: "frigate",
+            source_id: "default",
+            enabled: false,
+            config_json: std.json.encode(custom_cfg),
+            updated_at_ms: t0,
+        })?
+        let (en_after, cfg_after) = load_frigate_config(mut rt.store, "default")
+        assert !en_after
+        assert build_frigate_snapshot_upstream_url(cfg_after, "garden-1") == .Some("http://nvr.local.example:5000/api/garden-1/latest.jpg")
+        assert build_frigate_stream_upstream_url(cfg_after, "garden-1") == .Some("http://nvr.local.example:1984/api/frame.jpeg?src=garden-1")
+    }
+}

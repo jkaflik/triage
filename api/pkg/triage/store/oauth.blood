@@ -1,0 +1,290 @@
+namespace triage.store
+
+@derive(Eq, Show, std.Json)
+pub struct OAuthClientRecord {
+    pub client_id: str,
+    pub client_name: str,
+    pub redirect_uris: Vec<str>,
+    pub grant_types: Vec<str> = ["authorization_code"],
+    pub response_types: Vec<str> = ["code"],
+    pub token_endpoint_auth_method: str = "none",
+    pub scope: str = "incidents:read incidents:write devices:write config:read",
+    pub issued_at_ms: i64 = 0,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct OAuthConsentRecord {
+    pub nonce: str,
+    pub client_id: str,
+    pub redirect_uri: str,
+    pub code_challenge: str,
+    pub code_challenge_method: str,
+    pub state: str = "",
+    pub actor: str,
+    pub email: str = "",
+    pub groups: Vec<str> = [],
+    pub scopes: Vec<str> = [],
+    pub expires_at_ms: i64,
+    pub consumed: bool = false,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct OAuthCodeRecord {
+    pub code_hash: str,
+    pub client_id: str,
+    pub redirect_uri: str,
+    pub code_challenge: str,
+    pub code_challenge_method: str,
+    pub actor: str,
+    pub email: str = "",
+    pub groups: Vec<str> = [],
+    pub scopes: Vec<str> = [],
+    pub expires_at_ms: i64,
+    pub consumed: bool = false,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct OAuthAccessTokenRecord {
+    pub token_hash: str,
+    pub client_id: str,
+    pub actor: str,
+    pub email: str = "",
+    pub groups: Vec<str> = [],
+    pub scopes: Vec<str> = [],
+    pub expires_at_ms: i64,
+    pub revoked: bool = false,
+}
+
+pub fn Store.save_oauth_client(mut store: Store, c: OAuthClientRecord) needs { std.sys.Fs } fails { Error } {
+    let _ = exec_params(
+        mut store.db,
+        "INSERT OR REPLACE INTO oauth_clients (client_id, client_name, redirect_uris_json, grant_types_json, response_types_json, token_endpoint_auth_method, scope, issued_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            val_text(c.client_id),
+            val_text(c.client_name),
+            val_text(std.json.encode(c.redirect_uris)),
+            val_text(std.json.encode(c.grant_types)),
+            val_text(std.json.encode(c.response_types)),
+            val_text(c.token_endpoint_auth_method),
+            val_text(c.scope),
+            val_i64(c.issued_at_ms),
+        ],
+    )?
+}
+
+pub fn Store.get_oauth_client(mut store: Store, client_id: str) -> Option<OAuthClientRecord> needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(
+        mut store.db,
+        "SELECT client_id, client_name, redirect_uris_json, grant_types_json, response_types_json, token_endpoint_auth_method, scope, issued_at_ms FROM oauth_clients WHERE client_id = ?",
+        [val_text(client_id)],
+    )?
+    if rows.is_empty() {
+        return .None
+    }
+    let uris_raw = col_str(rows, 0u64, 2u64)?
+    let redirect_uris: Vec<str> = try { std.json.decode<Vec<str>>(uris_raw)? } catch {
+        std.json.Bad { .. } => fail Error.Decode("invalid redirect_uris_json"),
+    }
+    let grants_raw = col_str(rows, 0u64, 3u64)?
+    let grant_types: Vec<str> = try { std.json.decode<Vec<str>>(grants_raw)? } catch {
+        std.json.Bad { .. } => fail Error.Decode("invalid grant_types_json"),
+    }
+    let resps_raw = col_str(rows, 0u64, 4u64)?
+    let response_types: Vec<str> = try { std.json.decode<Vec<str>>(resps_raw)? } catch {
+        std.json.Bad { .. } => fail Error.Decode("invalid response_types_json"),
+    }
+    .Some(OAuthClientRecord {
+        client_id: col_str(rows, 0u64, 0u64)?,
+        client_name: col_str(rows, 0u64, 1u64)?,
+        redirect_uris,
+        grant_types,
+        response_types,
+        token_endpoint_auth_method: col_str(rows, 0u64, 5u64)?,
+        scope: col_str(rows, 0u64, 6u64)?,
+        issued_at_ms: col_i64_req(rows, 0u64, 7u64)?,
+    })
+}
+
+pub fn Store.save_oauth_consent(mut store: Store, rec: OAuthConsentRecord) needs { std.sys.Fs } fails { Error } {
+    let _ = exec_params(
+        mut store.db,
+        "INSERT OR REPLACE INTO oauth_consents (nonce, client_id, redirect_uri, code_challenge, code_challenge_method, state, actor, email, groups_json, scopes_json, expires_at_ms, consumed) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            val_text(rec.nonce),
+            val_text(rec.client_id),
+            val_text(rec.redirect_uri),
+            val_text(rec.code_challenge),
+            val_text(rec.code_challenge_method),
+            val_text(rec.state),
+            val_text(rec.actor),
+            val_text(rec.email),
+            val_text(std.json.encode(rec.groups)),
+            val_text(std.json.encode(rec.scopes)),
+            val_i64(rec.expires_at_ms),
+            val_bool(rec.consumed),
+        ],
+    )?
+}
+
+pub fn Store.consume_oauth_consent(mut store: Store, nonce: str, actor: str) -> Option<OAuthConsentRecord> needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(
+        mut store.db,
+        "SELECT nonce, client_id, redirect_uri, code_challenge, code_challenge_method, state, actor, email, groups_json, scopes_json, expires_at_ms, consumed FROM oauth_consents WHERE nonce = ? AND actor = ?",
+        [val_text(nonce), val_text(actor)],
+    )?
+    if rows.is_empty() {
+        return .None
+    }
+    if col_bool(rows, 0u64, 11u64) {
+        return .None
+    }
+    let groups_raw = col_str(rows, 0u64, 8u64)?
+    let groups: Vec<str> = try { std.json.decode<Vec<str>>(groups_raw)? } catch {
+        std.json.Bad { .. } => fail Error.Decode("invalid oauth_consents groups_json"),
+    }
+    let scopes_raw = col_str(rows, 0u64, 9u64)?
+    let scopes: Vec<str> = try { std.json.decode<Vec<str>>(scopes_raw)? } catch {
+        std.json.Bad { .. } => fail Error.Decode("invalid oauth_consents scopes_json"),
+    }
+    let changed = exec_params(
+        mut store.db,
+        "UPDATE oauth_consents SET consumed = 1 WHERE nonce = ? AND actor = ? AND consumed = 0",
+        [val_text(nonce), val_text(actor)],
+    )?
+    if changed == 0 {
+        return .None
+    }
+    .Some(OAuthConsentRecord {
+        nonce: col_str(rows, 0u64, 0u64)?,
+        client_id: col_str(rows, 0u64, 1u64)?,
+        redirect_uri: col_str(rows, 0u64, 2u64)?,
+        code_challenge: col_str(rows, 0u64, 3u64)?,
+        code_challenge_method: col_str(rows, 0u64, 4u64)?,
+        state: col_str(rows, 0u64, 5u64)?,
+        actor: col_str(rows, 0u64, 6u64)?,
+        email: col_str(rows, 0u64, 7u64)?,
+        groups,
+        scopes,
+        expires_at_ms: col_i64_req(rows, 0u64, 10u64)?,
+        consumed: true,
+    })
+}
+
+pub fn Store.save_oauth_code(mut store: Store, rec: OAuthCodeRecord) needs { std.sys.Fs } fails { Error } {
+    let _ = exec_params(
+        mut store.db,
+        "INSERT OR REPLACE INTO oauth_codes (code_hash, client_id, redirect_uri, code_challenge, code_challenge_method, actor, email, groups_json, scopes_json, expires_at_ms, consumed) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            val_text(rec.code_hash),
+            val_text(rec.client_id),
+            val_text(rec.redirect_uri),
+            val_text(rec.code_challenge),
+            val_text(rec.code_challenge_method),
+            val_text(rec.actor),
+            val_text(rec.email),
+            val_text(std.json.encode(rec.groups)),
+            val_text(std.json.encode(rec.scopes)),
+            val_i64(rec.expires_at_ms),
+            val_bool(rec.consumed),
+        ],
+    )?
+}
+
+/// Peeks an unconsumed OAuth authorization code by digest without consuming it yet,
+/// so client binding and PKCE can be verified BEFORE atomic consumption.
+pub fn Store.get_oauth_code(mut store: Store, code_hash: str) -> Option<OAuthCodeRecord> needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(
+        mut store.db,
+        "SELECT code_hash, client_id, redirect_uri, code_challenge, code_challenge_method, actor, email, groups_json, scopes_json, expires_at_ms, consumed FROM oauth_codes WHERE code_hash = ?",
+        [val_text(code_hash)],
+    )?
+    if rows.is_empty() {
+        return .None
+    }
+    let groups_raw = col_str(rows, 0u64, 7u64)?
+    let groups: Vec<str> = try { std.json.decode<Vec<str>>(groups_raw)? } catch {
+        std.json.Bad { .. } => fail Error.Decode("invalid oauth_codes groups_json"),
+    }
+    let scopes_raw = col_str(rows, 0u64, 8u64)?
+    let scopes: Vec<str> = try { std.json.decode<Vec<str>>(scopes_raw)? } catch {
+        std.json.Bad { .. } => fail Error.Decode("invalid oauth_codes scopes_json"),
+    }
+    .Some(OAuthCodeRecord {
+        code_hash: col_str(rows, 0u64, 0u64)?,
+        client_id: col_str(rows, 0u64, 1u64)?,
+        redirect_uri: col_str(rows, 0u64, 2u64)?,
+        code_challenge: col_str(rows, 0u64, 3u64)?,
+        code_challenge_method: col_str(rows, 0u64, 4u64)?,
+        actor: col_str(rows, 0u64, 5u64)?,
+        email: col_str(rows, 0u64, 6u64)?,
+        groups,
+        scopes,
+        expires_at_ms: col_i64_req(rows, 0u64, 9u64)?,
+        consumed: col_bool(rows, 0u64, 10u64),
+    })
+}
+
+/// Atomically marks a verified authorization code consumed and saves the issued access token digest
+/// in a single transaction. Returns `false` if the code was already consumed concurrently.
+pub fn Store.exchange_oauth_code_for_token(
+    mut store: Store,
+    code_hash: str,
+    tok: OAuthAccessTokenRecord,
+) -> bool needs { std.sys.Fs } fails { Error } {
+    try {
+        store.db.transaction_immediate { mut tx =>
+            let changed = tx.exec_params(
+                "UPDATE oauth_codes SET consumed = 1 WHERE code_hash = ? AND consumed = 0",
+                [val_text(code_hash)],
+            )?
+            if changed == 0 {
+                return false
+            }
+            let _ = tx.exec_params(
+                "INSERT INTO oauth_access_tokens (token_hash, client_id, actor, email, groups_json, scopes_json, expires_at_ms, revoked) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    val_text(tok.token_hash),
+                    val_text(tok.client_id),
+                    val_text(tok.actor),
+                    val_text(tok.email),
+                    val_text(std.json.encode(tok.groups)),
+                    val_text(std.json.encode(tok.scopes)),
+                    val_i64(tok.expires_at_ms),
+                    val_bool(tok.revoked),
+                ],
+            )?
+            true
+        }?
+    } catch {
+        e => fail Error.Db(bsqlite.error_text(e)),
+    }
+}
+
+pub fn Store.get_oauth_access_token(mut store: Store, token_hash: str) -> Option<OAuthAccessTokenRecord> needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(
+        mut store.db,
+        "SELECT token_hash, client_id, actor, email, groups_json, scopes_json, expires_at_ms, revoked FROM oauth_access_tokens WHERE token_hash = ?",
+        [val_text(token_hash)],
+    )?
+    if rows.is_empty() {
+        return .None
+    }
+    let groups_raw = col_str(rows, 0u64, 4u64)?
+    let groups: Vec<str> = try { std.json.decode<Vec<str>>(groups_raw)? } catch {
+        std.json.Bad { .. } => fail Error.Decode("invalid oauth_access_tokens groups_json"),
+    }
+    let scopes_raw = col_str(rows, 0u64, 5u64)?
+    let scopes: Vec<str> = try { std.json.decode<Vec<str>>(scopes_raw)? } catch {
+        std.json.Bad { .. } => fail Error.Decode("invalid oauth_access_tokens scopes_json"),
+    }
+    .Some(OAuthAccessTokenRecord {
+        token_hash: col_str(rows, 0u64, 0u64)?,
+        client_id: col_str(rows, 0u64, 1u64)?,
+        actor: col_str(rows, 0u64, 2u64)?,
+        email: col_str(rows, 0u64, 3u64)?,
+        groups,
+        scopes,
+        expires_at_ms: col_i64_req(rows, 0u64, 6u64)?,
+        revoked: col_bool(rows, 0u64, 7u64),
+    })
+}

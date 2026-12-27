@@ -1,0 +1,740 @@
+namespace triage.server
+
+// Route IDs for http.RouterBuilder
+priv const R_HEALTHZ: u32 = 1u32
+priv const R_METRICS: u32 = 2u32
+priv const R_EVENTS: u32 = 3u32
+priv const R_MCP: u32 = 4u32
+priv const R_OPERATIONS: u32 = 5u32
+priv const R_AUDIT: u32 = 6u32
+priv const R_GENERIC_OP: u32 = 7u32
+priv const R_AUTH_CONFIG: u32 = 8u32
+priv const R_AUTH_ME: u32 = 9u32
+
+priv const R_INCIDENTS_LIST: u32 = 10u32
+priv const R_INCIDENTS_GET: u32 = 11u32
+priv const R_INCIDENTS_TIMELINE: u32 = 12u32
+priv const R_INCIDENTS_ACK: u32 = 13u32
+priv const R_INCIDENTS_FALSE_ALARM: u32 = 14u32
+priv const R_INCIDENTS_ESCALATE: u32 = 15u32
+priv const R_INCIDENTS_RESOLVE: u32 = 16u32
+priv const R_INCIDENTS_NOTES: u32 = 17u32
+
+priv const R_DEVICES_LIST: u32 = 20u32
+priv const R_DEVICES_REGISTER: u32 = 21u32
+priv const R_DEVICES_DELETE: u32 = 22u32
+priv const R_DEVICES_TEST_PUSH: u32 = 23u32
+
+priv const R_CONTACTS_LIST: u32 = 30u32
+priv const R_CONTACTS_CREATE: u32 = 31u32
+priv const R_CONTACTS_UPDATE: u32 = 32u32
+priv const R_CONTACTS_DELETE: u32 = 33u32
+priv const R_GROUPS_LIST: u32 = 34u32
+priv const R_GROUPS_CREATE: u32 = 35u32
+
+priv const R_TEMPLATES_LIST: u32 = 40u32
+priv const R_TEMPLATES_CREATE: u32 = 41u32
+priv const R_TEMPLATES_UPDATE: u32 = 42u32
+priv const R_TEMPLATES_DELETE: u32 = 43u32
+
+priv const R_PATHS_LIST: u32 = 50u32
+priv const R_PATHS_CREATE: u32 = 51u32
+priv const R_PATHS_UPDATE: u32 = 52u32
+priv const R_PATHS_DELETE: u32 = 53u32
+
+priv const R_RULES_LIST: u32 = 60u32
+priv const R_RULES_CREATE: u32 = 61u32
+priv const R_RULES_UPDATE: u32 = 62u32
+priv const R_RULES_DELETE: u32 = 63u32
+
+priv const R_SOURCES_LIST: u32 = 70u32
+priv const R_SOURCES_STATUS: u32 = 71u32
+priv const R_SOURCES_CFG_GET: u32 = 72u32
+priv const R_SOURCES_CFG_PUT: u32 = 73u32
+priv const R_SMS_STATUS: u32 = 74u32
+priv const R_SMS_TEST: u32 = 75u32
+
+priv const R_SIM_START: u32 = 80u32
+priv const R_SIM_INJECT: u32 = 81u32
+priv const R_SIM_TICK: u32 = 82u32
+
+priv const R_OAUTH_PR_META: u32 = 90u32
+priv const R_OAUTH_AS_META: u32 = 91u32
+priv const R_OAUTH_REGISTER: u32 = 92u32
+priv const R_OAUTH_AUTHORIZE: u32 = 93u32
+priv const R_OAUTH_TOKEN: u32 = 94u32
+priv const R_OAUTH_AUTHORIZE_POST: u32 = 95u32
+
+priv const R_WH_ALERTMANAGER: u32 = 100u32
+priv const R_WH_FRIGATE: u32 = 101u32
+priv const R_WH_SMS_INBOUND: u32 = 102u32
+priv const R_FRIGATE_CAM_INFO: u32 = 103u32
+priv const R_WH_MQTT_FRAME: u32 = 104u32
+priv const R_FRIGATE_CAM_SNAPSHOT: u32 = 105u32
+priv const R_FRIGATE_CAM_STREAM: u32 = 106u32
+
+priv const R_OPTIONS_SOURCES: u32 = 97u32
+priv const R_OPTIONS_EVENTS: u32 = 98u32
+priv const R_OPTIONS_PREFLIGHT: u32 = 99u32
+
+priv fn json_response(status: u16, body: str, cors_origin: str = "") -> http.Response {
+    let r = http.Response.text(status, body.clone())
+        .with_content_type("application/json; charset=utf-8")
+    if !cors_origin.trim().is_empty() {
+        r.with_header("Access-Control-Allow-Origin", cors_origin.trim())
+            .with_header("Access-Control-Allow-Headers", "Authorization, Content-Type, Idempotency-Key")
+            .with_header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+    } else {
+        r
+    }
+}
+
+priv fn req_body_str(req: http.Request) -> str {
+    let bytes = req.body_bytes()
+    if bytes.is_empty() {
+        return "{}"
+    }
+    std.text.from_utf8_lossy(bytes)
+}
+
+priv fn query_param_str(req: http.Request, key: str) -> Option<str> {
+    let q = std.text.from_utf8_lossy(req.query())
+    if q.is_empty() {
+        return .None
+    }
+    let prefix = "${key}="
+    for part in q.split("&") {
+        if part.starts_with(prefix) {
+            return .Some(part[prefix.len()..part.len()].clone())
+        }
+    }
+    .None
+}
+
+priv fn inject_field_json(body_json: str, field: str, value: str) -> str {
+    let trimmed = body_json.trim()
+    let val_enc = std.json.encode(value)
+    if trimmed.is_empty() || trimmed == "{}" {
+        return "{\"${field}\":${val_enc}}"
+    }
+    if trimmed.starts_with("{") && trimmed.ends_with("}") {
+        let inner = trimmed[1..trimmed.len() - 1u64].trim()
+        if inner.is_empty() {
+            return "{\"${field}\":${val_enc}}"
+        }
+        return "{\"${field}\":${val_enc},${inner}}"
+    }
+    body_json.clone()
+}
+
+priv fn flush_sse_events(events: Vec<LiveEvent>) needs { http.SseHub } {
+    for ev in events {
+        let _ = http.SseHub.publish("events", http.SseFrame {
+            event: ev.event.clone(),
+            id: ev.id.clone(),
+            data: ev.data.clone(),
+        })
+    }
+}
+
+priv fn first_header(req: http.Request, names: [str]) -> Option<str> {
+    for i in 0..names.len() {
+        if req.header(names[i]) is .Some(v) {
+            if !v.trim().is_empty() {
+                return .Some(v)
+            }
+        }
+    }
+    .None
+}
+
+/// Authenticates a request via static Bearer token, hashed OAuth 2.1 access token in SQLite,
+/// native OIDC JWT (verified via audited Go sidecar `/v1/oidc/verify`), OIDC proxy headers, or anonymous dev mode.
+priv fn auth_request_with_runtime(
+    runtime: view std.sync.Mutex<Runtime>,
+    req: http.Request,
+    now_ms: i64,
+) -> Principal needs { std.sys.Fs, http.Client } fails { AuthError } {
+    let bearer = req.bearer()
+    let proxy_user = first_header(req, ["X-Auth-Request-User", "X-Forwarded-User"])
+    let proxy_email = first_header(req, ["X-Auth-Request-Email", "X-Forwarded-Email"])
+    let proxy_groups = first_header(req, ["X-Auth-Request-Groups", "X-Forwarded-Groups"])
+
+    let (auth_cfg, relay_auth, oauth_principal) = runtime.with { mut rt =>
+        let cfg = rt.config.auth.clone()
+        let r_tok = rt.config.apns_relay_auth_token.clone()
+        let op: Option<Principal> = match bearer {
+            .Some(tok) if tok.trim().starts_with("triage_at_") => {
+                let tok_hash = sha256_base64url(tok.trim())
+                let rec_opt = try { rt.store.get_oauth_access_token(tok_hash)? } catch {
+                    triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => .None,
+                }
+                match rec_opt {
+                    .Some(rec) if !rec.revoked && now_ms < rec.expires_at_ms => {
+                        let scopes: Vec<Scope> = []
+                        for s in rec.scopes {
+                            if scope_from_str(s) is .Some(sc) {
+                                scopes.push(sc)
+                            }
+                        }
+                        .Some(Principal {
+                            actor: rec.actor,
+                            email: rec.email,
+                            groups: rec.groups,
+                            scopes,
+                            auth_method: "oauth_bearer",
+                        })
+                    },
+                    _ => .None,
+                }
+            },
+            _ => .None,
+        }
+        (cfg, r_tok, op)
+    }
+
+    if oauth_principal is .Some(p) {
+        return p
+    }
+
+    // Try static tokens & OIDC proxy first; if Bearer is a native OIDC JWT and verify_relay_url is configured, verify via Go relay
+    let static_res: Option<Principal> = try {
+        .Some(authenticate(auth_cfg, bearer, proxy_user, proxy_email, proxy_groups)?)
+    } catch {
+        AuthError.Forbidden => fail .Forbidden,
+        AuthError.Unauthenticated => .None,
+    }
+    if static_res is .Some(p) {
+        return p
+    }
+
+    if bearer is .Some(jwt) {
+        if !jwt.trim().is_empty() && !auth_cfg.oidc.verify_relay_url.trim().is_empty() {
+            if verify_oidc_via_relay(auth_cfg.oidc.verify_relay_url, relay_auth, jwt.trim()) is .Some(vres) {
+                if vres.valid {
+                    let scopes = scopes_from_oidc_groups(auth_cfg.oidc, vres.groups)
+                    if scopes.is_empty() {
+                        fail .Forbidden
+                    }
+                    let actor = if !vres.actor.trim().is_empty() { vres.actor } else { vres.subject }
+                    return Principal {
+                        actor,
+                        email: vres.email,
+                        groups: vres.groups,
+                        scopes,
+                        auth_method: "oidc_jwt",
+                    }
+                }
+            }
+        }
+    }
+
+    fail .Unauthenticated
+}
+
+/// Primary HTTP `Exchange` layer serving `/healthz`, `/metrics`, `/events` (SSE), `/mcp`, OAuth 2.1 DCR, webhooks, and `/api/*`.
+pub layer TriageExchange(runtime: view std.sync.Mutex<Runtime>): http.Exchange needs { http.SseHub, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/healthz", R_HEALTHZ)?
+        b.add(.Get, "/metrics", R_METRICS)?
+        b.add(.Get, "/events", R_EVENTS)?
+        b.add(.Post, "/mcp", R_MCP)?
+        b.add(.Get, "/api/operations", R_OPERATIONS)?
+        b.add(.Get, "/api/audit", R_AUDIT)?
+        b.add(.Get, "/api/auth/config", R_AUTH_CONFIG)?
+        b.add(.Get, "/api/auth/me", R_AUTH_ME)?
+        b.add(.Post, "/api/ops/:operation_id", R_GENERIC_OP)?
+
+        b.add(.Get, "/api/incidents", R_INCIDENTS_LIST)?
+        b.add(.Get, "/api/incidents/:id", R_INCIDENTS_GET)?
+        b.add(.Get, "/api/incidents/:id/timeline", R_INCIDENTS_TIMELINE)?
+        b.add(.Post, "/api/incidents/:id/ack", R_INCIDENTS_ACK)?
+        b.add(.Post, "/api/incidents/:id/false-alarm", R_INCIDENTS_FALSE_ALARM)?
+        b.add(.Post, "/api/incidents/:id/escalate", R_INCIDENTS_ESCALATE)?
+        b.add(.Post, "/api/incidents/:id/resolve", R_INCIDENTS_RESOLVE)?
+        b.add(.Post, "/api/incidents/:id/notes", R_INCIDENTS_NOTES)?
+
+        b.add(.Get, "/api/devices", R_DEVICES_LIST)?
+        b.add(.Post, "/api/devices", R_DEVICES_REGISTER)?
+        b.add(.Delete, "/api/devices/:id", R_DEVICES_DELETE)?
+        b.add(.Post, "/api/devices/:id/test-push", R_DEVICES_TEST_PUSH)?
+
+        b.add(.Get, "/api/contacts", R_CONTACTS_LIST)?
+        b.add(.Post, "/api/contacts", R_CONTACTS_CREATE)?
+        b.add(.Put, "/api/contacts/:id", R_CONTACTS_UPDATE)?
+        b.add(.Delete, "/api/contacts/:id", R_CONTACTS_DELETE)?
+        b.add(.Get, "/api/contact-groups", R_GROUPS_LIST)?
+        b.add(.Post, "/api/contact-groups", R_GROUPS_CREATE)?
+
+        b.add(.Get, "/api/templates", R_TEMPLATES_LIST)?
+        b.add(.Post, "/api/templates", R_TEMPLATES_CREATE)?
+        b.add(.Put, "/api/templates/:id", R_TEMPLATES_UPDATE)?
+        b.add(.Delete, "/api/templates/:id", R_TEMPLATES_DELETE)?
+
+        b.add(.Get, "/api/escalation-paths", R_PATHS_LIST)?
+        b.add(.Post, "/api/escalation-paths", R_PATHS_CREATE)?
+        b.add(.Put, "/api/escalation-paths/:id", R_PATHS_UPDATE)?
+        b.add(.Delete, "/api/escalation-paths/:id", R_PATHS_DELETE)?
+
+        b.add(.Get, "/api/routing-rules", R_RULES_LIST)?
+        b.add(.Post, "/api/routing-rules", R_RULES_CREATE)?
+        b.add(.Put, "/api/routing-rules/:id", R_RULES_UPDATE)?
+        b.add(.Delete, "/api/routing-rules/:id", R_RULES_DELETE)?
+
+        b.add(.Get, "/api/sources", R_SOURCES_LIST)?
+        b.add(.Get, "/api/sources/status", R_SOURCES_STATUS)?
+        b.add(.Get, "/api/sources/:type/:id/config", R_SOURCES_CFG_GET)?
+        b.add(.Put, "/api/sources/:type/:id/config", R_SOURCES_CFG_PUT)?
+        b.add(.Get, "/api/channels/hardware-sms/status", R_SMS_STATUS)?
+        b.add(.Post, "/api/channels/hardware-sms/test", R_SMS_TEST)?
+
+        b.add(.Post, "/api/test-incidents/start", R_SIM_START)?
+        b.add(.Post, "/api/test-incidents/:id/signals", R_SIM_INJECT)?
+        b.add(.Post, "/api/test-incidents/tick", R_SIM_TICK)?
+
+        // MCP OAuth 2.1 Discovery & Dynamic Client Registration (RFC 9728, RFC 8414, RFC 7591)
+        b.add(.Get, "/.well-known/oauth-protected-resource", R_OAUTH_PR_META)?
+        b.add(.Get, "/.well-known/oauth-authorization-server", R_OAUTH_AS_META)?
+        b.add(.Post, "/oauth/register", R_OAUTH_REGISTER)?
+        b.add(.Get, "/oauth/authorize", R_OAUTH_AUTHORIZE)?
+        b.add(.Post, "/oauth/authorize", R_OAUTH_AUTHORIZE_POST)?
+        b.add(.Post, "/oauth/token", R_OAUTH_TOKEN)?
+
+        // Source webhooks & local authenticated media endpoints
+        b.add(.Post, "/webhooks/alertmanager", R_WH_ALERTMANAGER)?
+        b.add(.Post, "/webhooks/frigate", R_WH_FRIGATE)?
+        b.add(.Post, "/webhooks/sms-inbound", R_WH_SMS_INBOUND)?
+        b.add(.Post, "/webhooks/mqtt-frame", R_WH_MQTT_FRAME)?
+        b.add(.Get, "/sources/frigate/cameras/:camera/info", R_FRIGATE_CAM_INFO)?
+        b.add(.Get, "/sources/frigate/cameras/:camera/snapshot.jpg", R_FRIGATE_CAM_SNAPSHOT)?
+        b.add(.Get, "/sources/frigate/cameras/:camera/stream", R_FRIGATE_CAM_STREAM)?
+
+        b.add(.Options, "/sources/*rest", R_OPTIONS_SOURCES)?
+        b.add(.Options, "/events", R_OPTIONS_EVENTS)?
+        b.add(.Options, "/api/*rest", R_OPTIONS_PREFLIGHT)?
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let cors = runtime.with { mut rt => rt.config.auth.cors_allowed_origin.clone() }
+        if meta.route_id == R_OPTIONS_PREFLIGHT || meta.route_id == R_OPTIONS_EVENTS || meta.route_id == R_OPTIONS_SOURCES {
+            return .Reply(json_response(204u16, "", cors))
+        }
+
+        if meta.route_id == R_HEALTHZ {
+            return .Reply(json_response(200u16, "{\"status\":\"ok\",\"service\":\"triage-server\",\"version\":\"${triage.core.version()}\"}", cors))
+        }
+
+        if meta.route_id == R_METRICS {
+            let prom = runtime.with { mut rt => rt.metrics.render_prometheus() }
+            return .Reply(http.Response.text(200u16, move prom).with_content_type("text/plain; version=0.0.4; charset=utf-8"))
+        }
+
+        if meta.route_id == R_AUTH_CONFIG {
+            let oidc_pub = runtime.with { mut rt => rt.config.auth.public_oidc() }
+            return .Reply(json_response(200u16, std.json.encode(oidc_pub), cors))
+        }
+
+        let now_ms = current_wall_ms()
+
+        // Unauthenticated OAuth 2.1 discovery, dynamic client registration, and PKCE token exchange
+        if meta.route_id == R_OAUTH_PR_META {
+            let base = runtime.with { mut rt => rt.config.public_base_url.clone() }
+            return .Reply(json_response(200u16, std.json.encode(protected_resource_metadata(base)), cors))
+        }
+        if meta.route_id == R_OAUTH_AS_META {
+            let base = runtime.with { mut rt => rt.config.public_base_url.clone() }
+            return .Reply(json_response(200u16, std.json.encode(authorization_server_metadata(base)), cors))
+        }
+        if meta.route_id == R_OAUTH_REGISTER {
+            let body = req_body_str(req)
+            let (st, resp_body) = runtime.with { mut rt => handle_oauth_register(mut rt, body, now_ms) }
+            return .Reply(json_response(st, resp_body, cors))
+        }
+        if meta.route_id == R_OAUTH_TOKEN {
+            let ct = req.header("Content-Type")
+            let body = req_body_str(req)
+            let (st, resp_body) = runtime.with { mut rt => handle_oauth_token(mut rt, ct, body, now_ms) }
+            return .Reply(
+                json_response(st, resp_body, cors)
+                    .with_header("Cache-Control", "no-store")
+                    .with_header("Pragma", "no-cache")
+            )
+        }
+
+        // Source webhooks (Alertmanager, Frigate, local 2-way SMS, MQTT bridge):
+        // STRICTLY authenticated via dedicated webhook Bearer secret (fail-closed 401).
+        if meta.route_id == R_WH_ALERTMANAGER
+            || meta.route_id == R_WH_FRIGATE
+            || meta.route_id == R_WH_SMS_INBOUND
+            || meta.route_id == R_WH_MQTT_FRAME
+        {
+            let auth_cfg = runtime.with { mut rt => rt.config.auth.clone() }
+            let wh_ok = try {
+                verify_webhook_token(auth_cfg, req.bearer())?
+                true
+            } catch {
+                AuthError.Unauthenticated | AuthError.Forbidden => false,
+            }
+            if !wh_ok {
+                return .Reply(json_response(401u16, "{\"error\":\"unauthenticated\",\"message\":\"Valid webhook Bearer token required\"}", cors))
+            }
+        }
+
+        if meta.route_id == R_WH_ALERTMANAGER {
+            let body = req_body_str(req)
+            let hook = try { std.json.decode<AlertmanagerWebhook>(body)? } catch {
+                std.json.Bad { .. } => return .Reply(json_response(400u16, "{\"error\":\"invalid_webhook\",\"message\":\"Invalid Alertmanager v4 webhook JSON\"}", cors)),
+            }
+            let sigs = parse_alertmanager_webhook(hook, "default", now_ms)
+            let (disabled, count, failed, events) = runtime.with { mut rt =>
+                if !is_source_enabled(mut rt.store, "alertmanager", "default") {
+                    return (true, 0u64, false, rt.drain_sse())
+                }
+                let n: u64 = 0u64
+                let had_err = false
+                for sig in sigs {
+                    let ok = try {
+                        let _ = rt.ingest_signal(sig, now_ms, false, 1u32)?
+                        let _ = rt.run_due_escalations(now_ms)?
+                        n = n + 1u64
+                        true
+                    } catch {
+                        triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => false,
+                    }
+                    if !ok {
+                        had_err = true
+                    }
+                }
+                (false, n, had_err, rt.drain_sse())
+            }
+            flush_sse_events(events)
+            if disabled {
+                return .Reply(json_response(403u16, "{\"error\":\"source_disabled\",\"message\":\"Alertmanager source is disabled\"}", cors))
+            }
+            if failed {
+                return .Reply(json_response(500u16, "{\"error\":\"store_error\",\"message\":\"Failed persisting alertmanager signal\"}", cors))
+            }
+            return .Reply(json_response(202u16, "{\"accepted\":${count}}", cors))
+        }
+
+        if meta.route_id == R_WH_FRIGATE {
+            let body = req_body_str(req)
+            let ev = try { std.json.decode<FrigateMqttEvent>(body)? } catch {
+                std.json.Bad { .. } => return .Reply(json_response(400u16, "{\"error\":\"invalid_webhook\",\"message\":\"Invalid Frigate event JSON\"}", cors)),
+            }
+            let (disabled, accepted, failed, events) = runtime.with { mut rt =>
+                let (enabled, fcfg) = load_frigate_config(mut rt.store, "default")
+                if !enabled {
+                    return (true, false, false, rt.drain_sse())
+                }
+                let alarm_cache: Option<AlarmPanelCache> = match try { rt.store.get_source_state("frigate", "default", "alarm_panel")? } catch {
+                    triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => .None,
+                } {
+                    .Some(s) => try { .Some(std.json.decode<AlarmPanelCache>(s.state_json)?) } catch { std.json.Bad { .. } => .None },
+                    .None => .None,
+                }
+                match normalize_frigate_event(ev, fcfg, alarm_cache, "default", now_ms) {
+                    .Some(sig) => {
+                        let ok = try {
+                            let _ = rt.ingest_signal(sig, now_ms, false, 1u32)?
+                            let _ = rt.run_due_escalations(now_ms)?
+                            true
+                        } catch {
+                            triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => false,
+                        }
+                        (false, ok, !ok, rt.drain_sse())
+                    },
+                    .None => (false, false, false, rt.drain_sse()),
+                }
+            }
+            flush_sse_events(events)
+            if disabled {
+                return .Reply(json_response(403u16, "{\"error\":\"source_disabled\",\"message\":\"Frigate source is disabled\"}", cors))
+            }
+            if failed {
+                return .Reply(json_response(500u16, "{\"error\":\"store_error\",\"message\":\"Failed persisting Frigate event\"}", cors))
+            }
+            return .Reply(json_response(202u16, "{\"accepted\":${accepted}}", cors))
+        }
+
+        if meta.route_id == R_WH_SMS_INBOUND {
+            let body = req_body_str(req)
+            let sms = try { std.json.decode<InboundSmsInput>(body)? } catch {
+                std.json.Bad { .. } => return .Reply(json_response(400u16, "{\"error\":\"invalid_input\",\"message\":\"Invalid inbound SMS JSON\"}", cors)),
+            }
+            let (op_res, events) = runtime.with { mut rt =>
+                let r = handle_inbound_sms(mut rt, sms, now_ms)
+                (r, rt.drain_sse())
+            }
+            flush_sse_events(events)
+            return .Reply(json_response(op_res.status, op_res.body_json, cors))
+        }
+
+        if meta.route_id == R_WH_MQTT_FRAME {
+            let raw = req.body_bytes()
+            let (ok, ack_bytes, events) = runtime.with { mut rt =>
+                let (h_ok, ack) = handle_mqtt_wire_frame(mut rt, raw, now_ms)
+                let _ = mqtt_handshake_frames("triage-server", .None, .None)
+                (h_ok, ack, rt.drain_sse())
+            }
+            flush_sse_events(events)
+            if !ok {
+                return .Reply(json_response(400u16, "{\"error\":\"invalid_mqtt_frame\"}", cors))
+            }
+            return .Reply(http.Response.bytes(200u16, ack_bytes).with_content_type("application/octet-stream"))
+        }
+
+        // Authenticate all protected endpoints
+        let principal = try { auth_request_with_runtime(runtime, req, now_ms)? } catch {
+            AuthError.Unauthenticated => {
+                let resp = json_response(401u16, "{\"error\":\"unauthenticated\",\"message\":\"Valid Bearer token or OIDC authentication required\"}", cors)
+                if meta.route_id == R_MCP {
+                    let base = runtime.with { mut rt => rt.config.public_base_url.clone() }
+                    return .Reply(resp.with_header("WWW-Authenticate", mcp_www_authenticate_header(base)))
+                }
+                return .Reply(resp)
+            },
+            AuthError.Forbidden => return .Reply(json_response(403u16, "{\"error\":\"forbidden\",\"message\":\"Authenticated identity has no permitted Triage scopes\"}", cors)),
+        }
+
+        if meta.route_id == R_OAUTH_AUTHORIZE {
+            let q = std.text.from_utf8_lossy(req.query())
+            let (st, body) = runtime.with { mut rt => handle_oauth_authorize_prompt(mut rt, principal, q, now_ms) }
+            return .Reply(json_response(st, body, cors).with_header("Cache-Control", "no-store"))
+        }
+
+        if meta.route_id == R_OAUTH_AUTHORIZE_POST {
+            let ct = req.header("Content-Type")
+            let body = req_body_str(req)
+            let (st, loc_opt, resp_body) = runtime.with { mut rt => handle_oauth_authorize_decision(mut rt, principal, ct, body, now_ms) }
+            if loc_opt is .Some(loc) {
+                return .Reply(http.Response.empty(st).with_header("Location", loc).with_header("Cache-Control", "no-store"))
+            }
+            return .Reply(json_response(st, resp_body, cors).with_header("Cache-Control", "no-store"))
+        }
+
+        if meta.route_id == R_FRIGATE_CAM_INFO {
+            if !principal.has_scope(.IncidentsRead) {
+                return .Reply(json_response(403u16, "{\"error\":\"forbidden\",\"message\":\"Missing incidents:read scope\"}", cors))
+            }
+            let cam = req.param(0u64) ?? ""
+            let .Some(ep) = build_camera_media_endpoints(FrigateAdapterConfig {}, cam) else {
+                return .Reply(json_response(400u16, "{\"error\":\"invalid_camera\",\"message\":\"Invalid camera identifier\"}", cors))
+            }
+            return .Reply(json_response(200u16, std.json.encode(ep), cors))
+        }
+
+        if meta.route_id == R_FRIGATE_CAM_SNAPSHOT || meta.route_id == R_FRIGATE_CAM_STREAM {
+            if !principal.has_scope(.IncidentsRead) {
+                return .Reply(json_response(403u16, "{\"error\":\"forbidden\",\"message\":\"Missing incidents:read scope\"}", cors))
+            }
+            let cam = req.param(0u64) ?? ""
+            if !is_safe_camera_id(cam) {
+                return .Reply(json_response(400u16, "{\"error\":\"invalid_camera\",\"message\":\"Invalid camera identifier\"}", cors))
+            }
+            let (enabled, fcfg) = runtime.with { mut rt => load_frigate_config(mut rt.store, "default") }
+            if !enabled {
+                return .Reply(json_response(403u16, "{\"error\":\"source_disabled\",\"message\":\"Frigate source is disabled\"}", cors))
+            }
+            let url_opt = if meta.route_id == R_FRIGATE_CAM_SNAPSHOT {
+                build_frigate_snapshot_upstream_url(fcfg, cam)
+            } else {
+                build_frigate_stream_upstream_url(fcfg, cam)
+            }
+            let .Some(upstream_url) = url_opt else {
+                return .Reply(json_response(503u16, "{\"error\":\"media_unconfigured\",\"message\":\"Camera upstream URL not configured\"}", cors))
+            }
+            let .Some((media_bytes, content_type)) = fetch_camera_media(upstream_url) else {
+                return .Reply(json_response(502u16, "{\"error\":\"media_unavailable\",\"message\":\"Failed fetching local camera media\"}", cors))
+            }
+            let base_resp = http.Response.bytes(200u16, media_bytes)
+                .with_content_type(content_type)
+                .with_header("Cache-Control", "no-store")
+            if !cors.trim().is_empty() {
+                return .Reply(base_resp.with_header("Access-Control-Allow-Origin", cors.trim()))
+            }
+            return .Reply(base_resp)
+        }
+
+        if meta.route_id == R_AUTH_ME {
+            return .Reply(json_response(200u16, std.json.encode(principal), cors))
+        }
+
+        if meta.route_id == R_EVENTS {
+            if !principal.has_scope(.IncidentsRead) {
+                return .Reply(json_response(403u16, "{\"error\":\"forbidden\",\"message\":\"Missing incidents:read scope\"}", cors))
+            }
+            let _ = http.SseHub.subscribe(meta.conn_id, "events")
+            let head = if !cors.trim().is_empty() {
+                try { http.ResponseHead.sse().with_header("Access-Control-Allow-Origin", cors.trim())? } catch {
+                    http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => http.ResponseHead.sse(),
+                }
+            } else {
+                http.ResponseHead.sse()
+            }
+            return .Sse { head }
+        }
+
+        if meta.route_id == R_OPERATIONS {
+            return .Reply(json_response(200u16, std.json.encode(list_operations()), cors))
+        }
+
+        if meta.route_id == R_AUDIT {
+            if !principal.has_scope(.ConfigRead) {
+                return .Reply(json_response(403u16, "{\"error\":\"forbidden\",\"message\":\"Missing config:read scope\"}", cors))
+            }
+            let body = runtime.with { mut rt =>
+                try {
+                    std.json.encode(rt.store.list_audit(100u64)?)
+                } catch {
+                    e => "{\"error\":\"store_error\",\"message\":\"$e\"}",
+                }
+            }
+            return .Reply(json_response(200u16, body, cors))
+        }
+
+        let idem_key = req.header("Idempotency-Key")
+
+        if meta.route_id == R_MCP {
+            let body_text = req_body_str(req)
+            let (status, resp_body, events) = runtime.with { mut rt =>
+                let (st, rb) = handle_mcp_request(mut rt, principal, body_text, idem_key, now_ms)
+                let evs = rt.drain_sse()
+                (st, rb, evs)
+            }
+            flush_sse_events(events)
+            return .Reply(json_response(status, resp_body, cors))
+        }
+
+        // Map REST route to canonical OperationRegistry operation_id + JSON payload
+        let p0 = req.param(0u64) ?? ""
+        let p1 = req.param(1u64) ?? "default"
+        let (op_id, payload) = match meta.route_id {
+            R_GENERIC_OP => (p0, req_body_str(req)),
+            R_INCIDENTS_LIST => {
+                let st_opt = query_param_str(req, "status")
+                let inc_test = (query_param_str(req, "include_test") ?? "true") == "true"
+                let lim: u64 = match query_param_str(req, "limit") {
+                    .Some(raw) => {
+                        let parsed = std.num.parse_u64(raw) ?? 100u64
+                        if parsed == 0u64 { 100u64 } else if parsed > 500u64 { 500u64 } else { parsed }
+                    },
+                    .None => 100u64,
+                }
+                let p = match st_opt {
+                    .Some(st) => "{\"status\":${std.json.encode(st)},\"include_test\":${inc_test},\"limit\":${lim}}",
+                    .None => "{\"include_test\":${inc_test},\"limit\":${lim}}",
+                }
+                ("incidents_list", p)
+            },
+            R_INCIDENTS_GET => ("incidents_get", "{\"incident_id\":${std.json.encode(p0)}}"),
+            R_INCIDENTS_TIMELINE => ("incidents_timeline", "{\"incident_id\":${std.json.encode(p0)}}"),
+            R_INCIDENTS_ACK => ("incidents_ack", inject_field_json(req_body_str(req), "incident_id", p0)),
+            R_INCIDENTS_FALSE_ALARM => ("incidents_mark_false_alarm", inject_field_json(req_body_str(req), "incident_id", p0)),
+            R_INCIDENTS_ESCALATE => ("incidents_escalate_now", inject_field_json(req_body_str(req), "incident_id", p0)),
+            R_INCIDENTS_RESOLVE => ("incidents_resolve", inject_field_json(req_body_str(req), "incident_id", p0)),
+            R_INCIDENTS_NOTES => ("incidents_add_note", inject_field_json(req_body_str(req), "incident_id", p0)),
+
+            R_DEVICES_LIST => {
+                let cid = query_param_str(req, "contact_id")
+                let p = match cid {
+                    .Some(c) => "{\"contact_id\":${std.json.encode(c)}}",
+                    .None => "{}",
+                }
+                ("devices_list", p)
+            },
+            R_DEVICES_REGISTER => ("devices_register", req_body_str(req)),
+            R_DEVICES_DELETE => ("devices_unregister", "{\"device_id\":${std.json.encode(p0)}}"),
+            R_DEVICES_TEST_PUSH => ("devices_test_push", inject_field_json(req_body_str(req), "device_id", p0)),
+
+            R_CONTACTS_LIST => ("contacts_list", "{}"),
+            R_CONTACTS_CREATE => ("contacts_create", req_body_str(req)),
+            R_CONTACTS_UPDATE => ("contacts_update", inject_field_json(req_body_str(req), "id", p0)),
+            R_CONTACTS_DELETE => ("contacts_delete", "{\"id\":${std.json.encode(p0)}}"),
+            R_GROUPS_LIST => ("contact_groups_list", "{}"),
+            R_GROUPS_CREATE => ("contact_groups_create", req_body_str(req)),
+
+            R_TEMPLATES_LIST => ("message_templates_list", "{}"),
+            R_TEMPLATES_CREATE => ("message_templates_create", req_body_str(req)),
+            R_TEMPLATES_UPDATE => ("message_templates_update", inject_field_json(req_body_str(req), "id", p0)),
+            R_TEMPLATES_DELETE => ("message_templates_delete", "{\"id\":${std.json.encode(p0)}}"),
+
+            R_PATHS_LIST => ("escalation_paths_list", "{}"),
+            R_PATHS_CREATE => ("escalation_paths_create", req_body_str(req)),
+            R_PATHS_UPDATE => ("escalation_paths_update", inject_field_json(req_body_str(req), "id", p0)),
+            R_PATHS_DELETE => ("escalation_paths_delete", "{\"id\":${std.json.encode(p0)}}"),
+
+            R_RULES_LIST => ("routing_rules_list", "{}"),
+            R_RULES_CREATE => ("routing_rules_create", req_body_str(req)),
+            R_RULES_UPDATE => ("routing_rules_update", inject_field_json(req_body_str(req), "id", p0)),
+            R_RULES_DELETE => ("routing_rules_delete", "{\"id\":${std.json.encode(p0)}}"),
+
+            R_SOURCES_LIST => ("sources_list", "{}"),
+            R_SOURCES_STATUS => ("sources_status", "{}"),
+            R_SOURCES_CFG_GET => ("sources_config_get", "{\"source_type\":${std.json.encode(p0)},\"source_id\":${std.json.encode(p1)}}"),
+            R_SOURCES_CFG_PUT => {
+                let with_type = inject_field_json(req_body_str(req), "source_type", p0)
+                ("sources_config_update", inject_field_json(with_type, "source_id", p1))
+            },
+            R_SMS_STATUS => ("hardware_sms_status", "{}"),
+            R_SMS_TEST => ("hardware_sms_send_test", req_body_str(req)),
+
+            R_SIM_START => ("test_incidents_start", req_body_str(req)),
+            R_SIM_INJECT => ("test_incidents_inject_signal", inject_field_json(req_body_str(req), "incident_id", p0)),
+            R_SIM_TICK => ("test_incidents_tick", req_body_str(req)),
+
+            _ => return .Reply(json_response(404u16, "{\"error\":\"not_found\",\"message\":\"Route not found\"}")),
+        }
+
+        let (op_res, events) = runtime.with { mut rt =>
+            let r = execute_operation(mut rt, principal, op_id, payload, idem_key, now_ms)
+            let evs = rt.drain_sse()
+            (r, evs)
+        }
+        flush_sse_events(events)
+        let resp = json_response(op_res.status, op_res.body_json, cors)
+        if op_res.replayed {
+            return .Reply(resp.with_header("X-Idempotency-Replayed", "true"))
+        }
+        .Reply(resp)
+    }
+
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        if meta.route_id == R_EVENTS {
+            http.SseHub.unsubscribe_all(meta.conn_id)
+        }
+    }
+}
+
+/// Periodic escalation, crash-recovery, and Dead Man's Switch heartbeat ticker.
+pub layer TriageTicker(runtime: view std.sync.Mutex<Runtime>): http.Ticker needs { http.SseHub, http.Client, std.sys.Fs, std.sys.Clock } {
+    fn on_tick(_mono_ms: u64) -> http.TickAction {
+        let now_ms = current_wall_ms()
+        let (events, hb_info) = runtime.with { mut rt =>
+            let _ = try { rt.run_due_escalations(now_ms)? } catch {
+                triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => 0u64,
+            }
+            let _ = try { rt.reconcile_pending_cancels(now_ms)? } catch {
+                triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => 0u64,
+            }
+            let should_hb = !rt.config.watchdog_url.trim().is_empty() && (now_ms - rt.last_heartbeat_ms) >= 30_000
+            let hb: Option<(str, str, str, i64)> = if should_hb {
+                rt.last_heartbeat_ms = now_ms
+                .Some((
+                    rt.config.watchdog_url.clone(),
+                    rt.config.watchdog_token.clone(),
+                    rt.config.watchdog_instance_id.clone(),
+                    rt.metrics.active_incidents.get(),
+                ))
+            } else {
+                .None
+            }
+            (rt.drain_sse(), hb)
+        }
+        flush_sse_events(events)
+        if hb_info is .Some(info) {
+            let _ = send_watchdog_heartbeat(info.0, info.1, info.2, info.3, now_ms)
+        }
+        .Continue
+    }
+}

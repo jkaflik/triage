@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"log"
 	"net/http"
@@ -12,33 +11,23 @@ import (
 	"time"
 )
 
-type healthResponse struct {
-	Status  string `json:"status"`
-	Service string `json:"service"`
-}
-
-func newMux() *http.ServeMux {
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(healthResponse{
-			Status:  "ok",
-			Service: "apns-relay",
-		})
-	})
-	return mux
-}
-
 func main() {
-	addr := os.Getenv("APNS_RELAY_ADDR")
-	if addr == "" {
-		addr = "127.0.0.1:8091"
+	cfg, err := loadAppConfigFromEnv()
+	if err != nil {
+		log.Fatalf("apns-relay configuration error: %v", err)
+	}
+	handler, err := buildHandler(cfg)
+	if err != nil {
+		log.Fatalf("apns-relay initialization error: %v", err)
 	}
 
 	srv := &http.Server{
-		Addr:              addr,
-		Handler:           newMux(),
+		Addr:              cfg.Addr,
+		Handler:           handler,
 		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      15 * time.Second,
+		IdleTimeout:       60 * time.Second,
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -51,7 +40,7 @@ func main() {
 		_ = srv.Shutdown(shutdownCtx)
 	}()
 
-	log.Printf("apns-relay listening on %s", addr)
+	log.Printf("apns-relay listening on %s (apns_configured=%t oidc_configured=%t)", cfg.Addr, cfg.APNS.Enabled, cfg.OIDC.IssuerURL != "")
 	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatalf("apns-relay failed: %v", err)
 	}

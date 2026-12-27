@@ -1,0 +1,197 @@
+namespace triage.server
+
+// Generic Prometheus Alertmanager v4 webhook adapter, Silence builder, and Troubleshoot provider link.
+
+@derive(Eq, Show, std.Json)
+pub struct AlertmanagerAlert {
+    pub status: str,
+    pub labels: Map<str, str> = Map.new(),
+    pub annotations: Map<str, str> = Map.new(),
+    pub startsAt: str = "",
+    pub endsAt: str = "",
+    pub generatorURL: str = "",
+    pub fingerprint: str = "",
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AlertmanagerWebhook {
+    pub version: str = "4",
+    pub groupKey: str = "",
+    pub status: str = "firing",
+    pub receiver: str = "",
+    pub groupLabels: Map<str, str> = Map.new(),
+    pub commonLabels: Map<str, str> = Map.new(),
+    pub commonAnnotations: Map<str, str> = Map.new(),
+    pub externalURL: str = "",
+    pub alerts: Vec<AlertmanagerAlert> = [],
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AlertmanagerMatcher {
+    pub name: str,
+    pub value: str,
+    pub isRegex: bool = false,
+    pub isEqual: bool = true,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AlertmanagerSilenceInput {
+    pub incident_id: str = "",
+    pub matchers: Vec<AlertmanagerMatcher> = [],
+    pub duration_sec: u64 = 7200u64,
+    pub comment: str = "Silenced via Triage",
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AlertmanagerSilencePayload {
+    pub matchers: Vec<AlertmanagerMatcher>,
+    pub startsAt: str,
+    pub endsAt: str,
+    pub createdBy: str,
+    pub comment: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AlertmanagerSilenceOutput {
+    pub silence_id: str,
+    pub alertmanager_url: str,
+    pub dispatched: bool,
+    pub payload: AlertmanagerSilencePayload,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AlertmanagerTroubleshootInput {
+    pub incident_id: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AlertmanagerTroubleshootOutput {
+    pub incident_id: str,
+    pub provider_url: str,
+    pub prompt: str,
+}
+
+priv fn map_alertmanager_severity(labels: Map<str, str>) -> triage.core.Severity {
+    let raw = labels.lookup("severity") ?? "warning"
+    match raw {
+        "critical" | "page" | "p1" => .Critical,
+        "high" | "error" | "p2" => .High,
+        "info" | "none" => .Info,
+        _ => .Warning,
+    }
+}
+
+/// Converts a Prometheus Alertmanager v4 webhook into normalized, deduplicated Triage `Signal`s.
+pub fn parse_alertmanager_webhook(
+    webhook: AlertmanagerWebhook,
+    source_id: str,
+    now_ms: i64,
+) -> Vec<triage.core.Signal> {
+    let out: Vec<triage.core.Signal> = []
+    let seen_fp: Set<str> = Set.new()
+
+    for alert in webhook.alerts {
+        let alertname = alert.labels.lookup("alertname") ?? "Alert"
+        let fp = if !alert.fingerprint.trim().is_empty() {
+            alert.fingerprint.trim()
+        } else if !webhook.groupKey.trim().is_empty() {
+            "${webhook.groupKey}:${alertname}"
+        } else {
+            alertname.clone()
+        }
+        let dedup_key = "${fp}:${alert.status}"
+        if seen_fp.contains(dedup_key) {
+            continue
+        }
+        seen_fp.insert(dedup_key)
+
+        let kind: triage.core.SignalKind = match alert.status {
+            "resolved" => .Clear,
+            _ => .Trigger,
+        }
+        let sev = map_alertmanager_severity(alert.labels)
+        let summary = alert.annotations.lookup("summary")
+            ?? alert.annotations.lookup("description")
+            ?? alert.annotations.lookup("message")
+            ?? ""
+
+        let attrs = alert.labels.clone()
+        attrs.insert("alertmanager_status", alert.status.clone())
+        attrs.insert("fingerprint", fp.clone())
+        if !webhook.receiver.is_empty() {
+            attrs.insert("receiver", webhook.receiver.clone())
+        }
+        if !alert.generatorURL.is_empty() {
+            attrs.insert("generator_url", alert.generatorURL.clone())
+        }
+
+        let refs: Vec<triage.core.EvidenceRef> = []
+        if !alert.generatorURL.is_empty() {
+            refs.push(triage.core.EvidenceRef {
+                kind: "alertmanager_generator",
+                id: fp.clone(),
+                label: "Prometheus Expression",
+                local_path: alert.generatorURL.clone(),
+            })
+        }
+
+        out.push(triage.core.Signal {
+            source_type: "alertmanager",
+            source_id: source_id.clone(),
+            correlation_key: fp,
+            kind,
+            severity: sev,
+            title: alertname,
+            summary,
+            attributes: attrs,
+            evidence_refs: refs,
+            occurred_at_ms: now_ms,
+            is_test: false,
+        })
+    }
+
+    out
+}
+
+/// Builds a generic Alertmanager v2 Silence payload for `POST /api/v2/silences`.
+pub fn build_alertmanager_silence_payload(
+    matchers: Vec<AlertmanagerMatcher>,
+    created_by: str,
+    comment: str,
+    duration_sec: u64,
+    now_ms: i64,
+) -> AlertmanagerSilencePayload {
+    let dur = if duration_sec == 0u64 { 7200u64 } else { duration_sec }
+    let start_sec = now_ms / 1_000
+    let end_sec = start_sec + dur.to_i64()
+    AlertmanagerSilencePayload {
+        matchers: matchers.clone(),
+        startsAt: "${start_sec}",
+        endsAt: "${end_sec}",
+        createdBy: created_by.clone(),
+        comment: comment.clone(),
+    }
+}
+
+/// Builds a generic external troubleshoot handoff prompt and deep-link URL
+/// (e.g. configurable OpenCode or runbook URL stored in source config).
+pub fn build_troubleshoot_handoff(
+    provider_base_url: str,
+    inc: triage.core.Incident,
+) -> AlertmanagerTroubleshootOutput {
+    let alertname = inc.attributes.lookup("alertname") ?? inc.title.clone()
+    let instance = inc.attributes.lookup("instance") ?? "unknown"
+    let k8s_ns = inc.attributes.lookup("namespace") ?? "default"
+    let prompt = "Troubleshoot alert ${alertname} (incident ${inc.id}, severity=${inc.severity.as_str()}, namespace=${k8s_ns}, instance=${instance}): ${inc.summary}"
+    let base = if provider_base_url.trim().is_empty() {
+        "https://troubleshoot.example.com"
+    } else {
+        provider_base_url.trim()
+    }
+    let url = "${base}?incident_id=${inc.id}&alertname=${alertname}"
+    AlertmanagerTroubleshootOutput {
+        incident_id: inc.id.clone(),
+        provider_url: url,
+        prompt,
+    }
+}

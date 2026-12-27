@@ -1,0 +1,191 @@
+package main
+
+import (
+	"crypto/subtle"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"strings"
+
+	"github.com/jkaflik/triage/apns-relay/internal/apns"
+	"github.com/jkaflik/triage/apns-relay/internal/oidc"
+)
+
+// maxRequestBodyBytes caps JSON request bodies on relay API endpoints.
+const maxRequestBodyBytes = 64 << 10 // 64 KiB
+
+type healthResponse struct {
+	Status         string `json:"status"`
+	Service        string `json:"service"`
+	APNSConfigured bool   `json:"apns_configured"`
+	OIDCConfigured bool   `json:"oidc_configured"`
+}
+
+type serverConfig struct {
+	APNS      *apns.Client
+	OIDC      *oidc.Verifier
+	AuthToken string
+}
+
+type apiServer struct {
+	cfg serverConfig
+}
+
+func newHandler(cfg serverConfig) http.Handler {
+	s := &apiServer{cfg: cfg}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", s.handleHealthz)
+	mux.HandleFunc("POST /v1/apns/send", s.requireAuth(s.handleAPNSSend))
+	mux.HandleFunc("POST /v1/oidc/verify", s.requireAuth(s.handleOIDCVerify))
+	return mux
+}
+
+func (s *apiServer) handleHealthz(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, healthResponse{
+		Status:         "ok",
+		Service:        "apns-relay",
+		APNSConfigured: s.cfg.APNS != nil,
+		OIDCConfigured: s.cfg.OIDC != nil,
+	})
+}
+
+func (s *apiServer) requireAuth(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if s.cfg.AuthToken != "" && !hasValidBearer(r.Header.Get("Authorization"), s.cfg.AuthToken) {
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+			return
+		}
+		next(w, r)
+	}
+}
+
+func hasValidBearer(header, expected string) bool {
+	parts := strings.SplitN(strings.TrimSpace(header), " ", 2)
+	if len(parts) != 2 || !strings.EqualFold(parts[0], "Bearer") {
+		return false
+	}
+	got := strings.TrimSpace(parts[1])
+	return subtle.ConstantTimeCompare([]byte(got), []byte(expected)) == 1
+}
+
+func (s *apiServer) handleAPNSSend(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.APNS == nil {
+		writeJSON(w, http.StatusServiceUnavailable, apns.SendResult{
+			OK:           false,
+			StatusCode:   http.StatusServiceUnavailable,
+			Reason:       "APNSNotConfigured",
+			Retryable:    false,
+			InvalidToken: false,
+		})
+		return
+	}
+
+	body, err := readRequestBody(w, r)
+	if err != nil {
+		if errors.Is(err, errBodyTooLarge) {
+			writeJSON(w, http.StatusRequestEntityTooLarge, apns.SendResult{
+				OK:           false,
+				StatusCode:   http.StatusRequestEntityTooLarge,
+				Reason:       "RequestEntityTooLarge",
+				Retryable:    false,
+				InvalidToken: false,
+			})
+			return
+		}
+		writeJSON(w, http.StatusBadRequest, apns.BadRequestResult("failed to read request body"))
+		return
+	}
+
+	req, err := apns.DecodeSendRequest(body)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, apns.BadRequestResult(err.Error()))
+		return
+	}
+	prepared, err := s.cfg.APNS.Prepare(req)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, apns.BadRequestResult(err.Error()))
+		return
+	}
+	result := s.cfg.APNS.SendPrepared(r.Context(), prepared)
+	writeJSON(w, http.StatusOK, result)
+}
+
+type oidcVerifyRequest struct {
+	Token string `json:"token"`
+}
+
+func (s *apiServer) handleOIDCVerify(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.OIDC == nil {
+		writeJSON(w, http.StatusServiceUnavailable, oidc.Result{
+			Valid:  false,
+			Groups: []string{},
+			Error:  "oidc verifier not configured",
+		})
+		return
+	}
+
+	body, err := readRequestBody(w, r)
+	if err != nil {
+		if errors.Is(err, errBodyTooLarge) {
+			writeJSON(w, http.StatusRequestEntityTooLarge, oidc.Result{
+				Valid:  false,
+				Groups: []string{},
+				Error:  "request body too large",
+			})
+			return
+		}
+		writeJSON(w, http.StatusBadRequest, oidc.Result{
+			Valid:  false,
+			Groups: []string{},
+			Error:  "failed to read request body",
+		})
+		return
+	}
+
+	var req oidcVerifyRequest
+	if err := json.Unmarshal(body, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, oidc.Result{
+			Valid:  false,
+			Groups: []string{},
+			Error:  "invalid JSON request",
+		})
+		return
+	}
+	token := strings.TrimSpace(req.Token)
+	if token == "" {
+		writeJSON(w, http.StatusBadRequest, oidc.Result{
+			Valid:  false,
+			Groups: []string{},
+			Error:  "token is required",
+		})
+		return
+	}
+
+	result := s.cfg.OIDC.Verify(r.Context(), token)
+	writeJSON(w, http.StatusOK, result)
+}
+
+var errBodyTooLarge = errors.New("request body too large")
+
+func readRequestBody(w http.ResponseWriter, r *http.Request) ([]byte, error) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
+	data, err := io.ReadAll(r.Body)
+	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			return nil, errBodyTooLarge
+		}
+		return nil, err
+	}
+	return data, nil
+}
+
+func writeJSON(w http.ResponseWriter, status int, payload any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(status)
+	enc := json.NewEncoder(w)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(payload)
+}

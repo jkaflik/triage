@@ -1,0 +1,188 @@
+import { SseParser } from "./sse";
+
+export type ConnectionState = "live" | "reconnecting" | "demo";
+
+export interface ApiRequest {
+  method: "GET" | "POST" | "PUT" | "DELETE";
+  path: string;
+  body?: unknown;
+  idempotencyKey?: string;
+}
+
+export interface StreamHandlers {
+  onEvent: (name: string, data: string) => void;
+  onState: (state: ConnectionState) => void;
+  /** The server refused the stream with 401 or 403. It is not retried. */
+  onDenied: (status: number) => void;
+}
+
+/** Anything that can answer API requests: the real server over HTTP, or the in-browser demo. */
+export interface Transport {
+  mode: "live" | "demo";
+  send: (req: ApiRequest) => Promise<{ status: number; body: unknown }>;
+  subscribe: (handlers: StreamHandlers) => () => void;
+}
+
+export class ApiError extends Error {
+  constructor(
+    /** HTTP status, or 0 when no answer arrived. */
+    readonly status: number,
+    readonly code: string,
+    message: string,
+  ) {
+    super(message);
+    this.name = "ApiError";
+  }
+}
+
+/** `crypto.randomUUID` only exists on HTTPS and localhost; self-hosted consoles are often plain HTTP. */
+export function uuid(): string {
+  if (typeof crypto.randomUUID === "function") return crypto.randomUUID();
+  const b = crypto.getRandomValues(new Uint8Array(16));
+  b[6] = ((b[6] ?? 0) & 0x0f) | 0x40;
+  b[8] = ((b[8] ?? 0) & 0x3f) | 0x80;
+  const hex = Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+let clockOffsetMs = 0;
+/** Current time on the server's clock, so countdowns stay right when the browser's clock is off. */
+export const serverNow = () => Date.now() + clockOffsetMs;
+
+function readServerClock(res: Response) {
+  const date = Date.parse(res.headers.get("Date") ?? "");
+  if (Number.isNaN(date)) return;
+  // The header has one-second resolution, so ignore differences it cannot measure.
+  const offset = date + 500 - Date.now();
+  clockOffsetMs = Math.abs(offset) > 2000 ? offset : 0;
+}
+
+export class HttpTransport implements Transport {
+  readonly mode = "live" as const;
+
+  constructor(
+    private readonly baseUrl: string,
+    private readonly getToken: () => Promise<string | null>,
+  ) {}
+
+  private async headers(): Promise<Record<string, string>> {
+    const token = await this.getToken();
+    return token ? { Authorization: `Bearer ${token}` } : {};
+  }
+
+  async send(req: ApiRequest) {
+    const headers = await this.headers();
+    if (req.body !== undefined) headers["Content-Type"] = "application/json";
+    if (req.idempotencyKey) headers["Idempotency-Key"] = req.idempotencyKey;
+    let res: Response;
+    let text: string;
+    try {
+      res = await fetch(this.baseUrl + req.path, {
+        method: req.method,
+        headers,
+        body: req.body === undefined ? undefined : JSON.stringify(req.body),
+        signal: AbortSignal.timeout(15_000),
+      });
+      text = await res.text();
+    } catch {
+      throw new ApiError(0, "unreachable", "The Triage server did not answer.");
+    }
+    readServerClock(res);
+    try {
+      return { status: res.status, body: text ? (JSON.parse(text) as unknown) : null };
+    } catch {
+      // A proxy error page, a login page or a static host's fallback: not the Triage API.
+      throw new ApiError(res.ok ? 0 : res.status, "not_triage", "Something answered, but it was not the Triage API.");
+    }
+  }
+
+  /** Reads `/events` with fetch because `EventSource` cannot send an Authorization header. */
+  subscribe({ onEvent, onState, onDenied }: StreamHandlers) {
+    const abort = new AbortController();
+    void (async () => {
+      let failures = 0;
+      while (!abort.signal.aborted) {
+        try {
+          const res = await fetch(`${this.baseUrl}/events`, {
+            headers: { ...(await this.headers()), Accept: "text/event-stream" },
+            cache: "no-store",
+            signal: abort.signal,
+          });
+          if (res.status === 401 || res.status === 403) {
+            // Retrying cannot help until someone signs in again.
+            if (!abort.signal.aborted) {
+              abort.abort();
+              onState("reconnecting");
+              onDenied(res.status);
+            }
+            return;
+          }
+          const isStream = res.headers.get("Content-Type")?.includes("text/event-stream");
+          if (!res.ok || !res.body || !isStream) throw new Error("no stream");
+          failures = 0;
+          onState("live");
+          const parser = new SseParser(onEvent);
+          const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
+          for (;;) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            parser.push(value);
+          }
+        } catch {
+          // Fall through to the retry below.
+        }
+        if (abort.signal.aborted) return;
+        onState("reconnecting");
+        const wait = Math.min(15_000, 1000 * 2 ** failures++) * (0.75 + Math.random() / 2);
+        await new Promise((resolve) => setTimeout(resolve, wait));
+      }
+    })();
+    return () => abort.abort();
+  }
+}
+
+export class ApiClient {
+  constructor(
+    readonly transport: Transport,
+    /** The session is no longer accepted: any 401, or a 401 or 403 from the event stream. */
+    private readonly onDenied: (status: number) => void,
+  ) {}
+
+  subscribe(handlers: Omit<StreamHandlers, "onDenied">): () => void {
+    return this.transport.subscribe({ ...handlers, onDenied: this.onDenied });
+  }
+
+  async query<T>(path: string): Promise<T> {
+    return this.unwrap<T>(await this.transport.send({ method: "GET", path }));
+  }
+
+  /** Runs a read-only operation that takes its input as a POST body. */
+  async read<T>(operationId: string, body: unknown): Promise<T> {
+    return this.unwrap<T>(await this.transport.send({ method: "POST", path: `/api/ops/${operationId}`, body }));
+  }
+
+  /**
+   * Runs one user action under one idempotency key. If the answer is lost the same key is retried,
+   * so the server can replay its result instead of acting twice.
+   */
+  async command<T>(method: "POST" | "PUT" | "DELETE", path: string, body?: unknown): Promise<T> {
+    const request: ApiRequest = { method, path, body: body ?? {}, idempotencyKey: uuid() };
+    if (method === "DELETE") delete request.body;
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return this.unwrap<T>(await this.transport.send(request));
+      } catch (error) {
+        const lost = error instanceof ApiError && error.code === "unreachable";
+        if (!lost || attempt === 2) throw error;
+        await new Promise((resolve) => setTimeout(resolve, 600 * (attempt + 1)));
+      }
+    }
+  }
+
+  private unwrap<T>({ status, body }: { status: number; body: unknown }): T {
+    if (status >= 200 && status < 300) return body as T;
+    const { error, message } = (body ?? {}) as { error?: string; message?: string };
+    if (status === 401) this.onDenied(status);
+    throw new ApiError(status, error ?? "error", message ?? `The server answered with status ${status}.`);
+  }
+}

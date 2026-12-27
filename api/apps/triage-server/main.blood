@@ -6,8 +6,153 @@ pub fn banner() -> str {
     "triage-server v${ver} (schema v${schema})\n"
 }
 
-pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    std.sys.Stdio.write_out(banner())?
+priv fn env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) if !v.trim().is_empty() => v.trim(),
+        _ => fallback,
+    }
+}
+
+priv fn env_bool(name: str, fallback: bool) -> bool needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => match v.trim() {
+            "1" | "true" | "TRUE" | "yes" => true,
+            "0" | "false" | "FALSE" | "no" => false,
+            _ => fallback,
+        },
+        .None => fallback,
+    }
+}
+
+pub fn load_config_from_env() -> (u16, RuntimeConfig) needs { std.sys.Env } {
+    let port_str = env_or("TRIAGE_PORT", "8080")
+    let port = (std.num.parse_u64(port_str) ?? 8080u64).to_u16()
+    let db_path = env_or("TRIAGE_DB_PATH", "triage.db")
+    let public_base_url = env_or("TRIAGE_PUBLIC_BASE_URL", "http://localhost:${port}")
+    let alertmanager_url = env_or("TRIAGE_ALERTMANAGER_URL", "")
+    let troubleshoot_url = env_or("TRIAGE_TROUBLESHOOT_URL", "")
+    let tokens_raw = env_or("TRIAGE_API_TOKENS", "")
+    let webhook_token = env_or("TRIAGE_WEBHOOK_TOKEN", "")
+    let cors_allowed_origin = env_or("TRIAGE_CORS_ALLOWED_ORIGIN", "")
+    let trust_proxy = env_bool("TRIAGE_TRUST_PROXY_HEADERS", false)
+    let allow_anon = env_bool("TRIAGE_ALLOW_ANON_DEV", false)
+    let oidc_enabled = env_bool("TRIAGE_OIDC_ENABLED", false)
+    let oidc_issuer = env_or("TRIAGE_OIDC_ISSUER_URL", "")
+    let oidc_client_id = env_or("TRIAGE_OIDC_CLIENT_ID", "")
+    let oidc_scopes = env_or("TRIAGE_OIDC_SCOPES", "openid profile email groups")
+    let oidc_verify_url = env_or("TRIAGE_OIDC_VERIFY_RELAY_URL", "")
+    let oidc_admin_groups = env_or("TRIAGE_OIDC_ADMIN_GROUPS", "triage-admins,admins")
+    let oidc_responder_groups = env_or("TRIAGE_OIDC_RESPONDER_GROUPS", "triage-responders,responders")
+    let oidc_viewer_groups = env_or("TRIAGE_OIDC_VIEWER_GROUPS", "triage-viewers,viewers")
+    let test_redirect = env_or("TRIAGE_TEST_REDIRECT_PHONE", "")
+    let apns_url = env_or("TRIAGE_APNS_RELAY_URL", "")
+    let apns_auth_token = env_or("TRIAGE_APNS_RELAY_AUTH_TOKEN", "")
+    let sms_url = env_or("TRIAGE_SMS_GATEWAY_URL", "")
+    let sms_mode = env_or("TRIAGE_SMS_GATEWAY_MODE", "mock")
+    let watchdog_url = env_or("TRIAGE_WATCHDOG_URL", "")
+    let watchdog_token = env_or("TRIAGE_WATCHDOG_TOKEN", "")
+    let watchdog_instance_id = env_or("TRIAGE_INSTANCE_ID", "primary")
+
+    let cfg = RuntimeConfig {
+        db_path,
+        public_base_url,
+        auth: AuthConfig {
+            tokens: parse_tokens_env(tokens_raw),
+            webhook_token,
+            cors_allowed_origin,
+            oidc: OidcConfig {
+                enabled: oidc_enabled,
+                issuer_url: oidc_issuer,
+                client_id: oidc_client_id,
+                scopes: oidc_scopes,
+                verify_relay_url: oidc_verify_url,
+                admin_groups: parse_csv_list(oidc_admin_groups),
+                responder_groups: parse_csv_list(oidc_responder_groups),
+                viewer_groups: parse_csv_list(oidc_viewer_groups),
+            },
+            trust_proxy_headers: trust_proxy,
+            allow_anonymous_dev: allow_anon,
+        },
+        sms_guardrail: triage.core.SmsGuardrailConfig {
+            test_redirect_phone: test_redirect,
+        },
+        apns_relay_url: apns_url,
+        apns_relay_auth_token: apns_auth_token,
+        sms_gateway_url: sms_url,
+        sms_gateway_mode: sms_mode,
+        alertmanager_url,
+        troubleshoot_url,
+        watchdog_url,
+        watchdog_token,
+        watchdog_instance_id,
+    }
+    (port, cfg)
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots } {
+    let args = std.os.args()
+    for a in args {
+        if a == "--version" || a == "-V" {
+            let _ = try { std.sys.Stdio.write_out(banner())?; true } catch { std.sys.IoError { .. } => false }
+            return 0u8
+        }
+    }
+
+    let (port, cfg) = load_config_from_env()
+    let rt = try { Runtime.open(cfg)? } catch {
+        e => {
+            std.sys.Stdio.eprintln("triage-server: failed to open store: $e")
+            return 1u8
+        },
+    }
+    let runtime = std.sync.Mutex.new(move rt)
+    defer {
+        let inner = std.sync.Mutex.into_inner(move runtime)
+        Runtime.close(move inner)
+    }
+
+    let _ = try { std.sys.Stdio.write_out(banner())?; true } catch { std.sys.IoError { .. } => false }
+    std.sys.Stdio.eprintln("triage-server listening on 0.0.0.0:${port}")
+
+    let opts = http.ServeOptions {
+        addr: http.ANY_ADDR,
+        tick_ms: .Some(500u64),
+    }
+
+    let client_cfg = http.ClientFetchConfig {
+        allow_http: true,
+        allow_private_ips: true,
+    }
+
+    try {
+        provide {
+            http.DnsLookup,
+            http.ClientFetch(client_cfg),
+            http.SseHub.Memory(http.SseHubConfig {}),
+            http.WorkerLane.None,
+            http.PipeLane.None,
+            TriageExchange(runtime),
+            TriageTicker(runtime),
+        } {
+            // Crash-recovery on startup: resume any pending FALSE_ALARM cancellations
+            let _ = runtime.with { mut r =>
+                try { r.reconcile_pending_cancels(current_wall_ms())? } catch {
+                    triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => 0u64,
+                }
+            }
+            http.serve_exchange(port, opts)?
+        }
+        0u8
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("triage-server exited with I/O error")
+            1u8
+        },
+        e => {
+            std.sys.Stdio.eprintln("triage-server exited with route conflict: $e")
+            1u8
+        },
+    }
 }
 
 test "banner formats core and schema versions" {

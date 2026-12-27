@@ -1,0 +1,349 @@
+namespace triage.server
+
+// Lightweight MQTT 3.1.1 wire packet codec (QoS 0/1, CONNECT, CONNACK, PUBLISH, PUBACK, SUBSCRIBE, SUBACK, PINGREQ, PINGRESP)
+// and fail-safe alarm panel state cache persisted in `source_states`.
+
+@derive(Copy, Eq, Hash, Show)
+pub enum MqttError {
+    Truncated,
+    MalformedLength,
+    UnsupportedPacket(u8),
+    InvalidUtf8,
+}
+
+@derive(Eq, Show)
+pub enum MqttPacket {
+    Connect {
+        client_id: str,
+        keep_alive_sec: u16,
+        username: Option<str>,
+        password: Option<str>,
+    },
+    ConnAck {
+        session_present: bool,
+        return_code: u8,
+    },
+    Publish {
+        topic: str,
+        qos: u8,
+        retain: bool,
+        packet_id: Option<u16>,
+        payload: Vec<u8>,
+    },
+    PubAck {
+        packet_id: u16,
+    },
+    Subscribe {
+        packet_id: u16,
+        topic_filter: str,
+        qos: u8,
+    },
+    SubAck {
+        packet_id: u16,
+        return_code: u8,
+    },
+    PingReq,
+    PingResp,
+}
+
+priv fn push_remaining_len(mut out: std.bytes.Bytes, len: u64) {
+    let x = len
+    loop {
+        let byte = (x % 128u64).to_u8()
+        x = x / 128u64
+        if x > 0u64 {
+            out.push_byte(byte | 0x80u8)
+        } else {
+            out.push_byte(byte)
+            break ()
+        }
+    }
+}
+
+priv fn push_mqtt_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_u16_be(s.len().to_u16())
+    out.push_str(s)
+}
+
+pub fn encode_mqtt_connect(
+    client_id: str,
+    keep_alive_sec: u16,
+    username: Option<str>,
+    password: Option<str>,
+) -> Vec<u8> {
+    let body = std.bytes.Bytes.new()
+    push_mqtt_str(mut body, "MQTT")
+    body.push_byte(4u8) // Protocol level 4 = MQTT 3.1.1
+    let flags: u8 = 0x02u8 // Clean Session
+    if username is .Some(_) {
+        flags = flags | 0x80u8
+    }
+    if password is .Some(_) {
+        flags = flags | 0x40u8
+    }
+    body.push_byte(flags)
+    body.push_u16_be(keep_alive_sec)
+    push_mqtt_str(mut body, client_id)
+    if username is .Some(u) {
+        push_mqtt_str(mut body, u)
+    }
+    if password is .Some(p) {
+        push_mqtt_str(mut body, p)
+    }
+
+    let pkt = std.bytes.Bytes.new()
+    pkt.push_byte(0x10u8) // CONNECT
+    push_remaining_len(mut pkt, body.len())
+    pkt.push_bytes(body.view_of())
+    std.bytes.Bytes.into_vec(move pkt)
+}
+
+pub fn encode_mqtt_subscribe(packet_id: u16, topic_filter: str, qos: u8) -> Vec<u8> {
+    let body = std.bytes.Bytes.new()
+    body.push_u16_be(packet_id)
+    push_mqtt_str(mut body, topic_filter)
+    body.push_byte(qos & 0x03u8)
+
+    let pkt = std.bytes.Bytes.new()
+    pkt.push_byte(0x82u8) // SUBSCRIBE with required QoS 1 header flags
+    push_remaining_len(mut pkt, body.len())
+    pkt.push_bytes(body.view_of())
+    std.bytes.Bytes.into_vec(move pkt)
+}
+
+pub fn encode_mqtt_publish(topic: str, payload: [u8], qos: u8, retain: bool, packet_id: Option<u16>) -> Vec<u8> {
+    let body = std.bytes.Bytes.new()
+    push_mqtt_str(mut body, topic)
+    if qos > 0u8 {
+        let pid = packet_id ?? 1u16
+        body.push_u16_be(pid)
+    }
+    body.push_bytes(payload)
+
+    let header: u8 = 0x30u8 | ((qos & 0x03u8) << 1u8) | (if retain { 1u8 } else { 0u8 })
+    let pkt = std.bytes.Bytes.new()
+    pkt.push_byte(header)
+    push_remaining_len(mut pkt, body.len())
+    pkt.push_bytes(body.view_of())
+    std.bytes.Bytes.into_vec(move pkt)
+}
+
+pub fn encode_mqtt_puback(packet_id: u16) -> Vec<u8> {
+    let pkt = std.bytes.Bytes.new()
+    pkt.push_byte(0x40u8)
+    pkt.push_byte(2u8)
+    pkt.push_u16_be(packet_id)
+    std.bytes.Bytes.into_vec(move pkt)
+}
+
+pub fn encode_mqtt_pingreq() -> Vec<u8> {
+    [0xC0u8, 0x00u8]
+}
+
+priv fn read_u16_be(buf: [u8], offset: u64) -> u16 fails { MqttError } {
+    if offset + 2u64 > buf.len() {
+        fail .Truncated
+    }
+    ((buf[offset].to_u16()) << 8u16) | buf[offset + 1u64].to_u16()
+}
+
+/// Decodes one MQTT 3.1.1 packet from `buf`, returning `(packet, bytes_consumed)`.
+pub fn decode_mqtt_packet(buf: [u8]) -> (MqttPacket, u64) fails { MqttError } {
+    if buf.len() < 2u64 {
+        fail .Truncated
+    }
+    let header = buf[0]
+    let pkt_type = (header >> 4u8) & 0x0Fu8
+
+    // Decode variable-length Remaining Length
+    let mult: u64 = 1u64
+    let rem_len: u64 = 0u64
+    let pos: u64 = 1u64
+    loop {
+        if pos >= buf.len() {
+            fail .Truncated
+        }
+        let encoded = buf[pos]
+        pos = pos + 1u64
+        rem_len = rem_len + (encoded & 0x7Fu8).to_u64() * mult
+        if (encoded & 0x80u8) == 0u8 {
+            break ()
+        }
+        mult = mult * 128u64
+        if mult > 2_097_152u64 {
+            fail .MalformedLength
+        }
+    }
+
+    let total_len = pos + rem_len
+    if buf.len() < total_len {
+        fail .Truncated
+    }
+
+    match pkt_type {
+        2u8 => {
+            // CONNACK
+            if rem_len < 2u64 { fail .Truncated }
+            let sp = (buf[pos] & 0x01u8) != 0u8
+            let rc = buf[pos + 1u64]
+            (.ConnAck { session_present: sp, return_code: rc }, total_len)
+        },
+        3u8 => {
+            // PUBLISH
+            let qos = (header >> 1u8) & 0x03u8
+            let retain = (header & 0x01u8) != 0u8
+            let tlen = read_u16_be(buf, pos)?.to_u64()
+            let cur = pos + 2u64
+            if cur + tlen > total_len { fail .Truncated }
+            let topic_bytes: Vec<u8> = []
+            for i in cur..(cur + tlen) {
+                topic_bytes.push(buf[i])
+            }
+            let topic = try { std.text.from_utf8_slice(topic_bytes)? } catch {
+                std.Malformed { .. } => fail .InvalidUtf8,
+            }
+            cur = cur + tlen
+            let packet_id: Option<u16> = if qos > 0u8 {
+                let pid = read_u16_be(buf, cur)?
+                cur = cur + 2u64
+                .Some(pid)
+            } else {
+                .None
+            }
+            let payload: Vec<u8> = []
+            for i in cur..total_len {
+                payload.push(buf[i])
+            }
+            (.Publish { topic, qos, retain, packet_id, payload }, total_len)
+        },
+        4u8 => {
+            let pid = read_u16_be(buf, pos)?
+            (.PubAck { packet_id: pid }, total_len)
+        },
+        9u8 => {
+            if rem_len < 3u64 { fail .Truncated }
+            let pid = read_u16_be(buf, pos)?
+            let rc = buf[pos + 2u64]
+            (.SubAck { packet_id: pid, return_code: rc }, total_len)
+        },
+        12u8 => (.PingReq, total_len),
+        13u8 => (.PingResp, total_len),
+        _ => fail .UnsupportedPacket(pkt_type),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fail-Safe Alarm Panel State Cache (persisted in `source_states`)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show, std.Json)
+pub struct AlarmPanelCache {
+    pub entity_id: str = "alarm_control_panel.default",
+    pub state: str = "unknown",
+    pub updated_at_ms: i64 = 0,
+    pub fail_safe_armed: bool = true,
+}
+
+/// Processes a raw MQTT 3.1.1 frame (e.g. from an MQTT bridge or direct TCP reader):
+/// - `PUBLISH` on `frigate/events` -> normalizes & ingests a Frigate `Signal`
+/// - `PUBLISH` on `homeassistant/alarm_control_panel/*` -> updates fail-safe `AlarmPanelCache` in `source_states`
+/// - `PINGREQ` -> replies with `PINGRESP` bytes
+/// Also provides MQTT handshake frame helpers (`connect`, `ping`, `publish`) for direct broker sessions.
+pub fn handle_mqtt_wire_frame(
+    mut rt: Runtime,
+    frame: [u8],
+    now_ms: i64,
+) -> (bool, Vec<u8>) needs { std.sys.Fs, http.Client } {
+    let (pkt, _consumed) = try { decode_mqtt_packet(frame)? } catch {
+        MqttError.Truncated | MqttError.MalformedLength | MqttError.UnsupportedPacket(_) | MqttError.InvalidUtf8 => return (false, []),
+    }
+    match pkt {
+        .PingReq => (true, [0xD0u8, 0x00u8]),
+        .Publish { topic, qos, retain: _, packet_id, payload } => {
+            let ack: Vec<u8> = if qos > 0u8 {
+                encode_mqtt_puback(packet_id ?? 1u16)
+            } else {
+                []
+            }
+            let text = std.text.from_utf8_lossy(payload)
+            if topic.starts_with("homeassistant/alarm_control_panel/") && topic.ends_with("/state") {
+                let cache = AlarmPanelCache {
+                    entity_id: topic.clone(),
+                    state: text.trim(),
+                    updated_at_ms: now_ms,
+                    fail_safe_armed: true,
+                }
+                let saved = try {
+                    rt.store.upsert_source_state(triage.store.SourceStateRecord {
+                        source_type: "frigate",
+                        source_id: "default",
+                        state_key: "alarm_panel",
+                        state_json: std.json.encode(cache),
+                        updated_at_ms: now_ms,
+                    })?
+                    true
+                } catch {
+                    triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => false,
+                }
+                return (saved, if saved { ack } else { [] })
+            }
+            if topic == "frigate/events" {
+                let (enabled, fcfg) = load_frigate_config(mut rt.store, "default")
+                if !enabled {
+                    return (true, ack)
+                }
+                let fev_opt: Option<FrigateMqttEvent> = try { .Some(std.json.decode<FrigateMqttEvent>(text)?) } catch { std.json.Bad { .. } => .None }
+                if fev_opt is .Some(fev) {
+                    let alarm_cache: Option<AlarmPanelCache> = match try { rt.store.get_source_state("frigate", "default", "alarm_panel")? } catch {
+                        triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => .None,
+                    } {
+                        .Some(s) => try { .Some(std.json.decode<AlarmPanelCache>(s.state_json)?) } catch { std.json.Bad { .. } => .None },
+                        .None => .None,
+                    }
+                    if normalize_frigate_event(fev, fcfg, alarm_cache, "default", now_ms) is .Some(sig) {
+                        let persisted = try {
+                            let _ = rt.ingest_signal(sig, now_ms, false, 1u32)?
+                            let _ = rt.run_due_escalations(now_ms)?
+                            true
+                        } catch {
+                            triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => false,
+                        }
+                        return (persisted, if persisted { ack } else { [] })
+                    }
+                }
+            }
+            (true, ack)
+        },
+        _ => (true, []),
+    }
+}
+
+/// Builds the initial MQTT 3.1.1 session frames (`CONNECT` + `PINGREQ` + optional status `PUBLISH`).
+pub fn mqtt_handshake_frames(client_id: str, username: Option<str>, password: Option<str>) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    let conn = encode_mqtt_connect(client_id, 30u16, username, password)
+    let ping = encode_mqtt_pingreq()
+    let online = encode_mqtt_publish("triage/status", std.bytes.of_str("online"), 0u8, true, .None)
+    (conn, ping, online)
+}
+
+/// Evaluates whether the alarm panel should be treated as armed.
+/// Fail-safe behavior: if the cached state is missing, unknown, or stale beyond `max_stale_ms`,
+/// returns `cache.fail_safe_armed` (default `true` so connectivity loss never silently disables alerts).
+pub fn is_alarm_armed_fail_safe(
+    cache_opt: Option<AlarmPanelCache>,
+    now_ms: i64,
+    max_stale_ms: i64,
+) -> bool {
+    let .Some(cache) = cache_opt else {
+        return true
+    }
+    let age = now_ms - cache.updated_at_ms
+    if age < 0 || (max_stale_ms > 0 && age > max_stale_ms) {
+        return cache.fail_safe_armed
+    }
+    match cache.state {
+        "disarmed" => false,
+        "armed_away" | "armed_home" | "armed_night" | "armed_vacation" | "armed_custom_bypass" | "triggered" | "pending" => true,
+        _ => cache.fail_safe_armed,
+    }
+}

@@ -1,0 +1,765 @@
+namespace triage.server
+
+@derive(Eq, Show)
+pub struct RuntimeConfig {
+    pub db_path: str,
+    pub public_base_url: str = "http://localhost:8080",
+    pub auth: AuthConfig = AuthConfig {},
+    pub sms_guardrail: triage.core.SmsGuardrailConfig = triage.core.SmsGuardrailConfig {},
+    pub apns_relay_url: str = "",
+    pub apns_relay_auth_token: str = "",
+    pub sms_gateway_url: str = "",
+    pub sms_gateway_mode: str = "mock",
+    pub alertmanager_url: str = "",
+    pub troubleshoot_url: str = "",
+    pub watchdog_url: str = "",
+    pub watchdog_token: str = "",
+    pub watchdog_instance_id: str = "primary",
+    pub default_correlation_window_ms: i64 = 900_000,
+    pub simulate_push_failure: bool = false,
+}
+
+/// Outbound SSE event queued by the runtime and fanned out through `http.SseHub`.
+@derive(Eq, Show, std.Json)
+pub struct LiveEvent {
+    pub id: str,
+    pub event: str,
+    pub data: str,
+}
+
+/// Captured dispatch record useful for diagnostics, simulator verification, and tests.
+@derive(Eq, Show, std.Json)
+pub struct DispatchedNotification {
+    pub channel: triage.core.ChannelKind,
+    pub destination: str,
+    pub original_destination: str,
+    pub title: str,
+    pub body: str,
+    pub is_test: bool,
+    pub is_cancel: bool,
+    pub dry_run: bool,
+    pub redirected: bool,
+    pub status: triage.core.DeliveryStatus,
+    pub error: str = "",
+}
+
+priv const MAX_DIAGNOSTIC_LOG: u64 = 200u64
+
+priv fn push_bounded_dispatch(mut list: Vec<DispatchedNotification>, move item: DispatchedNotification) {
+    if list.len() >= MAX_DIAGNOSTIC_LOG {
+        let _ = try { list.remove(0u64)?; true } catch { NotFound => false }
+    }
+    list.push(move item)
+}
+
+priv fn push_bounded_callback(mut list: Vec<triage.core.SourceCallback>, move item: triage.core.SourceCallback) {
+    if list.len() >= MAX_DIAGNOSTIC_LOG {
+        let _ = try { list.remove(0u64)?; true } catch { NotFound => false }
+    }
+    list.push(move item)
+}
+
+@derive(Eq, Show)
+pub enum IngestOutcome {
+    Created(triage.core.Incident),
+    Updated(triage.core.Incident),
+    IgnoredUnmatchedClear,
+}
+/// Core stateful runtime owning the SQLite store, escalation scheduler, and dispatch hooks.
+pub linear struct Runtime {
+    pub store: triage.store.Store,
+    pub config: RuntimeConfig,
+    pub metrics: ServerMetrics,
+    pub seq: u64,
+    pub last_heartbeat_ms: i64,
+    pub pending_sse: Vec<LiveEvent>,
+    pub recent_dispatches: Vec<DispatchedNotification>,
+    pub callback_log: Vec<triage.core.SourceCallback>,
+}
+
+pub fn Runtime.open(config: RuntimeConfig) -> Runtime needs { std.sys.Fs } fails { triage.store.Error } {
+    let store = triage.store.Store.open(config.db_path)?
+    let rt = Runtime {
+        store,
+        config: config.clone(),
+        metrics: ServerMetrics.new(),
+        seq: 0u64,
+        last_heartbeat_ms: 0,
+        pending_sse: [],
+        recent_dispatches: [],
+        callback_log: [],
+    }
+    rt
+}
+
+pub fn Runtime.close(move rt: Runtime) needs { std.sys.Fs } {
+    let Runtime { store, config: _, metrics: m, seq: _, last_heartbeat_ms: _, pending_sse: _, recent_dispatches: _, callback_log: _ } = rt
+    triage.store.Store.close(move store)
+    ServerMetrics.close(move m)
+}
+
+pub fn Runtime.next_id(mut rt: Runtime, prefix: str, now_ms: i64) -> str {
+    rt.seq = rt.seq + 1u64
+    "${prefix}_${now_ms}_${rt.seq}"
+}
+
+pub fn Runtime.queue_sse(mut rt: Runtime, event_name: str, payload_json: str, now_ms: i64) {
+    let id = rt.next_id("sse", now_ms)
+    rt.pending_sse.push(LiveEvent {
+        id,
+        event: event_name.clone(),
+        data: payload_json.clone(),
+    })
+    rt.metrics.sse_events_published.inc()
+}
+
+pub fn Runtime.drain_sse(mut rt: Runtime) -> Vec<LiveEvent> {
+    let out: Vec<LiveEvent> = []
+    for ev in rt.pending_sse {
+        out.push(ev.clone())
+    }
+    rt.pending_sse.clear()
+    out
+}
+
+pub fn current_wall_ms() -> i64 needs { std.sys.Clock } {
+    let ts = std.sys.Clock.wall()
+    ts.ns / 1_000_000
+}
+
+pub fn minute_of_day_utc(now_ms: i64) -> u16 {
+    let secs = now_ms / 1_000
+    let mins = (secs / 60) % 1440
+    let pos = if mins < 0 { mins + 1440 } else { mins }
+    pos.to_u16()
+}
+
+/// Ingests a normalized Signal through correlation, state machine, routing, and escalation start.
+/// Unmatched CLEAR signals NEVER create new escalating incidents.
+pub fn Runtime.ingest_signal(
+    mut rt: Runtime,
+    sig: triage.core.Signal,
+    now_ms: i64,
+    dry_run: bool,
+    time_scale: u32,
+) -> IngestOutcome needs { std.sys.Fs } fails { triage.store.Error } {
+    rt.metrics.signals_ingested.inc()
+    let rules = rt.store.list_routing_rules()?
+    let min_of_day = minute_of_day_utc(now_ms)
+    let decision = triage.core.evaluate_routing(rules, sig.source_type, sig.severity, sig.attributes, min_of_day)
+
+    let corr_cfg = match decision {
+        .Some(d) => triage.core.CorrelatorConfig {
+            correlation_window_ms: rt.config.default_correlation_window_ms,
+            grace_window_ms: (d.grace_window_sec * 1_000u64).to_i64(),
+            requires_ack: d.requires_ack,
+        },
+        .None => triage.core.CorrelatorConfig {
+            correlation_window_ms: rt.config.default_correlation_window_ms,
+            grace_window_ms: 0,
+            requires_ack: true,
+        },
+    }
+
+    let existing_opt = rt.store.find_active_by_correlation(sig.source_type, sig.correlation_key, sig.is_test)?
+    if existing_opt is .Some(existing) {
+        if triage.core.should_correlate(existing, sig, now_ms, corr_cfg) {
+            let outcome = triage.core.apply_signal(existing, sig, now_ms)
+            let updated_inc = outcome.incident.clone()
+            let updated_run: Option<triage.core.EscalationRun> = .None
+
+            // Check dynamic escalation upgrade on UPDATE/TRIGGER signals
+            if (sig.kind == .Update || sig.kind == .Trigger) && !updated_inc.status.is_terminal() {
+                let re_dec = triage.core.evaluate_routing(
+                    rules,
+                    updated_inc.source_type,
+                    updated_inc.severity,
+                    updated_inc.attributes,
+                    min_of_day,
+                )
+                if re_dec is .Some(next_d) {
+                    let cur_prio: Option<i32> = for r in rules {
+                        if updated_inc.routing_rule_id == .Some(r.id.clone()) {
+                            break .Some(r.priority)
+                        }
+                    } else {
+                        .None
+                    }
+                    if triage.core.should_upgrade_escalation(
+                        updated_inc.routing_rule_id,
+                        updated_inc.escalation_path_id,
+                        cur_prio,
+                        next_d,
+                    ) {
+                        // Upgrade reconciles requires_ack conservatively (never weakens ACK requirement)
+                        updated_inc = triage.core.Incident {
+                            routing_rule_id: .Some(next_d.rule_id.clone()),
+                            escalation_path_id: .Some(next_d.escalation_path_id.clone()),
+                            requires_ack: updated_inc.requires_ack || next_d.requires_ack,
+                            ..updated_inc
+                        }
+                        if rt.store.get_escalation_path(next_d.escalation_path_id)? is .Some(path) {
+                            let run_id = rt.next_id("run", now_ms)
+                            updated_run = .Some(triage.core.start_escalation_run(run_id, updated_inc, path, now_ms))
+                        }
+                    }
+                }
+            }
+
+            // If auto-suppressed or auto-resolved, cancel active escalation run
+            if updated_inc.status.is_terminal() {
+                if rt.store.get_escalation_run_for_incident(updated_inc.id)? is .Some(cur_run) {
+                    updated_run = .Some(triage.core.EscalationRun {
+                        status: .Cancelled,
+                        next_step_due_at_ms: .None,
+                        updated_at_ms: now_ms,
+                        ..cur_run
+                    })
+                }
+            }
+
+            let ev = triage.core.IncidentEvent {
+                id: rt.next_id("ev", now_ms),
+                incident_id: updated_inc.id.clone(),
+                event_type: outcome.event_type,
+                actor: "source:${sig.source_type}",
+                message: outcome.event_message,
+                payload_json: std.json.encode(sig),
+                created_at_ms: now_ms,
+            }
+            rt.store.commit_incident_transition(updated_inc, ev, updated_run, .None, .None)?
+            if outcome.callback is .Some(cb_kind) {
+                rt.record_source_callback(updated_inc, cb_kind, "source:${sig.source_type}", "")
+            }
+            rt.queue_sse("incident.updated", std.json.encode(updated_inc), now_ms)
+            return .Updated(updated_inc)
+        }
+    }
+
+    // Unmatched CLEAR signals MUST NOT open new escalating incidents
+    if sig.kind == .Clear {
+        return .IgnoredUnmatchedClear
+    }
+
+    // Create a new incident
+    let inc_id = rt.next_id("inc", now_ms)
+    let inc = triage.core.create_incident_from_signal(inc_id, sig, now_ms, corr_cfg, dry_run, time_scale)
+    let init_run: Option<triage.core.EscalationRun> = .None
+    if decision is .Some(d) {
+        inc = triage.core.Incident {
+            routing_rule_id: .Some(d.rule_id.clone()),
+            escalation_path_id: .Some(d.escalation_path_id.clone()),
+            ..inc
+        }
+        if !inc.status.is_terminal() {
+            if rt.store.get_escalation_path(d.escalation_path_id)? is .Some(path) {
+                let run_id = rt.next_id("run", now_ms)
+                init_run = .Some(triage.core.start_escalation_run(run_id, inc, path, now_ms))
+            }
+        }
+    }
+
+    let ev = triage.core.IncidentEvent {
+        id: rt.next_id("ev", now_ms),
+        incident_id: inc.id.clone(),
+        event_type: "incident_created",
+        actor: "source:${sig.source_type}",
+        message: inc.title.clone(),
+        payload_json: std.json.encode(sig),
+        created_at_ms: now_ms,
+    }
+    rt.store.commit_incident_transition(inc, ev, init_run, .None, .None)?
+    rt.metrics.incidents_created.inc()
+    if !inc.status.is_terminal() {
+        rt.metrics.active_incidents.inc()
+    }
+    rt.queue_sse("incident.created", std.json.encode(inc), now_ms)
+    .Created(inc)
+}
+
+pub fn Runtime.record_source_callback(
+    mut rt: Runtime,
+    inc: triage.core.Incident,
+    kind: triage.core.SourceCallbackKind,
+    actor: str,
+    note: str,
+) {
+    push_bounded_callback(mut rt.callback_log, triage.core.SourceCallback {
+        kind,
+        incident_id: inc.id.clone(),
+        source_type: inc.source_type.clone(),
+        source_id: inc.source_id.clone(),
+        correlation_key: inc.correlation_key.clone(),
+        actor: actor.clone(),
+        note: note.clone(),
+        attributes: inc.attributes.clone(),
+        is_test: inc.is_test,
+    })
+}
+
+priv fn find_contact(contacts: [triage.core.Contact], id: str) -> Option<triage.core.Contact> {
+    for i in 0..contacts.len() {
+        if contacts[i].id == id {
+            return .Some(contacts[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn find_template(templates: [triage.core.MessageTemplate], id: str) -> Option<triage.core.MessageTemplate> {
+    for i in 0..templates.len() {
+        if templates[i].id == id {
+            return .Some(templates[i].clone())
+        }
+    }
+    .None
+}
+
+/// Executes all due escalation steps from `bsqlite` at `now_ms`.
+pub fn Runtime.run_due_escalations(mut rt: Runtime, now_ms: i64) -> u64 needs { std.sys.Fs, http.Client } fails { triage.store.Error } {
+    let due_runs = rt.store.list_due_escalation_runs(now_ms)?
+    rt.execute_due_runs(due_runs, now_ms)?
+}
+
+/// Simulator-isolated escalation runner: ONLY queries and advances `is_test = 1` incidents.
+/// Guarantees simulator ticks can NEVER touch production escalations.
+pub fn Runtime.run_due_test_escalations(mut rt: Runtime, now_ms: i64) -> u64 needs { std.sys.Fs, http.Client } fails { triage.store.Error } {
+    let due_runs = rt.store.list_due_test_escalation_runs(now_ms)?
+    rt.execute_due_runs(due_runs, now_ms)?
+}
+
+/// Startup & periodic crash-recovery reconciler for FALSE_ALARM cancellation notices.
+/// Ensures that if the process crashed after marking an incident FALSE_ALARM but before
+/// dispatching `sms_cancel`, recovery dispatches exact-once cancels on restart.
+pub fn Runtime.reconcile_pending_cancels(mut rt: Runtime, now_ms: i64) -> u64 needs { std.sys.Fs, http.Client } fails { triage.store.Error } {
+    let fa_incidents = rt.store.list_incidents(.Some("false_alarm"), true, 100u64)?
+    let total: u64 = 0u64
+    for inc in fa_incidents {
+        total = total + rt.dispatch_false_alarm_cancels(inc, now_ms)?
+    }
+    total
+}
+
+priv fn Runtime.execute_due_runs(
+    mut rt: Runtime,
+    due_runs: Vec<triage.core.EscalationRun>,
+    now_ms: i64,
+) -> u64 needs { std.sys.Fs, http.Client } fails { triage.store.Error } {
+    if due_runs.is_empty() {
+        return 0u64
+    }
+
+    let contacts = rt.store.list_contacts()?
+    let groups = rt.store.list_contact_groups()?
+    let templates = rt.store.list_message_templates()?
+    let executed: u64 = 0u64
+
+    for run in due_runs {
+        let .Some(inc) = rt.store.get_incident(run.incident_id)? else { continue }
+        if !triage.core.is_step_due(run, inc, now_ms) {
+            if inc.status != .New {
+                let stop_status: triage.core.EscalationRunStatus = if inc.status == .Acked { .Acked } else { .Cancelled }
+                rt.store.save_escalation_run(triage.core.EscalationRun {
+                    status: stop_status,
+                    next_step_due_at_ms: .None,
+                    updated_at_ms: now_ms,
+                    ..run.clone()
+                })?
+            }
+            continue
+        }
+
+        let .Some(path) = rt.store.get_escalation_path(run.escalation_path_id)? else { continue }
+        let idx = run.current_step_index.to_u64()
+        if idx >= path.steps.len() {
+            rt.store.save_escalation_run(triage.core.EscalationRun {
+                status: .Completed,
+                next_step_due_at_ms: .None,
+                updated_at_ms: now_ms,
+                ..run.clone()
+            })?
+            continue
+        }
+
+        let step = path.steps[idx].clone()
+        let target_ids = triage.core.resolve_step_targets(step, groups)
+        let tpl = find_template(templates, step.template_id)
+        let rendered_title = match tpl {
+            .Some(t) if !t.title_template.is_empty() => triage.core.render_template(t.title_template, inc, 120u64),
+            _ => triage.core.sanitize_plain_text("[${inc.severity.as_str()}] ${inc.title}", 120u64),
+        }
+        let rendered_body = match tpl {
+            .Some(t) => triage.core.render_template(t.body_template, inc, t.max_length),
+            .None => triage.core.sanitize_plain_text("Incident ${inc.id}: ${inc.title}", 320u64),
+        }
+
+        let any_success = false
+        let any_failure = false
+        let deliverable_count: u64 = 0u64
+
+        for cid in target_ids {
+            let .Some(contact) = find_contact(contacts, cid) else { continue }
+            deliverable_count = deliverable_count + 1u64
+            let ok = rt.dispatch_step_to_contact(
+                inc,
+                run,
+                step,
+                contact,
+                rendered_title,
+                rendered_body,
+                now_ms,
+            )?
+            if ok {
+                any_success = true
+            } else {
+                any_failure = true
+            }
+        }
+
+        // Zero deliverable targets counts as a step failure so failover advances immediately
+        let step_failed = deliverable_count == 0u64 || (any_failure && !any_success)
+        let next_run = triage.core.advance_escalation_run(run, path, inc.time_scale, step_failed, now_ms)
+        rt.store.save_escalation_run(next_run)?
+
+        let ev = triage.core.IncidentEvent {
+            id: rt.next_id("ev", now_ms),
+            incident_id: inc.id.clone(),
+            event_type: "escalation_step_executed",
+            actor: "system:escalation",
+            message: "Executed step ${step.step_index} (${step.channel.as_str()})",
+            payload_json: "{\"step_index\":${step.step_index},\"channel\":\"${step.channel.as_str()}\",\"failed\":${step_failed}}",
+            created_at_ms: now_ms,
+        }
+        rt.store.append_incident_event(ev)?
+        rt.metrics.escalation_steps_executed.inc()
+        rt.queue_sse("escalation.step", std.json.encode(ev), now_ms)
+        executed = executed + 1u64
+    }
+
+    executed
+}
+
+priv fn Runtime.dispatch_step_to_contact(
+    mut rt: Runtime,
+    inc: triage.core.Incident,
+    run: triage.core.EscalationRun,
+    step: triage.core.EscalationStep,
+    contact: triage.core.Contact,
+    title: str,
+    body: str,
+    now_ms: i64,
+) -> bool needs { std.sys.Fs, http.Client } fails { triage.store.Error } {
+    match step.channel {
+        .IosPush | .IosCritical => {
+            if !contact.push_enabled {
+                return false
+            }
+            let devices = rt.store.list_devices(.Some(contact.id.clone()))?
+            if devices.is_empty() {
+                let att = triage.core.DeliveryAttempt {
+                    id: rt.next_id("del", now_ms),
+                    incident_id: inc.id.clone(),
+                    escalation_run_id: run.id.clone(),
+                    step_index: step.step_index,
+                    channel: step.channel,
+                    contact_id: contact.id.clone(),
+                    destination: "no-device",
+                    template_id: step.template_id.clone(),
+                    cancel_template_id: step.cancel_template_id.clone(),
+                    is_cancel: false,
+                    status: .Failed,
+                    rendered_text: body.clone(),
+                    error_message: "no registered iOS devices for contact",
+                    created_at_ms: now_ms,
+                }
+                rt.store.record_delivery_attempt(att)?
+                rt.metrics.deliveries_failed.inc()
+                return false
+            }
+
+            let ok_any = false
+            for dev in devices {
+                let (status, err_msg): (triage.core.DeliveryStatus, str) = if inc.dry_run {
+                    (.SkippedDryRun, "")
+                } else if rt.config.simulate_push_failure {
+                    (.Failed, "simulated push delivery failure")
+                } else if rt.config.apns_relay_url.trim().is_empty() {
+                    // Never record .Sent without provider acceptance
+                    (.SkippedDryRun, "apns_relay_url not configured")
+                } else {
+                    let push_type = if step.channel == .IosCritical { "critical" } else { "alert" }
+                    let level = if step.channel == .IosCritical { "critical" } else { "time-sensitive" }
+                    let relay_res = send_via_apns_relay(
+                        rt.config.apns_relay_url,
+                        rt.config.apns_relay_auth_token,
+                        ApnsRelayRequest {
+                            device_token: dev.apns_token.clone(),
+                            push_type,
+                            interruption_level: level,
+                            title: title.clone(),
+                            body: body.clone(),
+                            incident_id: inc.id.clone(),
+                            severity: inc.severity.as_str(),
+                            is_test: inc.is_test,
+                            escalation_step: step.step_index,
+                            environment: dev.environment.clone(),
+                        },
+                    )
+                    if relay_res.invalid_token {
+                        let _ = rt.store.delete_device(dev.id)?
+                    }
+                    if relay_res.ok {
+                        (.Sent, "")
+                    } else {
+                        (.Failed, relay_res.reason)
+                    }
+                }
+                let att = triage.core.DeliveryAttempt {
+                    id: rt.next_id("del", now_ms),
+                    incident_id: inc.id.clone(),
+                    escalation_run_id: run.id.clone(),
+                    step_index: step.step_index,
+                    channel: step.channel,
+                    contact_id: contact.id.clone(),
+                    destination: dev.id.clone(),
+                    template_id: step.template_id.clone(),
+                    cancel_template_id: step.cancel_template_id.clone(),
+                    is_cancel: false,
+                    status,
+                    rendered_text: body.clone(),
+                    error_message: err_msg.clone(),
+                    created_at_ms: now_ms,
+                }
+                rt.store.record_delivery_attempt(att)?
+                push_bounded_dispatch(mut rt.recent_dispatches, DispatchedNotification {
+                    channel: step.channel,
+                    destination: dev.id.clone(),
+                    original_destination: dev.id.clone(),
+                    title: title.clone(),
+                    body: body.clone(),
+                    is_test: inc.is_test,
+                    is_cancel: false,
+                    dry_run: inc.dry_run,
+                    redirected: false,
+                    status,
+                    error: err_msg,
+                })
+                match status {
+                    .Sent => {
+                        rt.metrics.deliveries_sent.inc()
+                        ok_any = true
+                    },
+                    .SkippedDryRun => {
+                        rt.metrics.deliveries_dry_run.inc()
+                        ok_any = true
+                    },
+                    _ => rt.metrics.deliveries_failed.inc(),
+                }
+            }
+            ok_any
+        },
+        .HardwareSms => {
+            if !contact.sms_enabled {
+                return false
+            }
+            // HARD SAFETY GUARDRAIL: always pass through format_hilink_send_sms_xml -> apply_sms_test_guardrail
+            let (plan_res, xml_body) = try {
+                format_hilink_send_sms_xml(inc.is_test, contact.phone, body, rt.config.sms_guardrail)?
+            } catch {
+                triage.core.SmsGuardrailError.MissingTestRedirectPhone => {
+                    let att = triage.core.DeliveryAttempt {
+                        id: rt.next_id("del", now_ms),
+                        incident_id: inc.id.clone(),
+                        escalation_run_id: run.id.clone(),
+                        step_index: step.step_index,
+                        channel: .HardwareSms,
+                        contact_id: contact.id.clone(),
+                        destination: "blocked-missing-test-redirect",
+                        template_id: step.template_id.clone(),
+                        cancel_template_id: step.cancel_template_id.clone(),
+                        is_cancel: false,
+                        status: .Failed,
+                        rendered_text: body.clone(),
+                        error_message: "blocked: test_redirect_phone must be configured for test incidents",
+                        created_at_ms: now_ms,
+                    }
+                    rt.store.record_delivery_attempt(att)?
+                    rt.metrics.deliveries_failed.inc()
+                    return false
+                },
+                triage.core.SmsGuardrailError.EmptyDestinationPhone => {
+                    let att = triage.core.DeliveryAttempt {
+                        id: rt.next_id("del", now_ms),
+                        incident_id: inc.id.clone(),
+                        escalation_run_id: run.id.clone(),
+                        step_index: step.step_index,
+                        channel: .HardwareSms,
+                        contact_id: contact.id.clone(),
+                        destination: "",
+                        template_id: step.template_id.clone(),
+                        cancel_template_id: step.cancel_template_id.clone(),
+                        is_cancel: false,
+                        status: .Failed,
+                        rendered_text: body.clone(),
+                        error_message: "empty destination phone",
+                        created_at_ms: now_ms,
+                    }
+                    rt.store.record_delivery_attempt(att)?
+                    rt.metrics.deliveries_failed.inc()
+                    return false
+                },
+            }
+
+            let (status, err_msg): (triage.core.DeliveryStatus, str) = if inc.dry_run || rt.config.sms_gateway_mode == "mock" || rt.config.sms_gateway_url.trim().is_empty() {
+                (.SkippedDryRun, "")
+            } else if rt.config.sms_gateway_mode == "hilink" {
+                let (sent_ok, err) = post_hilink_sms(rt.config.sms_gateway_url, xml_body)
+                if sent_ok { (.Sent, "") } else { (.Failed, err) }
+            } else {
+                (.SkippedDryRun, "at serial transport pending local device daemon")
+            }
+            let att = triage.core.DeliveryAttempt {
+                id: rt.next_id("del", now_ms),
+                incident_id: inc.id.clone(),
+                escalation_run_id: run.id.clone(),
+                step_index: step.step_index,
+                channel: .HardwareSms,
+                contact_id: contact.id.clone(),
+                // Persist effective destination (after test_redirect_phone guardrail)
+                destination: plan_res.destination_phone.clone(),
+                template_id: step.template_id.clone(),
+                cancel_template_id: step.cancel_template_id.clone(),
+                is_cancel: false,
+                status,
+                rendered_text: plan_res.message.clone(),
+                error_message: err_msg.clone(),
+                created_at_ms: now_ms,
+            }
+            rt.store.record_delivery_attempt(att)?
+            push_bounded_dispatch(mut rt.recent_dispatches, DispatchedNotification {
+                channel: .HardwareSms,
+                destination: plan_res.destination_phone,
+                original_destination: plan_res.original_phone,
+                title: "",
+                body: plan_res.message,
+                is_test: inc.is_test,
+                is_cancel: false,
+                dry_run: inc.dry_run,
+                redirected: plan_res.redirected,
+                status,
+                error: err_msg,
+            })
+            match status {
+                .Sent => {
+                    rt.metrics.deliveries_sent.inc()
+                    true
+                },
+                .SkippedDryRun => {
+                    rt.metrics.deliveries_dry_run.inc()
+                    true
+                },
+                _ => {
+                    rt.metrics.deliveries_failed.inc()
+                    false
+                },
+            }
+        },
+    }
+}
+
+/// Dispatches exact-once cancellation notifications (`sms_cancel`) for a FALSE_ALARM incident.
+/// Safe to invoke repeatedly or after restarts.
+pub fn Runtime.dispatch_false_alarm_cancels(
+    mut rt: Runtime,
+    inc: triage.core.Incident,
+    now_ms: i64,
+) -> u64 needs { std.sys.Fs, http.Client } fails { triage.store.Error } {
+    let attempts = rt.store.list_delivery_attempts(inc.id)?
+    let plans = triage.core.plan_false_alarm_cancels(inc, attempts)
+    if plans.is_empty() {
+        return 0u64
+    }
+    let templates = rt.store.list_message_templates()?
+    let sent_count: u64 = 0u64
+
+    for plan in plans {
+        let rendered = match find_template(templates, plan.cancel_template_id) {
+            .Some(t) => triage.core.render_template(t.body_template, inc, t.max_length),
+            .None => triage.core.sanitize_plain_text("FALSE ALARM: Incident ${inc.id} (${inc.title}) has been cancelled.", 160u64),
+        }
+
+        let (final_dest, final_msg, redirected, ok, xml_cancel) = match plan.channel {
+            .HardwareSms => try {
+                let (sms, xml) = format_hilink_send_sms_xml(inc.is_test, plan.destination, rendered, rt.config.sms_guardrail)?
+                (sms.destination_phone, sms.message, sms.redirected, true, xml)
+            } catch {
+                triage.core.SmsGuardrailError.MissingTestRedirectPhone | triage.core.SmsGuardrailError.EmptyDestinationPhone => {
+                    ("blocked", rendered.clone(), false, false, "")
+                },
+            },
+            .IosPush | .IosCritical => (plan.destination.clone(), rendered.clone(), false, true, ""),
+        }
+
+        let (status, err_msg): (triage.core.DeliveryStatus, str) = if !ok {
+            (.Failed, "sms test guardrail blocked cancel")
+        } else if inc.dry_run {
+            (.SkippedDryRun, "")
+        } else if plan.channel == .HardwareSms && rt.config.sms_gateway_mode == "hilink" && !rt.config.sms_gateway_url.trim().is_empty() {
+            let (sent_ok, err) = post_hilink_sms(rt.config.sms_gateway_url, xml_cancel)
+            if sent_ok { (.Sent, "") } else { (.Failed, err) }
+        } else {
+            (.SkippedDryRun, "")
+        }
+
+        let att = triage.core.DeliveryAttempt {
+            id: rt.next_id("can", now_ms),
+            incident_id: inc.id.clone(),
+            escalation_run_id: "cancel",
+            step_index: 0u32,
+            channel: plan.channel,
+            contact_id: plan.contact_id.clone(),
+            destination: final_dest.clone(),
+            template_id: plan.cancel_template_id.clone(),
+            cancel_template_id: .None,
+            is_cancel: true,
+            status,
+            rendered_text: final_msg.clone(),
+            error_message: err_msg.clone(),
+            created_at_ms: now_ms,
+        }
+        rt.store.record_delivery_attempt(att)?
+        push_bounded_dispatch(mut rt.recent_dispatches, DispatchedNotification {
+            channel: plan.channel,
+            destination: final_dest,
+            original_destination: plan.destination.clone(),
+            title: "False Alarm Cancelled",
+            body: final_msg,
+            is_test: inc.is_test,
+            is_cancel: true,
+            dry_run: inc.dry_run,
+            redirected,
+            status,
+        })
+        if ok {
+            rt.metrics.deliveries_cancelled_sent.inc()
+            sent_count = sent_count + 1u64
+        } else {
+            rt.metrics.deliveries_failed.inc()
+        }
+    }
+
+    if sent_count > 0u64 {
+        let ev = triage.core.IncidentEvent {
+            id: rt.next_id("ev", now_ms),
+            incident_id: inc.id.clone(),
+            event_type: "false_alarm_cancels_dispatched",
+            actor: "system:escalation",
+            message: "Dispatched ${sent_count} false-alarm cancellation notice(s)",
+            created_at_ms: now_ms,
+        }
+        rt.store.append_incident_event(ev)?
+        rt.queue_sse("incident.cancel_dispatched", std.json.encode(ev), now_ms)
+    }
+
+    sent_count
+}

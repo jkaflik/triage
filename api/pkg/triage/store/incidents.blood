@@ -58,14 +58,40 @@ priv fn upsert_incident_tx(mut tx: bsqlite.Database, inc: triage.core.Incident) 
     let attrs_json = std.json.encode(inc.attributes)
     let ev_json = std.json.encode(inc.evidence_refs)
     let _ = tx.exec_params(
-        "INSERT OR REPLACE INTO incidents (
+        "INSERT INTO incidents (
             id, source_type, source_id, correlation_key, title, summary,
             severity, status, activity_state, requires_ack, is_test, dry_run,
             time_scale, escalation_path_id, routing_rule_id, grace_until_ms,
             attributes_json, evidence_refs_json, signal_count,
             created_at_ms, updated_at_ms, last_signal_at_ms,
             acked_at_ms, acked_by, closed_at_ms, closed_by
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+            source_type = excluded.source_type,
+            source_id = excluded.source_id,
+            correlation_key = excluded.correlation_key,
+            title = excluded.title,
+            summary = excluded.summary,
+            severity = excluded.severity,
+            status = excluded.status,
+            activity_state = excluded.activity_state,
+            requires_ack = excluded.requires_ack,
+            is_test = excluded.is_test,
+            dry_run = excluded.dry_run,
+            time_scale = excluded.time_scale,
+            escalation_path_id = excluded.escalation_path_id,
+            routing_rule_id = excluded.routing_rule_id,
+            grace_until_ms = excluded.grace_until_ms,
+            attributes_json = excluded.attributes_json,
+            evidence_refs_json = excluded.evidence_refs_json,
+            signal_count = excluded.signal_count,
+            created_at_ms = excluded.created_at_ms,
+            updated_at_ms = excluded.updated_at_ms,
+            last_signal_at_ms = excluded.last_signal_at_ms,
+            acked_at_ms = excluded.acked_at_ms,
+            acked_by = excluded.acked_by,
+            closed_at_ms = excluded.closed_at_ms,
+            closed_by = excluded.closed_by",
         [
             val_text(inc.id),
             val_text(inc.source_type),
@@ -131,11 +157,11 @@ priv fn insert_audit_tx(mut tx: bsqlite.Database, entry: AuditEntry) needs { std
 
 priv fn insert_idempotency_tx(mut tx: bsqlite.Database, rec: IdempotencyRecord) needs { std.sys.Fs } fails { bsqlite.Error } {
     let _ = tx.exec_params(
-        "INSERT INTO idempotency_keys (key, operation_id, actor, request_hash, response_json, status_code, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO idempotency_keys (actor, operation_id, key, request_hash, response_json, status_code, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?)",
         [
-            val_text(rec.key),
-            val_text(rec.operation_id),
             val_text(rec.actor),
+            val_text(rec.operation_id),
+            val_text(rec.key),
             val_text(rec.request_hash),
             val_text(rec.response_json),
             val_i64(rec.status_code),
@@ -145,7 +171,8 @@ priv fn insert_idempotency_tx(mut tx: bsqlite.Database, rec: IdempotencyRecord) 
 }
 
 /// Atomically persists an incident mutation together with its timeline event,
-/// optional escalation run update, optional idempotency record, and audit entry.
+/// optional escalation run update (automatically superseding any prior active run for the same incident),
+/// optional idempotency record, and audit entry.
 pub fn Store.commit_incident_transition(
     mut store: Store,
     inc: triage.core.Incident,
@@ -159,6 +186,11 @@ pub fn Store.commit_incident_transition(
             upsert_incident_tx(mut tx, inc)?
             insert_event_tx(mut tx, event)?
             if escalation_run is .Some(run) {
+                // Enforce at most one active/pending escalation run per incident
+                let _ = tx.exec_params(
+                    "UPDATE escalation_runs SET status = 'cancelled', next_step_due_at_ms = NULL, updated_at_ms = ? WHERE incident_id = ? AND id != ? AND status IN ('pending_grace', 'active')",
+                    [val_i64(run.updated_at_ms), val_text(inc.id), val_text(run.id)],
+                )?
                 upsert_escalation_run_tx(mut tx, run)?
             }
             if idempotency is .Some(idem) {
@@ -353,6 +385,21 @@ pub fn Store.list_due_escalation_runs(mut store: Store, now_ms: i64) -> Vec<tria
     out
 }
 
+/// Returns ONLY due escalation runs belonging to simulator test incidents (`incidents.is_test = 1`).
+/// Prevents simulator ticks from ever advancing or touching production escalations.
+pub fn Store.list_due_test_escalation_runs(mut store: Store, now_ms: i64) -> Vec<triage.core.EscalationRun> needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(
+        mut store.db,
+        "SELECT r.id, r.incident_id, r.escalation_path_id, r.status, r.current_step_index, r.next_step_due_at_ms, r.started_at_ms, r.updated_at_ms FROM escalation_runs r INNER JOIN incidents i ON i.id = r.incident_id WHERE i.is_test = 1 AND r.status IN ('pending_grace', 'active') AND r.next_step_due_at_ms IS NOT NULL AND r.next_step_due_at_ms <= ? ORDER BY r.next_step_due_at_ms ASC",
+        [val_i64(now_ms)],
+    )?
+    let out: Vec<triage.core.EscalationRun> = []
+    for i in 0..rows.len() {
+        out.push(decode_escalation_run(rows, i)?)
+    }
+    out
+}
+
 pub fn Store.record_delivery_attempt(mut store: Store, attempt: triage.core.DeliveryAttempt) needs { std.sys.Fs } fails { Error } {
     let _ = exec_params(
         mut store.db,
@@ -416,11 +463,11 @@ pub fn Store.list_delivery_attempts(mut store: Store, incident_id: str) -> Vec<t
 // Idempotency, Audit Log & Source States (incl. HA alarm fail-safe cache)
 // ---------------------------------------------------------------------------
 
-pub fn Store.get_idempotency(mut store: Store, key: str) -> Option<IdempotencyRecord> needs { std.sys.Fs } fails { Error } {
+pub fn Store.get_idempotency(mut store: Store, actor: str, operation_id: str, key: str) -> Option<IdempotencyRecord> needs { std.sys.Fs } fails { Error } {
     let rows = query_sql(
         mut store.db,
-        "SELECT key, operation_id, actor, request_hash, response_json, status_code, created_at_ms FROM idempotency_keys WHERE key = ?",
-        [val_text(key)],
+        "SELECT key, operation_id, actor, request_hash, response_json, status_code, created_at_ms FROM idempotency_keys WHERE actor = ? AND operation_id = ? AND key = ?",
+        [val_text(actor), val_text(operation_id), val_text(key)],
     )?
     if rows.is_empty() {
         return .None

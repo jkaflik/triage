@@ -1,0 +1,234 @@
+namespace triage.server
+
+// Hardware SMS adapter (HiLink HTTP XML for Huawei B315/B535 + AT commands for USB LTE/2G modems)
+// with 2-way inbound SMS ACK / FALSE_ALARM parsing, SIM signal diagnostics, and hard test guardrail.
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum InboundSmsAction {
+    Ack,
+    FalseAlarm,
+    Resolve,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ParsedSmsCommand {
+    pub action: InboundSmsAction,
+    pub incident_id: Option<str> = .None,
+    pub note: str = "",
+}
+
+@derive(Eq, Show, std.Json)
+pub struct InboundSmsInput {
+    pub message_id: str,
+    pub sender_phone: str,
+    pub body: str,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct ModemSignalMetrics {
+    pub rsrp_dbm: Option<i64> = .None,
+    pub sinr_db: Option<i64> = .None,
+    pub rssi_dbm: Option<i64> = .None,
+    pub sim_ready: bool = true,
+}
+
+priv fn xml_escape(s: str) -> str {
+    let out = s.replace("&", "&amp;")
+    out = out.replace("<", "&lt;")
+    out = out.replace(">", "&gt;")
+    out = out.replace("\"", "&quot;")
+    out
+}
+
+/// Formats a Huawei HiLink `/api/sms/send-sms` XML payload after enforcing `apply_sms_test_guardrail`.
+pub fn format_hilink_send_sms_xml(
+    is_test: bool,
+    destination_phone: str,
+    message: str,
+    guardrail: triage.core.SmsGuardrailConfig,
+) -> (triage.core.SmsDispatchPlan, str) fails { triage.core.SmsGuardrailError } {
+    let plan = triage.core.apply_sms_test_guardrail(is_test, destination_phone, message, guardrail)?
+    let phone_xml = xml_escape(plan.destination_phone)
+    let msg_xml = xml_escape(plan.message)
+    let xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><request><Index>-1</Index><Phones><Phone>${phone_xml}</Phone></Phones><Sca></Sca><Content>${msg_xml}</Content><Length>${plan.message.len()}</Length><Reserved>1</Reserved><Date></Date></request>"
+    (plan, xml)
+}
+
+priv fn is_valid_e164_phone(phone: str) -> bool {
+    if phone.len() < 4u64 || phone.len() > 20u64 {
+        return false
+    }
+    for i in 0..phone.len() {
+        let b = phone.byte(i)
+        if i == 0u64 && b == 43u8 {
+            continue
+        }
+        if b < 48u8 || b > 57u8 {
+            return false
+        }
+    }
+    true
+}
+
+/// Formats AT command sequence for USB LTE/2G modems (e.g. A7670E) after enforcing `apply_sms_test_guardrail`,
+/// strict E.164 phone validation, and modem control-character sanitization.
+pub fn format_at_send_sms_commands(
+    is_test: bool,
+    destination_phone: str,
+    message: str,
+    guardrail: triage.core.SmsGuardrailConfig,
+) -> (triage.core.SmsDispatchPlan, Vec<str>) fails { triage.core.SmsGuardrailError } {
+    let plan = triage.core.apply_sms_test_guardrail(is_test, destination_phone, message, guardrail)?
+    if !is_valid_e164_phone(plan.destination_phone) {
+        fail .EmptyDestinationPhone
+    }
+    let safe_msg = triage.core.sanitize_plain_text(plan.message, 320u64)
+    let cmds: Vec<str> = [
+        "AT+CMGF=1",
+        "AT+CMGS=\"${plan.destination_phone}\"",
+        "${safe_msg}\u{001a}",
+    ]
+    (plan, cmds)
+}
+
+priv fn extract_xml_tag(xml: str, tag: str) -> Option<str> {
+    let open = "<${tag}>"
+    let close = "</${tag}>"
+    let start = try { xml.find(open)? } catch { NotFound => return .None }
+    let val_start = start + open.len()
+    let end = try { xml.find_from(close, val_start)? } catch { NotFound => return .None }
+    .Some(xml[val_start..end].trim())
+}
+
+priv fn parse_db_int(raw: str) -> Option<i64> {
+    let clean = raw.replace("dBm", "").replace("dB", "").trim()
+    try { .Some(std.num.parse_i64(clean)?) } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None,
+    }
+}
+
+/// Parses Huawei HiLink `/api/device/signal` XML response into typed modem signal metrics.
+pub fn parse_hilink_signal_xml(xml: str) -> ModemSignalMetrics {
+    let rsrp: Option<i64> = match extract_xml_tag(xml, "rsrp") {
+        .Some(v) => parse_db_int(v),
+        .None => .None,
+    }
+    let sinr: Option<i64> = match extract_xml_tag(xml, "sinr") {
+        .Some(v) => parse_db_int(v),
+        .None => .None,
+    }
+    let rssi: Option<i64> = match extract_xml_tag(xml, "rssi") {
+        .Some(v) => parse_db_int(v),
+        .None => .None,
+    }
+    ModemSignalMetrics {
+        rsrp_dbm: rsrp,
+        sinr_db: sinr,
+        rssi_dbm: rssi,
+        sim_ready: true,
+    }
+}
+
+priv fn ascii_upper(s: str) -> str {
+    let out = ""
+    for ch in s.chars() {
+        if ch >= 97u32 && ch <= 122u32 {
+            std.text.push_scalar(mut out, ch - 32u32)
+        } else {
+            std.text.push_scalar(mut out, ch)
+        }
+    }
+    out
+}
+
+/// Parses an inbound 2-way SMS reply into an incident command (works 100% offline).
+/// Supported commands (case-insensitive):
+/// - `ACK` / `OK` / `POTWIERDZAM` [optional `<incident_id>`]
+/// - `FALSE` / `FALSE_ALARM` / `CANCEL` / `FALSZYWY` [optional `<incident_id>`]
+/// - `RESOLVE` / `RESOLVED` / `DONE` [optional `<incident_id>`]
+pub fn parse_inbound_sms_command(body: str) -> Option<ParsedSmsCommand> {
+    let trimmed = body.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let parts = trimmed.split(" ")
+    let raw_cmd = ascii_upper(parts[0].trim())
+    let action: InboundSmsAction = match raw_cmd {
+        "ACK" | "OK" | "POTWIERDZAM" => .Ack,
+        "FALSE" | "FALSE_ALARM" | "CANCEL" | "FALSZYWY" => .FalseAlarm,
+        "RESOLVE" | "RESOLVED" | "DONE" => .Resolve,
+        _ => return .None,
+    }
+    let inc_id: Option<str> = if parts.len() >= 2u64 && !parts[1].trim().is_empty() {
+        .Some(parts[1].trim())
+    } else {
+        .None
+    }
+    .Some(ParsedSmsCommand {
+        action,
+        incident_id: inc_id,
+        note: "via 2-way SMS",
+    })
+}
+
+/// Processes an inbound 2-way SMS message from a known responder contact against the active incident.
+pub fn handle_inbound_sms(
+    mut rt: Runtime,
+    input: InboundSmsInput,
+    now_ms: i64,
+) -> OperationResult needs { std.sys.Fs, http.Client } {
+    let .Some(cmd) = parse_inbound_sms_command(input.body) else {
+        return err_result(400u16, "unrecognized_sms_command", "Unrecognized SMS command")
+    }
+
+    // Authorize sender phone against configured contacts
+    let contacts = try { rt.store.list_contacts()? } catch {
+        e => return err_result(500u16, "store_error", "$e"),
+    }
+    let clean_sender = input.sender_phone.trim()
+    let matched_contact: Option<triage.core.Contact> = for c in contacts {
+        if c.phone.trim() == clean_sender && !clean_sender.is_empty() {
+            break .Some(c.clone())
+        }
+    } else {
+        .None
+    }
+    let .Some(contact) = matched_contact else {
+        return err_result(403u16, "unknown_sms_sender", "Sender phone is not a registered contact")
+    }
+
+    // Resolve target incident (explicit ID or latest open incident)
+    let target_id: str = match cmd.incident_id {
+        .Some(id) => id,
+        .None => {
+            let active = try { rt.store.list_incidents(.Some("new"), true, 1u64)? } catch {
+                e => return err_result(500u16, "store_error", "$e"),
+            }
+            if active.is_empty() {
+                let acked = try { rt.store.list_incidents(.Some("acked"), true, 1u64)? } catch {
+                    e => return err_result(500u16, "store_error", "$e"),
+                }
+                if acked.is_empty() {
+                    return err_result(404u16, "no_active_incident", "No active incident found for SMS reply")
+                }
+                acked[0].id.clone()
+            } else {
+                active[0].id.clone()
+            }
+        },
+    }
+
+    let op_id = match cmd.action {
+        .Ack => "incidents_ack",
+        .FalseAlarm => "incidents_mark_false_alarm",
+        .Resolve => "incidents_resolve",
+    }
+    let principal = Principal {
+        actor: "sms:${contact.id}",
+        scopes: [.IncidentsRead, .IncidentsWrite],
+        auth_method: "hardware_sms_2way",
+    }
+    let params = "{\"incident_id\":${std.json.encode(target_id)},\"note\":${std.json.encode(cmd.note)}}"
+    let idem = "sms_inbound_${input.message_id}"
+    execute_operation(mut rt, principal, op_id, params, .Some(idem), now_ms)
+}

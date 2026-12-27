@@ -221,8 +221,9 @@ pub fn should_upgrade_escalation(
 }
 
 /// Sanitizes rendered text so outbound APNs and Hardware SMS carry strictly clean,
-/// single-line/plain text (no raw control characters, no embedded media blobs).
+/// single-line/plain text (no raw control characters, no embedded media/data URIs, bounded length).
 pub fn sanitize_plain_text(input: str, max_length: u64) -> str {
+    let effective_max = if max_length == 0u64 || max_length > 512u64 { 512u64 } else { max_length }
     let out = ""
     let prev_space = false
     for ch in input.chars() {
@@ -236,12 +237,14 @@ pub fn sanitize_plain_text(input: str, max_length: u64) -> str {
             prev_space = false
         }
     }
-    let trimmed = out.trim()
-    if max_length > 0u64 && trimmed.len() > max_length {
-        let cut = trimmed.floor_char_boundary(max_length)
-        trimmed[0..cut].clone()
+    // Strip any accidental inline data: media URIs from text-only notifications
+    let clean = out.trim().replace("data:image/", "[media-redacted]")
+    clean = clean.replace("data:video/", "[media-redacted]")
+    if clean.len() > effective_max {
+        let cut = clean.floor_char_boundary(effective_max)
+        clean[0..cut].clone()
     } else {
-        trimmed.clone()
+        clean
     }
 }
 

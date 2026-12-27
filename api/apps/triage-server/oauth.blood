@@ -1,0 +1,783 @@
+namespace triage.server
+
+// Hardened MCP OAuth 2.1 Discovery & Dynamic Client Registration (RFC 9728, RFC 8414, RFC 7591, RFC 7636 PKCE).
+// - Explicit user consent with one-time CSRF nonce bound to (actor, client_id, redirect_uri, scopes, code_challenge)
+// - S256 PKCE only (no `plain`), RFC 7636 verifier character validation
+// - Strict loopback/HTTPS/allowlisted-native-scheme redirect_uri validation
+// - Strict 3-way scope intersection (requested ∩ client ∩ principal); never widens scope
+// - Rejects `oauth_bearer` tokens from authorizing new delegated clients
+// - Stores SHA-256 digests of authorization codes and access tokens at rest
+
+@derive(Eq, Show, std.Json)
+pub struct OAuthProtectedResourceMetadata {
+    pub resource: str,
+    pub authorization_servers: Vec<str>,
+    pub scopes_supported: Vec<str>,
+    pub bearer_methods_supported: Vec<str> = ["header"],
+}
+
+@derive(Eq, Show, std.Json)
+pub struct OAuthAuthorizationServerMetadata {
+    pub issuer: str,
+    pub authorization_endpoint: str,
+    pub token_endpoint: str,
+    pub registration_endpoint: str,
+    pub scopes_supported: Vec<str>,
+    pub response_types_supported: Vec<str> = ["code"],
+    pub grant_types_supported: Vec<str> = ["authorization_code"],
+    pub code_challenge_methods_supported: Vec<str> = ["S256"],
+    pub token_endpoint_auth_methods_supported: Vec<str> = ["none"],
+}
+
+@derive(Eq, Show, std.Json)
+pub struct OAuthRegisterRequest {
+    pub client_name: str = "MCP Client",
+    pub redirect_uris: Vec<str> = [],
+    pub grant_types: Vec<str> = ["authorization_code"],
+    pub response_types: Vec<str> = ["code"],
+    pub token_endpoint_auth_method: str = "none",
+    pub scope: str = "incidents:read incidents:write devices:write config:read",
+}
+
+@derive(Eq, Show, std.Json)
+pub struct OAuthRegisterResponse {
+    pub client_id: str,
+    pub client_name: str,
+    pub redirect_uris: Vec<str>,
+    pub grant_types: Vec<str>,
+    pub response_types: Vec<str>,
+    pub token_endpoint_auth_method: str,
+    pub scope: str,
+    pub client_id_issued_at: i64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct OAuthConsentChallenge {
+    pub consent_nonce: str,
+    pub client_id: str,
+    pub client_name: str,
+    pub redirect_uri: str,
+    pub scopes: Vec<str>,
+    pub actor: str,
+    pub approve_endpoint: str = "/oauth/authorize",
+}
+
+@derive(Eq, Show, std.Json)
+pub struct OAuthConsentDecision {
+    pub consent_nonce: str,
+    pub decision: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct OAuthTokenRequest {
+    pub grant_type: str = "",
+    pub code: str = "",
+    pub redirect_uri: str = "",
+    pub client_id: str = "",
+    pub code_verifier: str = "",
+}
+
+@derive(Eq, Show, std.Json)
+pub struct OAuthTokenResponse {
+    pub access_token: str,
+    pub token_type: str = "Bearer",
+    pub expires_in: i64 = 3600,
+    pub scope: str = "",
+}
+
+pub fn supported_oauth_scopes() -> Vec<str> {
+    [
+        "incidents:read",
+        "incidents:write",
+        "devices:write",
+        "config:read",
+        "config:write",
+        "simulator:write",
+        "admin",
+    ]
+}
+
+pub fn protected_resource_metadata(public_base_url: str) -> OAuthProtectedResourceMetadata {
+    let base = trim_trailing_slash(public_base_url)
+    OAuthProtectedResourceMetadata {
+        resource: "${base}/mcp",
+        authorization_servers: [base],
+        scopes_supported: supported_oauth_scopes(),
+    }
+}
+
+pub fn authorization_server_metadata(public_base_url: str) -> OAuthAuthorizationServerMetadata {
+    let base = trim_trailing_slash(public_base_url)
+    OAuthAuthorizationServerMetadata {
+        issuer: base.clone(),
+        authorization_endpoint: "${base}/oauth/authorize",
+        token_endpoint: "${base}/oauth/token",
+        registration_endpoint: "${base}/oauth/register",
+        scopes_supported: supported_oauth_scopes(),
+    }
+}
+
+pub fn mcp_www_authenticate_header(public_base_url: str) -> str {
+    let base = trim_trailing_slash(public_base_url)
+    "Bearer resource_metadata=\"${base}/.well-known/oauth-protected-resource\""
+}
+
+priv fn trim_trailing_slash(s: str) -> str {
+    let t = s.trim()
+    if t.ends_with("/") && t.len() > 1u64 {
+        t[0..t.len() - 1u64].clone()
+    } else {
+        t
+    }
+}
+
+priv fn has_control_or_space(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b <= 32u8 || b == 127u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_exact_loopback_after_scheme(rest: str) -> bool {
+    // Expects host part starting with `127.0.0.1`, `localhost`, or `[::1]` followed by `:`, `/`, or end-of-string.
+    let prefixes: [str; 3] = ["127.0.0.1", "localhost", "[::1]"]
+    for i in 0..3u64 {
+        let p = prefixes[i]
+        if rest.starts_with(p) {
+            if rest.len() == p.len() {
+                return true
+            }
+            let next_b = rest.byte(p.len())
+            if next_b == 47u8 { // '/'
+                return true
+            }
+            if next_b == 58u8 { // ':' followed by numeric port then '/' or end
+                let pos = p.len() + 1u64
+                let digits: u64 = 0u64
+                loop {
+                    if pos >= rest.len() { break () }
+                    let b = rest.byte(pos)
+                    if b >= 48u8 && b <= 57u8 {
+                        digits = digits + 1u64
+                        pos = pos + 1u64
+                    } else if b == 47u8 {
+                        return digits > 0u64 && digits <= 5u64
+                    } else {
+                        return false
+                    }
+                }
+                return digits > 0u64 && digits <= 5u64
+            }
+        }
+    }
+    false
+}
+
+/// Strict redirect URI validation for RFC 7591 DCR & RFC 8252:
+/// - Rejects control chars, spaces, fragments (`#`), userinfo (`@`), and javascript:/data:
+/// - Permits `https://<host>/...` (non-empty host)
+/// - Permits exact loopback `http://127.0.0.1[:port]/...`, `http://localhost[:port]/...`, `http://[::1][:port]/...`
+/// - Permits explicit allowlisted native schemes (`triage://`, `opencode://`, `cursor://`)
+pub fn is_valid_redirect_uri(uri: str) -> bool {
+    let u = uri.trim()
+    if u.is_empty() || u.len() > 512u64 || has_control_or_space(u) || u.contains("#") || u.contains("@") {
+        return false
+    }
+    if u.starts_with("https://") {
+        let rest = u[8..u.len()].clone()
+        return !rest.is_empty() && !rest.starts_with("/") && !rest.starts_with(".")
+    }
+    if u.starts_with("http://") {
+        let rest = u[7..u.len()].clone()
+        return is_exact_loopback_after_scheme(rest)
+    }
+    if u.starts_with("triage://") || u.starts_with("opencode://") || u.starts_with("cursor://") {
+        return true
+    }
+    false
+}
+
+/// Percent-encodes query parameter values (RFC 3986 unreserved characters pass through).
+pub fn url_encode_param(s: str) -> str {
+    let hex = "0123456789ABCDEF"
+    let out = ""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let is_unreserved = (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || (b >= 48u8 && b <= 57u8)
+            || b == 45u8 || b == 46u8 || b == 95u8 || b == 126u8
+        if is_unreserved {
+            std.text.push_scalar(mut out, b.to_u32())
+        } else {
+            out.push("%")
+            let hi = ((b >> 4u8) & 15u8).to_u64()
+            let lo = (b & 15u8).to_u64()
+            std.text.push_scalar(mut out, hex.byte(hi).to_u32())
+            std.text.push_scalar(mut out, hex.byte(lo).to_u32())
+        }
+    }
+    out
+}
+
+/// Generates a URL-safe hex random token using OS entropy (`std.sys.Random.bytes`).
+pub fn random_token_hex(prefix: str, byte_len: u64) -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let out = prefix.clone()
+    let hex = "0123456789abcdef"
+    let raw = std.sys.Random.bytes(byte_len)?
+    for i in 0..raw.len() {
+        let b = raw[i].to_u64()
+        let hi = (b >> 4u64) & 15u64
+        let lo = b & 15u64
+        std.text.push_scalar(mut out, hex.byte(hi).to_u32())
+        std.text.push_scalar(mut out, hex.byte(lo).to_u32())
+    }
+    out
+}
+
+/// Handles RFC 7591 Dynamic Client Registration (`POST /oauth/register`).
+pub fn handle_oauth_register(
+    mut rt: Runtime,
+    body_json: str,
+    now_ms: i64,
+) -> (u16, str) needs { std.sys.Fs, std.sys.Random } {
+    let req = try { std.json.decode<OAuthRegisterRequest>(body_json)? } catch {
+        std.json.Bad { .. } => return (400u16, "{\"error\":\"invalid_client_metadata\",\"error_description\":\"Malformed JSON body\"}"),
+    }
+    if req.redirect_uris.is_empty() || req.redirect_uris.len() > 8u64 {
+        return (400u16, "{\"error\":\"invalid_redirect_uri\",\"error_description\":\"Provide between 1 and 8 redirect_uris\"}")
+    }
+    for uri in req.redirect_uris {
+        if !is_valid_redirect_uri(uri) {
+            return (400u16, "{\"error\":\"invalid_redirect_uri\",\"error_description\":\"Redirect URI failed strict validation\"}")
+        }
+    }
+    let client_id = try { random_token_hex("triage_dcr_", 16u64)? } catch {
+        std.os.Errno { .. } => return (500u16, "{\"error\":\"server_error\",\"error_description\":\"OS entropy unavailable\"}"),
+    }
+    let rec = triage.store.OAuthClientRecord {
+        client_id: client_id.clone(),
+        client_name: if req.client_name.trim().is_empty() { "MCP Client" } else { triage.core.sanitize_plain_text(req.client_name, 80u64) },
+        redirect_uris: req.redirect_uris.clone(),
+        grant_types: ["authorization_code"],
+        response_types: ["code"],
+        token_endpoint_auth_method: "none",
+        scope: req.scope.clone(),
+        issued_at_ms: now_ms,
+    }
+    let _ = try {
+        rt.store.save_oauth_client(rec)?
+        true
+    } catch {
+        e => return (500u16, "{\"error\":\"server_error\",\"error_description\":\"$e\"}"),
+    }
+    let resp = OAuthRegisterResponse {
+        client_id: rec.client_id,
+        client_name: rec.client_name,
+        redirect_uris: rec.redirect_uris,
+        grant_types: rec.grant_types,
+        response_types: rec.response_types,
+        token_endpoint_auth_method: rec.token_endpoint_auth_method,
+        scope: rec.scope,
+        client_id_issued_at: now_ms / 1_000,
+    }
+    (201u16, std.json.encode(resp))
+}
+
+pub fn parse_form_urlencoded(raw: str) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for pair in raw.split("&") {
+        let p = pair.trim()
+        if p.is_empty() {
+            continue
+        }
+        let eq_pos = try { p.find("=")? } catch { NotFound => continue }
+        let k = url_decode_basic(p[0..eq_pos].clone())
+        let v = url_decode_basic(p[eq_pos + 1u64..p.len()].clone())
+        out.insert(move k, move v)
+    }
+    out
+}
+
+priv fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 {
+        .Some(b - 48u8)
+    } else if b >= 65u8 && b <= 70u8 {
+        .Some(b - 55u8)
+    } else if b >= 97u8 && b <= 102u8 {
+        .Some(b - 87u8)
+    } else {
+        .None
+    }
+}
+
+pub fn url_decode_basic(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let n = s.len()
+    let i: u64 = 0u64
+    loop {
+        if i >= n { break () }
+        let b = s.byte(i)
+        if b == 43u8 {
+            out.push_byte(32u8)
+            i = i + 1u64
+        } else if b == 37u8 && i + 2u64 < n {
+            match (hex_nibble(s.byte(i + 1u64)), hex_nibble(s.byte(i + 2u64))) {
+                (.Some(hi), .Some(lo)) => {
+                    out.push_byte((hi << 4u8) | lo)
+                    i = i + 3u64
+                },
+                _ => {
+                    out.push_byte(b)
+                    i = i + 1u64
+                },
+            }
+        } else {
+            out.push_byte(b)
+            i = i + 1u64
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Validates RFC 7636 PKCE code_verifier syntax (`[A-Za-z0-9._~-]`, length 43..128) and S256 match ONLY.
+pub fn verify_pkce_s256(method: str, challenge: str, verifier: str) -> bool {
+    if method != "S256" {
+        return false
+    }
+    if verifier.len() < 43u64 || verifier.len() > 128u64 {
+        return false
+    }
+    for i in 0..verifier.len() {
+        let b = verifier.byte(i)
+        let ok = (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || (b >= 48u8 && b <= 57u8)
+            || b == 45u8 || b == 46u8 || b == 95u8 || b == 126u8
+        if !ok {
+            return false
+        }
+    }
+    let computed = sha256_base64url(verifier)
+    constant_time_eq(challenge, computed)
+}
+
+priv fn rotr32(x: u32, n: u32) -> u32 {
+    (x >> n) | (x << (32u32 - n))
+}
+
+/// Deterministic SHA-256 + base64url (no-pad) used for RFC 7636 PKCE S256 verification
+/// and hashing opaque OAuth codes/tokens at rest.
+pub fn sha256_base64url(input: str) -> str {
+    let k: [u32; 64] = [
+        0x428a2f98u32, 0x71374491u32, 0xb5c0fbcfu32, 0xe9b5dba5u32, 0x3956c25bu32, 0x59f111f1u32, 0x923f82a4u32, 0xab1c5ed5u32,
+        0xd807aa98u32, 0x12835b01u32, 0x243185beu32, 0x550c7dc3u32, 0x72be5d74u32, 0x80deb1feu32, 0x9bdc06a7u32, 0xc19bf174u32,
+        0xe49b69c1u32, 0xefbe4786u32, 0x0fc19dc6u32, 0x240ca1ccu32, 0x2de92c6fu32, 0x4a7484aau32, 0x5cb0a9dcu32, 0x76f988dau32,
+        0x983e5152u32, 0xa831c66du32, 0xb00327c8u32, 0xbf597fc7u32, 0xc6e00bf3u32, 0xd5a79147u32, 0x06ca6351u32, 0x14292967u32,
+        0x27b70a85u32, 0x2e1b2138u32, 0x4d2c6dfcu32, 0x53380d13u32, 0x650a7354u32, 0x766a0abbu32, 0x81c2c92eu32, 0x92722c85u32,
+        0xa2bfe8a1u32, 0xa81a664bu32, 0xc24b8b70u32, 0xc76c51a3u32, 0xd192e819u32, 0xd6990624u32, 0xf40e3585u32, 0x106aa070u32,
+        0x19a4c116u32, 0x1e376c08u32, 0x2748774cu32, 0x34b0bcb5u32, 0x391c0cb3u32, 0x4ed8aa4au32, 0x5b9cca4fu32, 0x682e6ff3u32,
+        0x748f82eeu32, 0x78a5636fu32, 0x84c87814u32, 0x8cc70208u32, 0x90befffau32, 0xa4506cebu32, 0xbef9a3f7u32, 0xc67178f2u32,
+    ]
+    let h0: u32 = 0x6a09e667u32
+    let h1: u32 = 0xbb67ae85u32
+    let h2: u32 = 0x3c6ef372u32
+    let h3: u32 = 0xa54ff53au32
+    let h4: u32 = 0x510e527fu32
+    let h5: u32 = 0x9b05688cu32
+    let h6: u32 = 0x1f83d9abu32
+    let h7: u32 = 0x5be0cd19u32
+
+    let msg = std.bytes.Bytes.new()
+    msg.push_str(input)
+    let bit_len: u64 = input.len() * 8u64
+    msg.push_byte(0x80u8)
+    loop {
+        if (msg.len() % 64u64) == 56u64 { break () }
+        msg.push_byte(0u8)
+    }
+    msg.push_u64_be(bit_len)
+
+    let data = msg.view_of()
+    let blocks = data.len() / 64u64
+    for b_idx in 0..blocks {
+        let base = b_idx * 64u64
+        let w: Vec<u32> = Vec.filled(64u64, 0u32)
+        for i in 0..16u64 {
+            let off = base + i * 4u64
+            w[i] = (data[off].to_u32() << 24u32)
+                | (data[off + 1u64].to_u32() << 16u32)
+                | (data[off + 2u64].to_u32() << 8u32)
+                | data[off + 3u64].to_u32()
+        }
+        for i in 16..64u64 {
+            let s0 = rotr32(w[i - 15u64], 7u32) ^ rotr32(w[i - 15u64], 18u32) ^ (w[i - 15u64] >> 3u32)
+            let s1 = rotr32(w[i - 2u64], 17u32) ^ rotr32(w[i - 2u64], 19u32) ^ (w[i - 2u64] >> 10u32)
+            w[i] = w[i - 16u64].wrapping_add(s0).wrapping_add(w[i - 7u64]).wrapping_add(s1)
+        }
+        let a = h0
+        let b = h1
+        let c = h2
+        let d = h3
+        let e = h4
+        let f = h5
+        let g = h6
+        let h = h7
+        for i in 0..64u64 {
+            let s1 = rotr32(e, 6u32) ^ rotr32(e, 11u32) ^ rotr32(e, 25u32)
+            let ch = (e & f) ^ ((e ^ 0xFFFFFFFFu32) & g)
+            let temp1 = h.wrapping_add(s1).wrapping_add(ch).wrapping_add(k[i]).wrapping_add(w[i])
+            let s0 = rotr32(a, 2u32) ^ rotr32(a, 13u32) ^ rotr32(a, 22u32)
+            let maj = (a & b) ^ (a & c) ^ (b & c)
+            let temp2 = s0.wrapping_add(maj)
+            h = g
+            g = f
+            f = e
+            e = d.wrapping_add(temp1)
+            d = c
+            c = b
+            b = a
+            a = temp1.wrapping_add(temp2)
+        }
+        h0 = h0.wrapping_add(a)
+        h1 = h1.wrapping_add(b)
+        h2 = h2.wrapping_add(c)
+        h3 = h3.wrapping_add(d)
+        h4 = h4.wrapping_add(e)
+        h5 = h5.wrapping_add(f)
+        h6 = h6.wrapping_add(g)
+        h7 = h7.wrapping_add(h)
+    }
+
+    let digest = std.bytes.Bytes.with_capacity(32u64)
+    digest.push_u32_be(h0)
+    digest.push_u32_be(h1)
+    digest.push_u32_be(h2)
+    digest.push_u32_be(h3)
+    digest.push_u32_be(h4)
+    digest.push_u32_be(h5)
+    digest.push_u32_be(h6)
+    digest.push_u32_be(h7)
+    base64url_nopad(digest.view_of())
+}
+
+priv fn base64url_nopad(bytes: [u8]) -> str {
+    let alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    let out = ""
+    let n = bytes.len()
+    let i: u64 = 0u64
+    loop {
+        if i >= n { break () }
+        let b0 = bytes[i].to_u32()
+        let b1: u32 = if i + 1u64 < n { bytes[i + 1u64].to_u32() } else { 0u32 }
+        let b2: u32 = if i + 2u64 < n { bytes[i + 2u64].to_u32() } else { 0u32 }
+        let triple = (b0 << 16u32) | (b1 << 8u32) | b2
+        std.text.push_scalar(mut out, alpha.byte(((triple >> 18u32) & 63u32).to_u64()).to_u32())
+        std.text.push_scalar(mut out, alpha.byte(((triple >> 12u32) & 63u32).to_u64()).to_u32())
+        if i + 1u64 < n {
+            std.text.push_scalar(mut out, alpha.byte(((triple >> 6u32) & 63u32).to_u64()).to_u32())
+        }
+        if i + 2u64 < n {
+            std.text.push_scalar(mut out, alpha.byte((triple & 63u32).to_u64()).to_u32())
+        }
+        i = i + 3u64
+    }
+    out
+}
+
+/// Computes strict 3-way scope intersection: `requested ∩ client_registered ∩ principal_granted`.
+/// Never grants scopes outside the intersection; rejects empty results.
+priv fn intersect_oauth_scopes(
+    requested_raw: str,
+    client_scope_raw: str,
+    principal: Principal,
+) -> Vec<str> {
+    let client_allowed: Vec<Scope> = []
+    for part in client_scope_raw.split(" ") {
+        if scope_from_str(part) is .Some(sc) {
+            if !client_allowed.contains(sc) {
+                client_allowed.push(sc)
+            }
+        }
+    }
+
+    let candidates: Vec<Scope> = if requested_raw.trim().is_empty() {
+        client_allowed.clone()
+    } else {
+        let req_list: Vec<Scope> = []
+        for part in requested_raw.split(" ") {
+            if scope_from_str(part) is .Some(sc) {
+                if !req_list.contains(sc) {
+                    req_list.push(sc)
+                }
+            }
+        }
+        req_list
+    }
+
+    let granted: Vec<str> = []
+    for sc in candidates {
+        if client_allowed.contains(sc) && principal.has_scope(sc) {
+            let s = sc.as_str()
+            if !granted.contains(s) {
+                granted.push(s)
+            }
+        }
+    }
+    granted
+}
+
+/// Step 1 of MCP OAuth 2.1 Authorization (`GET /oauth/authorize`):
+/// Validates client, redirect_uri, PKCE S256, and scope intersection, then creates a short-lived
+/// one-time consent challenge (CSRF nonce) bound to `(actor, client_id, redirect_uri, scopes, code_challenge)`.
+/// NEVER auto-issues an authorization code on GET (prevents silent CSRF/drive-by consent bypass).
+pub fn handle_oauth_authorize_prompt(
+    mut rt: Runtime,
+    principal: Principal,
+    query_str: str,
+    now_ms: i64,
+) -> (u16, str) needs { std.sys.Fs, std.sys.Random } {
+    if principal.auth_method == "oauth_bearer" {
+        return (403u16, "{\"error\":\"access_denied\",\"error_description\":\"Delegated OAuth tokens cannot authorize new OAuth clients\"}")
+    }
+
+    let params = parse_form_urlencoded(query_str)
+    let client_id = params.lookup("client_id") ?? ""
+    let redirect_uri = params.lookup("redirect_uri") ?? ""
+    let response_type = params.lookup("response_type") ?? ""
+    let code_challenge = params.lookup("code_challenge") ?? ""
+    let code_challenge_method = params.lookup("code_challenge_method") ?? ""
+    let state = params.lookup("state") ?? ""
+    let requested_scope = params.lookup("scope") ?? ""
+
+    if response_type != "code" {
+        return (400u16, "{\"error\":\"unsupported_response_type\",\"error_description\":\"Only response_type=code is supported\"}")
+    }
+    if code_challenge.trim().is_empty() || code_challenge_method != "S256" {
+        return (400u16, "{\"error\":\"invalid_request\",\"error_description\":\"PKCE S256 code_challenge is required\"}")
+    }
+
+    let client_opt = try { rt.store.get_oauth_client(client_id)? } catch {
+        e => return (500u16, "{\"error\":\"server_error\",\"error_description\":\"$e\"}"),
+    }
+    let .Some(client) = client_opt else {
+        return (400u16, "{\"error\":\"invalid_client\",\"error_description\":\"Unknown client_id\"}")
+    }
+    if !client.redirect_uris.contains(redirect_uri) {
+        return (400u16, "{\"error\":\"invalid_redirect_uri\",\"error_description\":\"redirect_uri does not match registered client\"}")
+    }
+
+    let granted_scopes = intersect_oauth_scopes(requested_scope, client.scope, principal)
+    if granted_scopes.is_empty() {
+        return (403u16, "{\"error\":\"invalid_scope\",\"error_description\":\"No mutually permitted scopes between client and user\"}")
+    }
+
+    let nonce = try { random_token_hex("triage_consent_", 24u64)? } catch {
+        std.os.Errno { .. } => return (500u16, "{\"error\":\"server_error\",\"error_description\":\"OS entropy unavailable\"}"),
+    }
+    let rec = triage.store.OAuthConsentRecord {
+        nonce: nonce.clone(),
+        client_id: client.client_id.clone(),
+        redirect_uri: redirect_uri.clone(),
+        code_challenge,
+        code_challenge_method,
+        state,
+        actor: principal.actor.clone(),
+        email: principal.email.clone(),
+        groups: principal.groups.clone(),
+        scopes: granted_scopes.clone(),
+        expires_at_ms: now_ms + 300_000,
+        consumed: false,
+    }
+    let _ = try {
+        rt.store.save_oauth_consent(rec)?
+        true
+    } catch {
+        e => return (500u16, "{\"error\":\"server_error\",\"error_description\":\"$e\"}"),
+    }
+
+    let challenge = OAuthConsentChallenge {
+        consent_nonce: nonce,
+        client_id: client.client_id,
+        client_name: client.client_name,
+        redirect_uri,
+        scopes: granted_scopes,
+        actor: principal.actor.clone(),
+    }
+    (200u16, std.json.encode(challenge))
+}
+
+/// Step 2 of MCP OAuth 2.1 Authorization (`POST /oauth/authorize`):
+/// Requires explicit user approval (`decision == "approve"`) presenting the actor-bound one-time `consent_nonce`.
+/// Issues a short-lived authorization code (stored hashed at rest) and redirects with URL-encoded `state`.
+pub fn handle_oauth_authorize_decision(
+    mut rt: Runtime,
+    principal: Principal,
+    content_type: Option<str>,
+    body_text: str,
+    now_ms: i64,
+) -> (u16, Option<str>, str) needs { std.sys.Fs, std.sys.Random } {
+    if principal.auth_method == "oauth_bearer" {
+        return (403u16, .None, "{\"error\":\"access_denied\",\"error_description\":\"Delegated OAuth tokens cannot approve consent\"}")
+    }
+
+    let is_json = match content_type {
+        .Some(ct) => ct.contains("application/json"),
+        .None => body_text.trim().starts_with("{"),
+    }
+    let dec = if is_json {
+        try { std.json.decode<OAuthConsentDecision>(body_text)? } catch {
+            std.json.Bad { .. } => return (400u16, .None, "{\"error\":\"invalid_request\",\"error_description\":\"Invalid consent JSON\"}"),
+        }
+    } else {
+        let form = parse_form_urlencoded(body_text)
+        OAuthConsentDecision {
+            consent_nonce: form.lookup("consent_nonce") ?? "",
+            decision: form.lookup("decision") ?? "",
+        }
+    }
+
+    if dec.consent_nonce.trim().is_empty() {
+        return (400u16, .None, "{\"error\":\"invalid_request\",\"error_description\":\"consent_nonce is required\"}")
+    }
+
+    let consent_opt = try { rt.store.consume_oauth_consent(dec.consent_nonce.trim(), principal.actor)? } catch {
+        e => return (500u16, .None, "{\"error\":\"server_error\",\"error_description\":\"$e\"}"),
+    }
+    let .Some(consent) = consent_opt else {
+        return (400u16, .None, "{\"error\":\"invalid_request\",\"error_description\":\"Invalid, mismatched, or already used consent_nonce\"}")
+    }
+    if now_ms >= consent.expires_at_ms {
+        return (400u16, .None, "{\"error\":\"invalid_request\",\"error_description\":\"Consent prompt expired\"}")
+    }
+
+    let sep = if consent.redirect_uri.contains("?") { "&" } else { "?" }
+    let encoded_state = url_encode_param(consent.state)
+
+    if dec.decision != "approve" {
+        let deny_loc = if consent.state.is_empty() {
+            "${consent.redirect_uri}${sep}error=access_denied"
+        } else {
+            "${consent.redirect_uri}${sep}error=access_denied&state=${encoded_state}"
+        }
+        return (302u16, .Some(deny_loc), "")
+    }
+
+    let code = try { random_token_hex("triage_code_", 24u64)? } catch {
+        std.os.Errno { .. } => return (500u16, .None, "{\"error\":\"server_error\",\"error_description\":\"OS entropy unavailable\"}"),
+    }
+    let code_rec = triage.store.OAuthCodeRecord {
+        code_hash: sha256_base64url(code),
+        client_id: consent.client_id,
+        redirect_uri: consent.redirect_uri.clone(),
+        code_challenge: consent.code_challenge,
+        code_challenge_method: consent.code_challenge_method,
+        actor: consent.actor,
+        email: consent.email,
+        groups: consent.groups,
+        scopes: consent.scopes,
+        expires_at_ms: now_ms + 300_000,
+        consumed: false,
+    }
+    let _ = try {
+        rt.store.save_oauth_code(code_rec)?
+        true
+    } catch {
+        e => return (500u16, .None, "{\"error\":\"server_error\",\"error_description\":\"$e\"}"),
+    }
+
+    let loc = if consent.state.is_empty() {
+        "${consent.redirect_uri}${sep}code=${code}"
+    } else {
+        "${consent.redirect_uri}${sep}code=${code}&state=${encoded_state}"
+    }
+    (302u16, .Some(loc), "")
+}
+
+/// Handles `POST /oauth/token` (Authorization Code + PKCE S256 exchange).
+/// Verifies client binding, redirect_uri, expiry, and PKCE S256 BEFORE atomically consuming the code
+/// and persisting the SHA-256 digest of the issued access token.
+pub fn handle_oauth_token(
+    mut rt: Runtime,
+    content_type: Option<str>,
+    body_text: str,
+    now_ms: i64,
+) -> (u16, str) needs { std.sys.Fs, std.sys.Random } {
+    let is_json = match content_type {
+        .Some(ct) => ct.contains("application/json"),
+        .None => body_text.trim().starts_with("{"),
+    }
+    let req = if is_json {
+        try { std.json.decode<OAuthTokenRequest>(body_text)? } catch {
+            std.json.Bad { .. } => return (400u16, "{\"error\":\"invalid_request\",\"error_description\":\"Invalid JSON token request\"}"),
+        }
+    } else {
+        let form = parse_form_urlencoded(body_text)
+        OAuthTokenRequest {
+            grant_type: form.lookup("grant_type") ?? "",
+            code: form.lookup("code") ?? "",
+            redirect_uri: form.lookup("redirect_uri") ?? "",
+            client_id: form.lookup("client_id") ?? "",
+            code_verifier: form.lookup("code_verifier") ?? "",
+        }
+    }
+
+    if req.grant_type != "authorization_code" {
+        return (400u16, "{\"error\":\"unsupported_grant_type\",\"error_description\":\"Only authorization_code is supported\"}")
+    }
+    if req.code.is_empty() || req.client_id.is_empty() || req.code_verifier.is_empty() {
+        return (400u16, "{\"error\":\"invalid_request\",\"error_description\":\"code, client_id, and code_verifier are required\"}")
+    }
+
+    let code_hash = sha256_base64url(req.code)
+    let code_opt = try { rt.store.get_oauth_code(code_hash)? } catch {
+        e => return (500u16, "{\"error\":\"server_error\",\"error_description\":\"$e\"}"),
+    }
+    let .Some(rec) = code_opt else {
+        return (400u16, "{\"error\":\"invalid_grant\",\"error_description\":\"Unknown authorization code\"}")
+    }
+    if rec.consumed || now_ms >= rec.expires_at_ms {
+        return (400u16, "{\"error\":\"invalid_grant\",\"error_description\":\"Authorization code expired or already used\"}")
+    }
+    if rec.client_id != req.client_id || rec.redirect_uri != req.redirect_uri {
+        return (400u16, "{\"error\":\"invalid_grant\",\"error_description\":\"client_id or redirect_uri mismatch\"}")
+    }
+    if !verify_pkce_s256(rec.code_challenge_method, rec.code_challenge, req.code_verifier) {
+        return (400u16, "{\"error\":\"invalid_grant\",\"error_description\":\"PKCE S256 code_verifier mismatch\"}")
+    }
+
+    let token = try { random_token_hex("triage_at_", 32u64)? } catch {
+        std.os.Errno { .. } => return (500u16, "{\"error\":\"server_error\",\"error_description\":\"OS entropy unavailable\"}"),
+    }
+    let ttl_sec: i64 = 3600
+    let tok_rec = triage.store.OAuthAccessTokenRecord {
+        token_hash: sha256_base64url(token),
+        client_id: rec.client_id,
+        actor: rec.actor,
+        email: rec.email,
+        groups: rec.groups,
+        scopes: rec.scopes.clone(),
+        expires_at_ms: now_ms + ttl_sec * 1_000,
+        revoked: false,
+    }
+    let exchanged = try {
+        rt.store.exchange_oauth_code_for_token(code_hash, tok_rec)?
+    } catch {
+        e => return (500u16, "{\"error\":\"server_error\",\"error_description\":\"$e\"}"),
+    }
+    if !exchanged {
+        return (400u16, "{\"error\":\"invalid_grant\",\"error_description\":\"Authorization code already consumed\"}")
+    }
+
+    let scope_str = std.text.join(rec.scopes, " ")
+    let resp = OAuthTokenResponse {
+        access_token: token,
+        token_type: "Bearer",
+        expires_in: ttl_sec,
+        scope: scope_str,
+    }
+    (200u16, std.json.encode(resp))
+}

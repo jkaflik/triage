@@ -1,0 +1,196 @@
+package main
+
+import (
+	"fmt"
+	"net"
+	"net/http"
+	"os"
+	"strings"
+
+	"github.com/jkaflik/triage/apns-relay/internal/apns"
+	"github.com/jkaflik/triage/apns-relay/internal/oidc"
+)
+
+type appConfig struct {
+	Addr      string
+	AuthToken string
+	APNS      apnsEnvConfig
+	OIDC      oidcEnvConfig
+}
+
+type apnsEnvConfig struct {
+	Enabled     bool
+	KeyPath     string
+	KeyPEM      string
+	KeyID       string
+	TeamID      string
+	BundleID    string
+	Environment string
+	BaseURL     string
+}
+
+type oidcEnvConfig struct {
+	IssuerURL   string
+	Audience    string
+	GroupsClaim string
+	// AllowInsecureHTTPForTesting is never populated from environment variables;
+	// unit tests may set it explicitly to use HTTP httptest servers.
+	AllowInsecureHTTPForTesting bool
+}
+
+func loadAppConfigFromEnv() (appConfig, error) {
+	cfg := appConfig{
+		Addr:      envOrDefault("APNS_RELAY_ADDR", "127.0.0.1:8091"),
+		AuthToken: strings.TrimSpace(os.Getenv("APNS_RELAY_AUTH_TOKEN")),
+	}
+	if err := validateBindAuth(cfg.Addr, cfg.AuthToken); err != nil {
+		return appConfig{}, err
+	}
+
+	keyPath := strings.TrimSpace(os.Getenv("APNS_KEY_PATH"))
+	keyPEM := strings.TrimSpace(os.Getenv("APNS_KEY_PEM"))
+	keyID := strings.TrimSpace(os.Getenv("APNS_KEY_ID"))
+	teamID := strings.TrimSpace(os.Getenv("APNS_TEAM_ID"))
+	bundleID := strings.TrimSpace(os.Getenv("APNS_BUNDLE_ID"))
+	environment := strings.TrimSpace(os.Getenv("APNS_ENVIRONMENT"))
+	baseURL := strings.TrimSpace(os.Getenv("APNS_BASE_URL"))
+
+	apnsConfigured := keyPath != "" || keyPEM != "" || keyID != "" || teamID != "" || bundleID != ""
+	if apnsConfigured {
+		if (keyPath == "" && keyPEM == "") || keyID == "" || teamID == "" || bundleID == "" {
+			return appConfig{}, fmt.Errorf("incomplete APNs configuration: APNS_KEY_PATH or APNS_KEY_PEM, APNS_KEY_ID, APNS_TEAM_ID, and APNS_BUNDLE_ID are required")
+		}
+		if environment == "" {
+			environment = apns.EnvironmentProduction
+		}
+		cfg.APNS = apnsEnvConfig{
+			Enabled:     true,
+			KeyPath:     keyPath,
+			KeyPEM:      keyPEM,
+			KeyID:       keyID,
+			TeamID:      teamID,
+			BundleID:    bundleID,
+			Environment: strings.ToLower(environment),
+			BaseURL:     baseURL,
+		}
+	}
+
+	issuer := strings.TrimSpace(os.Getenv("OIDC_ISSUER_URL"))
+	audience := strings.TrimSpace(os.Getenv("OIDC_AUDIENCE"))
+	if audience == "" {
+		audience = strings.TrimSpace(os.Getenv("OIDC_CLIENT_ID"))
+	}
+	if issuer != "" && audience == "" {
+		return appConfig{}, fmt.Errorf("OIDC_AUDIENCE (or OIDC_CLIENT_ID) is required when OIDC_ISSUER_URL is configured")
+	}
+	groupsClaim := strings.TrimSpace(os.Getenv("OIDC_GROUPS_CLAIM"))
+	if groupsClaim == "" {
+		groupsClaim = oidc.DefaultGroupsClaim
+	}
+	cfg.OIDC = oidcEnvConfig{
+		IssuerURL:   issuer,
+		Audience:    audience,
+		GroupsClaim: groupsClaim,
+	}
+	return cfg, nil
+}
+
+func envOrDefault(key, fallback string) string {
+	if value := strings.TrimSpace(os.Getenv(key)); value != "" {
+		return value
+	}
+	return fallback
+}
+
+// validateBindAuth requires a shared-secret Bearer token when binding beyond
+// loopback interfaces.
+func validateBindAuth(addr, authToken string) error {
+	if authToken != "" {
+		return nil
+	}
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		if isLoopbackHost(addr) {
+			return nil
+		}
+		return fmt.Errorf("APNS_RELAY_AUTH_TOKEN is required when APNS_RELAY_ADDR (%q) is not a loopback address", addr)
+	}
+	if !isLoopbackHost(host) {
+		return fmt.Errorf("APNS_RELAY_AUTH_TOKEN is required when APNS_RELAY_ADDR (%q) is not a loopback address", addr)
+	}
+	return nil
+}
+
+func isLoopbackHost(host string) bool {
+	host = strings.Trim(strings.TrimSpace(host), "[]")
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+func loadAPNSKeyBytes(cfg apnsEnvConfig) ([]byte, error) {
+	if cfg.KeyPath != "" {
+		data, err := os.ReadFile(cfg.KeyPath)
+		if err != nil {
+			return nil, fmt.Errorf("read APNS_KEY_PATH: %w", err)
+		}
+		return data, nil
+	}
+	if cfg.KeyPEM == "" {
+		return nil, fmt.Errorf("APNs key is not configured")
+	}
+	pemData := cfg.KeyPEM
+	if !strings.Contains(pemData, "\n") && strings.Contains(pemData, `\n`) {
+		pemData = strings.ReplaceAll(pemData, `\n`, "\n")
+	}
+	return []byte(pemData), nil
+}
+
+func buildHandler(cfg appConfig) (http.Handler, error) {
+	var apnsClient *apns.Client
+	if cfg.APNS.Enabled {
+		keyBytes, err := loadAPNSKeyBytes(cfg.APNS)
+		if err != nil {
+			return nil, err
+		}
+		key, err := apns.ParsePrivateKeyPEM(keyBytes)
+		if err != nil {
+			return nil, fmt.Errorf("parse APNs key: %w", err)
+		}
+		signer, err := apns.NewSigner(key, cfg.APNS.KeyID, cfg.APNS.TeamID)
+		if err != nil {
+			return nil, err
+		}
+		apnsClient, err = apns.NewClient(apns.Config{
+			Signer:             signer,
+			BundleID:           cfg.APNS.BundleID,
+			DefaultEnvironment: cfg.APNS.Environment,
+			BaseURL:            cfg.APNS.BaseURL,
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	var oidcVerifier *oidc.Verifier
+	if cfg.OIDC.IssuerURL != "" {
+		var err error
+		oidcVerifier, err = oidc.NewVerifier(oidc.Config{
+			IssuerURL:                   cfg.OIDC.IssuerURL,
+			Audience:                    cfg.OIDC.Audience,
+			GroupsClaim:                 cfg.OIDC.GroupsClaim,
+			AllowInsecureHTTPForTesting: cfg.OIDC.AllowInsecureHTTPForTesting,
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	return newHandler(serverConfig{
+		APNS:      apnsClient,
+		OIDC:      oidcVerifier,
+		AuthToken: cfg.AuthToken,
+	}), nil
+}

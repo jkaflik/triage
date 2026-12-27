@@ -16,6 +16,7 @@ spec:
       labels:
         {{- include "triage.selectorLabels" . | nindent 8 }}
     spec:
+      automountServiceAccountToken: false
       securityContext:
         {{- toYaml .Values.podSecurityContext | nindent 8 }}
       containers:
@@ -36,16 +37,67 @@ spec:
             {{- if .Values.apnsRelay.enabled }}
             - name: TRIAGE_APNS_RELAY_URL
               value: "http://{{ .Values.apnsRelay.addr }}"
+            - name: TRIAGE_OIDC_VERIFY_RELAY_URL
+              value: "http://{{ .Values.apnsRelay.addr }}"
             {{- end }}
           {{- with .Values.envFrom }}
           envFrom:
             {{- toYaml . | nindent 12 }}
           {{- end }}
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 2
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 30
           volumeMounts:
             - name: data
               mountPath: /var/lib/triage
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
+        {{- if .Values.web.enabled }}
+        - name: triage-web
+          image: "{{ .Values.web.image.repository }}:{{ .Values.web.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.web.image.pullPolicy }}
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 101
+            runAsGroup: 101
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          ports:
+            - name: web
+              containerPort: {{ .Values.web.port }}
+              protocol: TCP
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: web
+            initialDelaySeconds: 2
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: web
+            initialDelaySeconds: 5
+            periodSeconds: 30
+          volumeMounts:
+            - name: web-tmp
+              mountPath: /tmp
+            - name: web-cache
+              mountPath: /var/cache/nginx
+          resources:
+            {{- toYaml .Values.web.resources | nindent 12 }}
+        {{- end }}
         {{- if .Values.apnsRelay.enabled }}
         - name: apns-relay
           image: "{{ .Values.apnsRelay.image.repository }}:{{ .Values.apnsRelay.image.tag | default .Chart.AppVersion }}"
@@ -55,6 +107,10 @@ spec:
           env:
             - name: APNS_RELAY_ADDR
               value: {{ .Values.apnsRelay.addr | quote }}
+            {{- range $key, $value := .Values.apnsRelay.env }}
+            - name: {{ $key }}
+              value: {{ $value | quote }}
+            {{- end }}
           {{- if .Values.apnsRelay.existingSecret }}
           envFrom:
             - secretRef:
@@ -71,6 +127,12 @@ spec:
           {{- else }}
           emptyDir: {}
           {{- end }}
+        {{- if .Values.web.enabled }}
+        - name: web-tmp
+          emptyDir: {}
+        - name: web-cache
+          emptyDir: {}
+        {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}
