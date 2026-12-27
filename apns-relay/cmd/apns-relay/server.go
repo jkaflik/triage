@@ -28,20 +28,32 @@ type serverConfig struct {
 	OIDC         *oidc.Verifier
 	OIDCExchange *oidc.Exchanger
 	AuthToken    string
+	// WatchdogTransport optionally overrides the outbound watchdog heartbeat
+	// transport (tests only). The 8s timeout and redirect refusal are always
+	// enforced by the dedicated HTTP client.
+	WatchdogTransport http.RoundTripper
+	// AllowInsecureHTTPForTesting permits http:// watchdog URLs in unit tests.
+	// It is never populated from environment variables.
+	AllowInsecureHTTPForTesting bool
 }
 
 type apiServer struct {
-	cfg serverConfig
+	cfg            serverConfig
+	watchdogClient *http.Client
 }
 
 func newHandler(cfg serverConfig) http.Handler {
-	s := &apiServer{cfg: cfg}
+	s := &apiServer{
+		cfg:            cfg,
+		watchdogClient: newWatchdogHTTPClient(cfg.WatchdogTransport),
+	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", s.handleHealthz)
 	mux.HandleFunc("POST /v1/apns/send", s.requireAuth(s.handleAPNSSend))
 	mux.HandleFunc("POST /v1/oidc/verify", s.requireAuth(s.handleOIDCVerify))
 	mux.HandleFunc("POST /v1/oidc/exchange", s.requireAuth(s.handleOIDCExchange))
 	mux.HandleFunc("POST /v1/oidc/refresh", s.requireAuth(s.handleOIDCRefresh))
+	mux.HandleFunc("POST /v1/watchdog/heartbeat", s.requireAuth(s.handleWatchdogHeartbeat))
 	return mux
 }
 
@@ -58,7 +70,7 @@ func (s *apiServer) handleHealthz(w http.ResponseWriter, _ *http.Request) {
 func (s *apiServer) requireAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if s.cfg.AuthToken != "" && !hasValidBearer(r.Header.Get("Authorization"), s.cfg.AuthToken) {
-			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+			writeNoStoreJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
 			return
 		}
 		next(w, r)

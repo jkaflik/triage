@@ -43,6 +43,7 @@ type SendRequest struct {
 	Subtitle          string `json:"subtitle,omitempty"`
 	Body              string `json:"body,omitempty"`
 	IncidentID        string `json:"incident_id,omitempty"`
+	DeviceID          string `json:"device_id,omitempty"`
 	SourceType        string `json:"source_type,omitempty"`
 	Severity          string `json:"severity,omitempty"`
 	IsTest            bool   `json:"is_test,omitempty"`
@@ -149,6 +150,7 @@ func validateRequestStrings(req SendRequest) error {
 		req.Subtitle,
 		req.Body,
 		req.IncidentID,
+		req.DeviceID,
 		req.SourceType,
 		req.Severity,
 		req.InterruptionLevel,
@@ -462,6 +464,10 @@ func buildPreparedRequest(req SendRequest, bundleID, defaultEnv, baseURLOverride
 		return nil, fmt.Errorf("unsupported push_type %q", req.PushType)
 	}
 
+	if deviceID := strings.TrimSpace(req.DeviceID); deviceID != "" {
+		payload["device_id"] = deviceID
+	}
+
 	body, err := json.Marshal(payload)
 	if err != nil {
 		return nil, fmt.Errorf("encode APNs payload: %w", err)
@@ -541,6 +547,9 @@ func buildAlertPayload(req SendRequest, critical bool) (map[string]any, map[stri
 	}
 	if sourceType := strings.ToLower(strings.TrimSpace(req.SourceType)); sourceType != "" {
 		custom["source_type"] = sourceType
+	}
+	if deviceID := strings.TrimSpace(req.DeviceID); deviceID != "" {
+		custom["device_id"] = deviceID
 	}
 	return aps, custom, nil
 }

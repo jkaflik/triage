@@ -9,6 +9,7 @@ namespace triage.server
 @derive(Eq, Show, std.Json)
 pub struct ApnsRelayRequest {
     pub device_token: str,
+    pub device_id: str = "",
     pub push_type: str,
     pub interruption_level: str,
     pub title: str,
@@ -64,6 +65,14 @@ pub struct WatchdogHeartbeatPayload {
     pub instance_id: str,
     pub sent_at_unix: i64,
     pub active_incidents: i64,
+    pub apns_device_tokens: Vec<str> = [],
+}
+
+@derive(Eq, Show, std.Json)
+pub struct WatchdogRelayProxyRequest {
+    pub url: str,
+    pub auth_token: str = "",
+    pub payload: WatchdogHeartbeatPayload,
 }
 
 priv fn build_post_json_req(url: str, body_json: str, bearer_token: str) -> http.ClientRequest {
@@ -222,24 +231,52 @@ pub fn post_hilink_sms(gateway_url: str, xml_body: str) -> (bool, str) needs { h
     }
 }
 
-/// Sends a minimal Dead Man's Switch heartbeat to the external `triage-watchdog` (`POST /v1/heartbeat`).
-pub fn send_watchdog_heartbeat(
-    watchdog_url: str,
-    watchdog_token: str,
-    instance_id: str,
-    active_incidents: i64,
-    now_ms: i64,
-) -> bool needs { http.Client } {
-    if watchdog_url.trim().is_empty() {
+@derive(Eq, Show)
+pub struct WatchdogHeartbeatDispatch {
+    pub watchdog_url: str,
+    pub watchdog_token: str = "",
+    pub apns_relay_url: str = "",
+    pub apns_relay_auth_token: str = "",
+    pub instance_id: str = "primary",
+    pub active_incidents: i64 = 0,
+    pub apns_device_tokens: Vec<str> = [],
+    pub now_ms: i64 = 0,
+}
+
+/// Sends a minimal Dead Man's Switch heartbeat to the external watchdog (`POST /v1/heartbeat`).
+/// Honors the Blood pre-alpha TLS rule: `https://` watchdog URLs are routed through the audited
+/// Go `apns-relay` sidecar (`POST /v1/watchdog/heartbeat`) instead of Blood's `pkg/tls`.
+pub fn send_watchdog_heartbeat(d: WatchdogHeartbeatDispatch) -> bool needs { http.Client } {
+    let target_base = trim_trailing_slash(d.watchdog_url.trim())
+    if target_base.is_empty() {
         return false
     }
-    let url = "${trim_trailing_slash(watchdog_url)}/v1/heartbeat"
+    let lower_target = ascii_lower(target_base)
+    let heartbeat_url = "${target_base}/v1/heartbeat"
     let payload = WatchdogHeartbeatPayload {
-        instance_id: instance_id.clone(),
-        sent_at_unix: now_ms / 1_000,
-        active_incidents,
+        instance_id: d.instance_id.clone(),
+        sent_at_unix: d.now_ms / 1_000,
+        active_incidents: d.active_incidents,
+        apns_device_tokens: d.apns_device_tokens.clone(),
     }
-    let req = build_post_json_req(url, std.json.encode(payload), watchdog_token)
+    let req = if lower_target.starts_with("https://") {
+        let relay_base = trim_trailing_slash(d.apns_relay_url.trim())
+        // Sidecar relay must be plain HTTP on localhost/pod loopback so Blood never invokes pkg/tls.
+        if !ascii_lower(relay_base).starts_with("http://") {
+            return false
+        }
+        let proxy_url = "${relay_base}/v1/watchdog/heartbeat"
+        let proxy_body = WatchdogRelayProxyRequest {
+            url: heartbeat_url,
+            auth_token: d.watchdog_token.clone(),
+            payload,
+        }
+        build_post_json_req(proxy_url, std.json.encode(proxy_body), d.apns_relay_auth_token)
+    } else if lower_target.starts_with("http://") {
+        build_post_json_req(heartbeat_url, std.json.encode(payload), d.watchdog_token)
+    } else {
+        return false
+    }
     let resp = try { http.Client.execute(req)? } catch {
         err => {
             let _ = err.describe()

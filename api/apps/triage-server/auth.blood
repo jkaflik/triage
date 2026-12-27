@@ -110,6 +110,87 @@ pub struct EligibleContact {
     pub is_external: bool = false,
 }
 
+/// Public external Watchdog discovery settings returned in `GET /api/auth/me`
+/// so mobile clients can independently verify primary API outages.
+@derive(Eq, Show, std.Json)
+pub struct WatchdogPublicConfig {
+    pub public_url: str,
+    pub instance_id: str,
+    pub status_token: str = "",
+}
+
+priv fn is_exact_loopback_http(lower_url: str) -> bool {
+    if lower_url.starts_with("http://127.0.0.1") {
+        if lower_url.len() == 16u64 {
+            return true
+        }
+        let next = lower_url.byte(16u64)
+        return next == 58u8 || next == 47u8 // ':' or '/'
+    }
+    if lower_url.starts_with("http://localhost") {
+        if lower_url.len() == 16u64 {
+            return true
+        }
+        let next = lower_url.byte(16u64)
+        return next == 58u8 || next == 47u8 // ':' or '/'
+    }
+    false
+}
+
+priv fn has_embedded_userinfo(url_no_scheme: str) -> bool {
+    // Reject '@' anywhere in authority (before first '/')
+    for i in 0..url_no_scheme.len() {
+        let b = url_no_scheme.byte(i)
+        if b == 47u8 { // '/'
+            return false
+        }
+        if b == 64u8 { // '@'
+            return true
+        }
+    }
+    false
+}
+
+pub fn resolve_public_watchdog(cfg: RuntimeConfig) -> Option<WatchdogPublicConfig> {
+    let raw = if !cfg.watchdog_public_url.trim().is_empty() {
+        cfg.watchdog_public_url.trim()
+    } else if ascii_lower(cfg.watchdog_url.trim()).starts_with("https://") {
+        cfg.watchdog_url.trim()
+    } else {
+        ""
+    }
+    if raw.is_empty() || raw.contains("?") || raw.contains("#") || raw.contains(" ") || raw.contains("\t") || raw.contains("\r") || raw.contains("\n") {
+        return .None
+    }
+    let lower = ascii_lower(raw)
+    let is_https = lower.starts_with("https://")
+    let is_loopback = is_exact_loopback_http(lower)
+    if !is_https && !is_loopback {
+        return .None
+    }
+    let scheme_len = if is_https { 8u64 } else { 7u64 }
+    if raw.len() <= scheme_len {
+        return .None
+    }
+    let rest = raw[scheme_len..raw.len()]
+    if rest.starts_with("/") || has_embedded_userinfo(rest) {
+        return .None
+    }
+    let status_tok = cfg.watchdog_status_token.trim()
+    let write_tok = cfg.watchdog_token.trim()
+    // Fail closed: never distribute the write token as status_token if misconfigured identically.
+    if !status_tok.is_empty() && !write_tok.is_empty() && constant_time_eq(status_tok, write_tok) {
+        return .None
+    }
+    let clean_url = trim_trailing_slash(raw)
+    let clean_id = if cfg.watchdog_instance_id.trim().is_empty() { "primary" } else { cfg.watchdog_instance_id.trim() }
+    .Some(WatchdogPublicConfig {
+        public_url: clean_url,
+        instance_id: clean_id,
+        status_token: status_tok,
+    })
+}
+
 @derive(Eq, Show, std.Json)
 pub struct Principal {
     pub actor: str,
@@ -119,6 +200,7 @@ pub struct Principal {
     pub scopes: Vec<Scope>,
     pub role: str = "responder",
     pub eligible_contacts: Vec<EligibleContact> = [],
+    pub watchdog: Option<WatchdogPublicConfig> = .None,
     pub auth_method: str,
 }
 

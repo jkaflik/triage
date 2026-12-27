@@ -89,6 +89,57 @@ func TestPrepareAlertPayloadAndHeaders(t *testing.T) {
 	}
 }
 
+func TestPrepareAlertDeviceID(t *testing.T) {
+	client, _ := newTestClient(t, "", nil)
+
+	t.Run("included trimmed when set", func(t *testing.T) {
+		prepared, err := client.Prepare(SendRequest{
+			DeviceToken: "device-token",
+			PushType:    "alert",
+			Body:        "Motion detected",
+			IncidentID:  "inc_device",
+			DeviceID:    "  device-123  ",
+		})
+		if err != nil {
+			t.Fatalf("prepare alert with device_id: %v", err)
+		}
+		payload := decodePayload(t, prepared.Body)
+		if payload["device_id"] != "device-123" {
+			t.Fatalf("expected trimmed device_id device-123, got %v", payload["device_id"])
+		}
+	})
+
+	t.Run("omitted when empty or whitespace", func(t *testing.T) {
+		for _, deviceID := range []string{"", "   "} {
+			prepared, err := client.Prepare(SendRequest{
+				DeviceToken: "device-token",
+				PushType:    "alert",
+				Body:        "Motion detected",
+				IncidentID:  "inc_device",
+				DeviceID:    deviceID,
+			})
+			if err != nil {
+				t.Fatalf("prepare alert with device_id %q: %v", deviceID, err)
+			}
+			payload := decodePayload(t, prepared.Body)
+			if _, exists := payload["device_id"]; exists {
+				t.Fatalf("device_id should be omitted for %q: %v", deviceID, payload)
+			}
+		}
+	})
+
+	t.Run("rejects URL or media content", func(t *testing.T) {
+		if _, err := client.Prepare(SendRequest{
+			DeviceToken: "device-token",
+			PushType:    "alert",
+			Body:        "Motion detected",
+			DeviceID:    "https://example.com/device",
+		}); err == nil {
+			t.Fatal("expected device_id containing a URL to be rejected")
+		}
+	})
+}
+
 func TestPrepareAlertAlertmanagerCategory(t *testing.T) {
 	client, _ := newTestClient(t, "", nil)
 	prepared, err := client.Prepare(SendRequest{

@@ -17,9 +17,10 @@ const (
 // RuntimeConfig is the complete process configuration derived from
 // environment variables.
 type RuntimeConfig struct {
-	Addr      string
-	AuthToken string
-	Monitor   Config
+	Addr        string
+	AuthToken   string
+	StatusToken string
+	Monitor     Config
 
 	NotifyRetries      int
 	NotifyRetryBackoff time.Duration
@@ -45,6 +46,7 @@ func LoadRuntimeConfig(getenv func(string) string) (RuntimeConfig, error) {
 	cfg := RuntimeConfig{
 		Addr:               defaultString(env("WATCHDOG_ADDR"), DefaultAddr),
 		AuthToken:          getenv("WATCHDOG_AUTH_TOKEN"),
+		StatusToken:        getenv("WATCHDOG_STATUS_TOKEN"),
 		NotifyRetryBackoff: DefaultNotifyRetryBackoff,
 		Monitor: Config{
 			InstanceID:        defaultString(instanceID, DefaultInstanceID),
@@ -59,6 +61,10 @@ func LoadRuntimeConfig(getenv func(string) string) (RuntimeConfig, error) {
 		APNSRelayToken: getenv("WATCHDOG_APNS_RELAY_TOKEN"),
 		WebhookURL:     env("WATCHDOG_WEBHOOK_URL"),
 		WebhookToken:   getenv("WATCHDOG_WEBHOOK_TOKEN"),
+	}
+
+	if cfg.AuthToken != "" && cfg.StatusToken != "" && cfg.AuthToken == cfg.StatusToken {
+		return RuntimeConfig{}, fmt.Errorf("WATCHDOG_STATUS_TOKEN must not equal WATCHDOG_AUTH_TOKEN")
 	}
 
 	var err error

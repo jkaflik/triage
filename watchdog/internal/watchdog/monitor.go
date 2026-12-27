@@ -390,6 +390,11 @@ func (m *Monitor) State() State {
 	return m.state
 }
 
+// Timeout returns the configured heartbeat timeout.
+func (m *Monitor) Timeout() time.Duration {
+	return m.cfg.Timeout
+}
+
 // Snapshot returns a consistent point-in-time view of the monitor.
 func (m *Monitor) Snapshot() Snapshot {
 	now := m.clock.Now()

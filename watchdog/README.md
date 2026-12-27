@@ -30,10 +30,14 @@ ALERTING --(heartbeat received)-------------------> RECOVERED -> HEALTHY
   {
     "instance_id": "primary",
     "sent_at_unix": 1735300000,
-    "active_incidents": 0
+    "active_incidents": 0,
+    "apns_device_tokens": ["..."]
   }
   ```
 
+  `apns_device_tokens` is optional and accepted for compatibility with `triage-server`; the watchdog does not store or expose it.
+
+- `GET /v1/status` — requires `Authorization: Bearer $WATCHDOG_STATUS_TOKEN` when `WATCHDOG_STATUS_TOKEN` is set; otherwise publicly readable. Returns `{ "status": "healthy|alerting|waiting", "monitor_state": "...", "instance_id": "...", "last_heartbeat_unix": 0, "seconds_since_heartbeat": null, "timeout_sec": 90 }` with `Cache-Control: no-store`.
 - `GET /healthz` — `{ "status": "ok", "service": "triage-watchdog", "monitor_state": "...", "last_heartbeat_unix": 0, "seconds_since_heartbeat": 0 }`.
 - `GET /metrics` — Prometheus text exposition for heartbeats, alerts, recoveries, monitor state, heartbeat age, and per-notifier delivery/retry statistics.
 
@@ -43,6 +47,7 @@ ALERTING --(heartbeat received)-------------------> RECOVERED -> HEALTHY
 | --- | --- | --- |
 | `WATCHDOG_ADDR` | `:8092` | HTTP listen address |
 | `WATCHDOG_AUTH_TOKEN` | _(empty, fail closed)_ | Bearer token for heartbeats |
+| `WATCHDOG_STATUS_TOKEN` | _(empty, public)_ | Optional Bearer token protecting `GET /v1/status` |
 | `WATCHDOG_INSTANCE_ID` | _(unset)_ | Optional instance label; when set, mismatched heartbeat `instance_id` values are rejected |
 | `WATCHDOG_TIMEOUT` | `90s` | Silence before alerting |
 | `WATCHDOG_CHECK_INTERVAL` | `5s` | Monitor evaluation period |

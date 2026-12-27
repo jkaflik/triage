@@ -32,7 +32,7 @@ func main() {
 	}
 	dispatcher := watchdog.NewDispatcher(notifiers, watchdog.WithRetry(cfg.NotifyRetries, cfg.NotifyRetryBackoff))
 	monitor := watchdog.NewMonitor(cfg.Monitor, watchdog.RealClock{}, dispatcher, logger)
-	handler := watchdog.NewMux(monitor, cfg.AuthToken, logger)
+	handler := watchdog.NewMux(monitor, cfg.AuthToken, logger, watchdog.ServerOptions{StatusToken: cfg.StatusToken})
 	srv := watchdog.NewHTTPServer(cfg.Addr, handler)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

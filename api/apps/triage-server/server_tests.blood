@@ -1274,3 +1274,215 @@ test "API-to-relay OIDC exchange and refresh forward credentials, payloads, and 
         }
     }
 }
+
+test "watchdog public discovery on /api/auth/me, HTTPS heartbeat relay routing, and APNs device_id forwarding" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-watchdog-pub-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+        let cfg = test_config(db_path)
+        cfg.watchdog_url = "http://triage-watchdog.cluster.local:8092"
+        cfg.watchdog_token = "super-secret-write-token"
+        cfg.watchdog_status_token = "readonly-status-token"
+        cfg.watchdog_instance_id = "home-1"
+        cfg.apns_relay_url = "http://127.0.0.1:8091"
+        cfg.apns_relay_auth_token = "relay-secret"
+        let rt = Runtime.open(cfg)?
+        let shared = std.sync.Mutex.new(move rt)
+        defer {
+            let inner = std.sync.Mutex.into_inner(move shared)
+            Runtime.close(move inner)
+        }
+        let seeded = shared.with { mut rt =>
+            try {
+                rt.store.upsert_contact(triage.core.Contact {
+                    id: "owner",
+                    name: "Owner",
+                    role: "admin",
+                    push_enabled: true,
+                }, 1_767_200_000_000)?
+                rt.store.upsert_device(triage.store.DeviceRecord {
+                    id: "dev-owner-1",
+                    contact_id: "owner",
+                    owner_actor: "bearer:owner",
+                    name: "Owner Phone",
+                    apns_token: "aabbccdd11223344",
+                })?
+                true
+            } catch {
+                triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => false,
+            }
+        }
+        assert seeded
+
+        let stub_cfg = http.ClientStubConfig {
+            routes: [
+                http.StubRoute {
+                    method: .Some(.Post),
+                    matcher: .Exact { path: "/v1/watchdog/heartbeat" },
+                    reply: .Ok {
+                        status: 200u16,
+                        headers: http.ClientHeaders.new(),
+                        body: std.bytes.of_str("{\"ok\":true,\"status_code\":200}"),
+                    },
+                },
+                http.StubRoute {
+                    method: .Some(.Post),
+                    matcher: .Exact { path: "/v1/apns/send" },
+                    reply: .Ok {
+                        status: 200u16,
+                        headers: http.ClientHeaders.new(),
+                        body: std.bytes.of_str("{\"ok\":true,\"status_code\":200,\"apns_id\":\"apns-1\"}"),
+                    },
+                },
+            ],
+            chunk_size: 0u64,
+            default_reply: .None,
+        }
+
+        provide {
+            http.Client.Stub(move stub_cfg),
+            http.SseHub.None,
+            TriageExchange(shared),
+        } {
+            let srv = http.TestServer.new()?
+
+            // 1. Internal non-HTTPS watchdog_url is NEVER leaked on /api/auth/me
+            let r_me_internal = srv.call(
+                http.TestReq.get("/api/auth/me")
+                    .header("Authorization", "Bearer tok-admin")
+            )
+            assert r_me_internal.status == 200u16
+            assert header_val(r_me_internal, "Cache-Control") == .Some("no-store")
+            let p_int = std.json.decode<Principal>(body_str(r_me_internal))?
+            assert p_int.watchdog is .None
+            assert !body_str(r_me_internal).contains("super-secret-write-token")
+
+            // 2. HTTPS watchdog_url is exposed on /api/auth/me with status_token (never write token)
+            let _ = shared.with { mut rt =>
+                rt.config.watchdog_url = "https://watchdog.example.com/"
+                true
+            }
+            let r_me_https = srv.call(
+                http.TestReq.get("/api/auth/me")
+                    .header("Authorization", "Bearer tok-admin")
+            )
+            assert r_me_https.status == 200u16
+            let p_https = std.json.decode<Principal>(body_str(r_me_https))?
+            let .Some(wd) = p_https.watchdog else {
+                assert false
+                return
+            }
+            assert wd.public_url == "https://watchdog.example.com"
+            assert wd.instance_id == "home-1"
+            assert wd.status_token == "readonly-status-token"
+            assert !body_str(r_me_https).contains("super-secret-write-token")
+
+            // 3. HTTPS heartbeat fails closed when apns_relay_url is empty (Blood TLS rule)
+            let ok_no_relay = send_watchdog_heartbeat(WatchdogHeartbeatDispatch {
+                watchdog_url: "https://watchdog.example.com",
+                watchdog_token: "super-secret-write-token",
+                instance_id: "home-1",
+                active_incidents: 2,
+                apns_device_tokens: ["aabbccdd11223344"],
+                now_ms: 1_767_200_000_000,
+            })
+            assert !ok_no_relay
+            assert http.ClientStubCtrl.request_count() == 0u64
+
+            // 4. HTTPS heartbeat routes through apns-relay /v1/watchdog/heartbeat with apns_device_tokens
+            let ok_via_relay = send_watchdog_heartbeat(WatchdogHeartbeatDispatch {
+                watchdog_url: "https://watchdog.example.com/",
+                watchdog_token: "super-secret-write-token",
+                apns_relay_url: "http://127.0.0.1:8091",
+                apns_relay_auth_token: "relay-secret",
+                instance_id: "home-1",
+                active_incidents: 2,
+                apns_device_tokens: ["aabbccdd11223344"],
+                now_ms: 1_767_200_000_000,
+            })
+            assert ok_via_relay
+
+            // 5. devices_test_push forwards device_id to apns-relay
+            let r_tp = srv.call(
+                http.TestReq.post("/api/devices/dev-owner-1/test-push")
+                    .header("Authorization", "Bearer tok-admin")
+                    .header("Idempotency-Key", "idem-tp-devid")
+                    .body_json("{\"critical\":false,\"message\":\"Hello\"}")
+            )
+            assert r_tp.status == 200u16
+
+            let reqs = http.ClientStubCtrl.requests()
+            assert reqs.len() == 2u64
+            assert reqs[0].url == "http://127.0.0.1:8091/v1/watchdog/heartbeat"
+            assert reqs[0].headers.get("Authorization") == .Some("Bearer relay-secret")
+            let hb_body = match reqs[0].body {
+                .Json { data } | .Text { data } => data,
+                .Bytes { data } => std.text.from_utf8_lossy(data),
+                .Empty => "",
+            }
+            assert hb_body.contains("\"url\":\"https://watchdog.example.com/v1/heartbeat\"")
+            assert hb_body.contains("\"apns_device_tokens\":[\"aabbccdd11223344\"]")
+
+            assert reqs[1].url == "http://127.0.0.1:8091/v1/apns/send"
+            let apns_body = match reqs[1].body {
+                .Json { data } | .Text { data } => data,
+                .Bytes { data } => std.text.from_utf8_lossy(data),
+                .Empty => "",
+            }
+            assert apns_body.contains("\"device_id\":\"dev-owner-1\"")
+
+            // 6. Strict public watchdog URL validation & token separation (Findings 1, 2, 4)
+            let bad_loopback = RuntimeConfig { db_path: "", watchdog_public_url: "http://localhost.example.com" }
+            assert resolve_public_watchdog(bad_loopback) is .None
+            let bad_ip_prefix = RuntimeConfig { db_path: "", watchdog_public_url: "http://127.0.0.1.example.com" }
+            assert resolve_public_watchdog(bad_ip_prefix) is .None
+            let bad_userinfo = RuntimeConfig { db_path: "", watchdog_public_url: "https://user:pass@watchdog.example.com" }
+            assert resolve_public_watchdog(bad_userinfo) is .None
+            let bad_same_tok = RuntimeConfig {
+                db_path: "",
+                watchdog_public_url: "https://watchdog.example.com",
+                watchdog_token: "same-secret",
+                watchdog_status_token: "same-secret",
+            }
+            assert resolve_public_watchdog(bad_same_tok) is .None
+            let ok_loopback = RuntimeConfig { db_path: "", watchdog_public_url: "http://127.0.0.1:8092/" }
+            assert resolve_public_watchdog(ok_loopback) is .Some(_)
+
+            // Mixed-case HTTPS scheme still enforces relay rule and rejects https:// relay URL
+            let ok_upper_no_relay = send_watchdog_heartbeat(WatchdogHeartbeatDispatch {
+                watchdog_url: "HTTPS://watchdog.example.com",
+                watchdog_token: "secret",
+                apns_relay_url: "https://relay.example.com",
+                now_ms: 1_767_200_000_000,
+            })
+            assert !ok_upper_no_relay
+
+            // 7. collect_watchdog_apns_tokens filters external/disabled contacts, deduplicates, canonicalizes, and caps at 16 (Findings 3 & 7)
+            let collected = shared.with { mut rt =>
+                let _ = try {
+                    rt.store.upsert_contact(triage.core.Contact { id: "ext", name: "Neighbor", push_enabled: true, is_external: true }, 1_000)?
+                    rt.store.upsert_contact(triage.core.Contact { id: "muted", name: "Muted", push_enabled: false, is_external: false }, 1_000)?
+                    rt.store.upsert_device(triage.store.DeviceRecord { id: "dev-ext", contact_id: "ext", name: "Ext", apns_token: "eeee1111" })?
+                    rt.store.upsert_device(triage.store.DeviceRecord { id: "dev-muted", contact_id: "muted", name: "Muted", apns_token: "dddd2222" })?
+                    rt.store.upsert_device(triage.store.DeviceRecord { id: "dev-dup", contact_id: "owner", name: "Dup", apns_token: "  AABBCCDD11223344  " })?
+                    for i in 0..20 {
+                        rt.store.upsert_device(triage.store.DeviceRecord {
+                            id: "dev-extra-${i}",
+                            contact_id: "owner",
+                            name: "Phone ${i}",
+                            apns_token: "token000000000000000000000000000${i}",
+                        })?
+                    }
+                    true
+                } catch {
+                    triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => false,
+                }
+                collect_watchdog_apns_tokens(mut rt.store)
+            }
+            assert collected.len() == 16u64
+            assert !collected.contains("eeee1111")
+            assert !collected.contains("dddd2222")
+        }
+    }
+}

@@ -20,44 +20,74 @@ const (
 	maxHeartbeatBodySize = 64 << 10
 )
 
-// NewMux builds the watchdog HTTP handler with health, metrics, and the
-// authenticated heartbeat receiver.
-func NewMux(monitor *Monitor, authToken string, logger *slog.Logger) *http.ServeMux {
+// ServerOptions configures optional watchdog HTTP server behaviour.
+type ServerOptions struct {
+	// StatusToken protects GET /v1/status when non-empty. An empty token
+	// leaves GET /v1/status publicly readable.
+	StatusToken string
+}
+
+// NewMux builds the watchdog HTTP handler with health, metrics, the
+// authenticated heartbeat receiver, and status. Optional ServerOptions may be
+// supplied without changing existing callers.
+func NewMux(monitor *Monitor, authToken string, logger *slog.Logger, opts ...ServerOptions) *http.ServeMux {
 	if monitor == nil {
 		panic("watchdog: nil monitor")
 	}
 	if logger == nil {
 		logger = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
+	var options ServerOptions
+	if len(opts) > 0 {
+		options = opts[0]
+	}
 
-	expectedHash := sha256.Sum256([]byte(authToken))
 	s := &serverState{
-		monitor:      monitor,
-		hasAuthToken: authToken != "",
-		logger:       logger,
+		monitor:        monitor,
+		hasAuthToken:   authToken != "",
+		hasStatusToken: options.StatusToken != "",
+		logger:         logger,
 	}
 	if s.hasAuthToken {
-		s.expectedAuthHash = expectedHash
+		s.expectedAuthHash = sha256.Sum256([]byte(authToken))
+	}
+	if s.hasStatusToken {
+		s.expectedStatusHash = sha256.Sum256([]byte(options.StatusToken))
 	}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", s.handleHealthz)
 	mux.HandleFunc("GET /metrics", s.handleMetrics)
 	mux.HandleFunc("POST /v1/heartbeat", s.requireBearerAuth(s.handleHeartbeat))
+	mux.HandleFunc("GET /v1/status", s.requireStatusAuth(s.handleStatus))
 	return mux
 }
 
 type serverState struct {
-	monitor          *Monitor
-	hasAuthToken     bool
-	expectedAuthHash [32]byte
-	logger           *slog.Logger
+	monitor            *Monitor
+	hasAuthToken       bool
+	expectedAuthHash   [32]byte
+	hasStatusToken     bool
+	expectedStatusHash [32]byte
+	logger             *slog.Logger
 }
 
 func (s *serverState) requireBearerAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if !s.hasAuthToken || !bearerTokenMatches(r.Header.Get("Authorization"), s.expectedAuthHash) {
 			w.Header().Set("WWW-Authenticate", `Bearer realm="triage-watchdog"`)
+			writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
+		next(w, r)
+	}
+}
+
+func (s *serverState) requireStatusAuth(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if s.hasStatusToken && !bearerTokenMatches(r.Header.Get("Authorization"), s.expectedStatusHash) {
+			w.Header().Set("WWW-Authenticate", `Bearer realm="triage-watchdog"`)
+			w.Header().Set("Cache-Control", "no-store")
 			writeJSONError(w, http.StatusUnauthorized, "unauthorized")
 			return
 		}
@@ -121,6 +151,40 @@ func ensureJSONEOF(decoder *json.Decoder) error {
 		return err
 	}
 	return errors.New("unexpected trailing JSON value")
+}
+
+func (s *serverState) handleStatus(w http.ResponseWriter, _ *http.Request) {
+	snap := s.monitor.Snapshot()
+	var secondsSince *int64
+	if snap.HasHeartbeat {
+		seconds := int64(snap.SecondsSinceHeartbeat)
+		if seconds < 0 {
+			seconds = 0
+		}
+		secondsSince = &seconds
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, StatusResponse{
+		Status:                statusForMonitorState(snap.State),
+		MonitorState:          snap.State.String(),
+		InstanceID:            snap.InstanceID,
+		LastHeartbeatUnix:     unixOrZero(snap),
+		SecondsSinceHeartbeat: secondsSince,
+		TimeoutSec:            int64(s.monitor.Timeout() / time.Second),
+	})
+}
+
+func statusForMonitorState(state State) string {
+	switch state {
+	case StateHealthy, StateRecovered:
+		return "healthy"
+	case StateAlerting:
+		return "alerting"
+	case StatePendingFirstHeartbeat:
+		return "waiting"
+	default:
+		return "waiting"
+	}
 }
 
 func (s *serverState) handleHealthz(w http.ResponseWriter, _ *http.Request) {

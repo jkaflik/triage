@@ -140,11 +140,14 @@ func (c Config) normalized() Config {
 }
 
 // Heartbeat is the minimal, non-sensitive payload accepted by
-// POST /v1/heartbeat.
+// POST /v1/heartbeat. APNSDeviceTokens is an optional device-token inventory
+// sent by triage-server; the watchdog accepts it but does not store or expose
+// it.
 type Heartbeat struct {
-	InstanceID      string `json:"instance_id"`
-	SentAtUnix      int64  `json:"sent_at_unix"`
-	ActiveIncidents int    `json:"active_incidents"`
+	InstanceID       string   `json:"instance_id"`
+	SentAtUnix       int64    `json:"sent_at_unix"`
+	ActiveIncidents  int      `json:"active_incidents"`
+	APNSDeviceTokens []string `json:"apns_device_tokens,omitempty"`
 }
 
 // Validate checks the minimal heartbeat contract.
@@ -215,6 +218,16 @@ type HealthResponse struct {
 	MonitorState          string  `json:"monitor_state"`
 	LastHeartbeatUnix     int64   `json:"last_heartbeat_unix"`
 	SecondsSinceHeartbeat float64 `json:"seconds_since_heartbeat"`
+}
+
+// StatusResponse is returned by GET /v1/status.
+type StatusResponse struct {
+	Status                string `json:"status"`
+	MonitorState          string `json:"monitor_state"`
+	InstanceID            string `json:"instance_id"`
+	LastHeartbeatUnix     int64  `json:"last_heartbeat_unix"`
+	SecondsSinceHeartbeat *int64 `json:"seconds_since_heartbeat"`
+	TimeoutSec            int64  `json:"timeout_sec"`
 }
 
 func validateDuration(name string, value time.Duration) error {

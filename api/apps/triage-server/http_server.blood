@@ -333,6 +333,41 @@ pub fn register_triage_routes(mut b: http.RouterBuilder) fails { http.RouteConfl
     b.add(.Options, "/api/*rest", R_OPTIONS_PREFLIGHT)?
 }
 
+/// Collects up to 16 unique canonical APNs device tokens for push-enabled, non-external
+/// contacts within a strict aggregate byte budget so watchdog heartbeats stay well under 64 KiB.
+pub fn collect_watchdog_apns_tokens(mut store: triage.store.Store) -> Vec<str> needs { std.sys.Fs } {
+    let contacts = try { store.list_contacts()? } catch {
+        triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => [],
+    }
+    let devices = try { store.list_devices(.None)? } catch {
+        triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => [],
+    }
+    let sync_tokens: Vec<str> = []
+    let total_bytes: u64 = 0u64
+    for d in devices {
+        if sync_tokens.len() >= 16u64 {
+            break
+        }
+        let push_ok = for c in contacts {
+            if c.id == d.contact_id {
+                break c.push_enabled && !c.is_external
+            }
+        } else {
+            false
+        }
+        let tok = canonicalize_apns_token(d.apns_token)
+        if !push_ok || tok.is_empty() || tok.len() > 512u64 || sync_tokens.contains(tok) {
+            continue
+        }
+        if total_bytes + tok.len() > 8_192u64 {
+            break
+        }
+        total_bytes += tok.len()
+        sync_tokens.push(tok)
+    }
+    sync_tokens
+}
+
 /// Primary HTTP `Exchange` layer serving `/healthz`, `/metrics`, `/events` (SSE), `/mcp`, OAuth 2.1 DCR, webhooks, and `/api/*`.
 pub layer TriageExchange(runtime: view std.sync.Mutex<Runtime>): http.Exchange needs { http.SseHub, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
@@ -665,7 +700,7 @@ pub layer TriageExchange(runtime: view std.sync.Mutex<Runtime>): http.Exchange n
 
         if meta.route_id == R_AUTH_ME {
             let is_admin = principal.has_scope(.Admin)
-            let eligible: Vec<EligibleContact> = runtime.with { mut rt =>
+            let (eligible, watchdog_pub): (Vec<EligibleContact>, Option<WatchdogPublicConfig>) = runtime.with { mut rt =>
                 let contacts = try { rt.store.list_contacts()? } catch {
                     triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => [],
                 }
@@ -681,14 +716,20 @@ pub layer TriageExchange(runtime: view std.sync.Mutex<Runtime>): http.Exchange n
                         })
                     }
                 }
-                out
+                let wd = resolve_public_watchdog(rt.config)
+                (out, wd)
             }
             let enriched = Principal {
                 role: derive_role(principal.scopes),
                 eligible_contacts: eligible,
+                watchdog: watchdog_pub,
                 ..principal.clone()
             }
-            return .Reply(json_response(200u16, std.json.encode(enriched), cors))
+            return .Reply(
+                json_response(200u16, std.json.encode(enriched), cors)
+                    .with_header("Cache-Control", "no-store")
+                    .with_header("Pragma", "no-cache")
+            )
         }
 
         if meta.route_id == R_EVENTS {
@@ -860,14 +901,19 @@ pub layer TriageTicker(runtime: view std.sync.Mutex<Runtime>): http.Ticker needs
                 rt.last_sse_keepalive_ms = now_ms
             }
             let should_hb = !rt.config.watchdog_url.trim().is_empty() && (now_ms - rt.last_heartbeat_ms) >= 30_000
-            let hb: Option<(str, str, str, i64)> = if should_hb {
+            let hb: Option<WatchdogHeartbeatDispatch> = if should_hb {
                 rt.last_heartbeat_ms = now_ms
-                .Some((
-                    rt.config.watchdog_url.clone(),
-                    rt.config.watchdog_token.clone(),
-                    rt.config.watchdog_instance_id.clone(),
-                    rt.metrics.active_incidents.get(),
-                ))
+                let sync_tokens = collect_watchdog_apns_tokens(mut rt.store)
+                .Some(WatchdogHeartbeatDispatch {
+                    watchdog_url: rt.config.watchdog_url.clone(),
+                    watchdog_token: rt.config.watchdog_token.clone(),
+                    apns_relay_url: rt.config.apns_relay_url.clone(),
+                    apns_relay_auth_token: rt.config.apns_relay_auth_token.clone(),
+                    instance_id: rt.config.watchdog_instance_id.clone(),
+                    active_incidents: rt.metrics.active_incidents.get(),
+                    apns_device_tokens: sync_tokens,
+                    now_ms,
+                })
             } else {
                 .None
             }
@@ -881,8 +927,8 @@ pub layer TriageTicker(runtime: view std.sync.Mutex<Runtime>): http.Ticker needs
                 data: "{}",
             })
         }
-        if hb_info is .Some(info) {
-            let _ = send_watchdog_heartbeat(info.0, info.1, info.2, info.3, now_ms)
+        if hb_info is .Some(dispatch) {
+            let _ = send_watchdog_heartbeat(dispatch)
         }
         .Continue
     }
