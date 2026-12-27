@@ -1,0 +1,117 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  secrets:
+    name: Secret scan (gitleaks)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Run gitleaks
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITLEAKS_CONFIG: .gitleaks.toml
+
+  backend:
+    name: Backend (Blood)
+    runs-on: ubuntu-latest
+    env:
+      BLOOD_VERSION: "0.0.25"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Clang & Blood toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang lld
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-linux-x86_64.tar.gz" -o /tmp/blood.tar.gz
+          mkdir -p "$HOME/.blood"
+          tar -xzf /tmp/blood.tar.gz -C "$HOME/.blood" --strip-components=1
+          echo "$HOME/.blood" >> "$GITHUB_PATH"
+
+      - name: Check, test, lint, and build
+        working-directory: backend
+        run: |
+          blood --version
+          blood check
+          blood test
+          blood lint
+          blood build triage.server.main -o /tmp/triage-server
+          /tmp/triage-server
+
+  sidecars:
+    name: Go sidecars (apns-relay & watchdog)
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        module: [apns-relay, watchdog]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: ${{ matrix.module }}/go.mod
+          cache-dependency-path: ${{ matrix.module }}/go.mod
+
+      - name: Vet and test
+        working-directory: ${{ matrix.module }}
+        run: |
+          go vet ./...
+          go test -race ./...
+
+  web:
+    name: Web console
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 12
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+
+      - name: Install, typecheck, and build
+        working-directory: web
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm typecheck
+          pnpm build
+
+  helm:
+    name: Helm chart
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Helm
+        uses: azure/setup-helm@v4
+
+      - name: Lint and render chart
+        run: |
+          helm lint deploy/chart/triage
+          helm template triage deploy/chart/triage >/dev/null
+          helm template triage deploy/chart/triage --set apnsRelay.enabled=true --set ingress.enabled=true >/dev/null

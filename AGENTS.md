@@ -1,0 +1,44 @@
+# AGENTS.md
+
+## Public Open-Source Hygiene (Hard Rule)
+
+This repository is **public and open-source**. Never commit or mention any private deployment specifics anywhere in code, tests, Helm defaults, documentation, comments, or commit messages:
+
+- No private hostnames, cluster node names, internal domains, IP addresses, or Tailscale tailnet names.
+- No personal data, phone numbers, email addresses, API keys, APNs `.p8` keys, or credentials.
+- No references to private GitOps/infrastructure repositories or personal home setups.
+- Keep all defaults, examples, and Helm chart values strictly generic (e.g. `example.com`, `192.0.2.0/24`, placeholder tokens).
+
+## Repository Layout
+
+- `backend/` — Core incident & escalation platform written in **Blood** (`0.0.25`):
+  - `pkg/triage/core` — Pure domain models, normalized `Signal`, `SourceAdapter` traits, incident state machine, routing/escalation engine.
+  - `pkg/triage/store` — Embedded SQLite (`bsqlite` WAL) persistence, migrations, audit log.
+  - `apps/triage-server` — HTTP JSON API (`/api/*`), MCP server (`/mcp`), SSE (`/events`), Prometheus metrics (`/metrics`).
+- `apns-relay/` — Minimal Go sidecar handling TLS/HTTP/2 and ES256 JWT signing for Apple APNs on localhost.
+- `watchdog/` — Minimal Go Dead Man's Switch monitor deployed outside the primary network.
+- `web/` — Web management console (React 19, Vite, Tailwind v4, shadcn/ui).
+- `ios/` — Native SwiftUI iOS client (APNs `time-sensitive` & Critical Alerts, lock-screen actions, Live Activities, local camera streams).
+- `deploy/` — Generic Dockerfiles and generic Helm chart (`deploy/chart/triage/`).
+
+## Architecture Guidelines
+
+- **Single Operation Model (`OperationRegistry`):** Define every JSON business operation once with a canonical `lower_snake_case` `operationId`, shared schema validation, scope authorization, idempotency (for commands), and audit logging. Expose it identically over HTTP (`/api/*`) and MCP (`/mcp`).
+- **Source Abstraction (`SourceAdapter`):** Keep the core incident engine independent of specific alert sources. Sources emit normalized `Signal` events (`TRIGGER`, `UPDATE`, `CLEAR`, `SUPPRESS`) and receive lifecycle callbacks (`on_ack`, `on_false_alarm`, `on_resolve`).
+- **Privacy by Design:** Outbound push notifications (APNs) and Hardware SMS carry text-only templates and incident IDs — never camera images or video clips. Media stays local behind authenticated proxy endpoints.
+- **Blood Pre-Alpha Crypto/TLS Rule:** Do not use Blood's unaudited `pkg/tls` or `pkg/jwt` for production internet-facing crypto/TLS. Inbound TLS terminates at Ingress; outbound Apple APNs TLS/HTTP/2/ES256 runs in `apns-relay`.
+- **Test Safety Guardrail:** For test incidents (`is_test = true`), the Hardware SMS adapter must enforce a low-level `test_redirect_phone` override so external contacts are never paged during drills.
+
+## Common Commands
+
+- Backend (inside `backend/`):
+  - `blood check`
+  - `blood test`
+  - `blood lint`
+  - `blood build triage.server.main -o triage-server`
+- Sidecars (`apns-relay/`, `watchdog/`):
+  - `go test -race ./...`
+  - `go vet ./...`
+- Helm chart:
+  - `helm lint deploy/chart/triage`
+  - `helm template triage deploy/chart/triage`

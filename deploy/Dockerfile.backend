@@ -1,0 +1,46 @@
+# syntax=docker/dockerfile:1
+
+FROM debian:bookworm-slim AS builder
+
+ARG BLOOD_VERSION=0.0.25
+ARG TARGETARCH
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    clang \
+    curl \
+    lld \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN case "${TARGETARCH}" in \
+      amd64) BLOOD_ARCH="linux-x86_64" ;; \
+      arm64) BLOOD_ARCH="linux-arm64" ;; \
+      *) echo "Unsupported architecture: ${TARGETARCH}" >&2; exit 1 ;; \
+    esac \
+    && curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-${BLOOD_ARCH}.tar.gz" \
+       -o /tmp/blood.tar.gz \
+    && mkdir -p /opt/blood \
+    && tar -xzf /tmp/blood.tar.gz -C /opt/blood --strip-components=1 \
+    && rm -f /tmp/blood.tar.gz
+
+ENV PATH="/opt/blood:${PATH}"
+
+WORKDIR /src/backend
+COPY backend/ ./
+
+RUN blood check && blood build triage.server.main -o /out/triage-server
+
+FROM debian:bookworm-slim AS runtime
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --system --uid 10001 --home-dir /var/lib/triage --create-home triage
+
+COPY --from=builder /out/triage-server /usr/local/bin/triage-server
+
+USER 10001:10001
+WORKDIR /var/lib/triage
+EXPOSE 8080
+
+ENTRYPOINT ["/usr/local/bin/triage-server"]
