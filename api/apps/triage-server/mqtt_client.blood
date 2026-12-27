@@ -175,26 +175,36 @@ pub fn decode_mqtt_packet(buf: [u8]) -> (MqttPacket, u64) fails { MqttError } {
         }
     }
 
+    let max_mqtt_packet_bytes: u64 = 1_048_576u64
+    if rem_len > max_mqtt_packet_bytes {
+        fail .MalformedLength
+    }
+
     let total_len = pos + rem_len
     if buf.len() < total_len {
         fail .Truncated
     }
 
+    let flags = header & 0x0Fu8
     match pkt_type {
         2u8 => {
-            // CONNACK
-            if rem_len < 2u64 { fail .Truncated }
+            // CONNACK (flags must be 0, remaining length must be 2, reserved bits 1..7 of flags byte must be 0)
+            if flags != 0u8 || rem_len != 2u64 { fail .MalformedLength }
+            if (buf[pos] & 0xFEu8) != 0u8 { fail .MalformedLength }
             let sp = (buf[pos] & 0x01u8) != 0u8
             let rc = buf[pos + 1u64]
             (.ConnAck { session_present: sp, return_code: rc }, total_len)
         },
         3u8 => {
-            // PUBLISH
+            // PUBLISH (QoS 0 or 1; QoS 3 is malformed, QoS 2 is unsupported)
             let qos = (header >> 1u8) & 0x03u8
+            if qos == 3u8 { fail .MalformedLength }
+            if qos == 2u8 { fail .UnsupportedPacket(pkt_type) }
             let retain = (header & 0x01u8) != 0u8
+            if pos + 2u64 > total_len { fail .MalformedLength }
             let tlen = read_u16_be(buf, pos)?.to_u64()
             let cur = pos + 2u64
-            if cur + tlen > total_len { fail .Truncated }
+            if cur + tlen > total_len { fail .MalformedLength }
             let topic_bytes: Vec<u8> = []
             for i in cur..(cur + tlen) {
                 topic_bytes.push(buf[i])
@@ -204,7 +214,9 @@ pub fn decode_mqtt_packet(buf: [u8]) -> (MqttPacket, u64) fails { MqttError } {
             }
             cur = cur + tlen
             let packet_id: Option<u16> = if qos > 0u8 {
+                if cur + 2u64 > total_len { fail .MalformedLength }
                 let pid = read_u16_be(buf, cur)?
+                if pid == 0u16 { fail .MalformedLength }
                 cur = cur + 2u64
                 .Some(pid)
             } else {
@@ -217,38 +229,125 @@ pub fn decode_mqtt_packet(buf: [u8]) -> (MqttPacket, u64) fails { MqttError } {
             (.Publish { topic, qos, retain, packet_id, payload }, total_len)
         },
         4u8 => {
+            if flags != 0u8 || rem_len != 2u64 { fail .MalformedLength }
             let pid = read_u16_be(buf, pos)?
+            if pid == 0u16 { fail .MalformedLength }
             (.PubAck { packet_id: pid }, total_len)
         },
         9u8 => {
-            if rem_len < 3u64 { fail .Truncated }
+            if flags != 0u8 || rem_len != 3u64 { fail .MalformedLength }
             let pid = read_u16_be(buf, pos)?
+            if pid == 0u16 { fail .MalformedLength }
             let rc = buf[pos + 2u64]
             (.SubAck { packet_id: pid, return_code: rc }, total_len)
         },
-        12u8 => (.PingReq, total_len),
-        13u8 => (.PingResp, total_len),
+        12u8 => {
+            if flags != 0u8 || rem_len != 0u64 { fail .MalformedLength }
+            (.PingReq, total_len)
+        },
+        13u8 => {
+            if flags != 0u8 || rem_len != 0u64 { fail .MalformedLength }
+            (.PingResp, total_len)
+        },
         _ => fail .UnsupportedPacket(pkt_type),
     }
 }
 
 // ---------------------------------------------------------------------------
-// Fail-Safe Alarm Panel State Cache (persisted in `source_states`)
+// Fail-Safe Frigate Profile & Alarm Panel State Cache (`source_states`)
 // ---------------------------------------------------------------------------
 
 @derive(Eq, Show, std.Json)
 pub struct AlarmPanelCache {
-    pub entity_id: str = "alarm_control_panel.default",
+    pub entity_id: str = "frigate/profile/state",
     pub state: str = "unknown",
     pub updated_at_ms: i64 = 0,
     pub fail_safe_armed: bool = true,
 }
 
-/// Processes a raw MQTT 3.1.1 frame (e.g. from an MQTT bridge or direct TCP reader):
-/// - `PUBLISH` on `frigate/events` -> normalizes & ingests a Frigate `Signal`
-/// - `PUBLISH` on `homeassistant/alarm_control_panel/*` -> updates fail-safe `AlarmPanelCache` in `source_states`
+/// Canonical MQTT topic prefix precedence shared by subscription, dispatch, and heartbeats:
+/// 1. `RuntimeConfig.mqtt.topic_prefix` (when explicitly set via `TRIAGE_MQTT_TOPIC_PREFIX`)
+/// 2. `FrigateAdapterConfig.mqtt_topic_prefix` (persisted source config)
+/// 3. `"frigate"`
+pub fn effective_mqtt_topic_prefix(rt_cfg: RuntimeConfig, fcfg: FrigateAdapterConfig) -> str {
+    let env_prefix = rt_cfg.mqtt.topic_prefix.trim()
+    if !env_prefix.is_empty() {
+        return trim_trailing_slash(env_prefix)
+    }
+    let cfg_prefix = fcfg.mqtt_topic_prefix.trim()
+    if !cfg_prefix.is_empty() {
+        return trim_trailing_slash(cfg_prefix)
+    }
+    "frigate"
+}
+
+priv fn persist_frigate_profile_state(
+    mut rt: Runtime,
+    entity_id: str,
+    state: str,
+    now_ms: i64,
+) -> (bool, AlarmPanelCache) needs { std.sys.Fs } {
+    let cache = AlarmPanelCache {
+        entity_id: entity_id.clone(),
+        state: state.clone(),
+        updated_at_ms: now_ms,
+        fail_safe_armed: true,
+    }
+    let saved = try {
+        rt.store.upsert_source_state(triage.store.SourceStateRecord {
+            source_type: "frigate",
+            source_id: "default",
+            state_key: "alarm_panel",
+            state_json: std.json.encode(cache.clone()),
+            updated_at_ms: now_ms,
+        })?
+        true
+    } catch {
+        triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => false,
+    }
+    (saved, cache)
+}
+
+priv fn suppress_active_frigate_incidents(
+    mut rt: Runtime,
+    profile_state: str,
+    now_ms: i64,
+) needs { std.sys.Fs } {
+    let active_incs = try { rt.store.list_incidents(.Some("new"), false, 100u64)? } catch {
+        triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => [],
+    }
+    for inc in active_incs {
+        if inc.source_type == "frigate" && inc.source_id == "default" {
+            let sup_sig = triage.core.Signal {
+                source_type: "frigate",
+                source_id: "default",
+                correlation_key: inc.correlation_key.clone(),
+                kind: .Suppress,
+                severity: .Info,
+                title: "Frigate disarmed (${profile_state})",
+                summary: "Frigate profile switched to ${profile_state}",
+                attributes: Map.new(),
+                evidence_refs: [],
+                occurred_at_ms: now_ms,
+                is_test: false,
+            }
+            let _ = try {
+                let _ = rt.ingest_signal(sup_sig, now_ms, false, 1u32)?
+                true
+            } catch {
+                triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => false,
+            }
+        }
+    }
+}
+
+/// Processes a raw MQTT 3.1.1 frame (from the native TCP subscriber or `/webhooks/mqtt-frame`):
+/// - `PUBLISH` on `<prefix>/profile/state` -> updates Frigate profile cache (unless Frigate is offline)
+///   and immediately auto-suppresses qualifying active grace-window Frigate incidents (both shared-scope and per-camera)
+/// - `PUBLISH` on `<prefix>/available` (`offline`/`online`) -> tracks explicit availability independent of retained ordering
+/// - `PUBLISH` on `<prefix>/events` -> normalizes & ingests a Frigate `Signal`
+/// - `PUBLISH` on `homeassistant/alarm_control_panel/*/state` -> legacy alarm-panel cache update
 /// - `PINGREQ` -> replies with `PINGRESP` bytes
-/// Also provides MQTT handshake frame helpers (`connect`, `ping`, `publish`) for direct broker sessions.
 pub fn handle_mqtt_wire_frame(
     mut rt: Runtime,
     frame: [u8],
@@ -266,33 +365,68 @@ pub fn handle_mqtt_wire_frame(
                 []
             }
             let text = std.text.from_utf8_lossy(payload)
-            if topic.starts_with("homeassistant/alarm_control_panel/") && topic.ends_with("/state") {
-                let cache = AlarmPanelCache {
-                    entity_id: topic.clone(),
-                    state: text.trim(),
-                    updated_at_ms: now_ms,
-                    fail_safe_armed: true,
+            let (enabled, fcfg) = load_frigate_config(mut rt.store, "default")
+            let prefix = effective_mqtt_topic_prefix(rt.config, fcfg)
+            let profile_topic = "${prefix}/profile/state"
+            let avail_topic = "${prefix}/available"
+            let events_topic = "${prefix}/events"
+
+            if topic == profile_topic {
+                let raw_profile = text.trim()
+                let profile_state = if raw_profile.is_empty() || raw_profile.len() > 64u64 { "unknown" } else { raw_profile }
+                let lower_prof = std.text.ascii_lower_str(profile_state)
+                if lower_prof.is_empty() || lower_prof == "unknown" {
+                    rt.frigate_session_profile = .None
+                } else {
+                    rt.frigate_session_profile = .Some(profile_state.clone())
                 }
-                let saved = try {
-                    rt.store.upsert_source_state(triage.store.SourceStateRecord {
-                        source_type: "frigate",
-                        source_id: "default",
-                        state_key: "alarm_panel",
-                        state_json: std.json.encode(cache),
-                        updated_at_ms: now_ms,
-                    })?
-                    true
-                } catch {
-                    triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => false,
+                // Never activate a disarmed profile while Frigate availability is explicitly offline.
+                let effective_state = if rt.frigate_available == "offline" { "unknown" } else { profile_state.clone() }
+                let (saved, cache) = persist_frigate_profile_state(mut rt, profile_topic, effective_state, now_ms)
+                if saved && enabled && fcfg.require_alarm_armed && rt.frigate_available != "offline" {
+                    if !is_frigate_armed_fail_safe(.Some(cache), fcfg.disarmed_profiles, now_ms, fcfg.alarm_cache_max_stale_ms) {
+                        suppress_active_frigate_incidents(mut rt, profile_state, now_ms)
+                    }
                 }
                 return (saved, if saved { ack } else { [] })
             }
-            if topic == "frigate/events" {
-                let (enabled, fcfg) = load_frigate_config(mut rt.store, "default")
+
+            if topic == avail_topic {
+                let avail_lower = std.text.ascii_lower_str(text.trim())
+                if avail_lower == "offline" {
+                    rt.frigate_available = "offline"
+                    let (saved, _) = persist_frigate_profile_state(mut rt, profile_topic, "unknown", now_ms)
+                    return (saved, if saved { ack } else { [] })
+                }
+                if avail_lower == "online" {
+                    rt.frigate_available = "online"
+                    // If a retained profile arrived before "online" in this session, activate it now.
+                    if rt.frigate_session_profile is .Some(prof) {
+                        let (saved, cache) = persist_frigate_profile_state(mut rt, profile_topic, prof.clone(), now_ms)
+                        if saved && enabled && fcfg.require_alarm_armed {
+                            if !is_frigate_armed_fail_safe(.Some(cache), fcfg.disarmed_profiles, now_ms, fcfg.alarm_cache_max_stale_ms) {
+                                suppress_active_frigate_incidents(mut rt, prof, now_ms)
+                            }
+                        }
+                        return (saved, if saved { ack } else { [] })
+                    }
+                }
+                return (true, ack)
+            }
+
+            if topic.starts_with("homeassistant/alarm_control_panel/") && topic.ends_with("/state") {
+                let (saved, _) = persist_frigate_profile_state(mut rt, topic, text.trim(), now_ms)
+                return (saved, if saved { ack } else { [] })
+            }
+
+            if topic == events_topic {
                 if !enabled {
                     return (true, ack)
                 }
-                let fev_opt: Option<FrigateMqttEvent> = try { .Some(std.json.decode<FrigateMqttEvent>(text)?) } catch { std.json.Bad { .. } => .None }
+                let fev_opt: Option<FrigateMqttEvent> = match parse_frigate_mqtt_event(text) {
+                    .Some(ev) => .Some(ev),
+                    .None => try { .Some(std.json.decode<FrigateMqttEvent>(text)?) } catch { std.json.Bad { .. } => .None },
+                }
                 if fev_opt is .Some(fev) {
                     let alarm_cache: Option<AlarmPanelCache> = match try { rt.store.get_source_state("frigate", "default", "alarm_panel")? } catch {
                         triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => .None,
@@ -318,6 +452,54 @@ pub fn handle_mqtt_wire_frame(
     }
 }
 
+/// Refreshes the freshness timestamp of a live retained Frigate profile cache ONLY when:
+/// - the current MQTT session is connected and verified,
+/// - Frigate availability is NOT offline,
+/// - this exact session actually received a valid profile on the configured `<prefix>/profile/state`, and
+/// - the persisted cache matches that session-verified topic and profile.
+/// This guarantees a broker restart that lost retained messages can NEVER resurrect a stale `disarmed` state.
+pub fn refresh_live_profile_heartbeat(mut rt: Runtime, now_ms: i64) needs { std.sys.Fs } {
+    if !rt.mqtt_connected || rt.frigate_available == "offline" {
+        return
+    }
+    let .Some(session_prof) = rt.frigate_session_profile.clone() else {
+        return
+    }
+    let (_, fcfg) = load_frigate_config(mut rt.store, "default")
+    let expected_topic = "${effective_mqtt_topic_prefix(rt.config, fcfg)}/profile/state"
+    let rec_opt = try { rt.store.get_source_state("frigate", "default", "alarm_panel")? } catch {
+        triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => .None,
+    }
+    let .Some(rec) = rec_opt else { return }
+    let cache_opt: Option<AlarmPanelCache> = try { .Some(std.json.decode<AlarmPanelCache>(rec.state_json)?) } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(cache) = cache_opt else { return }
+    if cache.entity_id != expected_topic || cache.state != session_prof {
+        return
+    }
+    let lower = std.text.ascii_lower_str(cache.state.trim())
+    if lower.is_empty() || lower == "unknown" {
+        return
+    }
+    let refreshed = AlarmPanelCache {
+        updated_at_ms: now_ms,
+        ..cache
+    }
+    let _ = try {
+        rt.store.upsert_source_state(triage.store.SourceStateRecord {
+            source_type: "frigate",
+            source_id: "default",
+            state_key: "alarm_panel",
+            state_json: std.json.encode(refreshed),
+            updated_at_ms: now_ms,
+        })?
+        true
+    } catch {
+        triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => false,
+    }
+}
+
 /// Builds the initial MQTT 3.1.1 session frames (`CONNECT` + `PINGREQ` + optional status `PUBLISH`).
 pub fn mqtt_handshake_frames(client_id: str, username: Option<str>, password: Option<str>) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
     let conn = encode_mqtt_connect(client_id, 30u16, username, password)
@@ -326,11 +508,13 @@ pub fn mqtt_handshake_frames(client_id: str, username: Option<str>, password: Op
     (conn, ping, online)
 }
 
-/// Evaluates whether the alarm panel should be treated as armed.
-/// Fail-safe behavior: if the cached state is missing, unknown, or stale beyond `max_stale_ms`,
+/// Evaluates whether Frigate should be treated as armed based on its reported profile
+/// (`frigate/profile/state`) or legacy alarm panel state.
+/// Fail-safe behavior: if cached state is missing, `"unknown"`, or stale beyond `max_stale_ms`,
 /// returns `cache.fail_safe_armed` (default `true` so connectivity loss never silently disables alerts).
-pub fn is_alarm_armed_fail_safe(
+pub fn is_frigate_armed_fail_safe(
     cache_opt: Option<AlarmPanelCache>,
+    disarmed_profiles: [str],
     now_ms: i64,
     max_stale_ms: i64,
 ) -> bool {
@@ -341,9 +525,624 @@ pub fn is_alarm_armed_fail_safe(
     if age < 0 || (max_stale_ms > 0 && age > max_stale_ms) {
         return cache.fail_safe_armed
     }
-    match cache.state {
+    let lower = std.text.ascii_lower_str(cache.state.trim())
+    if lower.is_empty() || lower == "unknown" {
+        return cache.fail_safe_armed
+    }
+    if disarmed_profiles.is_empty() {
+        if lower == "disarmed" {
+            return false
+        }
+    } else {
+        for p in disarmed_profiles {
+            let dp = std.text.ascii_lower_str(p.trim())
+            if !dp.is_empty() && lower == dp {
+                return false
+            }
+        }
+    }
+    match lower {
         "disarmed" => false,
-        "armed_away" | "armed_home" | "armed_night" | "armed_vacation" | "armed_custom_bypass" | "triggered" | "pending" => true,
-        _ => cache.fail_safe_armed,
+        "home" | "night" | "away" | "armed_away" | "armed_home" | "armed_night" | "armed_vacation" | "armed_custom_bypass" | "triggered" | "pending" => true,
+        _ => if cache.entity_id.ends_with("/profile/state") { true } else { cache.fail_safe_armed },
+    }
+}
+
+/// Backwards-compatible wrapper using default `["disarmed"]` profile list.
+pub fn is_alarm_armed_fail_safe(
+    cache_opt: Option<AlarmPanelCache>,
+    now_ms: i64,
+    max_stale_ms: i64,
+) -> bool {
+    is_frigate_armed_fail_safe(cache_opt, ["disarmed"], now_ms, max_stale_ms)
+}
+
+// ---------------------------------------------------------------------------
+// Native Blood MQTT 3.1.1 TCP Subscriber (runs directly inside triage-server)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct MqttClientConfig {
+    pub broker: str = "",
+    pub username: str = "",
+    pub password: str = "",
+    pub topic_prefix: str = "",
+    pub client_id: str = "triage-server",
+    pub keep_alive_sec: u16 = 30u16,
+}
+
+@derive(Eq, Show)
+pub enum MqttWorkerMsg {
+    Connected { session_id: u64 },
+    Disconnected { session_id: u64 },
+    Heartbeat { session_id: u64 },
+    Frame { session_id: u64, raw: Vec<u8>, qos1_packet_id: Option<u16> },
+}
+
+@derive(Copy, Eq, Show)
+pub struct MqttAck {
+    pub session_id: u64,
+    pub packet_id: u16,
+}
+
+/// Parses a broker address such as `mosquitto.example.local:1883`, `mqtt://mosquitto.example.local:1883`,
+/// `tcp://127.0.0.1:1883`, or `[::1]:1883`. Defaults to port 1883 when omitted.
+pub fn parse_mqtt_broker_addr(raw: str) -> Option<(str, u16)> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || trimmed.len() > 256u64 {
+        return .None
+    }
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b <= 32u8 || b == 127u8 || b == 64u8 || b == 63u8 || b == 35u8 {
+            return .None
+        }
+    }
+    let lower = std.text.ascii_lower_str(trimmed)
+    let rest = if lower.starts_with("mqtt://") {
+        trimmed[7u64..trimmed.len()].clone()
+    } else if lower.starts_with("tcp://") {
+        trimmed[6u64..trimmed.len()].clone()
+    } else if lower.contains("://") {
+        return .None
+    } else {
+        trimmed.clone()
+    }
+    if rest.is_empty() || rest.contains("/") {
+        return .None
+    }
+    // Bracketed IPv6 literal: [::1]:1883 or [::1]
+    if rest.starts_with("[") {
+        let close_idx = try { rest.find("]")? } catch { NotFound => return .None }
+        if close_idx <= 1u64 {
+            return .None
+        }
+        let host = rest[1u64..close_idx].clone()
+        let after = rest[(close_idx + 1u64)..rest.len()].clone()
+        if after.is_empty() {
+            return .Some((host, 1883u16))
+        }
+        if !after.starts_with(":") {
+            return .None
+        }
+        let port_str = after[1u64..after.len()].clone()
+        let port_u64 = try { std.num.parse_u64(port_str)? } catch { std.Malformed { .. } | std.Overflow => return .None }
+        if port_u64 == 0u64 || port_u64 > 65535u64 {
+            return .None
+        }
+        return .Some((host, port_u64.to_u16()))
+    }
+    // Host[:port]
+    let colon_idx_opt: Option<u64> = try { .Some(rest.find(":")?) } catch { NotFound => .None }
+    match colon_idx_opt {
+        .Some(cidx) => {
+            if cidx == 0u64 || cidx + 1u64 >= rest.len() {
+                return .None
+            }
+            let host = rest[0u64..cidx].clone()
+            let port_str = rest[(cidx + 1u64)..rest.len()].clone()
+            if port_str.contains(":") {
+                return .None
+            }
+            let port_u64 = try { std.num.parse_u64(port_str)? } catch { std.Malformed { .. } | std.Overflow => return .None }
+            if port_u64 == 0u64 || port_u64 > 65535u64 {
+                return .None
+            }
+            .Some((host, port_u64.to_u16()))
+        },
+        .None => .Some((rest, 1883u16)),
+    }
+}
+
+priv fn current_mono_ms() -> i64 needs { std.sys.Clock } {
+    (std.sys.Clock.now() / 1_000_000u64).to_i64()
+}
+
+priv fn resolve_mqtt_addrs(host: str, port: u16) -> Vec<std.sys.SocketAddr> needs { std.sys.Dns } {
+    let direct: Option<std.sys.SocketAddr> = try { .Some(std.sys.SocketAddr.parse_ip(host, port)?) } catch {
+        std.Malformed { .. } => .None,
+    }
+    if direct is .Some(sa) {
+        return [sa]
+    }
+    let ips = try { std.sys.Dns.resolve(host)? } catch {
+        std.sys.DnsError.InvalidHost { .. }
+        | std.sys.DnsError.NotFound { .. }
+        | std.sys.DnsError.TemporaryFailure { .. }
+        | std.sys.DnsError.ServerFailure { .. }
+        | std.sys.DnsError.OutOfMemory { .. }
+        | std.sys.DnsError.Platform { .. } => return [],
+    }
+    try { std.sys.SocketAddr.from_dns(ips, port)? } catch {
+        std.Malformed { .. } => [],
+    }
+}
+
+priv fn mqtt_send_all(fd: std.os.Fd, data: [u8], cancel: std.tasks.CancelToken) -> bool needs { std.sys.Net, std.tasks.Tasks } {
+    if data.len() == 0u64 {
+        return true
+    }
+    let tx = std.bytes.Bytes.with_capacity(data.len())
+    tx.push_bytes(data)
+    let sent: u64 = 0u64
+    let retries: u32 = 0u32
+    while sent < tx.len() {
+        let wrote: i64 = try {
+            std.sys.Net.send_from(fd, tx, sent)?.to_i64()
+        } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => -1,
+            std.sys.IoError { .. } => return false,
+        }
+        if wrote < 0 {
+            retries = retries + 1u32
+            if retries > 100u32 || cancel.is_cancelled() {
+                return false
+            }
+            let _ = try { std.tasks.sleep(std.time.Duration { ns: 10_000_000 })?; true } catch { std.tasks.Cancelled => return false }
+            continue
+        }
+        if wrote == 0 {
+            return false
+        }
+        sent = sent + wrote.to_u64()
+        retries = 0u32
+    }
+    true
+}
+
+priv fn flush_pending_pubacks(
+    fd: std.os.Fd,
+    session_id: u64,
+    ack_rx: view std.sync.Channel<MqttAck>,
+    cancel: std.tasks.CancelToken,
+) -> bool needs { std.sys.Net, std.tasks.Tasks } {
+    let acks: Vec<MqttAck> = []
+    let _ = std.sync.Channel.drain(ack_rx, mut acks)
+    for ack in acks {
+        if ack.session_id == session_id && ack.packet_id != 0u16 {
+            if !mqtt_send_all(fd, encode_mqtt_puback(ack.packet_id), cancel) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Sends a worker message with bounded cancellation-aware backpressure so a burst
+/// never silently drops detections, profile updates, or offline transitions.
+priv fn send_worker_msg_backpressured(
+    sink: view std.sync.Sink<MqttWorkerMsg>,
+    move msg: MqttWorkerMsg,
+    fd: std.os.Fd,
+    session_id: u64,
+    ack_rx: view std.sync.Channel<MqttAck>,
+    cancel: std.tasks.CancelToken,
+) -> bool needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let deadline_ms = current_mono_ms() + 5_000
+    let pending = move msg
+    loop {
+        match std.sync.Sink.try_send(sink, move pending) {
+            .Ok(_) => return true,
+            .Err(.Closed { item: _ }) => return false,
+            .Err(.Full { item }) => {
+                if cancel.is_cancelled() || current_mono_ms() >= deadline_ms {
+                    return false
+                }
+                if !flush_pending_pubacks(fd, session_id, ack_rx, cancel) {
+                    return false
+                }
+                let _ = try { std.tasks.sleep(std.time.Duration { ns: 10_000_000 })?; true } catch { std.tasks.Cancelled => return false }
+                pending = move item
+            },
+        }
+    }
+}
+
+priv fn consume_prefix_bytes(mut buf: std.bytes.Bytes, count: u64) {
+    if count == 0u64 {
+        return
+    }
+    let total = buf.len()
+    if count >= total {
+        buf.clear()
+        return
+    }
+    let rem = total - count
+    let next = std.bytes.Bytes.with_capacity(rem)
+    let view_slice = buf.view_of()
+    next.push_bytes(view_slice[count..total])
+    buf = move next
+}
+
+priv fn dial_mqtt_socket(
+    addrs: [std.sys.SocketAddr],
+    cancel: std.tasks.CancelToken,
+) -> Option<std.os.Fd> needs { std.sys.Net, std.tasks.Tasks } {
+    let dial_timeout = std.os.Timespec { sec: 5, nsec: 0 }
+    for addr in addrs {
+        if cancel.is_cancelled() {
+            return .None
+        }
+        let connected = try {
+            return .Some(std.sys.Net.connect(addr, .Some(dial_timeout))?)
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        let _ = connected
+    }
+    .None
+}
+
+/// Runs one native MQTT 3.1.1 TCP subscriber session until disconnect or cancellation.
+/// Returns `true` if the session completed `CONNACK` and all 3 `SUBACK`s (so caller can reset backoff).
+pub fn run_mqtt_session_once(
+    cfg: MqttClientConfig,
+    session_id: u64,
+    sink: view std.sync.Sink<MqttWorkerMsg>,
+    ack_rx: view std.sync.Channel<MqttAck>,
+    cancel: std.tasks.CancelToken,
+) -> bool needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let .Some((host, port)) = parse_mqtt_broker_addr(cfg.broker) else {
+        std.sys.Stdio.eprintln("triage-server mqtt: invalid broker address configured (expected host:port or mqtt://host:port without credentials)")
+        return false
+    }
+    let addrs = resolve_mqtt_addrs(host, port)
+    if addrs.is_empty() {
+        std.sys.Stdio.eprintln("triage-server mqtt: DNS resolution failed for '${host}'")
+        return false
+    }
+
+    let .Some(fd) = dial_mqtt_socket(addrs, cancel) else {
+        std.sys.Stdio.eprintln("triage-server mqtt: connect failed for ${host}:${port}")
+        return false
+    }
+    defer {
+        std.sys.Net.close_quiet(move fd)
+    }
+
+    let nb_ok = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !nb_ok {
+        return false
+    }
+
+    let poller = try { std.sys.Poll.open()? } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    defer {
+        let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false }
+    }
+    let tok = std.sys.Token { raw: 1u64 }
+    let reg_ok = try {
+        std.sys.Poll.register_fd(mut poller, std.os.Fd.borrow(fd), tok, std.sys.Interest.of(.Readable))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !reg_ok {
+        return false
+    }
+
+    let keep_alive = if cfg.keep_alive_sec < 10u16 { 10u16 } else { cfg.keep_alive_sec }
+    let client_id = if cfg.client_id.trim().is_empty() { "triage-server" } else { cfg.client_id.trim() }
+    let user_opt: Option<str> = if cfg.username.trim().is_empty() { .None } else { .Some(cfg.username.clone()) }
+    // MQTT 3.1.1 §3.1.2.9: Password flag MUST be 0 when User Name flag is 0.
+    let pass_opt: Option<str> = if user_opt is .Some(_) && !cfg.password.is_empty() {
+        .Some(cfg.password.clone())
+    } else {
+        .None
+    }
+    let connect_pkt = encode_mqtt_connect(client_id, keep_alive, user_opt, pass_opt)
+    if !mqtt_send_all(fd, connect_pkt, cancel) {
+        return false
+    }
+
+    let prefix = if cfg.topic_prefix.trim().is_empty() { "frigate" } else { trim_trailing_slash(cfg.topic_prefix.trim()) }
+    let topics: Vec<str> = [
+        "${prefix}/events",
+        "${prefix}/profile/state",
+        "${prefix}/available",
+    ]
+
+    let rx_buf = std.bytes.Bytes.with_capacity(8192u64)
+    let poll_events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+    let connack_ok = false
+    let sub_ack_1 = false
+    let sub_ack_2 = false
+    let sub_ack_3 = false
+    let ready = false
+    let started_ms = current_mono_ms()
+    let sub_sent_ms: i64 = 0
+    let last_ping_ms = started_ms
+    let ping_sent_ms: i64 = 0
+    let keep_alive_ms = keep_alive.to_i64() * 1000
+    let ping_interval_ms = keep_alive_ms / 2
+
+    defer {
+        if ready {
+            let _ = std.sync.Sink.try_send(sink, .Disconnected { session_id })
+        }
+    }
+
+    loop {
+        if cancel.is_cancelled() {
+            return ready
+        }
+        if !flush_pending_pubacks(fd, session_id, ack_rx, cancel) {
+            return ready
+        }
+
+        let now_ms = current_mono_ms()
+        if !connack_ok && (now_ms - started_ms) > 10_000 {
+            std.sys.Stdio.eprintln("triage-server mqtt: CONNACK timeout on ${host}:${port}")
+            return false
+        }
+        if connack_ok && !ready && (now_ms - sub_sent_ms) > 10_000 {
+            std.sys.Stdio.eprintln("triage-server mqtt: SUBACK timeout on ${host}:${port}")
+            return false
+        }
+        if ready {
+            if ping_sent_ms > 0 && (now_ms - ping_sent_ms) > keep_alive_ms {
+                std.sys.Stdio.eprintln("triage-server mqtt: PINGRESP timeout on ${host}:${port}")
+                return ready
+            }
+            // Schedule PINGREQ strictly on monotonic cadence independent of inbound traffic.
+            if ping_sent_ms == 0 && (now_ms - last_ping_ms) >= ping_interval_ms {
+                if !mqtt_send_all(fd, encode_mqtt_pingreq(), cancel) {
+                    return ready
+                }
+                ping_sent_ms = now_ms
+                last_ping_ms = now_ms
+            }
+        }
+
+        // Poll with short 100ms timeout so persisted QoS 1 PUBACKs flush promptly even on quiet topics.
+        let wait_ok = try {
+            let _ = std.sys.Poll.wait(mut poller, mut poll_events, .Some(100_000_000u64))?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !wait_ok {
+            return ready
+        }
+
+        let peer_closed = false
+        let has_error = false
+        let readable_now = false
+        for ev in poll_events {
+            if ev.error {
+                has_error = true
+            }
+            if ev.readable || ev.hangup {
+                readable_now = true
+            }
+        }
+
+        if readable_now {
+            // Incremental read + decode loop: decode between chunks so bursts > 1 MiB of valid
+            // small packets never trigger false buffer-overflow disconnects, and compact once per chunk.
+            loop {
+                let got: i64 = try {
+                    std.sys.Net.recv_upto(fd, mut rx_buf, 16384u64)?.to_i64()
+                } catch {
+                    std.sys.IoError { kind: .WouldBlock, .. } => -1,
+                    std.sys.IoError { .. } => {
+                        has_error = true
+                        -2
+                    },
+                }
+                if got == 0 {
+                    peer_closed = true
+                }
+
+                let rx_offset: u64 = 0u64
+                let batch_err = false
+                loop {
+                    let avail = rx_buf.len() - rx_offset
+                    if avail == 0u64 {
+                        break ()
+                    }
+                    let slice = rx_buf.view_of()[rx_offset..rx_buf.len()]
+                    let dec_res: i32 = 0
+                    let consumed: u64 = 0u64
+                    let pkt_opt: Option<MqttPacket> = try {
+                        let (p, c) = decode_mqtt_packet(slice)?
+                        consumed = c
+                        .Some(p)
+                    } catch {
+                        MqttError.Truncated => {
+                            dec_res = 1
+                            .None
+                        },
+                        MqttError.MalformedLength | MqttError.UnsupportedPacket(_) | MqttError.InvalidUtf8 => {
+                            dec_res = 2
+                            .None
+                        },
+                    }
+                    if dec_res == 1 {
+                        break ()
+                    }
+                    if dec_res == 2 {
+                        std.sys.Stdio.eprintln("triage-server mqtt: malformed packet from ${host}:${port}, reconnecting")
+                        batch_err = true
+                        break ()
+                    }
+                    let .Some(pkt) = pkt_opt else { break () }
+                    let raw_frame: Vec<u8> = []
+                    if pkt is .Publish { .. } {
+                        for i in 0..consumed {
+                            raw_frame.push(slice[i])
+                        }
+                    }
+                    rx_offset = rx_offset + consumed
+
+                    match pkt {
+                        .ConnAck { session_present: _, return_code } => {
+                            if connack_ok || return_code != 0u8 {
+                                std.sys.Stdio.eprintln("triage-server mqtt: broker refused CONNECT (rc=${return_code})")
+                                batch_err = true
+                                break ()
+                            }
+                            connack_ok = true
+                            sub_sent_ms = current_mono_ms()
+                            let pid: u16 = 1u16
+                            for topic in topics {
+                                if !mqtt_send_all(fd, encode_mqtt_subscribe(pid, topic, 1u8), cancel) {
+                                    batch_err = true
+                                    break ()
+                                }
+                                pid = pid + 1u16
+                            }
+                            if batch_err {
+                                break ()
+                            }
+                        },
+                        .SubAck { packet_id, return_code } => {
+                            if !connack_ok || return_code > 0x02u8 {
+                                std.sys.Stdio.eprintln("triage-server mqtt: broker rejected subscription (pid=${packet_id}, rc=${return_code})")
+                                batch_err = true
+                                break ()
+                            }
+                            if packet_id == 1u16 {
+                                sub_ack_1 = true
+                            } else if packet_id == 2u16 {
+                                sub_ack_2 = true
+                            } else if packet_id == 3u16 {
+                                sub_ack_3 = true
+                            } else {
+                                batch_err = true
+                                break ()
+                            }
+                            if !ready && sub_ack_1 && sub_ack_2 && sub_ack_3 {
+                                ready = true
+                                last_ping_ms = current_mono_ms()
+                                if !send_worker_msg_backpressured(sink, .Connected { session_id }, fd, session_id, ack_rx, cancel) {
+                                    batch_err = true
+                                    break ()
+                                }
+                                std.sys.Stdio.eprintln("triage-server mqtt: connected and subscribed on ${host}:${port} (prefix=${prefix})")
+                            }
+                        },
+                        .Publish { topic: _, qos, retain: _, packet_id, payload: _ } => {
+                            if !connack_ok {
+                                batch_err = true
+                                break ()
+                            }
+                            let qos1_pid: Option<u16> = if qos == 1u8 { packet_id } else { .None }
+                            if !send_worker_msg_backpressured(
+                                sink,
+                                .Frame { session_id, raw: raw_frame, qos1_packet_id: qos1_pid },
+                                fd,
+                                session_id,
+                                ack_rx,
+                                cancel,
+                            ) {
+                                batch_err = true
+                                break ()
+                            }
+                        },
+                        .PingResp => {
+                            ping_sent_ms = 0
+                            if ready {
+                                if !send_worker_msg_backpressured(sink, .Heartbeat { session_id }, fd, session_id, ack_rx, cancel) {
+                                    batch_err = true
+                                    break ()
+                                }
+                            }
+                        },
+                        .PingReq => {
+                            if !mqtt_send_all(fd, [0xD0u8, 0x00u8], cancel) {
+                                batch_err = true
+                                break ()
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+                consume_prefix_bytes(mut rx_buf, rx_offset)
+                if batch_err {
+                    return ready
+                }
+                if rx_buf.len() > 1_048_576u64 {
+                    std.sys.Stdio.eprintln("triage-server mqtt: oversized incomplete frame on ${host}:${port}")
+                    return ready
+                }
+                if !flush_pending_pubacks(fd, session_id, ack_rx, cancel) {
+                    return ready
+                }
+                if got <= 0 {
+                    break ()
+                }
+            }
+        }
+
+        if peer_closed || has_error {
+            return ready
+        }
+    }
+}
+
+/// Runs the reconnecting native MQTT 3.1.1 subscriber loop until the enclosing task scope is cancelled.
+pub fn run_mqtt_subscriber_loop(
+    cfg: MqttClientConfig,
+    move sink: std.sync.Sink<MqttWorkerMsg>,
+    ack_rx: view std.sync.Channel<MqttAck>,
+    cancel: std.tasks.CancelToken,
+) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    defer {
+        std.sync.Sink.release(move sink)
+    }
+    if cfg.broker.trim().is_empty() {
+        return
+    }
+    let backoff_ms: i64 = 1_000
+    let session_id: u64 = 1u64
+    while !cancel.is_cancelled() {
+        let was_ready = run_mqtt_session_once(cfg, session_id, sink, ack_rx, cancel)
+        session_id = session_id + 1u64
+        if cancel.is_cancelled() {
+            return
+        }
+        if was_ready {
+            backoff_ms = 1_000
+        }
+        std.sys.Stdio.eprintln("triage-server mqtt: reconnecting in ${backoff_ms}ms")
+        let _ = try {
+            std.tasks.sleep(std.time.Duration { ns: backoff_ms * 1_000_000 })?
+            true
+        } catch {
+            std.tasks.Cancelled => return,
+        }
+        if !was_ready {
+            backoff_ms = backoff_ms * 2
+            if backoff_ms > 30_000 {
+                backoff_ms = 30_000
+            }
+        }
     }
 }

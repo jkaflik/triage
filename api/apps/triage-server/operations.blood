@@ -746,6 +746,12 @@ priv fn validate_source_config(source_type: str, source_id: str, config_json: st
         if !cfg.go2rtc_url.trim().is_empty() && !is_valid_http_url(cfg.go2rtc_url, true) {
             return "go2rtc_url must be a valid http:// or https:// URL without credentials or control characters"
         }
+        if !cfg.mqtt_broker.trim().is_empty() && parse_mqtt_broker_addr(cfg.mqtt_broker) is .None {
+            return "mqtt_broker must be a valid host:port or mqtt://host:port address without credentials"
+        }
+        if cfg.mqtt_topic_prefix.contains("#") || cfg.mqtt_topic_prefix.contains("+") || cfg.mqtt_topic_prefix.contains(" ") {
+            return "mqtt_topic_prefix must not contain wildcards or whitespace"
+        }
         if !(cfg.min_score >= 0.0 && cfg.min_score <= 1.0) {
             return "min_score must be between 0.0 and 1.0"
         }
@@ -1405,11 +1411,34 @@ priv fn dispatch_op_inner(
             let configs = rt.store.list_source_configs()?
             let healths: Vec<triage.core.SourceHealth> = []
             for cfg in configs {
+                let status_msg = if cfg.enabled { "enabled" } else { "disabled" }
+                if cfg.source_type == "frigate" && cfg.enabled {
+                    let profile_info = match try { rt.store.get_source_state("frigate", cfg.source_id, "alarm_panel")? } catch {
+                        triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => .None,
+                    } {
+                        .Some(s) => {
+                            let decoded: Option<AlarmPanelCache> = try { .Some(std.json.decode<AlarmPanelCache>(s.state_json)?) } catch { std.json.Bad { .. } => .None }
+                            match decoded {
+                                .Some(c) if !c.state.trim().is_empty() => c.state.trim(),
+                                _ => "unknown",
+                            }
+                        },
+                        .None => "unknown",
+                    }
+                    let mqtt_info = if rt.mqtt_connected {
+                        "connected"
+                    } else if !rt.config.mqtt.broker.trim().is_empty() {
+                        "reconnecting"
+                    } else {
+                        "webhook-only"
+                    }
+                    status_msg = "enabled (profile: ${profile_info}, mqtt: ${mqtt_info})"
+                }
                 healths.push(triage.core.SourceHealth {
                     source_type: cfg.source_type.clone(),
                     source_id: cfg.source_id.clone(),
                     healthy: cfg.enabled,
-                    status_message: if cfg.enabled { "enabled" } else { "disabled" },
+                    status_message: status_msg,
                 })
             }
             (ok_json(200u16, healths), "")

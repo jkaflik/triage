@@ -586,8 +586,14 @@ pub layer TriageExchange(runtime: view std.sync.Mutex<Runtime>): http.Exchange n
 
         if meta.route_id == R_WH_FRIGATE {
             let body = req_body_str(req)
-            let ev = try { std.json.decode<FrigateMqttEvent>(body)? } catch {
-                std.json.Bad { .. } => return .Reply(json_response(400u16, "{\"error\":\"invalid_webhook\",\"message\":\"Invalid Frigate event JSON\"}", cors)),
+            let ev_opt: Option<FrigateMqttEvent> = match parse_frigate_mqtt_event(body) {
+                .Some(e) => .Some(e),
+                .None => try { .Some(std.json.decode<FrigateMqttEvent>(body)?) } catch {
+                    std.json.Bad { .. } => .None,
+                },
+            }
+            let .Some(ev) = ev_opt else {
+                return .Reply(json_response(400u16, "{\"error\":\"invalid_webhook\",\"message\":\"Invalid Frigate event JSON\"}", cors))
             }
             let (disabled, accepted, failed, events) = runtime.with { mut rt =>
                 let (enabled, fcfg) = load_frigate_config(mut rt.store, "default")
@@ -927,11 +933,48 @@ pub layer TriageExchange(runtime: view std.sync.Mutex<Runtime>): http.Exchange n
     }
 }
 
-/// Periodic escalation, crash-recovery, and Dead Man's Switch heartbeat ticker.
-pub layer TriageTicker(runtime: view std.sync.Mutex<Runtime>): http.Ticker needs { http.SseHub, http.Client, std.sys.Fs, std.sys.Clock } {
+/// Periodic escalation, native MQTT frame drain, crash-recovery, and Dead Man's Switch heartbeat ticker.
+pub layer TriageTicker(
+    runtime: view std.sync.Mutex<Runtime>,
+    mqtt_rx: view std.sync.Channel<MqttWorkerMsg>,
+    mqtt_ack_tx: view std.sync.Channel<MqttAck>,
+): http.Ticker needs { http.SseHub, http.Client, std.sys.Fs, std.sys.Clock } {
     fn on_tick(_mono_ms: u64) -> http.TickAction {
         let now_ms = current_wall_ms()
+        let inbound_mqtt: Vec<MqttWorkerMsg> = []
+        let _ = std.sync.Channel.drain(mqtt_rx, mut inbound_mqtt)
+        let acks_to_send: Vec<MqttAck> = []
         let (events, send_keepalive, hb_info) = runtime.with { mut rt =>
+            for msg in inbound_mqtt {
+                match msg {
+                    .Connected { session_id } => {
+                        rt.mqtt_connected = true
+                        rt.mqtt_session_id = session_id
+                        rt.frigate_available = "unknown"
+                        rt.frigate_session_profile = .None
+                    },
+                    .Disconnected { session_id } => {
+                        if rt.mqtt_session_id == session_id {
+                            rt.mqtt_connected = false
+                            rt.frigate_available = "unknown"
+                            rt.frigate_session_profile = .None
+                        }
+                    },
+                    .Heartbeat { session_id } => {
+                        if rt.mqtt_connected && rt.mqtt_session_id == session_id {
+                            refresh_live_profile_heartbeat(mut rt, now_ms)
+                        }
+                    },
+                    .Frame { session_id, raw, qos1_packet_id } => {
+                        let (ok, _) = handle_mqtt_wire_frame(mut rt, raw, now_ms)
+                        if ok {
+                            if qos1_packet_id is .Some(pid) {
+                                acks_to_send.push(MqttAck { session_id, packet_id: pid })
+                            }
+                        }
+                    },
+                }
+            }
             let _ = try { rt.run_due_escalations(now_ms)? } catch {
                 triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => 0u64,
             }
@@ -962,6 +1005,9 @@ pub layer TriageTicker(runtime: view std.sync.Mutex<Runtime>): http.Ticker needs
             (rt.drain_sse(), should_keepalive, hb)
         }
         flush_sse_events(events)
+        for ack in acks_to_send {
+            let _ = std.sync.Channel.try_send(mqtt_ack_tx, move ack)
+        }
         if send_keepalive && http.SseHub.subscriber_count("events") > 0u64 {
             let _ = http.SseHub.publish("events", http.SseFrame {
                 event: "heartbeat",

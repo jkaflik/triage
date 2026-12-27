@@ -1486,3 +1486,406 @@ test "watchdog public discovery on /api/auth/me, HTTPS heartbeat relay routing, 
         }
     }
 }
+
+test "frigate 0.18 parser, profile state, required_zones, and live heartbeat freshness" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-frigate-prof-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+        let rt = Runtime.open(test_config(db_path))?
+        defer { Runtime.close(move rt) }
+
+        let t0: i64 = 1_767_300_000_000
+        let fcfg = FrigateAdapterConfig {
+            base_url: "http://frigate.example.local:5000",
+            go2rtc_url: "",
+            mqtt_broker: "mqtt://mosquitto.example.local:1883",
+            mqtt_topic_prefix: "frigate",
+            correlation_scope: "perimeter",
+            min_score: 0.80,
+            tracked_labels: ["person"],
+            required_zones: ["alert"],
+            known_sub_labels: ["Alice"],
+            disarmed_profiles: ["disarmed"],
+            require_alarm_armed: true,
+            alarm_cache_max_stale_ms: 300_000,
+        }
+        rt.store.upsert_source_config(triage.store.SourceConfigRecord {
+            source_type: "frigate",
+            source_id: "default",
+            enabled: true,
+            config_json: std.json.encode(fcfg.clone()),
+            updated_at_ms: t0,
+        })?
+        rt.store.upsert_routing_rule(triage.core.RoutingRule {
+            id: "rule-frigate-test",
+            name: "Frigate Perimeter",
+            priority: 5,
+            enabled: true,
+            source_type: "frigate",
+            min_severity: .Some(.High),
+            escalation_path_id: "path-none",
+            grace_window_sec: 15u64,
+            requires_ack: true,
+        }, t0)?
+
+        // 1. Resilient Frigate 0.18 parser handles nullable top_score/false_positive, nested data.score, and array sub_label
+        let raw_v18 = "{\"type\":\"update\",\"before\":{},\"after\":{\"id\":\"1767300001.1-abc\",\"camera\":\"front_gate\",\"label\":\"person\",\"sub_label\":[\"Alice\",0.94],\"top_score\":null,\"false_positive\":null,\"zones\":[\"alert\"],\"data\":{\"score\":0.91,\"top_score\":0.88}}}"
+        let .Some(parsed_v18) = parse_frigate_mqtt_event(raw_v18) else {
+            assert false
+            return
+        }
+        assert parsed_v18.r#type == "update"
+        assert parsed_v18.after.camera == "front_gate"
+        assert parsed_v18.after.sub_label == .Some("Alice")
+        assert parsed_v18.after.top_score >= 0.88
+        assert parsed_v18.after.score >= 0.91
+        assert !parsed_v18.after.false_positive
+        assert parsed_v18.after.current_zones.contains("alert")
+
+        // 2. Fallback stream URL uses base_url /api/<cam>/latest.jpg when go2rtc_url is empty
+        assert build_frigate_stream_upstream_url(fcfg, "front_gate") == .Some("http://frigate.example.local:5000/api/front_gate/latest.jpg")
+
+        // 3. Broker address parser validation
+        assert parse_mqtt_broker_addr("mqtt://mosquitto.example.local:1883") == .Some(("mosquitto.example.local", 1883u16))
+        assert parse_mqtt_broker_addr("mosquitto.example.local") == .Some(("mosquitto.example.local", 1883u16))
+        assert parse_mqtt_broker_addr("[::1]:1884") == .Some(("::1", 1884u16))
+        assert parse_mqtt_broker_addr("http://mosquitto.example.local:1883") is .None
+        assert parse_mqtt_broker_addr("user:pass@mosquitto.example.local:1883") is .None
+
+        provide { http.Client.Stub(http.ClientStubConfig {}) } {
+            // 4. Frigate reports profile = disarmed -> detections MUST NOT create spam incidents
+            rt.mqtt_connected = true
+            rt.mqtt_session_id = 1u64
+            let prof_disarmed = encode_mqtt_publish("frigate/profile/state", std.bytes.of_str("disarmed"), 1u8, true, .Some(1u16))
+            let (ok_d, ack_d) = handle_mqtt_wire_frame(mut rt, prof_disarmed, t0)
+            assert ok_d
+            assert ack_d == encode_mqtt_puback(1u16)
+
+            let ev_alert_json = "{\"type\":\"new\",\"after\":{\"id\":\"ev-1\",\"camera\":\"front_gate\",\"label\":\"person\",\"sub_label\":null,\"top_score\":0.92,\"false_positive\":false,\"entered_zones\":[\"alert\"]}}"
+            let pub_ev1 = encode_mqtt_publish("frigate/events", std.bytes.of_str(ev_alert_json), 0u8, false, .None)
+            let (ok_e1, _) = handle_mqtt_wire_frame(mut rt, pub_ev1, t0 + 1_000)
+            assert ok_e1
+            assert rt.store.list_incidents(.None, false, 50u64)?.is_empty()
+
+            // 5. Live MQTT heartbeat keeps retained disarmed profile fresh past max_stale_ms ONLY in the verified session
+            refresh_live_profile_heartbeat(mut rt, t0 + 250_000)
+            let (ok_e2, _) = handle_mqtt_wire_frame(mut rt, pub_ev1, t0 + 500_000)
+            assert ok_e2
+            assert rt.store.list_incidents(.None, false, 50u64)?.is_empty()
+
+            // 5b. Reconnect without receiving a fresh profile MUST NOT allow heartbeats to resurrect stale disarmed (H2)
+            rt.frigate_session_profile = .None
+            rt.frigate_available = "unknown"
+            refresh_live_profile_heartbeat(mut rt, t0 + 900_000)
+            let stale_rec = rt.store.get_source_state("frigate", "default", "alarm_panel")?
+            let .Some(stale_st) = stale_rec else {
+                assert false
+                return
+            }
+            let stale_cached = std.json.decode<AlarmPanelCache>(stale_st.state_json)?
+            assert stale_cached.updated_at_ms == t0 + 250_000
+            assert is_frigate_armed_fail_safe(.Some(stale_cached), fcfg.disarmed_profiles, t0 + 900_000, fcfg.alarm_cache_max_stale_ms)
+
+            // 6. Frigate switches to armed profile ("away"): street detection in "outside" is ignored, "alert" creates incident!
+            let prof_away = encode_mqtt_publish("frigate/profile/state", std.bytes.of_str("away"), 1u8, true, .Some(2u16))
+            let (ok_a, _) = handle_mqtt_wire_frame(mut rt, prof_away, t0 + 510_000)
+            assert ok_a
+
+            let ev_outside = "{\"type\":\"new\",\"after\":{\"id\":\"ev-out\",\"camera\":\"front_gate\",\"label\":\"person\",\"top_score\":0.95,\"entered_zones\":[\"outside\"]}}"
+            let (ok_out, _) = handle_mqtt_wire_frame(mut rt, encode_mqtt_publish("frigate/events", std.bytes.of_str(ev_outside), 0u8, false, .None), t0 + 511_000)
+            assert ok_out
+            assert rt.store.list_incidents(.None, false, 50u64)?.is_empty()
+
+            let (ok_in, _) = handle_mqtt_wire_frame(mut rt, pub_ev1, t0 + 512_000)
+            assert ok_in
+            let incs = rt.store.list_incidents(.None, false, 50u64)?
+            assert incs.len() == 1u64
+            assert incs[0].status == .New
+            assert rt.metrics.active_incidents.get() == 1
+
+            // 6b. Out-of-zone known person or out-of-zone "end" MUST NOT suppress or clear an active in-zone incident (H5)
+            let ev_outside_known = "{\"type\":\"update\",\"after\":{\"id\":\"ev-out-k\",\"camera\":\"front_gate\",\"label\":\"person\",\"sub_label\":[\"Alice\",0.98],\"top_score\":0.95,\"entered_zones\":[\"outside\"]}}"
+            let (ok_ok, _) = handle_mqtt_wire_frame(mut rt, encode_mqtt_publish("frigate/events", std.bytes.of_str(ev_outside_known), 0u8, false, .None), t0 + 513_000)
+            assert ok_ok
+            let ev_outside_end = "{\"type\":\"end\",\"after\":{\"id\":\"ev-out-k\",\"camera\":\"front_gate\",\"label\":\"person\",\"top_score\":0.95,\"entered_zones\":[\"outside\"]}}"
+            let (ok_oe, _) = handle_mqtt_wire_frame(mut rt, encode_mqtt_publish("frigate/events", std.bytes.of_str(ev_outside_end), 0u8, false, .None), t0 + 514_000)
+            assert ok_oe
+            let incs_still = rt.store.list_incidents(.None, false, 50u64)?
+            assert incs_still[0].status == .New
+            assert incs_still[0].activity_state == .Live
+
+            // 7. Switching Frigate profile back to "disarmed" immediately auto-suppresses the active New incident AND decrements active_incidents gauge (M13)!
+            let (ok_sup, _) = handle_mqtt_wire_frame(mut rt, prof_disarmed, t0 + 515_000)
+            assert ok_sup
+            let incs_after = rt.store.list_incidents(.None, false, 50u64)?
+            assert incs_after.len() == 1u64
+            assert incs_after[0].status == .AutoSuppressed
+            assert rt.metrics.active_incidents.get() == 0
+
+            // 7b. Per-camera correlation (empty correlation_scope) ALSO auto-suppresses on disarm (M8)
+            let per_cam_cfg = FrigateAdapterConfig {
+                correlation_scope: "",
+                ..fcfg.clone()
+            }
+            rt.store.upsert_source_config(triage.store.SourceConfigRecord {
+                source_type: "frigate",
+                source_id: "default",
+                enabled: true,
+                config_json: std.json.encode(per_cam_cfg),
+                updated_at_ms: t0 + 516_000,
+            })?
+            let (ok_a2, _) = handle_mqtt_wire_frame(mut rt, prof_away, t0 + 516_000)
+            assert ok_a2
+            let (ok_pc, _) = handle_mqtt_wire_frame(mut rt, pub_ev1, t0 + 517_000)
+            assert ok_pc
+            assert rt.metrics.active_incidents.get() == 1
+            let (ok_pc_sup, _) = handle_mqtt_wire_frame(mut rt, prof_disarmed, t0 + 518_000)
+            assert ok_pc_sup
+            assert rt.metrics.active_incidents.get() == 0
+
+            // 8. Retained ordering independence (M7): "offline" BEFORE retained "disarmed" MUST remain unknown/fail-safe armed until "online" arrives!
+            let avail_off = encode_mqtt_publish("frigate/available", std.bytes.of_str("offline"), 0u8, true, .None)
+            let avail_on = encode_mqtt_publish("frigate/available", std.bytes.of_str("online"), 0u8, true, .None)
+            let (ok_off, _) = handle_mqtt_wire_frame(mut rt, avail_off, t0 + 520_000)
+            assert ok_off
+            // Now retained "disarmed" arrives AFTER "offline" -> must stay unknown/armed!
+            let (ok_dis_while_off, _) = handle_mqtt_wire_frame(mut rt, prof_disarmed, t0 + 521_000)
+            assert ok_dis_while_off
+            let st_rec = rt.store.get_source_state("frigate", "default", "alarm_panel")?
+            let .Some(st) = st_rec else {
+                assert false
+                return
+            }
+            let cached = std.json.decode<AlarmPanelCache>(st.state_json)?
+            assert cached.state == "unknown"
+            assert is_frigate_armed_fail_safe(.Some(cached), fcfg.disarmed_profiles, t0 + 522_000, fcfg.alarm_cache_max_stale_ms)
+
+            // Once "online" arrives in the same session, the session profile ("disarmed") activates cleanly!
+            let (ok_on, _) = handle_mqtt_wire_frame(mut rt, avail_on, t0 + 523_000)
+            assert ok_on
+            let st_on_rec = rt.store.get_source_state("frigate", "default", "alarm_panel")?
+            let .Some(st_on) = st_on_rec else {
+                assert false
+                return
+            }
+            let cached_on = std.json.decode<AlarmPanelCache>(st_on.state_json)?
+            assert cached_on.state == "disarmed"
+            assert !is_frigate_armed_fail_safe(.Some(cached_on), fcfg.disarmed_profiles, t0 + 524_000, fcfg.alarm_cache_max_stale_ms)
+
+            // 9. Strict MQTT 3.1.1 wire packet validation (L14)
+            // Bad CONNACK flags (0x21 instead of 0x20)
+            let bad_connack = try { let _ = decode_mqtt_packet([0x21u8, 0x02u8, 0x00u8, 0x00u8])?; true } catch { MqttError.Truncated | MqttError.MalformedLength | MqttError.UnsupportedPacket(_) | MqttError.InvalidUtf8 => false }
+            assert !bad_connack
+            // QoS 1 PUBLISH with packet_id == 0
+            let bad_pid0 = try { let _ = decode_mqtt_packet([0x32u8, 0x05u8, 0x00u8, 0x01u8, 0x61u8, 0x00u8, 0x00u8])?; true } catch { MqttError.Truncated | MqttError.MalformedLength | MqttError.UnsupportedPacket(_) | MqttError.InvalidUtf8 => false }
+            assert !bad_pid0
+            // QoS 2 PUBLISH rejected as unsupported
+            let bad_qos2 = try { let _ = decode_mqtt_packet([0x34u8, 0x05u8, 0x00u8, 0x01u8, 0x61u8, 0x00u8, 0x01u8])?; true } catch { MqttError.Truncated | MqttError.MalformedLength | MqttError.UnsupportedPacket(_) | MqttError.InvalidUtf8 => false }
+            assert !bad_qos2
+            // Non-zero PINGRESP length
+            let bad_ping = try { let _ = decode_mqtt_packet([0xD0u8, 0x01u8, 0x00u8])?; true } catch { MqttError.Truncated | MqttError.MalformedLength | MqttError.UnsupportedPacket(_) | MqttError.InvalidUtf8 => false }
+            assert !bad_ping
+        }
+    }
+}
+
+test "native Blood MQTT 3.1.1 TCP subscriber connects to mock broker, verifies topics, and sends PUBACK only after persistence" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer { std.sys.Net.close_quiet(move listener) }
+        let port = std.sys.Net.local_port(listener)?
+
+        let ch = std.sync.Channel.new<MqttWorkerMsg>(32u64)
+        defer { std.sync.Channel.release(move ch) }
+        let ack_ch = std.sync.Channel.new<MqttAck>(32u64)
+        defer { std.sync.Channel.release(move ack_ch) }
+        let saw_puback = std.sync.Atomic.new(false)
+        let sub_topics_ok = std.sync.Atomic.new(false)
+
+        let dir = std.r#test.TempDir.with_prefix("triage-mqtt-tcp-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+        let rt = Runtime.open(test_config(db_path))?
+        let shared_rt = std.sync.Mutex.new(move rt)
+        defer {
+            let inner = std.sync.Mutex.into_inner(move shared_rt)
+            Runtime.close(move inner)
+        }
+
+        scope {
+            let broker_task = fork {
+                let conn_opt: Option<std.os.Fd> = try {
+                    .Some(std.sys.Net.accept(listener)?)
+                } catch {
+                    std.sys.IoError { .. } => .None,
+                }
+                match conn_opt {
+                    .None => {},
+                    .Some(conn) => {
+                        defer { std.sys.Net.close_quiet(move conn) }
+
+                        let buf = std.bytes.Bytes.with_capacity(4096u64)
+                        // Read CONNECT (loop until at least full header + remaining length)
+                        while buf.len() < 4u64 {
+                            let n = try { std.sys.Net.recv_upto(conn, mut buf, 4096u64)? } catch { std.sys.IoError { .. } => 0u64 }
+                            if n == 0u64 { break () }
+                        }
+                        // Send CONNACK (return_code = 0)
+                        let _ = try { std.sys.Net.send(conn, [0x20u8, 0x02u8, 0x00u8, 0x00u8])?; true } catch { std.sys.IoError { .. } => false }
+
+                        // Read 3 SUBSCRIBE frames preserving partial tails across TCP reads & verify exact topic filters!
+                        let rx = std.bytes.Bytes.with_capacity(4096u64)
+                        let subs_seen: u64 = 0u64
+                        let got_events_sub = false
+                        let got_prof_sub = false
+                        let got_avail_sub = false
+                        while subs_seen < 3u64 {
+                            let n = try { std.sys.Net.recv_upto(conn, mut rx, 4096u64)? } catch { std.sys.IoError { .. } => 0u64 }
+                            if n == 0u64 {
+                                break ()
+                            }
+                            let offset: u64 = 0u64
+                            let bytes = rx.view_of()
+                            while offset + 2u64 <= bytes.len() {
+                                let hdr = bytes[offset]
+                                let rlen = bytes[offset + 1u64].to_u64()
+                                if offset + 2u64 + rlen > bytes.len() {
+                                    break ()
+                                }
+                                if hdr == 0x82u8 && rlen >= 5u64 {
+                                    let pid_hi = bytes[offset + 2u64]
+                                    let pid_lo = bytes[offset + 3u64]
+                                    let tlen = (bytes[offset + 4u64].to_u64() * 256u64) + bytes[offset + 5u64].to_u64()
+                                    if offset + 6u64 + tlen <= offset + 2u64 + rlen {
+                                        let tslice: Vec<u8> = []
+                                        for i in (offset + 6u64)..(offset + 6u64 + tlen) {
+                                            tslice.push(bytes[i])
+                                        }
+                                        let topic_str = std.text.from_utf8_lossy(tslice)
+                                        if topic_str == "frigate/events" { got_events_sub = true }
+                                        if topic_str == "frigate/profile/state" { got_prof_sub = true }
+                                        if topic_str == "frigate/available" { got_avail_sub = true }
+                                    }
+                                    let _ = try { std.sys.Net.send(conn, [0x90u8, 0x03u8, pid_hi, pid_lo, 0x01u8])?; true } catch { std.sys.IoError { .. } => false }
+                                    subs_seen = subs_seen + 1u64
+                                }
+                                offset = offset + 2u64 + rlen
+                            }
+                            if offset > 0u64 {
+                                let rem = bytes.len() - offset
+                                let next_rx = std.bytes.Bytes.with_capacity(if rem > 64u64 { rem } else { 64u64 })
+                                if rem > 0u64 {
+                                    next_rx.push_bytes(bytes[offset..bytes.len()])
+                                }
+                                rx = move next_rx
+                            }
+                        }
+                        if got_events_sub && got_prof_sub && got_avail_sub {
+                            sub_topics_ok.store(true, .SeqCst)
+                        }
+
+                        // Send retained profile=away + QoS 1 Frigate event split into two fragments!
+                        let p_prof = encode_mqtt_publish("frigate/profile/state", std.bytes.of_str("away"), 0u8, true, .None)
+                        let p_ev = encode_mqtt_publish(
+                            "frigate/events",
+                            std.bytes.of_str("{\"type\":\"new\",\"after\":{\"id\":\"tcp-ev-1\",\"camera\":\"front_gate\",\"label\":\"person\",\"top_score\":null,\"data\":{\"score\":0.93},\"entered_zones\":[\"alert\"]}}"),
+                            1u8,
+                            false,
+                            .Some(77u16),
+                        )
+                        let _ = try { std.sys.Net.send(conn, p_prof)?; true } catch { std.sys.IoError { .. } => false }
+                        let split_at = p_ev.len() / 2u64
+                        let part1: Vec<u8> = []
+                        let part2: Vec<u8> = []
+                        for i in 0..split_at { part1.push(p_ev[i]) }
+                        for i in split_at..p_ev.len() { part2.push(p_ev[i]) }
+                        let _ = try { std.sys.Net.send(conn, part1)?; true } catch { std.sys.IoError { .. } => false }
+                        let _ = try { std.sys.Net.send(conn, part2)?; true } catch { std.sys.IoError { .. } => false }
+
+                        // Wait for full 4-byte PUBACK(77) (sent ONLY after consumer persists the incident!)
+                        let ack_buf = std.bytes.Bytes.with_capacity(64u64)
+                        while ack_buf.len() < 4u64 {
+                            let n = try { std.sys.Net.recv_upto(conn, mut ack_buf, 64u64)? } catch { std.sys.IoError { .. } => 0u64 }
+                            if n == 0u64 { break () }
+                        }
+                        let ack_view = ack_buf.view_of()
+                        if ack_view.len() >= 4u64 && ack_view[0] == 0x40u8 && ack_view[1] == 0x02u8 && ack_view[2] == 0x00u8 && ack_view[3] == 77u8 {
+                            saw_puback.store(true, .SeqCst)
+                        }
+                    },
+                }
+            }
+
+            let client_task = fork {
+                scope {
+                    let tok = std.tasks.scope_token()
+                    let sink = std.sync.Channel.sink(ch)
+                    defer { std.sync.Sink.release(move sink) }
+                    let cfg = MqttClientConfig {
+                        broker: "mqtt://127.0.0.1:${port}",
+                        topic_prefix: "frigate",
+                        client_id: "triage-test-client",
+                        keep_alive_sec: 30u16,
+                    }
+                    let _ = run_mqtt_session_once(cfg, 1u64, sink, ack_ch, tok)
+                }
+            }
+
+            // Consumer task mimics TriageTicker: persists frames and sends MqttAck ONLY after handle_mqtt_wire_frame succeeds!
+            let consumer_task = fork {
+                provide { http.Client.Stub(http.ClientStubConfig {}) } {
+                    let now_ms: i64 = 1_767_400_000_000
+                    let frames_done: u64 = 0u64
+                    while frames_done < 2u64 {
+                        let recv_res = std.sync.Channel.recv_timeout(ch, 5_000_000_000u64)
+                        match recv_res {
+                            .Err(_) => break (),
+                            .Ok(m) => match m {
+                                .Connected { session_id } => {
+                                    let _ = shared_rt.with { mut r =>
+                                        r.mqtt_connected = true
+                                        r.mqtt_session_id = session_id
+                                        true
+                                    }
+                                },
+                                .Disconnected { .. } | .Heartbeat { .. } => {},
+                                .Frame { session_id, raw, qos1_packet_id } => {
+                                    let ok = shared_rt.with { mut r =>
+                                        let (h_ok, _) = handle_mqtt_wire_frame(mut r, raw, now_ms)
+                                        h_ok
+                                    }
+                                    if ok {
+                                        frames_done = frames_done + 1u64
+                                        if qos1_packet_id is .Some(pid) {
+                                            let _ = std.sync.Channel.try_send(ack_ch, MqttAck { session_id, packet_id: pid })
+                                        }
+                                    }
+                                },
+                            },
+                        }
+                    }
+                }
+            }
+
+            std.tasks.Task.join_ok(move broker_task)
+            std.tasks.Task.join_ok(move client_task)
+            std.tasks.Task.join_ok(move consumer_task)
+        }
+
+        assert sub_topics_ok.load(.SeqCst)
+        assert saw_puback.load(.SeqCst)
+
+        let inc_check = shared_rt.with { mut r =>
+            let list = try { r.store.list_incidents(.None, false, 50u64)? } catch {
+                triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => [],
+            }
+            if list.len() == 1u64 {
+                "${list[0].title}|${list[0].severity}"
+            } else {
+                "count:${list.len()}"
+            }
+        }
+        assert inc_check == "Person detected on front_gate|Severity.Critical"
+    }
+}

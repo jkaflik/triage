@@ -17,6 +17,7 @@ pub struct RuntimeConfig {
     pub watchdog_token: str = "",
     pub watchdog_status_token: str = "",
     pub watchdog_instance_id: str = "primary",
+    pub mqtt: MqttClientConfig = MqttClientConfig {},
     pub default_correlation_window_ms: i64 = 900_000,
     pub simulate_push_failure: bool = false,
 }
@@ -75,6 +76,10 @@ pub linear struct Runtime {
     pub seq: u64,
     pub last_heartbeat_ms: i64,
     pub last_sse_keepalive_ms: i64,
+    pub mqtt_connected: bool,
+    pub mqtt_session_id: u64,
+    pub frigate_available: str,
+    pub frigate_session_profile: Option<str>,
     pub pending_sse: Vec<LiveEvent>,
     pub recent_dispatches: Vec<DispatchedNotification>,
     pub callback_log: Vec<triage.core.SourceCallback>,
@@ -89,6 +94,10 @@ pub fn Runtime.open(config: RuntimeConfig) -> Runtime needs { std.sys.Fs } fails
         seq: 0u64,
         last_heartbeat_ms: 0,
         last_sse_keepalive_ms: 0,
+        mqtt_connected: false,
+        mqtt_session_id: 0u64,
+        frigate_available: "unknown",
+        frigate_session_profile: .None,
         pending_sse: [],
         recent_dispatches: [],
         callback_log: [],
@@ -97,7 +106,7 @@ pub fn Runtime.open(config: RuntimeConfig) -> Runtime needs { std.sys.Fs } fails
 }
 
 pub fn Runtime.close(move rt: Runtime) needs { std.sys.Fs } {
-    let Runtime { store, config: _, metrics: m, seq: _, last_heartbeat_ms: _, last_sse_keepalive_ms: _, pending_sse: _, recent_dispatches: _, callback_log: _ } = rt
+    let Runtime { store, config: _, metrics: m, seq: _, last_heartbeat_ms: _, last_sse_keepalive_ms: _, mqtt_connected: _, mqtt_session_id: _, frigate_available: _, frigate_session_profile: _, pending_sse: _, recent_dispatches: _, callback_log: _ } = rt
     triage.store.Store.close(move store)
     ServerMetrics.close(move m)
 }
@@ -232,6 +241,9 @@ pub fn Runtime.ingest_signal(
                 created_at_ms: now_ms,
             }
             rt.store.commit_incident_transition(updated_inc, ev, updated_run, .None, .None)?
+            if !existing.status.is_terminal() && updated_inc.status.is_terminal() {
+                rt.metrics.active_incidents.dec()
+            }
             if outcome.callback is .Some(cb_kind) {
                 rt.record_source_callback(updated_inc, cb_kind, "source:${sig.source_type}", "")
             }
@@ -240,8 +252,8 @@ pub fn Runtime.ingest_signal(
         }
     }
 
-    // Unmatched CLEAR signals MUST NOT open new escalating incidents
-    if sig.kind == .Clear {
+    // Unmatched CLEAR and SUPPRESS signals MUST NOT open new incidents
+    if sig.kind == .Clear || sig.kind == .Suppress {
         return .IgnoredUnmatchedClear
     }
 

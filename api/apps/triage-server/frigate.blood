@@ -13,6 +13,8 @@ pub struct FrigateDetection {
     pub label: str = "person",
     pub sub_label: Option<str> = .None,
     pub top_score: f64 = 0.0,
+    pub score: f64 = 0.0,
+    pub false_positive: bool = false,
     pub current_zones: Vec<str> = [],
     pub entered_zones: Vec<str> = [],
     pub has_snapshot: bool = true,
@@ -29,10 +31,14 @@ pub struct FrigateMqttEvent {
 pub struct FrigateAdapterConfig {
     pub base_url: str = "http://frigate.example.com:5000",
     pub go2rtc_url: str = "http://frigate.example.com:1984",
+    pub mqtt_broker: str = "",
+    pub mqtt_topic_prefix: str = "frigate",
     pub correlation_scope: str = "perimeter",
     pub min_score: f64 = 0.65,
     pub tracked_labels: Vec<str> = ["person"],
+    pub required_zones: Vec<str> = [],
     pub known_sub_labels: Vec<str> = [],
+    pub disarmed_profiles: Vec<str> = ["disarmed"],
     pub require_alarm_armed: bool = true,
     pub alarm_cache_max_stale_ms: i64 = 300_000,
 }
@@ -85,13 +91,20 @@ pub fn build_frigate_snapshot_upstream_url(config: FrigateAdapterConfig, camera:
     .Some("${trim_trailing_slash(config.base_url)}/api/${c}/latest.jpg")
 }
 
-/// Builds the local upstream go2rtc live frame URL for a validated camera ID.
+/// Builds the local upstream go2rtc live frame URL for a validated camera ID
+/// (falls back to Frigate's `/api/<camera>/latest.jpg` when `go2rtc_url` is unset).
 pub fn build_frigate_stream_upstream_url(config: FrigateAdapterConfig, camera: str) -> Option<str> {
-    if !is_safe_camera_id(camera) || config.go2rtc_url.trim().is_empty() {
+    if !is_safe_camera_id(camera) {
         return .None
     }
     let c = camera.trim()
-    .Some("${trim_trailing_slash(config.go2rtc_url)}/api/frame.jpeg?src=${c}")
+    if !config.go2rtc_url.trim().is_empty() {
+        return .Some("${trim_trailing_slash(config.go2rtc_url)}/api/frame.jpeg?src=${c}")
+    }
+    if !config.base_url.trim().is_empty() {
+        return .Some("${trim_trailing_slash(config.base_url)}/api/${c}/latest.jpg")
+    }
+    .None
 }
 
 /// Checks whether a source is enabled in persistent configuration (enabled by default when unconfigured).
@@ -121,8 +134,156 @@ pub fn load_frigate_config(mut store: triage.store.Store, source_id: str) -> (bo
     }
 }
 
+priv fn json_obj_get(keys: buf<str>, values: buf<std.json.Value>, wanted: str) -> Option<std.json.Value> {
+    for i in 0..keys.len() {
+        if keys[i] == wanted {
+            return .Some(values[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn json_val_str(val: Option<std.json.Value>) -> Option<str> {
+    match val {
+        .Some(.Str { value }) => .Some(value.clone()),
+        _ => .None,
+    }
+}
+
+priv fn json_val_bool(val: Option<std.json.Value>, fallback: bool) -> bool {
+    match val {
+        .Some(.Bool { value }) => value,
+        _ => fallback,
+    }
+}
+
+priv fn json_val_f64(val: Option<std.json.Value>) -> f64 {
+    match val {
+        .Some(.Number { value }) => try { std.num.parse_f64(value.text)? } catch { std.Malformed { .. } => 0.0 },
+        _ => 0.0,
+    }
+}
+
+priv fn json_val_str_list(val: Option<std.json.Value>) -> Vec<str> {
+    let out: Vec<str> = []
+    if val is .Some(.List { items }) {
+        for i in 0..items.len() {
+            if items[i] is .Str { value } {
+                let trimmed = value.trim()
+                if !trimmed.is_empty() {
+                    out.push(trimmed)
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn json_val_sub_label(val: Option<std.json.Value>) -> Option<str> {
+    match val {
+        .Some(.Str { value }) => {
+            let trimmed = value.trim()
+            if trimmed.is_empty() { .None } else { .Some(trimmed) }
+        },
+        // Frigate 0.14–0.18 MQTT payloads encode sub_label as ["Name", 0.94] or null.
+        .Some(.List { items }) => {
+            if items.len() > 0u64 {
+                if items[0u64] is .Str { value } {
+                    let trimmed = value.trim()
+                    if !trimmed.is_empty() {
+                        return .Some(trimmed)
+                    }
+                }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+/// Resilient parser for Frigate 0.14–0.18 `frigate/events` MQTT payloads.
+/// Gracefully handles nullable `top_score` / `false_positive`, nested `after.data.score`,
+/// array-encoded `sub_label` (`["Name", score]`), and extra Frigate fields.
+pub fn parse_frigate_mqtt_event(text: str) -> Option<FrigateMqttEvent> {
+    let root = try { std.json.decode<std.json.Value>(text)? } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    let .Object { keys: rkeys, values: rvals } = root else {
+        return .None
+    }
+    let ev_type = json_val_str(json_obj_get(rkeys, rvals, "type")) ?? ""
+    if ev_type.trim().is_empty() {
+        return .None
+    }
+    let .Some(.Object { keys: akeys, values: avals }) = json_obj_get(rkeys, rvals, "after") else {
+        return .None
+    }
+    let id = json_val_str(json_obj_get(akeys, avals, "id")) ?? ""
+    let camera = json_val_str(json_obj_get(akeys, avals, "camera")) ?? ""
+    if id.trim().is_empty() || camera.trim().is_empty() {
+        return .None
+    }
+    let label = json_val_str(json_obj_get(akeys, avals, "label")) ?? "person"
+    let sub_label = json_val_sub_label(json_obj_get(akeys, avals, "sub_label"))
+    let false_positive = json_val_bool(json_obj_get(akeys, avals, "false_positive"), false)
+    let has_snapshot = json_val_bool(json_obj_get(akeys, avals, "has_snapshot"), true)
+    let has_clip = json_val_bool(json_obj_get(akeys, avals, "has_clip"), false)
+
+    let top_score = json_val_f64(json_obj_get(akeys, avals, "top_score"))
+    let score = json_val_f64(json_obj_get(akeys, avals, "score"))
+    if json_obj_get(akeys, avals, "data") is .Some(.Object { keys: dkeys, values: dvals }) {
+        let d_top = json_val_f64(json_obj_get(dkeys, dvals, "top_score"))
+        let d_score = json_val_f64(json_obj_get(dkeys, dvals, "score"))
+        if d_top > top_score {
+            top_score = d_top
+        }
+        if d_score > score {
+            score = d_score
+        }
+    }
+
+    let entered_zones = json_val_str_list(json_obj_get(akeys, avals, "entered_zones"))
+    let current_zones = json_val_str_list(json_obj_get(akeys, avals, "current_zones"))
+    if entered_zones.is_empty() && current_zones.is_empty() {
+        current_zones = json_val_str_list(json_obj_get(akeys, avals, "zones"))
+    }
+
+    .Some(FrigateMqttEvent {
+        r#type: ev_type.trim(),
+        after: FrigateDetection {
+            id: id.trim(),
+            camera: camera.trim(),
+            label: label.trim(),
+            sub_label,
+            top_score,
+            score,
+            false_positive,
+            current_zones,
+            entered_zones,
+            has_snapshot,
+            has_clip,
+        },
+    })
+}
+
+priv fn has_matching_required_zone(det: FrigateDetection, required_zones: [str]) -> bool {
+    if required_zones.is_empty() {
+        return true
+    }
+    for req in required_zones {
+        let wanted = req.trim()
+        if wanted.is_empty() {
+            continue
+        }
+        if det.entered_zones.contains(wanted) || det.current_zones.contains(wanted) {
+            return true
+        }
+    }
+    false
+}
+
 /// Converts a Frigate MQTT event into a normalized `triage.core.Signal` (or `None` if filtered out).
-/// - Known-person `sub_label` or disarmed alarm panel emits `SUPPRESS` (which auto-suppresses within grace window!).
+/// - Known-person `sub_label` or disarmed Frigate profile emits `SUPPRESS` (which auto-suppresses within grace window!).
 /// - `new` -> `TRIGGER`, `update` -> `UPDATE`, `end` -> `CLEAR`.
 /// - Evidence references stay strictly local (`/sources/frigate/cameras/<camera>/snapshot.jpg`).
 pub fn normalize_frigate_event(
@@ -133,6 +294,9 @@ pub fn normalize_frigate_event(
     now_ms: i64,
 ) -> Option<triage.core.Signal> {
     let det = event.after.clone()
+    if det.false_positive {
+        return .None
+    }
     if !config.tracked_labels.is_empty() && !config.tracked_labels.contains(det.label) {
         return .None
     }
@@ -149,6 +313,8 @@ pub fn normalize_frigate_event(
     attrs.insert("frigate_event_id", det.id.clone())
     if !det.entered_zones.is_empty() {
         attrs.insert("zones", std.text.join(det.entered_zones, ","))
+    } else if !det.current_zones.is_empty() {
+        attrs.insert("zones", std.text.join(det.current_zones, ","))
     }
     if det.sub_label is .Some(sl) {
         attrs.insert("sub_label", sl.clone())
@@ -170,6 +336,12 @@ pub fn normalize_frigate_event(
         })
     }
 
+    // Enforce required_zones BEFORE known-person suppression or clear so out-of-zone
+    // detections (e.g. street pedestrians) can never suppress or clear an active in-zone incident.
+    if !has_matching_required_zone(det, config.required_zones) {
+        return .None
+    }
+
     // Check known-person sub_label -> emit SUPPRESS so grace window suppresses false positive
     if det.sub_label is .Some(sl) {
         if config.known_sub_labels.contains(sl) {
@@ -189,9 +361,13 @@ pub fn normalize_frigate_event(
         }
     }
 
-    // Check alarm panel fail-safe armed state
+    // Check Frigate profile / alarm panel fail-safe armed state
     if config.require_alarm_armed {
-        let armed = is_alarm_armed_fail_safe(alarm_cache, now_ms, config.alarm_cache_max_stale_ms)
+        let armed = if config.disarmed_profiles.is_empty() {
+            is_alarm_armed_fail_safe(alarm_cache, now_ms, config.alarm_cache_max_stale_ms)
+        } else {
+            is_frigate_armed_fail_safe(alarm_cache, config.disarmed_profiles, now_ms, config.alarm_cache_max_stale_ms)
+        }
         if !armed {
             return .Some(triage.core.Signal {
                 source_type: "frigate",
@@ -199,8 +375,8 @@ pub fn normalize_frigate_event(
                 correlation_key: corr_key,
                 kind: .Suppress,
                 severity: .Info,
-                title: "Alarm disarmed",
-                summary: "Detection on ${det.camera} suppressed because alarm panel is disarmed",
+                title: "Frigate disarmed",
+                summary: "Detection on ${det.camera} suppressed because Frigate profile is disarmed",
                 attributes: attrs,
                 evidence_refs: refs,
                 occurred_at_ms: now_ms,
@@ -209,7 +385,8 @@ pub fn normalize_frigate_event(
         }
     }
 
-    if det.top_score < config.min_score && event.r#type != "end" {
+    let best_score = if det.top_score >= det.score { det.top_score } else { det.score }
+    if best_score < config.min_score && event.r#type != "end" {
         return .None
     }
 
@@ -218,7 +395,7 @@ pub fn normalize_frigate_event(
         "end" => .Clear,
         _ => .Update,
     }
-    let sev: triage.core.Severity = if det.top_score >= 0.85 { .Critical } else { .High }
+    let sev: triage.core.Severity = if best_score >= 0.85 { .Critical } else { .High }
 
     .Some(triage.core.Signal {
         source_type: "frigate",
