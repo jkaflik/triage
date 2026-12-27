@@ -232,86 +232,91 @@ priv fn auth_request_with_runtime(
     fail .Unauthenticated
 }
 
+/// Registers all HTTP routes for `TriageExchange` using Blood's `{param}` path syntax.
+pub fn register_triage_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    b.add(.Get, "/healthz", R_HEALTHZ)?
+    b.add(.Get, "/metrics", R_METRICS)?
+    b.add(.Get, "/events", R_EVENTS)?
+    b.add(.Post, "/mcp", R_MCP)?
+    b.add(.Get, "/api/operations", R_OPERATIONS)?
+    b.add(.Get, "/api/audit", R_AUDIT)?
+    b.add(.Get, "/api/auth/config", R_AUTH_CONFIG)?
+    b.add(.Get, "/api/auth/me", R_AUTH_ME)?
+    b.add(.Post, "/api/ops/{operation_id}", R_GENERIC_OP)?
+
+    b.add(.Get, "/api/incidents", R_INCIDENTS_LIST)?
+    b.add(.Get, "/api/incidents/{id}", R_INCIDENTS_GET)?
+    b.add(.Get, "/api/incidents/{id}/timeline", R_INCIDENTS_TIMELINE)?
+    b.add(.Post, "/api/incidents/{id}/ack", R_INCIDENTS_ACK)?
+    b.add(.Post, "/api/incidents/{id}/false-alarm", R_INCIDENTS_FALSE_ALARM)?
+    b.add(.Post, "/api/incidents/{id}/escalate", R_INCIDENTS_ESCALATE)?
+    b.add(.Post, "/api/incidents/{id}/resolve", R_INCIDENTS_RESOLVE)?
+    b.add(.Post, "/api/incidents/{id}/notes", R_INCIDENTS_NOTES)?
+
+    b.add(.Get, "/api/devices", R_DEVICES_LIST)?
+    b.add(.Post, "/api/devices", R_DEVICES_REGISTER)?
+    b.add(.Delete, "/api/devices/{id}", R_DEVICES_DELETE)?
+    b.add(.Post, "/api/devices/{id}/test-push", R_DEVICES_TEST_PUSH)?
+
+    b.add(.Get, "/api/contacts", R_CONTACTS_LIST)?
+    b.add(.Post, "/api/contacts", R_CONTACTS_CREATE)?
+    b.add(.Put, "/api/contacts/{id}", R_CONTACTS_UPDATE)?
+    b.add(.Delete, "/api/contacts/{id}", R_CONTACTS_DELETE)?
+    b.add(.Get, "/api/contact-groups", R_GROUPS_LIST)?
+    b.add(.Post, "/api/contact-groups", R_GROUPS_CREATE)?
+
+    b.add(.Get, "/api/templates", R_TEMPLATES_LIST)?
+    b.add(.Post, "/api/templates", R_TEMPLATES_CREATE)?
+    b.add(.Put, "/api/templates/{id}", R_TEMPLATES_UPDATE)?
+    b.add(.Delete, "/api/templates/{id}", R_TEMPLATES_DELETE)?
+
+    b.add(.Get, "/api/escalation-paths", R_PATHS_LIST)?
+    b.add(.Post, "/api/escalation-paths", R_PATHS_CREATE)?
+    b.add(.Put, "/api/escalation-paths/{id}", R_PATHS_UPDATE)?
+    b.add(.Delete, "/api/escalation-paths/{id}", R_PATHS_DELETE)?
+
+    b.add(.Get, "/api/routing-rules", R_RULES_LIST)?
+    b.add(.Post, "/api/routing-rules", R_RULES_CREATE)?
+    b.add(.Put, "/api/routing-rules/{id}", R_RULES_UPDATE)?
+    b.add(.Delete, "/api/routing-rules/{id}", R_RULES_DELETE)?
+
+    b.add(.Get, "/api/sources", R_SOURCES_LIST)?
+    b.add(.Get, "/api/sources/status", R_SOURCES_STATUS)?
+    b.add(.Get, "/api/sources/{type}/{id}/config", R_SOURCES_CFG_GET)?
+    b.add(.Put, "/api/sources/{type}/{id}/config", R_SOURCES_CFG_PUT)?
+    b.add(.Get, "/api/channels/hardware-sms/status", R_SMS_STATUS)?
+    b.add(.Post, "/api/channels/hardware-sms/test", R_SMS_TEST)?
+
+    b.add(.Post, "/api/test-incidents/start", R_SIM_START)?
+    b.add(.Post, "/api/test-incidents/{id}/signals", R_SIM_INJECT)?
+    b.add(.Post, "/api/test-incidents/tick", R_SIM_TICK)?
+
+    // MCP OAuth 2.1 Discovery & Dynamic Client Registration (RFC 9728, RFC 8414, RFC 7591)
+    b.add(.Get, "/.well-known/oauth-protected-resource", R_OAUTH_PR_META)?
+    b.add(.Get, "/.well-known/oauth-authorization-server", R_OAUTH_AS_META)?
+    b.add(.Post, "/oauth/register", R_OAUTH_REGISTER)?
+    b.add(.Get, "/oauth/authorize", R_OAUTH_AUTHORIZE)?
+    b.add(.Post, "/oauth/authorize", R_OAUTH_AUTHORIZE_POST)?
+    b.add(.Post, "/oauth/token", R_OAUTH_TOKEN)?
+
+    // Source webhooks & local authenticated media endpoints
+    b.add(.Post, "/webhooks/alertmanager", R_WH_ALERTMANAGER)?
+    b.add(.Post, "/webhooks/frigate", R_WH_FRIGATE)?
+    b.add(.Post, "/webhooks/sms-inbound", R_WH_SMS_INBOUND)?
+    b.add(.Post, "/webhooks/mqtt-frame", R_WH_MQTT_FRAME)?
+    b.add(.Get, "/sources/frigate/cameras/{camera}/info", R_FRIGATE_CAM_INFO)?
+    b.add(.Get, "/sources/frigate/cameras/{camera}/snapshot.jpg", R_FRIGATE_CAM_SNAPSHOT)?
+    b.add(.Get, "/sources/frigate/cameras/{camera}/stream", R_FRIGATE_CAM_STREAM)?
+
+    b.add(.Options, "/sources/*rest", R_OPTIONS_SOURCES)?
+    b.add(.Options, "/events", R_OPTIONS_EVENTS)?
+    b.add(.Options, "/api/*rest", R_OPTIONS_PREFLIGHT)?
+}
+
 /// Primary HTTP `Exchange` layer serving `/healthz`, `/metrics`, `/events` (SSE), `/mcp`, OAuth 2.1 DCR, webhooks, and `/api/*`.
 pub layer TriageExchange(runtime: view std.sync.Mutex<Runtime>): http.Exchange needs { http.SseHub, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-        b.add(.Get, "/healthz", R_HEALTHZ)?
-        b.add(.Get, "/metrics", R_METRICS)?
-        b.add(.Get, "/events", R_EVENTS)?
-        b.add(.Post, "/mcp", R_MCP)?
-        b.add(.Get, "/api/operations", R_OPERATIONS)?
-        b.add(.Get, "/api/audit", R_AUDIT)?
-        b.add(.Get, "/api/auth/config", R_AUTH_CONFIG)?
-        b.add(.Get, "/api/auth/me", R_AUTH_ME)?
-        b.add(.Post, "/api/ops/:operation_id", R_GENERIC_OP)?
-
-        b.add(.Get, "/api/incidents", R_INCIDENTS_LIST)?
-        b.add(.Get, "/api/incidents/:id", R_INCIDENTS_GET)?
-        b.add(.Get, "/api/incidents/:id/timeline", R_INCIDENTS_TIMELINE)?
-        b.add(.Post, "/api/incidents/:id/ack", R_INCIDENTS_ACK)?
-        b.add(.Post, "/api/incidents/:id/false-alarm", R_INCIDENTS_FALSE_ALARM)?
-        b.add(.Post, "/api/incidents/:id/escalate", R_INCIDENTS_ESCALATE)?
-        b.add(.Post, "/api/incidents/:id/resolve", R_INCIDENTS_RESOLVE)?
-        b.add(.Post, "/api/incidents/:id/notes", R_INCIDENTS_NOTES)?
-
-        b.add(.Get, "/api/devices", R_DEVICES_LIST)?
-        b.add(.Post, "/api/devices", R_DEVICES_REGISTER)?
-        b.add(.Delete, "/api/devices/:id", R_DEVICES_DELETE)?
-        b.add(.Post, "/api/devices/:id/test-push", R_DEVICES_TEST_PUSH)?
-
-        b.add(.Get, "/api/contacts", R_CONTACTS_LIST)?
-        b.add(.Post, "/api/contacts", R_CONTACTS_CREATE)?
-        b.add(.Put, "/api/contacts/:id", R_CONTACTS_UPDATE)?
-        b.add(.Delete, "/api/contacts/:id", R_CONTACTS_DELETE)?
-        b.add(.Get, "/api/contact-groups", R_GROUPS_LIST)?
-        b.add(.Post, "/api/contact-groups", R_GROUPS_CREATE)?
-
-        b.add(.Get, "/api/templates", R_TEMPLATES_LIST)?
-        b.add(.Post, "/api/templates", R_TEMPLATES_CREATE)?
-        b.add(.Put, "/api/templates/:id", R_TEMPLATES_UPDATE)?
-        b.add(.Delete, "/api/templates/:id", R_TEMPLATES_DELETE)?
-
-        b.add(.Get, "/api/escalation-paths", R_PATHS_LIST)?
-        b.add(.Post, "/api/escalation-paths", R_PATHS_CREATE)?
-        b.add(.Put, "/api/escalation-paths/:id", R_PATHS_UPDATE)?
-        b.add(.Delete, "/api/escalation-paths/:id", R_PATHS_DELETE)?
-
-        b.add(.Get, "/api/routing-rules", R_RULES_LIST)?
-        b.add(.Post, "/api/routing-rules", R_RULES_CREATE)?
-        b.add(.Put, "/api/routing-rules/:id", R_RULES_UPDATE)?
-        b.add(.Delete, "/api/routing-rules/:id", R_RULES_DELETE)?
-
-        b.add(.Get, "/api/sources", R_SOURCES_LIST)?
-        b.add(.Get, "/api/sources/status", R_SOURCES_STATUS)?
-        b.add(.Get, "/api/sources/:type/:id/config", R_SOURCES_CFG_GET)?
-        b.add(.Put, "/api/sources/:type/:id/config", R_SOURCES_CFG_PUT)?
-        b.add(.Get, "/api/channels/hardware-sms/status", R_SMS_STATUS)?
-        b.add(.Post, "/api/channels/hardware-sms/test", R_SMS_TEST)?
-
-        b.add(.Post, "/api/test-incidents/start", R_SIM_START)?
-        b.add(.Post, "/api/test-incidents/:id/signals", R_SIM_INJECT)?
-        b.add(.Post, "/api/test-incidents/tick", R_SIM_TICK)?
-
-        // MCP OAuth 2.1 Discovery & Dynamic Client Registration (RFC 9728, RFC 8414, RFC 7591)
-        b.add(.Get, "/.well-known/oauth-protected-resource", R_OAUTH_PR_META)?
-        b.add(.Get, "/.well-known/oauth-authorization-server", R_OAUTH_AS_META)?
-        b.add(.Post, "/oauth/register", R_OAUTH_REGISTER)?
-        b.add(.Get, "/oauth/authorize", R_OAUTH_AUTHORIZE)?
-        b.add(.Post, "/oauth/authorize", R_OAUTH_AUTHORIZE_POST)?
-        b.add(.Post, "/oauth/token", R_OAUTH_TOKEN)?
-
-        // Source webhooks & local authenticated media endpoints
-        b.add(.Post, "/webhooks/alertmanager", R_WH_ALERTMANAGER)?
-        b.add(.Post, "/webhooks/frigate", R_WH_FRIGATE)?
-        b.add(.Post, "/webhooks/sms-inbound", R_WH_SMS_INBOUND)?
-        b.add(.Post, "/webhooks/mqtt-frame", R_WH_MQTT_FRAME)?
-        b.add(.Get, "/sources/frigate/cameras/:camera/info", R_FRIGATE_CAM_INFO)?
-        b.add(.Get, "/sources/frigate/cameras/:camera/snapshot.jpg", R_FRIGATE_CAM_SNAPSHOT)?
-        b.add(.Get, "/sources/frigate/cameras/:camera/stream", R_FRIGATE_CAM_STREAM)?
-
-        b.add(.Options, "/sources/*rest", R_OPTIONS_SOURCES)?
-        b.add(.Options, "/events", R_OPTIONS_EVENTS)?
-        b.add(.Options, "/api/*rest", R_OPTIONS_PREFLIGHT)?
+        register_triage_routes(mut b)?
     }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
@@ -710,12 +715,16 @@ pub layer TriageExchange(runtime: view std.sync.Mutex<Runtime>): http.Exchange n
 pub layer TriageTicker(runtime: view std.sync.Mutex<Runtime>): http.Ticker needs { http.SseHub, http.Client, std.sys.Fs, std.sys.Clock } {
     fn on_tick(_mono_ms: u64) -> http.TickAction {
         let now_ms = current_wall_ms()
-        let (events, hb_info) = runtime.with { mut rt =>
+        let (events, send_keepalive, hb_info) = runtime.with { mut rt =>
             let _ = try { rt.run_due_escalations(now_ms)? } catch {
                 triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => 0u64,
             }
             let _ = try { rt.reconcile_pending_cancels(now_ms)? } catch {
                 triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => 0u64,
+            }
+            let should_keepalive = (now_ms - rt.last_sse_keepalive_ms) >= 15_000
+            if should_keepalive {
+                rt.last_sse_keepalive_ms = now_ms
             }
             let should_hb = !rt.config.watchdog_url.trim().is_empty() && (now_ms - rt.last_heartbeat_ms) >= 30_000
             let hb: Option<(str, str, str, i64)> = if should_hb {
@@ -729,9 +738,16 @@ pub layer TriageTicker(runtime: view std.sync.Mutex<Runtime>): http.Ticker needs
             } else {
                 .None
             }
-            (rt.drain_sse(), hb)
+            (rt.drain_sse(), should_keepalive, hb)
         }
         flush_sse_events(events)
+        if send_keepalive && http.SseHub.subscriber_count("events") > 0u64 {
+            let _ = http.SseHub.publish("events", http.SseFrame {
+                event: "heartbeat",
+                id: "",
+                data: "{}",
+            })
+        }
         if hb_info is .Some(info) {
             let _ = send_watchdog_heartbeat(info.0, info.1, info.2, info.3, now_ms)
         }

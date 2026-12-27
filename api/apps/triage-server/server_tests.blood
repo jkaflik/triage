@@ -667,3 +667,120 @@ test "frigate camera proxy urls and persisted source config" {
         assert build_frigate_stream_upstream_url(cfg_after, "garden-1") == .Some("http://nvr.local.example:1984/api/frame.jpeg?src=garden-1")
     }
 }
+
+test "HTTP router compiles and matches parameterized routes with {param} captures" {
+    let builder = http.RouterBuilder.new()
+    register_triage_routes(mut builder)?
+    let router = builder.compile()?
+    let spans: [http.ParamSpan; 16] = [http.ParamSpan { off: 0u32, len: 0u32 }; 16]
+
+    let m_ack = router.match_bytes(.Post, std.bytes.of_str("/api/incidents/inc_42/ack"), mut spans)
+    assert m_ack is .Found { index: _, param_count: 1u8 }
+    assert std.text.from_utf8_lossy(std.bytes.of_str("/api/incidents/inc_42/ack")[spans[0].off.to_u64()..(spans[0].off + spans[0].len).to_u64()]) == "inc_42"
+
+    let m_op = router.match_bytes(.Post, std.bytes.of_str("/api/ops/alertmanager_create_silence"), mut spans)
+    assert m_op is .Found { index: _, param_count: 1u8 }
+    assert std.text.from_utf8_lossy(std.bytes.of_str("/api/ops/alertmanager_create_silence")[spans[0].off.to_u64()..(spans[0].off + spans[0].len).to_u64()]) == "alertmanager_create_silence"
+
+    let m_src = router.match_bytes(.Put, std.bytes.of_str("/api/sources/frigate/default/config"), mut spans)
+    assert m_src is .Found { index: _, param_count: 2u8 }
+    assert std.text.from_utf8_lossy(std.bytes.of_str("/api/sources/frigate/default/config")[spans[0].off.to_u64()..(spans[0].off + spans[0].len).to_u64()]) == "frigate"
+    assert std.text.from_utf8_lossy(std.bytes.of_str("/api/sources/frigate/default/config")[spans[1].off.to_u64()..(spans[1].off + spans[1].len).to_u64()]) == "default"
+
+    let m_cam = router.match_bytes(.Get, std.bytes.of_str("/sources/frigate/cameras/front_gate/snapshot.jpg"), mut spans)
+    assert m_cam is .Found { index: _, param_count: 1u8 }
+    assert std.text.from_utf8_lossy(std.bytes.of_str("/sources/frigate/cameras/front_gate/snapshot.jpg")[spans[0].off.to_u64()..(spans[0].off + spans[0].len).to_u64()]) == "front_gate"
+
+    let m_dev = router.match_bytes(.Post, std.bytes.of_str("/api/devices/dev_99/test-push"), mut spans)
+    assert m_dev is .Found { index: _, param_count: 1u8 }
+    assert std.text.from_utf8_lossy(std.bytes.of_str("/api/devices/dev_99/test-push")[spans[0].off.to_u64()..(spans[0].off + spans[0].len).to_u64()]) == "dev_99"
+}
+
+test "alertmanager_create_silence enforces source type, real matchers, and real dispatch without bogus timeline entries" {
+    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        let dir = std.r#test.TempDir.with_prefix("triage-silence-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+        let cfg = test_config(db_path)
+        cfg.alertmanager_url = ""
+        let rt = Runtime.open(cfg)?
+        defer { Runtime.close(move rt) }
+        let t0: i64 = 1_767_100_000_000
+        let admin = Principal {
+            actor: "admin",
+            scopes: [.IncidentsRead, .IncidentsWrite, .SimulatorWrite],
+            auth_method: "test",
+        }
+
+        // 1. Frigate incident MUST be rejected for Alertmanager silence
+        let .Created(frigate_inc) = rt.ingest_signal(triage.core.Signal {
+            source_type: "frigate",
+            correlation_key: "cam-front-1",
+            kind: .Trigger,
+            severity: .High,
+            title: "Person at front gate",
+        }, t0, false, 1u32)? else {
+            assert false
+            return
+        }
+        let res_frigate = execute_operation(
+            mut rt,
+            admin,
+            "alertmanager_create_silence",
+            "{\"incident_id\":\"${frigate_inc.id}\",\"duration_sec\":7200}",
+            .Some("idem-sil-frigate"),
+            t0 + 1_000,
+        )
+        assert res_frigate.status == 400u16
+        assert res_frigate.body_json.contains("invalid_source")
+
+        // 2. Alertmanager incident without alertname/instance labels MUST NOT fall back to title
+        let .Created(am_nolabel) = rt.ingest_signal(triage.core.Signal {
+            source_type: "alertmanager",
+            correlation_key: "am-nolabel",
+            kind: .Trigger,
+            severity: .Warning,
+            title: "Generic alert",
+        }, t0 + 2_000, false, 1u32)? else {
+            assert false
+            return
+        }
+        let res_nolabel = execute_operation(
+            mut rt,
+            admin,
+            "alertmanager_create_silence",
+            "{\"incident_id\":\"${am_nolabel.id}\",\"duration_sec\":7200}",
+            .Some("idem-sil-nolabel"),
+            t0 + 3_000,
+        )
+        assert res_nolabel.status == 400u16
+        assert res_nolabel.body_json.contains("missing_matchers")
+
+        // 3. Valid Alertmanager incident with unconfigured alertmanager_url MUST return 503 and log NO silence event
+        let attrs: Map<str, str> = Map.new()
+        attrs.insert("alertname", "UpsOnBattery")
+        let .Created(am_inc) = rt.ingest_signal(triage.core.Signal {
+            source_type: "alertmanager",
+            correlation_key: "am-ups",
+            kind: .Trigger,
+            severity: .Critical,
+            title: "UPS on battery",
+            attributes: attrs,
+        }, t0 + 4_000, false, 1u32)? else {
+            assert false
+            return
+        }
+        let before_events = rt.store.list_incident_events(am_inc.id)?.len()
+        let res_unconf = execute_operation(
+            mut rt,
+            admin,
+            "alertmanager_create_silence",
+            "{\"incident_id\":\"${am_inc.id}\",\"duration_sec\":7200}",
+            .Some("idem-sil-unconf"),
+            t0 + 5_000,
+        )
+        assert res_unconf.status == 503u16
+        assert res_unconf.body_json.contains("alertmanager_unconfigured")
+        assert rt.store.list_incident_events(am_inc.id)?.len() == before_events
+    }
+}

@@ -18,8 +18,9 @@ const (
 	PushTypeCritical     = "critical"
 	PushTypeLiveActivity = "liveactivity"
 
-	CategoryIncident         = "TRIAGE_INCIDENT"
-	CategoryIncidentCritical = "TRIAGE_INCIDENT_CRITICAL"
+	CategoryIncident             = "TRIAGE_INCIDENT"
+	CategoryIncidentAlertmanager = "TRIAGE_INCIDENT_ALERTMANAGER"
+	CategoryIncidentCritical     = "TRIAGE_INCIDENT_CRITICAL"
 
 	EnvironmentProduction = "production"
 	EnvironmentSandbox    = "sandbox"
@@ -42,6 +43,7 @@ type SendRequest struct {
 	Subtitle          string `json:"subtitle,omitempty"`
 	Body              string `json:"body,omitempty"`
 	IncidentID        string `json:"incident_id,omitempty"`
+	SourceType        string `json:"source_type,omitempty"`
 	Severity          string `json:"severity,omitempty"`
 	IsTest            bool   `json:"is_test,omitempty"`
 	EscalationStep    any    `json:"escalation_step,omitempty"`
@@ -147,6 +149,7 @@ func validateRequestStrings(req SendRequest) error {
 		req.Subtitle,
 		req.Body,
 		req.IncidentID,
+		req.SourceType,
 		req.Severity,
 		req.InterruptionLevel,
 		req.Event,
@@ -515,7 +518,12 @@ func buildAlertPayload(req SendRequest, critical bool) (map[string]any, map[stri
 		}
 		aps["sound"] = "default"
 		aps["interruption-level"] = level
-		aps["category"] = CategoryIncident
+		sourceType := strings.ToLower(strings.TrimSpace(req.SourceType))
+		if sourceType == "alertmanager" {
+			aps["category"] = CategoryIncidentAlertmanager
+		} else {
+			aps["category"] = CategoryIncident
+		}
 	}
 	if req.IncidentID != "" {
 		aps["thread-id"] = req.IncidentID
@@ -530,6 +538,9 @@ func buildAlertPayload(req SendRequest, critical bool) (map[string]any, map[stri
 		"severity":        req.Severity,
 		"is_test":         req.IsTest,
 		"escalation_step": step,
+	}
+	if sourceType := strings.ToLower(strings.TrimSpace(req.SourceType)); sourceType != "" {
+		custom["source_type"] = sourceType
 	}
 	return aps, custom, nil
 }

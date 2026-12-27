@@ -89,6 +89,48 @@ func TestPrepareAlertPayloadAndHeaders(t *testing.T) {
 	}
 }
 
+func TestPrepareAlertAlertmanagerCategory(t *testing.T) {
+	client, _ := newTestClient(t, "", nil)
+	prepared, err := client.Prepare(SendRequest{
+		DeviceToken:       "am-token",
+		PushType:          "alert",
+		Title:             "UPS on battery",
+		Body:              "Power loss detected",
+		IncidentID:        "inc_am_1",
+		SourceType:        "alertmanager",
+		Severity:          "high",
+		InterruptionLevel: "time-sensitive",
+	})
+	if err != nil {
+		t.Fatalf("prepare alertmanager alert: %v", err)
+	}
+	payload := decodePayload(t, prepared.Body)
+	aps := payload["aps"].(map[string]any)
+	if aps["category"] != CategoryIncidentAlertmanager {
+		t.Fatalf("expected %q category, got %v", CategoryIncidentAlertmanager, aps["category"])
+	}
+	if payload["source_type"] != "alertmanager" {
+		t.Fatalf("expected source_type alertmanager, got %v", payload["source_type"])
+	}
+
+	// Non-alertmanager alerts keep generic category without SILENCE_2H.
+	frigatePrepared, err := client.Prepare(SendRequest{
+		DeviceToken: "frigate-token",
+		PushType:    "alert",
+		Body:        "Person detected",
+		IncidentID:  "inc_fr_1",
+		SourceType:  "frigate",
+	})
+	if err != nil {
+		t.Fatalf("prepare frigate alert: %v", err)
+	}
+	frigatePayload := decodePayload(t, frigatePrepared.Body)
+	frigateAPS := frigatePayload["aps"].(map[string]any)
+	if frigateAPS["category"] != CategoryIncident {
+		t.Fatalf("expected %q category for frigate, got %v", CategoryIncident, frigateAPS["category"])
+	}
+}
+
 func TestPrepareAlertDefaultsAndEnvironment(t *testing.T) {
 	client, _ := newTestClient(t, "", nil)
 	prepared, err := client.Prepare(SendRequest{
