@@ -1,0 +1,80 @@
+namespace triage.core
+
+/// A local-only reference to supporting media or external diagnostic context.
+/// Evidence references are NEVER embedded as images/clips into outbound APNs or SMS payloads.
+@derive(Eq, Show, std.Json)
+pub struct EvidenceRef {
+    pub kind: str,
+    pub id: str,
+    pub label: str,
+    pub local_path: str = "",
+}
+
+/// Source-agnostic normalized signal ingested by the Triage core engine.
+@derive(Eq, Show, std.Json)
+pub struct Signal {
+    pub source_type: str,
+    pub source_id: str = "",
+    pub correlation_key: str,
+    pub kind: SignalKind,
+    pub severity: Severity,
+    pub title: str,
+    pub summary: str = "",
+    pub attributes: Map<str, str> = Map.new(),
+    pub evidence_refs: Vec<EvidenceRef> = [],
+    pub occurred_at_ms: i64 = 0,
+    pub is_test: bool = false,
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum SourceCallbackKind {
+    Ack,
+    FalseAlarm,
+    Resolve,
+}
+
+/// Lifecycle callback dispatched from the core incident engine back to a source adapter.
+@derive(Eq, Show, std.Json)
+pub struct SourceCallback {
+    pub kind: SourceCallbackKind,
+    pub incident_id: str,
+    pub source_type: str,
+    pub source_id: str,
+    pub correlation_key: str,
+    pub actor: str,
+    pub note: str = "",
+    pub attributes: Map<str, str> = Map.new(),
+    pub is_test: bool = false,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct SourceCapabilities {
+    pub supports_ack_callback: bool = false,
+    pub supports_false_alarm_callback: bool = false,
+    pub supports_resolve_callback: bool = false,
+    pub supports_silence: bool = false,
+    pub supports_live_media: bool = false,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SourceHealth {
+    pub source_type: str,
+    pub source_id: str,
+    pub healthy: bool,
+    pub status_message: str,
+    pub last_signal_at_ms: Option<i64> = .None,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CallbackResult {
+    pub accepted: bool,
+    pub detail: str = "",
+}
+
+/// Pure source adapter contract implemented by integrations (e.g. Alertmanager, Frigate).
+/// The core incident engine interacts with sources strictly through normalized Signals and callbacks.
+pub trait SourceAdapter {
+    fn source_type(adapter: Self) -> str;
+    fn capabilities(adapter: Self) -> SourceCapabilities;
+    fn on_callback(mut adapter: Self, cb: SourceCallback) -> CallbackResult;
+}

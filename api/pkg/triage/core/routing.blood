@@ -1,0 +1,270 @@
+namespace triage.core
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum MatchOp {
+    Equals,
+    InList,
+    Prefix,
+    Contains,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AttributeCondition {
+    pub key: str,
+    pub op: MatchOp,
+    pub value: str = "",
+    pub values: Vec<str> = [],
+}
+
+/// Minute-of-day window `[start_minute, end_minute)` in 0..1440.
+/// Supports overnight wraparound (e.g. start=1320 (22:00), end=360 (06:00)).
+@derive(Copy, Eq, Show, std.Json)
+pub struct TimeWindow {
+    pub start_minute: u16,
+    pub end_minute: u16,
+}
+
+pub fn TimeWindow.contains(w: TimeWindow, minute_of_day: u16) -> bool {
+    let m = minute_of_day % 1440u16
+    let s = w.start_minute % 1440u16
+    let e = w.end_minute % 1440u16
+    if s == e {
+        return true
+    }
+    if s < e {
+        m >= s && m < e
+    } else {
+        m >= s || m < e
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Contact {
+    pub id: str,
+    pub name: str,
+    pub role: str = "responder",
+    pub phone: str = "",
+    pub push_enabled: bool = true,
+    pub sms_enabled: bool = true,
+    pub is_external: bool = false,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ContactGroup {
+    pub id: str,
+    pub name: str,
+    pub member_contact_ids: Vec<str> = [],
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MessageTemplate {
+    pub id: str,
+    pub name: str,
+    pub channel: ChannelKind,
+    pub title_template: str = "",
+    pub body_template: str,
+    pub max_length: u64 = 480u64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct EscalationStep {
+    pub step_index: u32,
+    pub delay_sec: u64,
+    pub channel: ChannelKind,
+    pub target_contact_ids: Vec<str> = [],
+    pub target_group_ids: Vec<str> = [],
+    pub template_id: str,
+    pub repeat_every_sec: Option<u64> = .None,
+    pub on_delivery_error: OnDeliveryError = .AdvanceImmediately,
+    pub cancel_template_id: Option<str> = .None,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct EscalationPath {
+    pub id: str,
+    pub name: str,
+    pub description: str = "",
+    pub steps: Vec<EscalationStep> = [],
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RoutingRule {
+    pub id: str,
+    pub name: str,
+    pub priority: i32 = 100,
+    pub enabled: bool = true,
+    /// Empty string matches any source_type.
+    pub source_type: str = "",
+    pub min_severity: Option<Severity> = .None,
+    pub conditions: Vec<AttributeCondition> = [],
+    pub time_window: Option<TimeWindow> = .None,
+    pub escalation_path_id: str,
+    pub grace_window_sec: u64 = 0u64,
+    pub requires_ack: bool = true,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RoutingDecision {
+    pub rule_id: str,
+    pub rule_name: str,
+    pub priority: i32,
+    pub escalation_path_id: str,
+    pub grace_window_sec: u64,
+    pub requires_ack: bool,
+}
+
+pub fn matches_condition(attrs: Map<str, str>, cond: AttributeCondition) -> bool {
+    let .Some(actual) = attrs.lookup(cond.key) else {
+        return false
+    }
+    match cond.op {
+        .Equals => actual == cond.value,
+        .InList => {
+            for item in cond.values {
+                if actual == item {
+                    return true
+                }
+            }
+            false
+        },
+        .Prefix => actual.starts_with(cond.value),
+        .Contains => actual.contains(cond.value),
+    }
+}
+
+pub fn matches_rule(rule: RoutingRule, source_type: str, severity: Severity, attrs: Map<str, str>, minute_of_day: u16) -> bool {
+    if !rule.enabled {
+        return false
+    }
+    if !rule.source_type.is_empty() && rule.source_type != source_type {
+        return false
+    }
+    if rule.min_severity is .Some(min_sev) {
+        if severity.rank() < min_sev.rank() {
+            return false
+        }
+    }
+    if rule.time_window is .Some(win) {
+        if !win.contains(minute_of_day) {
+            return false
+        }
+    }
+    for cond in rule.conditions {
+        if !matches_condition(attrs, cond) {
+            return false
+        }
+    }
+    true
+}
+
+/// Evaluates routing rules in ascending priority order (lowest number wins; deterministic tie-break by id).
+pub fn evaluate_routing(
+    rules: [RoutingRule],
+    source_type: str,
+    severity: Severity,
+    attrs: Map<str, str>,
+    minute_of_day: u16,
+) -> Option<RoutingDecision> {
+    let best: Option<RoutingRule> = .None
+    for i in 0..rules.len() {
+        let r = rules[i].clone()
+        if !matches_rule(r, source_type, severity, attrs, minute_of_day) {
+            continue
+        }
+        match best {
+            .None => {
+                best = .Some(r)
+            },
+            .Some(cur) => {
+                if r.priority < cur.priority || (r.priority == cur.priority && r.id < cur.id) {
+                    best = .Some(r)
+                }
+            },
+        }
+    }
+    match best {
+        .Some(r) => .Some(RoutingDecision {
+            rule_id: r.id,
+            rule_name: r.name,
+            priority: r.priority,
+            escalation_path_id: r.escalation_path_id,
+            grace_window_sec: r.grace_window_sec,
+            requires_ack: r.requires_ack,
+        }),
+        .None => .None,
+    }
+}
+
+/// Checks if a new routing decision represents a dynamic escalation upgrade
+/// (different path with higher priority / lower numeric priority value) after an UPDATE signal.
+pub fn should_upgrade_escalation(
+    current_rule_id: Option<str>,
+    current_path_id: Option<str>,
+    current_priority: Option<i32>,
+    next_decision: RoutingDecision,
+) -> bool {
+    match current_path_id {
+        .None => true,
+        .Some(cur_path) => {
+            if cur_path == next_decision.escalation_path_id {
+                return false
+            }
+            match current_priority {
+                .Some(cur_prio) => next_decision.priority < cur_prio,
+                .None => match current_rule_id {
+                    .Some(cur_rule) => cur_rule != next_decision.rule_id,
+                    .None => true,
+                },
+            }
+        },
+    }
+}
+
+/// Sanitizes rendered text so outbound APNs and Hardware SMS carry strictly clean,
+/// single-line/plain text (no raw control characters, no embedded media blobs).
+pub fn sanitize_plain_text(input: str, max_length: u64) -> str {
+    let out = ""
+    let prev_space = false
+    for ch in input.chars() {
+        if ch == 10u32 || ch == 13u32 || ch == 9u32 || ch == 32u32 {
+            if !prev_space && !out.is_empty() {
+                out.push(" ")
+                prev_space = true
+            }
+        } else if ch >= 32u32 && ch != 127u32 {
+            std.text.push_scalar(mut out, ch)
+            prev_space = false
+        }
+    }
+    let trimmed = out.trim()
+    if max_length > 0u64 && trimmed.len() > max_length {
+        let cut = trimmed.floor_char_boundary(max_length)
+        trimmed[0..cut].clone()
+    } else {
+        trimmed.clone()
+    }
+}
+
+/// Renders a text-only notification template against an incident.
+/// Privacy-by-design: never interpolates media bytes or camera stream URLs.
+pub fn render_template(template: str, inc: Incident, max_length: u64) -> str {
+    let rendered = template.clone()
+    rendered = rendered.replace("{{incident_id}}", inc.id)
+    rendered = rendered.replace("{{title}}", inc.title)
+    rendered = rendered.replace("{{summary}}", inc.summary)
+    rendered = rendered.replace("{{severity}}", inc.severity.as_str())
+    rendered = rendered.replace("{{source_type}}", inc.source_type)
+    rendered = rendered.replace("{{status}}", inc.status.as_str())
+    rendered = rendered.replace("{{activity_state}}", inc.activity_state.as_str())
+    rendered = rendered.replace("{{correlation_key}}", inc.correlation_key)
+
+    let keys = inc.attributes.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        let .Some(v) = inc.attributes.lookup(k) else { continue }
+        let placeholder = "{{attr.${k}}}"
+        rendered = rendered.replace(placeholder, v)
+    }
+
+    sanitize_plain_text(rendered, max_length)
+}

@@ -1,14 +1,198 @@
 namespace triage.store
 
+pub const CURRENT_SCHEMA_VERSION: i64 = 1
+
+@derive(Eq, Show)
+pub enum Error {
+    Db(str),
+    Decode(str),
+    NotFound(str),
+    Conflict(str),
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DeviceRecord {
+    pub id: str,
+    pub contact_id: str,
+    pub name: str,
+    pub platform: str = "ios",
+    pub apns_token: str,
+    pub environment: str = "production",
+    pub critical_alerts_enabled: bool = false,
+    pub live_activities_enabled: bool = false,
+    pub push_to_start_token: str = "",
+    pub registered_at_ms: i64 = 0,
+    pub last_seen_at_ms: i64 = 0,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct IdempotencyRecord {
+    pub key: str,
+    pub operation_id: str,
+    pub actor: str,
+    pub request_hash: str,
+    pub response_json: str,
+    pub status_code: i64 = 200,
+    pub created_at_ms: i64 = 0,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AuditEntry {
+    pub id: str,
+    pub operation_id: str,
+    pub actor: str,
+    pub scope: str,
+    pub target_id: str = "",
+    pub idempotency_key: Option<str> = .None,
+    pub outcome: str = "ok",
+    pub detail_json: str = "{}",
+    pub created_at_ms: i64 = 0,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SourceStateRecord {
+    pub source_type: str,
+    pub source_id: str,
+    pub state_key: str,
+    pub state_json: str,
+    pub updated_at_ms: i64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SourceConfigRecord {
+    pub source_type: str,
+    pub source_id: str,
+    pub enabled: bool = true,
+    pub config_json: str = "{}",
+    pub updated_at_ms: i64 = 0,
+}
+
+/// Linear handle to Triage's embedded SQLite (`bsqlite` WAL) store.
+pub linear struct Store {
+    priv db: bsqlite.Database,
+}
+
 pub fn schema_version() -> i64 {
-    0
+    CURRENT_SCHEMA_VERSION
 }
 
 pub fn core_version() -> str {
     triage.core.version()
 }
 
-test "store links triage.core" {
-    assert schema_version() == 0
-    assert core_version() == "0.1.0"
+pub fn Store.open(path: str) -> Store needs { std.sys.Fs } fails { Error } {
+    let db = try { bsqlite.Database.open_rw(path)? } catch {
+        e => fail Error.Db(bsqlite.error_text(e)),
+    }
+    db.set_busy_timeout(std.time.millis(5_000))
+    let store = Store { db }
+    try {
+        run_migrations(mut store)?
+    } catch {
+        e => {
+            Store.close(move store)
+            fail e
+        },
+    }
+    store
+}
+
+pub fn Store.close(move store: Store) needs { std.sys.Fs } {
+    let Store { db } = store
+    bsqlite.Database.close(move db)
+}
+
+pub fn Store.applied_schema_version(mut store: Store) -> i64 needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(mut store.db, "SELECT COALESCE(MAX(version), 0) FROM schema_migrations", [])?
+    if rows.is_empty() {
+        return 0
+    }
+    col_i64(rows, 0u64, 0u64) ?? 0
+}
+
+// ---------------------------------------------------------------------------
+// Internal SQL helpers
+// ---------------------------------------------------------------------------
+
+priv fn exec_sql(mut db: bsqlite.Database, sql: str) needs { std.sys.Fs } fails { Error } {
+    try {
+        let _ = db.exec(sql)?
+    } catch {
+        e => fail Error.Db(bsqlite.error_text(e)),
+    }
+}
+
+priv fn exec_params(mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) -> i64 needs { std.sys.Fs } fails { Error } {
+    try {
+        db.exec_params(sql, params)?
+    } catch {
+        e => fail Error.Db(bsqlite.error_text(e)),
+    }
+}
+
+priv fn query_sql(mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) -> bsqlite.RowSet needs { std.sys.Fs } fails { Error } {
+    try {
+        db.query_params(sql, params)?
+    } catch {
+        e => fail Error.Db(bsqlite.error_text(e)),
+    }
+}
+
+priv fn val_text(s: str) -> bsqlite.OwnedVal {
+    bsqlite.OwnedVal.text(s)
+}
+
+priv fn val_opt_text(o: Option<str>) -> bsqlite.OwnedVal {
+    match o {
+        .Some(s) => bsqlite.OwnedVal.text(s),
+        .None => .Null,
+    }
+}
+
+priv fn val_i64(n: i64) -> bsqlite.OwnedVal {
+    .Int(n)
+}
+
+priv fn val_opt_i64(o: Option<i64>) -> bsqlite.OwnedVal {
+    match o {
+        .Some(n) => .Int(n),
+        .None => .Null,
+    }
+}
+
+priv fn val_bool(b: bool) -> bsqlite.OwnedVal {
+    if b { .Int(1) } else { .Int(0) }
+}
+
+priv fn col_str(rows: bsqlite.RowSet, row: u64, col: u64) -> str fails { Error } {
+    let .Some(cell) = rows.cell(row, col) else {
+        fail Error.Decode("missing cell at row ${row} col ${col}")
+    }
+    let .Some(s) = cell.as_str() else {
+        fail Error.Decode("expected TEXT at row ${row} col ${col}")
+    }
+    s
+}
+
+priv fn col_opt_str(rows: bsqlite.RowSet, row: u64, col: u64) -> Option<str> {
+    let .Some(cell) = rows.cell(row, col) else { return .None }
+    if cell.is_null() { return .None }
+    cell.as_str()
+}
+
+priv fn col_i64(rows: bsqlite.RowSet, row: u64, col: u64) -> Option<i64> {
+    let .Some(cell) = rows.cell(row, col) else { return .None }
+    if cell.is_null() { return .None }
+    cell.as_i64()
+}
+
+priv fn col_i64_req(rows: bsqlite.RowSet, row: u64, col: u64) -> i64 fails { Error } {
+    let .Some(v) = col_i64(rows, row, col) else {
+        fail Error.Decode("expected INTEGER at row ${row} col ${col}")
+    }
+    v
+}
+
+priv fn col_bool(rows: bsqlite.RowSet, row: u64, col: u64) -> bool {
+    (col_i64(rows, row, col) ?? 0) != 0
 }

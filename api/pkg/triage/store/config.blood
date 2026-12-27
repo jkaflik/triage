@@ -1,0 +1,453 @@
+namespace triage.store
+
+// ---------------------------------------------------------------------------
+// Contacts & Contact Groups
+// ---------------------------------------------------------------------------
+
+pub fn Store.upsert_contact(mut store: Store, c: triage.core.Contact, now_ms: i64) needs { std.sys.Fs } fails { Error } {
+    let _ = exec_params(
+        mut store.db,
+        "INSERT OR REPLACE INTO contacts (id, name, role, phone, push_enabled, sms_enabled, is_external, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            val_text(c.id),
+            val_text(c.name),
+            val_text(c.role),
+            val_text(c.phone),
+            val_bool(c.push_enabled),
+            val_bool(c.sms_enabled),
+            val_bool(c.is_external),
+            val_i64(now_ms),
+        ],
+    )?
+}
+
+pub fn Store.delete_contact(mut store: Store, id: str) -> bool needs { std.sys.Fs } fails { Error } {
+    let n = exec_params(mut store.db, "DELETE FROM contacts WHERE id = ?", [val_text(id)])?
+    n > 0
+}
+
+pub fn Store.list_contacts(mut store: Store) -> Vec<triage.core.Contact> needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(
+        mut store.db,
+        "SELECT id, name, role, phone, push_enabled, sms_enabled, is_external FROM contacts ORDER BY name ASC, id ASC",
+        [],
+    )?
+    let out: Vec<triage.core.Contact> = []
+    for i in 0..rows.len() {
+        out.push(triage.core.Contact {
+            id: col_str(rows, i, 0u64)?,
+            name: col_str(rows, i, 1u64)?,
+            role: col_str(rows, i, 2u64)?,
+            phone: col_str(rows, i, 3u64)?,
+            push_enabled: col_bool(rows, i, 4u64),
+            sms_enabled: col_bool(rows, i, 5u64),
+            is_external: col_bool(rows, i, 6u64),
+        })
+    }
+    out
+}
+
+pub fn Store.upsert_contact_group(mut store: Store, g: triage.core.ContactGroup, now_ms: i64) needs { std.sys.Fs } fails { Error } {
+    let members_json = std.json.encode(g.member_contact_ids)
+    let _ = exec_params(
+        mut store.db,
+        "INSERT OR REPLACE INTO contact_groups (id, name, member_contact_ids_json, updated_at_ms) VALUES (?, ?, ?, ?)",
+        [val_text(g.id), val_text(g.name), val_text(members_json), val_i64(now_ms)],
+    )?
+}
+
+pub fn Store.list_contact_groups(mut store: Store) -> Vec<triage.core.ContactGroup> needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(
+        mut store.db,
+        "SELECT id, name, member_contact_ids_json FROM contact_groups ORDER BY name ASC, id ASC",
+        [],
+    )?
+    let out: Vec<triage.core.ContactGroup> = []
+    for i in 0..rows.len() {
+        let raw = col_str(rows, i, 2u64)?
+        let members: Vec<str> = try { std.json.decode<Vec<str>>(raw)? } catch {
+            std.json.Bad { .. } => fail Error.Decode("invalid member_contact_ids_json"),
+        }
+        out.push(triage.core.ContactGroup {
+            id: col_str(rows, i, 0u64)?,
+            name: col_str(rows, i, 1u64)?,
+            member_contact_ids: members,
+        })
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Registered iOS Devices (APNs tokens)
+// ---------------------------------------------------------------------------
+
+pub fn Store.upsert_device(mut store: Store, d: DeviceRecord) needs { std.sys.Fs } fails { Error } {
+    let _ = exec_params(
+        mut store.db,
+        "INSERT OR REPLACE INTO devices (id, contact_id, name, platform, apns_token, environment, critical_alerts_enabled, live_activities_enabled, push_to_start_token, registered_at_ms, last_seen_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            val_text(d.id),
+            val_text(d.contact_id),
+            val_text(d.name),
+            val_text(d.platform),
+            val_text(d.apns_token),
+            val_text(d.environment),
+            val_bool(d.critical_alerts_enabled),
+            val_bool(d.live_activities_enabled),
+            val_text(d.push_to_start_token),
+            val_i64(d.registered_at_ms),
+            val_i64(d.last_seen_at_ms),
+        ],
+    )?
+}
+
+pub fn Store.delete_device(mut store: Store, id: str) -> bool needs { std.sys.Fs } fails { Error } {
+    let n = exec_params(mut store.db, "DELETE FROM devices WHERE id = ?", [val_text(id)])?
+    n > 0
+}
+
+pub fn Store.list_devices(mut store: Store, contact_id: Option<str>) -> Vec<DeviceRecord> needs { std.sys.Fs } fails { Error } {
+    let rows = match contact_id {
+        .Some(cid) => query_sql(
+            mut store.db,
+            "SELECT id, contact_id, name, platform, apns_token, environment, critical_alerts_enabled, live_activities_enabled, push_to_start_token, registered_at_ms, last_seen_at_ms FROM devices WHERE contact_id = ? ORDER BY registered_at_ms DESC",
+            [val_text(cid)],
+        )?,
+        .None => query_sql(
+            mut store.db,
+            "SELECT id, contact_id, name, platform, apns_token, environment, critical_alerts_enabled, live_activities_enabled, push_to_start_token, registered_at_ms, last_seen_at_ms FROM devices ORDER BY registered_at_ms DESC",
+            [],
+        )?,
+    }
+    let out: Vec<DeviceRecord> = []
+    for i in 0..rows.len() {
+        out.push(DeviceRecord {
+            id: col_str(rows, i, 0u64)?,
+            contact_id: col_str(rows, i, 1u64)?,
+            name: col_str(rows, i, 2u64)?,
+            platform: col_str(rows, i, 3u64)?,
+            apns_token: col_str(rows, i, 4u64)?,
+            environment: col_str(rows, i, 5u64)?,
+            critical_alerts_enabled: col_bool(rows, i, 6u64),
+            live_activities_enabled: col_bool(rows, i, 7u64),
+            push_to_start_token: col_str(rows, i, 8u64)?,
+            registered_at_ms: col_i64_req(rows, i, 9u64)?,
+            last_seen_at_ms: col_i64_req(rows, i, 10u64)?,
+        })
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Message Templates
+// ---------------------------------------------------------------------------
+
+pub fn Store.upsert_message_template(mut store: Store, t: triage.core.MessageTemplate, now_ms: i64) needs { std.sys.Fs } fails { Error } {
+    let _ = exec_params(
+        mut store.db,
+        "INSERT OR REPLACE INTO message_templates (id, name, channel, title_template, body_template, max_length, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        [
+            val_text(t.id),
+            val_text(t.name),
+            val_text(t.channel.as_str()),
+            val_text(t.title_template),
+            val_text(t.body_template),
+            val_i64(t.max_length.to_i64()),
+            val_i64(now_ms),
+        ],
+    )?
+}
+
+pub fn Store.delete_message_template(mut store: Store, id: str) -> bool needs { std.sys.Fs } fails { Error } {
+    let n = exec_params(mut store.db, "DELETE FROM message_templates WHERE id = ?", [val_text(id)])?
+    n > 0
+}
+
+pub fn Store.list_message_templates(mut store: Store) -> Vec<triage.core.MessageTemplate> needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(
+        mut store.db,
+        "SELECT id, name, channel, title_template, body_template, max_length FROM message_templates ORDER BY name ASC, id ASC",
+        [],
+    )?
+    let out: Vec<triage.core.MessageTemplate> = []
+    for i in 0..rows.len() {
+        let ch_s = col_str(rows, i, 2u64)?
+        let .Some(channel) = triage.core.channel_kind_from_str(ch_s) else {
+            fail Error.Decode("invalid template channel: ${ch_s}")
+        }
+        out.push(triage.core.MessageTemplate {
+            id: col_str(rows, i, 0u64)?,
+            name: col_str(rows, i, 1u64)?,
+            channel,
+            title_template: col_str(rows, i, 3u64)?,
+            body_template: col_str(rows, i, 4u64)?,
+            max_length: col_i64_req(rows, i, 5u64)?.to_u64(),
+        })
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Escalation Paths & Steps
+// ---------------------------------------------------------------------------
+
+pub fn Store.upsert_escalation_path(mut store: Store, path: triage.core.EscalationPath, now_ms: i64) needs { std.sys.Fs } fails { Error } {
+    try {
+        store.db.transaction_immediate { mut tx =>
+            let _ = tx.exec_params(
+                "INSERT OR REPLACE INTO escalation_paths (id, name, description, updated_at_ms) VALUES (?, ?, ?, ?)",
+                [val_text(path.id), val_text(path.name), val_text(path.description), val_i64(now_ms)],
+            )?
+            let _ = tx.exec_params(
+                "DELETE FROM escalation_steps WHERE escalation_path_id = ?",
+                [val_text(path.id)],
+            )?
+            for i in 0..path.steps.len() {
+                let s = path.steps[i].clone()
+                let cids = std.json.encode(s.target_contact_ids)
+                let gids = std.json.encode(s.target_group_ids)
+                let rep_val: Option<i64> = match s.repeat_every_sec {
+                    .Some(v) => .Some(v.to_i64()),
+                    .None => .None,
+                }
+                let _ = tx.exec_params(
+                    "INSERT INTO escalation_steps (escalation_path_id, step_index, delay_sec, channel, target_contact_ids_json, target_group_ids_json, template_id, repeat_every_sec, on_delivery_error, cancel_template_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    [
+                        val_text(path.id),
+                        val_i64(i.to_i64()),
+                        val_i64(s.delay_sec.to_i64()),
+                        val_text(s.channel.as_str()),
+                        val_text(cids),
+                        val_text(gids),
+                        val_text(s.template_id),
+                        val_opt_i64(rep_val),
+                        val_text(s.on_delivery_error.as_str()),
+                        val_opt_text(s.cancel_template_id),
+                    ],
+                )?
+            }
+        }?
+    } catch {
+        e => fail Error.Db(bsqlite.error_text(e)),
+    }
+}
+
+pub fn Store.delete_escalation_path(mut store: Store, id: str) -> bool needs { std.sys.Fs } fails { Error } {
+    let n = exec_params(mut store.db, "DELETE FROM escalation_paths WHERE id = ?", [val_text(id)])?
+    n > 0
+}
+
+priv fn load_escalation_steps(mut db: bsqlite.Database, path_id: str) -> Vec<triage.core.EscalationStep> needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(
+        mut db,
+        "SELECT step_index, delay_sec, channel, target_contact_ids_json, target_group_ids_json, template_id, repeat_every_sec, on_delivery_error, cancel_template_id FROM escalation_steps WHERE escalation_path_id = ? ORDER BY step_index ASC",
+        [val_text(path_id)],
+    )?
+    let out: Vec<triage.core.EscalationStep> = []
+    for i in 0..rows.len() {
+        let ch_s = col_str(rows, i, 2u64)?
+        let .Some(channel) = triage.core.channel_kind_from_str(ch_s) else {
+            fail Error.Decode("invalid step channel: ${ch_s}")
+        }
+        let err_s = col_str(rows, i, 7u64)?
+        let .Some(on_err) = triage.core.on_delivery_error_from_str(err_s) else {
+            fail Error.Decode("invalid on_delivery_error: ${err_s}")
+        }
+        let cids_raw = col_str(rows, i, 3u64)?
+        let cids: Vec<str> = try { std.json.decode<Vec<str>>(cids_raw)? } catch {
+            std.json.Bad { .. } => fail Error.Decode("invalid target_contact_ids_json"),
+        }
+        let gids_raw = col_str(rows, i, 4u64)?
+        let gids: Vec<str> = try { std.json.decode<Vec<str>>(gids_raw)? } catch {
+            std.json.Bad { .. } => fail Error.Decode("invalid target_group_ids_json"),
+        }
+        let rep_sec: Option<u64> = match col_i64(rows, i, 6u64) {
+            .Some(v) if v > 0 => .Some(v.to_u64()),
+            _ => .None,
+        }
+        out.push(triage.core.EscalationStep {
+            step_index: col_i64_req(rows, i, 0u64)?.to_u32(),
+            delay_sec: col_i64_req(rows, i, 1u64)?.to_u64(),
+            channel,
+            target_contact_ids: cids,
+            target_group_ids: gids,
+            template_id: col_str(rows, i, 5u64)?,
+            repeat_every_sec: rep_sec,
+            on_delivery_error: on_err,
+            cancel_template_id: col_opt_str(rows, i, 8u64),
+        })
+    }
+    out
+}
+
+pub fn Store.get_escalation_path(mut store: Store, id: str) -> Option<triage.core.EscalationPath> needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(
+        mut store.db,
+        "SELECT id, name, description FROM escalation_paths WHERE id = ?",
+        [val_text(id)],
+    )?
+    if rows.is_empty() {
+        return .None
+    }
+    let pid = col_str(rows, 0u64, 0u64)?
+    let steps = load_escalation_steps(mut store.db, pid)?
+    .Some(triage.core.EscalationPath {
+        id: pid,
+        name: col_str(rows, 0u64, 1u64)?,
+        description: col_str(rows, 0u64, 2u64)?,
+        steps,
+    })
+}
+
+pub fn Store.list_escalation_paths(mut store: Store) -> Vec<triage.core.EscalationPath> needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(
+        mut store.db,
+        "SELECT id, name, description FROM escalation_paths ORDER BY name ASC, id ASC",
+        [],
+    )?
+    let out: Vec<triage.core.EscalationPath> = []
+    for i in 0..rows.len() {
+        let pid = col_str(rows, i, 0u64)?
+        let steps = load_escalation_steps(mut store.db, pid)?
+        out.push(triage.core.EscalationPath {
+            id: pid,
+            name: col_str(rows, i, 1u64)?,
+            description: col_str(rows, i, 2u64)?,
+            steps,
+        })
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Routing Rules
+// ---------------------------------------------------------------------------
+
+pub fn Store.upsert_routing_rule(mut store: Store, r: triage.core.RoutingRule, now_ms: i64) needs { std.sys.Fs } fails { Error } {
+    let min_sev: Option<str> = match r.min_severity {
+        .Some(s) => .Some(s.as_str()),
+        .None => .None,
+    }
+    let conds_json = std.json.encode(r.conditions)
+    let win_json: Option<str> = match r.time_window {
+        .Some(w) => .Some(std.json.encode(w)),
+        .None => .None,
+    }
+    let _ = exec_params(
+        mut store.db,
+        "INSERT OR REPLACE INTO routing_rules (id, name, priority, enabled, source_type, min_severity, conditions_json, time_window_json, escalation_path_id, grace_window_sec, requires_ack, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            val_text(r.id),
+            val_text(r.name),
+            val_i64(r.priority.to_i64()),
+            val_bool(r.enabled),
+            val_text(r.source_type),
+            val_opt_text(min_sev),
+            val_text(conds_json),
+            val_opt_text(win_json),
+            val_text(r.escalation_path_id),
+            val_i64(r.grace_window_sec.to_i64()),
+            val_bool(r.requires_ack),
+            val_i64(now_ms),
+        ],
+    )?
+}
+
+pub fn Store.delete_routing_rule(mut store: Store, id: str) -> bool needs { std.sys.Fs } fails { Error } {
+    let n = exec_params(mut store.db, "DELETE FROM routing_rules WHERE id = ?", [val_text(id)])?
+    n > 0
+}
+
+pub fn Store.list_routing_rules(mut store: Store) -> Vec<triage.core.RoutingRule> needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(
+        mut store.db,
+        "SELECT id, name, priority, enabled, source_type, min_severity, conditions_json, time_window_json, escalation_path_id, grace_window_sec, requires_ack FROM routing_rules ORDER BY priority ASC, id ASC",
+        [],
+    )?
+    let out: Vec<triage.core.RoutingRule> = []
+    for i in 0..rows.len() {
+        let min_sev: Option<triage.core.Severity> = match col_opt_str(rows, i, 5u64) {
+            .Some(s) => triage.core.severity_from_str(s),
+            .None => .None,
+        }
+        let conds_raw = col_str(rows, i, 6u64)?
+        let conditions: Vec<triage.core.AttributeCondition> = try { std.json.decode<Vec<triage.core.AttributeCondition>>(conds_raw)? } catch {
+            std.json.Bad { .. } => fail Error.Decode("invalid conditions_json"),
+        }
+        let time_window: Option<triage.core.TimeWindow> = match col_opt_str(rows, i, 7u64) {
+            .Some(raw) => try { .Some(std.json.decode<triage.core.TimeWindow>(raw)?) } catch {
+                std.json.Bad { .. } => fail Error.Decode("invalid time_window_json"),
+            },
+            .None => .None,
+        }
+        out.push(triage.core.RoutingRule {
+            id: col_str(rows, i, 0u64)?,
+            name: col_str(rows, i, 1u64)?,
+            priority: col_i64_req(rows, i, 2u64)?.to_i32(),
+            enabled: col_bool(rows, i, 3u64),
+            source_type: col_str(rows, i, 4u64)?,
+            min_severity: min_sev,
+            conditions,
+            time_window,
+            escalation_path_id: col_str(rows, i, 8u64)?,
+            grace_window_sec: col_i64_req(rows, i, 9u64)?.to_u64(),
+            requires_ack: col_bool(rows, i, 10u64),
+        })
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Sources Config
+// ---------------------------------------------------------------------------
+
+pub fn Store.upsert_source_config(mut store: Store, config: SourceConfigRecord) needs { std.sys.Fs } fails { Error } {
+    let _ = exec_params(
+        mut store.db,
+        "INSERT OR REPLACE INTO sources_config (source_type, source_id, enabled, config_json, updated_at_ms) VALUES (?, ?, ?, ?, ?)",
+        [
+            val_text(config.source_type),
+            val_text(config.source_id),
+            val_bool(config.enabled),
+            val_text(config.config_json),
+            val_i64(config.updated_at_ms),
+        ],
+    )?
+}
+
+pub fn Store.get_source_config(mut store: Store, source_type: str, source_id: str) -> Option<SourceConfigRecord> needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(
+        mut store.db,
+        "SELECT source_type, source_id, enabled, config_json, updated_at_ms FROM sources_config WHERE source_type = ? AND source_id = ?",
+        [val_text(source_type), val_text(source_id)],
+    )?
+    if rows.is_empty() {
+        return .None
+    }
+    .Some(SourceConfigRecord {
+        source_type: col_str(rows, 0u64, 0u64)?,
+        source_id: col_str(rows, 0u64, 1u64)?,
+        enabled: col_bool(rows, 0u64, 2u64),
+        config_json: col_str(rows, 0u64, 3u64)?,
+        updated_at_ms: col_i64_req(rows, 0u64, 4u64)?,
+    })
+}
+
+pub fn Store.list_source_configs(mut store: Store) -> Vec<SourceConfigRecord> needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(
+        mut store.db,
+        "SELECT source_type, source_id, enabled, config_json, updated_at_ms FROM sources_config ORDER BY source_type ASC, source_id ASC",
+        [],
+    )?
+    let out: Vec<SourceConfigRecord> = []
+    for i in 0..rows.len() {
+        out.push(SourceConfigRecord {
+            source_type: col_str(rows, i, 0u64)?,
+            source_id: col_str(rows, i, 1u64)?,
+            enabled: col_bool(rows, i, 2u64),
+            config_json: col_str(rows, i, 3u64)?,
+            updated_at_ms: col_i64_req(rows, i, 4u64)?,
+        })
+    }
+    out
+}

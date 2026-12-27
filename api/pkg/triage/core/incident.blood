@@ -1,0 +1,454 @@
+namespace triage.core
+
+/// Pure incident aggregate managed by the Triage state machine.
+@derive(Eq, Show, std.Json)
+pub struct Incident {
+    pub id: str,
+    pub source_type: str,
+    pub source_id: str = "",
+    pub correlation_key: str,
+    pub title: str,
+    pub summary: str = "",
+    pub severity: Severity,
+    pub status: IncidentStatus,
+    pub activity_state: ActivityState,
+    pub requires_ack: bool = true,
+    pub is_test: bool = false,
+    pub dry_run: bool = false,
+    pub time_scale: u32 = 1u32,
+    pub escalation_path_id: Option<str> = .None,
+    pub routing_rule_id: Option<str> = .None,
+    pub grace_until_ms: Option<i64> = .None,
+    pub attributes: Map<str, str> = Map.new(),
+    pub evidence_refs: Vec<EvidenceRef> = [],
+    pub signal_count: u64 = 1u64,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+    pub last_signal_at_ms: i64,
+    pub acked_at_ms: Option<i64> = .None,
+    pub acked_by: Option<str> = .None,
+    pub closed_at_ms: Option<i64> = .None,
+    pub closed_by: Option<str> = .None,
+}
+
+/// Timeline event recorded atomically alongside an incident state transition.
+@derive(Eq, Show, std.Json)
+pub struct IncidentEvent {
+    pub id: str,
+    pub incident_id: str,
+    pub event_type: str,
+    pub actor: str,
+    pub message: str,
+    pub payload_json: str = "{}",
+    pub created_at_ms: i64,
+}
+
+@derive(Copy, Eq, Show)
+pub enum TransitionError {
+    AlreadyTerminal,
+    NotInGraceWindow,
+    EmptyActor,
+}
+
+/// Configuration for signal correlation and incident creation.
+@derive(Copy, Eq, Show, std.Json)
+pub struct CorrelatorConfig {
+    /// Window in milliseconds during which signals with the same correlation_key
+    /// attach to an active (non-terminal) incident.
+    pub correlation_window_ms: i64 = 900_000,
+    /// Optional grace delay before escalation begins (e.g. 60_000 ms for known-person/disarm window).
+    pub grace_window_ms: i64 = 0,
+    /// When true, CLEAR signals never auto-close a NEW incident.
+    pub requires_ack: bool = true,
+}
+
+/// Pure result of applying a signal or user command to an incident.
+@derive(Eq, Show)
+pub struct TransitionOutcome {
+    pub incident: Incident,
+    pub changed: bool,
+    pub event_type: str,
+    pub event_message: str,
+    pub callback: Option<SourceCallbackKind> = .None,
+    pub cancel_notifications: bool = false,
+}
+
+/// Returns true if an existing incident should correlate an incoming signal.
+pub fn should_correlate(existing: Incident, sig: Signal, now_ms: i64, config: CorrelatorConfig) -> bool {
+    if existing.status.is_terminal() {
+        return false
+    }
+    if existing.source_type != sig.source_type {
+        return false
+    }
+    if existing.correlation_key != sig.correlation_key {
+        return false
+    }
+    if existing.is_test != sig.is_test {
+        return false
+    }
+    let elapsed = now_ms - existing.last_signal_at_ms
+    elapsed >= 0 && elapsed <= config.correlation_window_ms
+}
+
+/// Creates a brand new incident from a triggering signal.
+pub fn create_incident_from_signal(
+    id: str,
+    sig: Signal,
+    now_ms: i64,
+    config: CorrelatorConfig,
+    dry_run: bool,
+    time_scale: u32,
+) -> Incident {
+    let ts = if sig.occurred_at_ms > 0 { sig.occurred_at_ms } else { now_ms }
+    let scale = if time_scale == 0u32 { 1u32 } else { time_scale }
+    let scaled_grace = if config.grace_window_ms > 0 {
+        let g = config.grace_window_ms / scale.to_i64()
+        if g < 0 { 0 } else { g }
+    } else {
+        0
+    }
+    let grace_until: Option<i64> = if scaled_grace > 0 {
+        .Some(now_ms + scaled_grace)
+    } else {
+        .None
+    }
+    let initial_status: IncidentStatus = match sig.kind {
+        .Suppress => .AutoSuppressed,
+        _ => .New,
+    }
+    let initial_activity: ActivityState = match sig.kind {
+        .Clear | .Suppress => .Quiet,
+        .Trigger | .Update => .Live,
+    }
+    let closed_at: Option<i64> = match initial_status {
+        .AutoSuppressed => .Some(now_ms),
+        _ => .None,
+    }
+    Incident {
+        id: id.clone(),
+        source_type: sig.source_type.clone(),
+        source_id: sig.source_id.clone(),
+        correlation_key: sig.correlation_key.clone(),
+        title: sig.title.clone(),
+        summary: sig.summary.clone(),
+        severity: sig.severity,
+        status: initial_status,
+        activity_state: initial_activity,
+        requires_ack: config.requires_ack,
+        is_test: sig.is_test,
+        dry_run,
+        time_scale: scale,
+        escalation_path_id: .None,
+        routing_rule_id: .None,
+        grace_until_ms: grace_until,
+        attributes: sig.attributes.clone(),
+        evidence_refs: sig.evidence_refs.clone(),
+        signal_count: 1u64,
+        created_at_ms: ts,
+        updated_at_ms: now_ms,
+        last_signal_at_ms: now_ms,
+        acked_at_ms: .None,
+        acked_by: .None,
+        closed_at_ms: closed_at,
+        closed_by: .None,
+    }
+}
+
+priv fn merge_attributes(base: Map<str, str>, incoming: Map<str, str>) -> Map<str, str> {
+    let merged = base.clone()
+    let keys = incoming.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i].clone()
+        let .Some(v) = incoming.lookup(k) else { continue }
+        merged.insert(move k, move v)
+    }
+    merged
+}
+
+priv fn merge_evidence(base: Vec<EvidenceRef>, incoming: Vec<EvidenceRef>) -> Vec<EvidenceRef> {
+    let out = base.clone()
+    for item in incoming {
+        let seen = for existing in out {
+            if existing.kind == item.kind && existing.id == item.id {
+                break true
+            }
+        } else {
+            false
+        }
+        if !seen {
+            out.push(item.clone())
+        }
+    }
+    out
+}
+
+/// Applies a correlated Signal to an existing incident according to the state machine laws.
+///
+/// Key invariants:
+/// - `CLEAR` sets `activity_state = Quiet`, and NEVER closes a `New` incident when `requires_ack == true`.
+/// - `SUPPRESS` transitions `New -> AutoSuppressed` when within the grace window (or before any ACK/escalation),
+///   otherwise records the suppression signal without erasing an acknowledged incident.
+/// - `TRIGGER` / `UPDATE` sets `activity_state = Live`, elevates severity monotonically, and merges attributes/evidence.
+pub fn apply_signal(inc: Incident, sig: Signal, now_ms: i64) -> TransitionOutcome {
+    if inc.status.is_terminal() {
+        return TransitionOutcome {
+            incident: inc.clone(),
+            changed: false,
+            event_type: "signal_ignored_terminal",
+            event_message: "Signal ignored because incident is already terminal",
+        }
+    }
+
+    let merged_attrs = merge_attributes(inc.attributes, sig.attributes)
+    let merged_ev = merge_evidence(inc.evidence_refs, sig.evidence_refs)
+    let next_sev = if sig.severity.rank() > inc.severity.rank() {
+        sig.severity
+    } else {
+        inc.severity
+    }
+    let next_summary = if !sig.summary.is_empty() { sig.summary.clone() } else { inc.summary.clone() }
+
+    match sig.kind {
+        .Trigger | .Update => {
+            let ev_type = if sig.kind == .Trigger { "signal_trigger" } else { "signal_update" }
+            let next = Incident {
+                summary: next_summary,
+                severity: next_sev,
+                activity_state: .Live,
+                attributes: merged_attrs,
+                evidence_refs: merged_ev,
+                signal_count: inc.signal_count + 1u64,
+                updated_at_ms: now_ms,
+                last_signal_at_ms: now_ms,
+                ..inc.clone()
+            }
+            TransitionOutcome {
+                incident: next,
+                changed: true,
+                event_type: ev_type,
+                event_message: sig.title.clone(),
+            }
+        },
+        .Clear => {
+            // Hard invariant: CLEAR NEVER closes an unacknowledged incident when requires_ack == true.
+            if inc.status == .New && inc.requires_ack {
+                let next = Incident {
+                    activity_state: .Quiet,
+                    attributes: merged_attrs,
+                    evidence_refs: merged_ev,
+                    signal_count: inc.signal_count + 1u64,
+                    updated_at_ms: now_ms,
+                    last_signal_at_ms: now_ms,
+                    ..inc.clone()
+                }
+                TransitionOutcome {
+                    incident: next,
+                    changed: true,
+                    event_type: "signal_clear_quiet",
+                    event_message: "Source cleared; incident remains NEW (QUIET) awaiting acknowledgement",
+                }
+            } else if inc.status == .New && !inc.requires_ack {
+                let next = Incident {
+                    status: .Resolved,
+                    activity_state: .Quiet,
+                    attributes: merged_attrs,
+                    evidence_refs: merged_ev,
+                    signal_count: inc.signal_count + 1u64,
+                    updated_at_ms: now_ms,
+                    last_signal_at_ms: now_ms,
+                    closed_at_ms: .Some(now_ms),
+                    closed_by: .Some("source:clear"),
+                    ..inc.clone()
+                }
+                TransitionOutcome {
+                    incident: next,
+                    changed: true,
+                    event_type: "signal_clear_resolved",
+                    event_message: "Source cleared and auto-resolved non-ACK incident",
+                    callback: .Some(.Resolve),
+                }
+            } else {
+                // Acked incident becomes Quiet on CLEAR; human still decides when to Resolve.
+                let next = Incident {
+                    activity_state: .Quiet,
+                    attributes: merged_attrs,
+                    evidence_refs: merged_ev,
+                    signal_count: inc.signal_count + 1u64,
+                    updated_at_ms: now_ms,
+                    last_signal_at_ms: now_ms,
+                    ..inc.clone()
+                }
+                TransitionOutcome {
+                    incident: next,
+                    changed: true,
+                    event_type: "signal_clear_quiet",
+                    event_message: "Source cleared while incident is acknowledged (now QUIET)",
+                }
+            }
+        },
+        .Suppress => {
+            let in_grace = match inc.grace_until_ms {
+                .Some(until) => now_ms <= until,
+                .None => false,
+            }
+            if inc.status == .New && in_grace {
+                let next = Incident {
+                    status: .AutoSuppressed,
+                    activity_state: .Quiet,
+                    attributes: merged_attrs,
+                    evidence_refs: merged_ev,
+                    signal_count: inc.signal_count + 1u64,
+                    updated_at_ms: now_ms,
+                    last_signal_at_ms: now_ms,
+                    closed_at_ms: .Some(now_ms),
+                    closed_by: .Some("source:suppress"),
+                    ..inc.clone()
+                }
+                TransitionOutcome {
+                    incident: next,
+                    changed: true,
+                    event_type: "auto_suppressed",
+                    event_message: "Suppressed within grace window",
+                }
+            } else {
+                let next = Incident {
+                    attributes: merged_attrs,
+                    evidence_refs: merged_ev,
+                    signal_count: inc.signal_count + 1u64,
+                    updated_at_ms: now_ms,
+                    last_signal_at_ms: now_ms,
+                    ..inc.clone()
+                }
+                TransitionOutcome {
+                    incident: next,
+                    changed: false,
+                    event_type: "signal_suppress_late",
+                    event_message: "Suppression arrived outside grace window; incident stays open",
+                }
+            }
+        },
+    }
+}
+
+/// Checks whether the incident's grace window has elapsed so escalation may start.
+pub fn is_grace_window_active(inc: Incident, now_ms: i64) -> bool {
+    if inc.status != .New {
+        return false
+    }
+    match inc.grace_until_ms {
+        .Some(until) => now_ms < until,
+        .None => false,
+    }
+}
+
+/// Acknowledges an incident (`New -> Acked`). Idempotent if already `Acked`.
+pub fn ack_incident(inc: Incident, actor: str, now_ms: i64) -> TransitionOutcome fails { TransitionError } {
+    if actor.trim().is_empty() {
+        fail .EmptyActor
+    }
+    match inc.status {
+        .Acked => TransitionOutcome {
+            incident: inc.clone(),
+            changed: false,
+            event_type: "incident_ack_idempotent",
+            event_message: "Incident already acknowledged",
+        },
+        .Resolved | .FalseAlarm | .AutoSuppressed => fail .AlreadyTerminal,
+        .New => {
+            let next = Incident {
+                status: .Acked,
+                updated_at_ms: now_ms,
+                acked_at_ms: .Some(now_ms),
+                acked_by: .Some(actor.clone()),
+                ..inc.clone()
+            }
+            TransitionOutcome {
+                incident: next,
+                changed: true,
+                event_type: "incident_acked",
+                event_message: "Incident acknowledged by ${actor}",
+                callback: .Some(.Ack),
+            }
+        },
+    }
+}
+
+/// Marks an incident as a false alarm (`New | Acked -> FalseAlarm`).
+/// Idempotent if already `FalseAlarm`; signals source callback and cancellation SMS planning.
+pub fn mark_false_alarm(inc: Incident, actor: str, note: str, now_ms: i64) -> TransitionOutcome fails { TransitionError } {
+    if actor.trim().is_empty() {
+        fail .EmptyActor
+    }
+    match inc.status {
+        .FalseAlarm => TransitionOutcome {
+            incident: inc.clone(),
+            changed: false,
+            event_type: "incident_false_alarm_idempotent",
+            event_message: "Incident already marked as false alarm",
+            cancel_notifications: false,
+        },
+        .Resolved | .AutoSuppressed => fail .AlreadyTerminal,
+        .New | .Acked => {
+            let msg = if note.trim().is_empty() {
+                "Marked as false alarm by ${actor}"
+            } else {
+                "Marked as false alarm by ${actor}: ${note}"
+            }
+            let next = Incident {
+                status: .FalseAlarm,
+                activity_state: .Quiet,
+                updated_at_ms: now_ms,
+                closed_at_ms: .Some(now_ms),
+                closed_by: .Some(actor.clone()),
+                ..inc.clone()
+            }
+            TransitionOutcome {
+                incident: next,
+                changed: true,
+                event_type: "incident_false_alarm",
+                event_message: msg,
+                callback: .Some(.FalseAlarm),
+                cancel_notifications: true,
+            }
+        },
+    }
+}
+
+/// Resolves an incident (`New | Acked -> Resolved`). Idempotent if already `Resolved`.
+pub fn resolve_incident(inc: Incident, actor: str, note: str, now_ms: i64) -> TransitionOutcome fails { TransitionError } {
+    if actor.trim().is_empty() {
+        fail .EmptyActor
+    }
+    match inc.status {
+        .Resolved => TransitionOutcome {
+            incident: inc.clone(),
+            changed: false,
+            event_type: "incident_resolve_idempotent",
+            event_message: "Incident already resolved",
+        },
+        .FalseAlarm | .AutoSuppressed => fail .AlreadyTerminal,
+        .New | .Acked => {
+            let msg = if note.trim().is_empty() {
+                "Resolved by ${actor}"
+            } else {
+                "Resolved by ${actor}: ${note}"
+            }
+            let next = Incident {
+                status: .Resolved,
+                activity_state: .Quiet,
+                updated_at_ms: now_ms,
+                closed_at_ms: .Some(now_ms),
+                closed_by: .Some(actor.clone()),
+                ..inc.clone()
+            }
+            TransitionOutcome {
+                incident: next,
+                changed: true,
+                event_type: "incident_resolved",
+                event_message: msg,
+                callback: .Some(.Resolve),
+            }
+        },
+    }
+}

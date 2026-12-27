@@ -1,0 +1,691 @@
+namespace triage.core
+
+// ---------------------------------------------------------------------------
+// Formal Model Checking with pkg/verify
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash, Show)
+struct ModelState {
+    status: IncidentStatus,
+    activity: ActivityState,
+    in_grace: bool,
+    step_index: u32,
+    ios_push_sent: bool,
+    ios_critical_sent: bool,
+    sms_external_sent: bool,
+    sms_cancel_count: u8,
+    dispatches_after_stop: u8,
+    closed_by_clear: bool,
+    step_skipped: bool,
+}
+
+@derive(Copy, Eq, Hash, Show)
+enum ModelAction {
+    SignalClear,
+    SignalSuppress,
+    SignalUpdate,
+    GraceExpire,
+    ExecuteDueStepOk,
+    ExecuteDueStepFail,
+    HumanAck,
+    HumanFalseAlarm,
+    HumanResolve,
+    ProcessRestart,
+}
+
+@derive(Copy)
+struct IncidentModel {}
+
+impl verify.Model<ModelState, ModelAction> for IncidentModel {
+    fn init(_m: Self, mut out: Vec<ModelState>) {
+        out.push(ModelState {
+            status: .New,
+            activity: .Live,
+            in_grace: true,
+            step_index: 0u32,
+            ios_push_sent: false,
+            ios_critical_sent: false,
+            sms_external_sent: false,
+            sms_cancel_count: 0u8,
+            dispatches_after_stop: 0u8,
+            closed_by_clear: false,
+            step_skipped: false,
+        })
+    }
+
+    fn actions(_m: Self, s: ModelState, mut out: Vec<ModelAction>) {
+        if !s.status.is_terminal() {
+            out.push(.SignalClear)
+            out.push(.SignalSuppress)
+            out.push(.SignalUpdate)
+            if s.in_grace && s.status == .New {
+                out.push(.GraceExpire)
+            }
+            if !s.in_grace && s.status == .New && s.step_index < 3u32 {
+                out.push(.ExecuteDueStepOk)
+                out.push(.ExecuteDueStepFail)
+            }
+            out.push(.HumanAck)
+            out.push(.HumanFalseAlarm)
+            out.push(.HumanResolve)
+        } else {
+            // Even in terminal state, test idempotency of repeated FalseAlarm and ProcessRestart
+            if s.status == .FalseAlarm {
+                out.push(.HumanFalseAlarm)
+            }
+        }
+        out.push(.ProcessRestart)
+    }
+
+    fn step(_m: Self, s: ModelState, a: ModelAction) -> Option<ModelState> {
+        let now_ms: i64 = if s.in_grace { 10_000 } else { 70_000 }
+        let inc = Incident {
+            id: "inc-model",
+            source_type: "sensor",
+            correlation_key: "zone-1",
+            title: "Test incident",
+            severity: .High,
+            status: s.status,
+            activity_state: s.activity,
+            requires_ack: true,
+            grace_until_ms: .Some(60_000),
+            created_at_ms: 0,
+            updated_at_ms: now_ms,
+            last_signal_at_ms: now_ms,
+        }
+
+        let path = EscalationPath {
+            id: "path-1",
+            name: "Standard",
+            steps: [
+                EscalationStep {
+                    step_index: 0u32,
+                    delay_sec: 0u64,
+                    channel: .IosPush,
+                    target_contact_ids: ["owner"],
+                    template_id: "tpl-push",
+                    on_delivery_error: .AdvanceImmediately,
+                },
+                EscalationStep {
+                    step_index: 1u32,
+                    delay_sec: 60u64,
+                    channel: .IosCritical,
+                    target_contact_ids: ["owner"],
+                    template_id: "tpl-crit",
+                    on_delivery_error: .AdvanceImmediately,
+                },
+                EscalationStep {
+                    step_index: 2u32,
+                    delay_sec: 120u64,
+                    channel: .HardwareSms,
+                    target_contact_ids: ["neighbor"],
+                    template_id: "tpl-sms",
+                    on_delivery_error: .WaitNormal,
+                    cancel_template_id: .Some("tpl-sms-cancel"),
+                },
+            ],
+        }
+
+        match a {
+            .SignalClear => {
+                let sig = Signal {
+                    source_type: "sensor",
+                    correlation_key: "zone-1",
+                    kind: .Clear,
+                    severity: .High,
+                    title: "Cleared",
+                }
+                let res = apply_signal(inc, sig, now_ms)
+                let closed_by_clear = s.status == .New && res.incident.status.is_terminal()
+                .Some(ModelState {
+                    status: res.incident.status,
+                    activity: res.incident.activity_state,
+                    closed_by_clear: s.closed_by_clear || closed_by_clear,
+                    ..s
+                })
+            },
+            .SignalSuppress => {
+                let sig = Signal {
+                    source_type: "sensor",
+                    correlation_key: "zone-1",
+                    kind: .Suppress,
+                    severity: .High,
+                    title: "Suppressed",
+                }
+                let res = apply_signal(inc, sig, now_ms)
+                .Some(ModelState {
+                    status: res.incident.status,
+                    activity: res.incident.activity_state,
+                    ..s
+                })
+            },
+            .SignalUpdate => {
+                let sig = Signal {
+                    source_type: "sensor",
+                    correlation_key: "zone-1",
+                    kind: .Update,
+                    severity: .Critical,
+                    title: "Confirmed",
+                }
+                let res = apply_signal(inc, sig, now_ms)
+                .Some(ModelState {
+                    status: res.incident.status,
+                    activity: res.incident.activity_state,
+                    ..s
+                })
+            },
+            .GraceExpire => {
+                .Some(ModelState {
+                    in_grace: false,
+                    ..s
+                })
+            },
+            .ExecuteDueStepOk | .ExecuteDueStepFail => {
+                let failed = a == .ExecuteDueStepFail
+                let run = EscalationRun {
+                    id: "run-1",
+                    incident_id: "inc-model",
+                    escalation_path_id: "path-1",
+                    status: .Active,
+                    current_step_index: s.step_index,
+                    next_step_due_at_ms: .Some(now_ms),
+                    started_at_ms: 60_000,
+                    updated_at_ms: now_ms,
+                }
+                if !is_step_due(run, inc, now_ms) {
+                    return .Some(s)
+                }
+                let next_run = advance_escalation_run(run, path, 1u32, failed, now_ms)
+                let skipped = next_run.current_step_index > s.step_index + 1u32 || next_run.current_step_index < s.step_index
+                let ios_push = s.ios_push_sent || (s.step_index == 0u32 && !failed)
+                let ios_crit = s.ios_critical_sent || (s.step_index == 1u32 && !failed)
+                let sms_ext = s.sms_external_sent || (s.step_index == 2u32 && !failed)
+                let bad_dispatch: u8 = if s.status != .New { s.dispatches_after_stop + 1u8 } else { s.dispatches_after_stop }
+                .Some(ModelState {
+                    step_index: next_run.current_step_index,
+                    ios_push_sent: ios_push,
+                    ios_critical_sent: ios_crit,
+                    sms_external_sent: sms_ext,
+                    dispatches_after_stop: bad_dispatch,
+                    step_skipped: s.step_skipped || skipped,
+                    ..s
+                })
+            },
+            .HumanAck => {
+                let res = try { ack_incident(inc, "owner", now_ms)? } catch {
+                    TransitionError.AlreadyTerminal | TransitionError.EmptyActor | TransitionError.NotInGraceWindow => return .None,
+                }
+                .Some(ModelState {
+                    status: res.incident.status,
+                    activity: res.incident.activity_state,
+                    ..s
+                })
+            },
+            .HumanFalseAlarm => {
+                let res = try { mark_false_alarm(inc, "owner", "false", now_ms)? } catch {
+                    TransitionError.AlreadyTerminal | TransitionError.EmptyActor | TransitionError.NotInGraceWindow => return .None,
+                }
+                // Build persisted delivery history matching current model state
+                let attempts: Vec<DeliveryAttempt> = []
+                if s.sms_external_sent {
+                    attempts.push(DeliveryAttempt {
+                        id: "att-sms",
+                        incident_id: "inc-model",
+                        escalation_run_id: "run-1",
+                        step_index: 2u32,
+                        channel: .HardwareSms,
+                        contact_id: "neighbor",
+                        destination: "+15550100",
+                        template_id: "tpl-sms",
+                        cancel_template_id: .Some("tpl-sms-cancel"),
+                        is_cancel: false,
+                        status: .Sent,
+                        rendered_text: "Alert",
+                        created_at_ms: 180_000,
+                    })
+                }
+                for c in 0..s.sms_cancel_count.to_u64() {
+                    attempts.push(DeliveryAttempt {
+                        id: "att-cancel-${c}",
+                        incident_id: "inc-model",
+                        escalation_run_id: "run-1",
+                        step_index: 2u32,
+                        channel: .HardwareSms,
+                        contact_id: "neighbor",
+                        destination: "+15550100",
+                        template_id: "tpl-sms-cancel",
+                        is_cancel: true,
+                        status: .Sent,
+                        rendered_text: "False alarm",
+                        created_at_ms: 190_000,
+                    })
+                }
+                let cancels = plan_false_alarm_cancels(res.incident, attempts)
+                let new_cancel_count = s.sms_cancel_count + cancels.len().to_u8()
+                .Some(ModelState {
+                    status: res.incident.status,
+                    activity: res.incident.activity_state,
+                    sms_cancel_count: new_cancel_count,
+                    ..s
+                })
+            },
+            .HumanResolve => {
+                let res = try { resolve_incident(inc, "owner", "done", now_ms)? } catch {
+                    TransitionError.AlreadyTerminal | TransitionError.EmptyActor | TransitionError.NotInGraceWindow => return .None,
+                }
+                .Some(ModelState {
+                    status: res.incident.status,
+                    activity: res.incident.activity_state,
+                    ..s
+                })
+            },
+            .ProcessRestart => {
+                // On process restart, verify false-alarm cancel recovery is idempotent
+                if s.status == .FalseAlarm {
+                    let attempts: Vec<DeliveryAttempt> = []
+                    if s.sms_external_sent {
+                        attempts.push(DeliveryAttempt {
+                            id: "att-sms",
+                            incident_id: "inc-model",
+                            escalation_run_id: "run-1",
+                            step_index: 2u32,
+                            channel: .HardwareSms,
+                            contact_id: "neighbor",
+                            destination: "+15550100",
+                            template_id: "tpl-sms",
+                            cancel_template_id: .Some("tpl-sms-cancel"),
+                            is_cancel: false,
+                            status: .Sent,
+                            rendered_text: "Alert",
+                            created_at_ms: 180_000,
+                        })
+                    }
+                    for c in 0..s.sms_cancel_count.to_u64() {
+                        attempts.push(DeliveryAttempt {
+                            id: "att-cancel-${c}",
+                            incident_id: "inc-model",
+                            escalation_run_id: "run-1",
+                            step_index: 2u32,
+                            channel: .HardwareSms,
+                            contact_id: "neighbor",
+                            destination: "+15550100",
+                            template_id: "tpl-sms-cancel",
+                            is_cancel: true,
+                            status: .Sent,
+                            rendered_text: "False alarm",
+                            created_at_ms: 190_000,
+                        })
+                    }
+                    let cancels = plan_false_alarm_cancels(inc, attempts)
+                    return .Some(ModelState {
+                        sms_cancel_count: s.sms_cancel_count + cancels.len().to_u8(),
+                        ..s
+                    })
+                }
+                .Some(s)
+            },
+        }
+    }
+
+    fn check(_m: Self, s: ModelState, mut broken: Vec<verify.FailureId>) {
+        if s.closed_by_clear {
+            broken.push(verify.FailureId.invariant("signal_clear", .Custom("CLEAR closed an unacknowledged NEW incident")))
+        }
+        if s.dispatches_after_stop > 0u8 {
+            broken.push(verify.FailureId.invariant("escalation", .Custom("Escalation dispatched after ACK or terminal")))
+        }
+        if s.step_skipped {
+            broken.push(verify.FailureId.invariant("escalation", .Custom("Escalation step index skipped or regressed")))
+        }
+        if s.status == .FalseAlarm {
+            if s.sms_external_sent && s.sms_cancel_count != 1u8 {
+                broken.push(verify.FailureId.invariant("false_alarm_cancel", .Custom("Notified external contact did not get exact-once sms_cancel")))
+            }
+            if !s.sms_external_sent && s.sms_cancel_count != 0u8 {
+                broken.push(verify.FailureId.invariant("false_alarm_cancel", .Custom("Un-notified external contact got unexpected sms_cancel")))
+            }
+        }
+        if s.status == .AutoSuppressed && (s.ios_push_sent || s.ios_critical_sent || s.sms_external_sent) {
+            broken.push(verify.FailureId.invariant("grace_suppress", .Custom("AutoSuppressed incident had already sent notifications")))
+        }
+    }
+}
+
+impl verify.Named<ModelAction> for IncidentModel {
+    fn action_name(_m: Self, a: ModelAction) -> str {
+        match a {
+            .SignalClear => "SignalClear",
+            .SignalSuppress => "SignalSuppress",
+            .SignalUpdate => "SignalUpdate",
+            .GraceExpire => "GraceExpire",
+            .ExecuteDueStepOk => "ExecuteDueStepOk",
+            .ExecuteDueStepFail => "ExecuteDueStepFail",
+            .HumanAck => "HumanAck",
+            .HumanFalseAlarm => "HumanFalseAlarm",
+            .HumanResolve => "HumanResolve",
+            .ProcessRestart => "ProcessRestart",
+        }
+    }
+}
+
+test "verify model: incident state machine and exact-once sms_cancel invariants" {
+    let sp = verify.spec<IncidentModel, ModelState, ModelAction>(IncidentModel {})
+    let _ = sp.explore(verify.ExploreOptions {
+        name: "triage_incident_state_machine",
+        max_states: .Some(50_000u64),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Property-Based Tests with pkg/verify
+// ---------------------------------------------------------------------------
+
+test "verify property: is_test=true SMS ALWAYS redirects to test_redirect_phone" {
+    verify.property(verify.TrialOptions { seed: 42u64, trials: 300u64, name: "sms_test_guardrail" }) { mut t =>
+        let suffix = t.uint_span(1000000u64, 9999999u64)
+        let external_phone = "+4899${suffix}"
+        let owner_phone = "+48000000001"
+        let msg_num = t.pick(100u64)
+        let msg = "Incident alert #${msg_num}"
+
+        let cfg_with_redirect = SmsGuardrailConfig {
+            test_redirect_phone: owner_phone.clone(),
+            test_prefix: "[TEST] ",
+        }
+        let plan_ok = try {
+            let p = apply_sms_test_guardrail(true, external_phone, msg, cfg_with_redirect)?
+            p.destination_phone == owner_phone
+                && p.destination_phone != external_phone
+                && p.redirected
+                && p.message.starts_with("[TEST] ")
+        } catch {
+            SmsGuardrailError.MissingTestRedirectPhone | SmsGuardrailError.EmptyDestinationPhone => false,
+        }
+
+        let cfg_missing = SmsGuardrailConfig {
+            test_redirect_phone: "   ",
+            test_prefix: "[TEST] ",
+        }
+        let refused_when_missing = try {
+            let _ = apply_sms_test_guardrail(true, external_phone, msg, cfg_missing)?
+            false
+        } catch {
+            SmsGuardrailError.MissingTestRedirectPhone => true,
+            SmsGuardrailError.EmptyDestinationPhone => false,
+        }
+
+        plan_ok && refused_when_missing
+    }
+}
+
+test "verify property: time window complement partitions the 24h clock" {
+    verify.property(verify.TrialOptions { seed: 101u64, trials: 300u64, name: "time_window_partition" }) { mut t =>
+        let a = t.pick(1440u64).to_u16()
+        let b = t.pick(1440u64).to_u16()
+        let m = t.pick(1440u64).to_u16()
+        if a == b {
+            TimeWindow { start_minute: a, end_minute: b }.contains(m)
+        } else {
+            let w1 = TimeWindow { start_minute: a, end_minute: b }
+            let w2 = TimeWindow { start_minute: b, end_minute: a }
+            w1.contains(m) != w2.contains(m)
+        }
+    }
+}
+
+test "verify property: sanitize_plain_text enforces max length and strips controls" {
+    verify.property(verify.TrialOptions { seed: 777u64, trials: 200u64, name: "sanitize_plain_text" }) { mut t =>
+        let max_len = t.uint_span(1u64, 64u64)
+        let n = t.pick(40u64)
+        let raw = "Alert\n\t\r"
+        for _ in 0..n {
+            let c = t.uint_span(1u64, 127u64).to_u32()
+            std.text.push_scalar(mut raw, c)
+        }
+        let clean = sanitize_plain_text(raw, max_len)
+        let within_len = clean.len() <= max_len
+        let no_ctrls = for ch in clean.chars() {
+            if ch < 32u32 || ch == 127u32 {
+                break false
+            }
+        } else {
+            true
+        }
+        within_len && no_ctrls
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unit Tests: Correlation, Routing, Dynamic Upgrade, Escalation & Simulator
+// ---------------------------------------------------------------------------
+
+test "correlation groups signals within window and isolates test incidents" {
+    let sig1 = Signal {
+        source_type: "alertmanager",
+        correlation_key: "fp-abc",
+        kind: .Trigger,
+        severity: .Warning,
+        title: "Disk usage high",
+        is_test: false,
+    }
+    let cfg = CorrelatorConfig { correlation_window_ms: 60_000, grace_window_ms: 0, requires_ack: true }
+    let inc = create_incident_from_signal("inc-1", sig1, 1_000, cfg, false, 1u32)
+
+    let sig_same = Signal {
+        source_type: "alertmanager",
+        correlation_key: "fp-abc",
+        kind: .Update,
+        severity: .Critical,
+        title: "Disk usage critical",
+        is_test: false,
+    }
+    assert should_correlate(inc, sig_same, 30_000, cfg)
+    assert !should_correlate(inc, sig_same, 70_000, cfg)
+
+    let sig_test = Signal { is_test: true, ..sig_same }
+    assert !should_correlate(inc, sig_test, 30_000, cfg)
+}
+
+test "routing evaluates priority, attributes, overnight window and upgrades on update" {
+    let attrs: Map<str, str> = Map.new()
+    attrs.insert("zone", "perimeter")
+    attrs.insert("cameras", "1")
+
+    let rules: Vec<RoutingRule> = [
+        RoutingRule {
+            id: "r-low",
+            name: "Single camera night",
+            priority: 50,
+            source_type: "frigate",
+            min_severity: .Some(.Warning),
+            conditions: [
+                AttributeCondition { key: "zone", op: .Equals, value: "perimeter" },
+            ],
+            time_window: .Some(TimeWindow { start_minute: 1320u16, end_minute: 360u16 }),
+            escalation_path_id: "path-standard",
+            grace_window_sec: 60u64,
+        },
+        RoutingRule {
+            id: "r-high",
+            name: "Multi camera confirmed",
+            priority: 10,
+            source_type: "frigate",
+            min_severity: .Some(.Critical),
+            conditions: [
+                AttributeCondition { key: "zone", op: .Equals, value: "perimeter" },
+                AttributeCondition { key: "cameras", op: .InList, values: ["2", "3", "4"] },
+            ],
+            escalation_path_id: "path-immediate-critical",
+            grace_window_sec: 0u64,
+        },
+    ]
+
+    // At 23:30 (minute 1410), single camera matches r-low
+    let d1 = evaluate_routing(rules, "frigate", .High, attrs, 1410u16)
+    assert d1 is .Some(_)
+    let .Some(dec1) = d1 else { return }
+    assert dec1.rule_id == "r-low"
+    assert dec1.escalation_path_id == "path-standard"
+
+    // At 12:00 (minute 720), overnight rule does not match
+    let d_day = evaluate_routing(rules, "frigate", .High, attrs, 720u16)
+    assert d_day is .None
+
+    // UPDATE brings 2nd camera + Critical -> upgrades to r-high
+    attrs.insert("cameras", "2")
+    let d2 = evaluate_routing(rules, "frigate", .Critical, attrs, 1410u16)
+    let .Some(dec2) = d2 else {
+        assert false
+        return
+    }
+    assert dec2.rule_id == "r-high"
+    assert should_upgrade_escalation(.Some(dec1.rule_id), .Some(dec1.escalation_path_id), .Some(dec1.priority), dec2)
+}
+
+test "simulator sequence with 10x time_scale: trigger -> 60s -> critical -> sms -> false_alarm -> sms_cancel" {
+    let attrs: Map<str, str> = Map.new()
+    attrs.insert("camera", "front_gate")
+
+    let sig = Signal {
+        source_type: "frigate",
+        correlation_key: "sim-1",
+        kind: .Trigger,
+        severity: .Critical,
+        title: "Person detected",
+        summary: "Front gate activity",
+        attributes: attrs,
+        is_test: true,
+    }
+    let cfg = CorrelatorConfig { correlation_window_ms: 600_000, grace_window_ms: 0, requires_ack: true }
+    let inc = create_incident_from_signal("inc-sim-1", sig, 1_000, cfg, false, 10u32)
+
+    let path = EscalationPath {
+        id: "path-sim",
+        name: "Full escalation",
+        steps: [
+            EscalationStep {
+                step_index: 0u32,
+                delay_sec: 0u64,
+                channel: .IosPush,
+                target_contact_ids: ["owner"],
+                template_id: "tpl-push",
+                on_delivery_error: .AdvanceImmediately,
+            },
+            EscalationStep {
+                step_index: 1u32,
+                delay_sec: 60u64,
+                channel: .IosCritical,
+                target_contact_ids: ["owner"],
+                template_id: "tpl-crit",
+                on_delivery_error: .AdvanceImmediately,
+            },
+            EscalationStep {
+                step_index: 2u32,
+                delay_sec: 120u64,
+                channel: .HardwareSms,
+                target_contact_ids: ["external-1"],
+                template_id: "tpl-sms",
+                cancel_template_id: .Some("tpl-cancel"),
+            },
+        ],
+    }
+
+    let run = start_escalation_run("run-sim-1", inc, path, 1_000)
+    // Step 0 due immediately at T=1_000
+    assert is_step_due(run, inc, 1_000)
+    run = advance_escalation_run(run, path, inc.time_scale, false, 1_000)
+
+    // With 10x time_scale, 60s becomes 6_000ms -> due at T=7_000
+    assert !is_step_due(run, inc, 6_999)
+    assert is_step_due(run, inc, 7_000)
+    run = advance_escalation_run(run, path, inc.time_scale, false, 7_000)
+
+    // 120s becomes 12_000ms -> due at T=13_000
+    assert !is_step_due(run, inc, 12_999)
+    assert is_step_due(run, inc, 13_000)
+
+    // Dispatch SMS through hard test guardrail
+    let sms_body = render_template("Triage {{incident_id}}: {{title}} ({{attr.camera}})", inc, 160u64)
+    assert sms_body == "Triage inc-sim-1: Person detected (front_gate)"
+    let guardrail = SmsGuardrailConfig { test_redirect_phone: "+15550199" }
+    let sms_plan = try {
+        apply_sms_test_guardrail(inc.is_test, "+15550101", sms_body, guardrail)?
+    } catch {
+        _ => {
+            assert false
+            return
+        }
+    }
+    assert sms_plan.destination_phone == "+15550199"
+    assert sms_plan.redirected
+    assert sms_plan.message.starts_with("[TEST] ")
+
+    let attempts: Vec<DeliveryAttempt> = [
+        DeliveryAttempt {
+            id: "att-1",
+            incident_id: inc.id.clone(),
+            escalation_run_id: run.id.clone(),
+            step_index: 2u32,
+            channel: .HardwareSms,
+            contact_id: "external-1",
+            destination: "+15550101",
+            template_id: "tpl-sms",
+            cancel_template_id: .Some("tpl-cancel"),
+            status: .Sent,
+            rendered_text: sms_plan.message,
+            created_at_ms: 13_000,
+        },
+    ]
+
+    // Mark FALSE_ALARM -> exactly 1 cancel plan
+    let fa = try { mark_false_alarm(inc, "owner", "drill", 14_000)? } catch {
+        _ => {
+            assert false
+            return
+        }
+    }
+    assert fa.incident.status == .FalseAlarm
+    assert fa.cancel_notifications
+    let cancels = plan_false_alarm_cancels(fa.incident, attempts)
+    assert cancels.len() == 1u64
+    assert cancels[0].contact_id == "external-1"
+    assert cancels[0].cancel_template_id == "tpl-cancel"
+}
+
+test "delivery error with AdvanceImmediately schedules next step right away" {
+    let sig = Signal {
+        source_type: "alertmanager",
+        correlation_key: "k1",
+        kind: .Trigger,
+        severity: .Critical,
+        title: "UPS on battery",
+    }
+    let inc = create_incident_from_signal("inc-2", sig, 10_000, CorrelatorConfig {}, false, 1u32)
+    let path = EscalationPath {
+        id: "p1",
+        name: "Failover",
+        steps: [
+            EscalationStep {
+                step_index: 0u32,
+                delay_sec: 0u64,
+                channel: .IosCritical,
+                target_contact_ids: ["owner"],
+                template_id: "t1",
+                on_delivery_error: .AdvanceImmediately,
+            },
+            EscalationStep {
+                step_index: 1u32,
+                delay_sec: 120u64,
+                channel: .HardwareSms,
+                target_contact_ids: ["owner"],
+                template_id: "t2",
+            },
+        ],
+    }
+    let run = start_escalation_run("r1", inc, path, 10_000)
+    // Simulate APNs network outage -> delivery_failed = true
+    let next = advance_escalation_run(run, path, 1u32, true, 10_500)
+    assert next.current_step_index == 1u32
+    assert next.next_step_due_at_ms == .Some(10_500)
+    assert is_step_due(next, inc, 10_500)
+}

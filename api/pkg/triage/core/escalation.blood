@@ -1,0 +1,337 @@
+namespace triage.core
+
+/// Persisted execution state of an incident's escalation path.
+/// Designed so process restarts resume cleanly from the next unexecuted step without skipping or duplicating.
+@derive(Eq, Show, std.Json)
+pub struct EscalationRun {
+    pub id: str,
+    pub incident_id: str,
+    pub escalation_path_id: str,
+    pub status: EscalationRunStatus,
+    pub current_step_index: u32 = 0u32,
+    pub next_step_due_at_ms: Option<i64> = .None,
+    pub started_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+/// Record of a single delivery attempt (or cancellation notice) for an escalation step.
+@derive(Eq, Show, std.Json)
+pub struct DeliveryAttempt {
+    pub id: str,
+    pub incident_id: str,
+    pub escalation_run_id: str,
+    pub step_index: u32,
+    pub channel: ChannelKind,
+    pub contact_id: str,
+    pub destination: str,
+    pub template_id: str,
+    pub cancel_template_id: Option<str> = .None,
+    pub is_cancel: bool = false,
+    pub status: DeliveryStatus,
+    pub rendered_text: str,
+    pub error_message: str = "",
+    pub created_at_ms: i64,
+}
+
+/// Concrete delivery job planned for immediate execution by a channel adapter.
+@derive(Eq, Show, std.Json)
+pub struct PlannedDelivery {
+    pub incident_id: str,
+    pub escalation_run_id: str,
+    pub step_index: u32,
+    pub channel: ChannelKind,
+    pub contact_id: str,
+    pub destination: str,
+    pub template_id: str,
+    pub cancel_template_id: Option<str> = .None,
+    pub rendered_title: str,
+    pub rendered_body: str,
+    pub is_test: bool,
+    pub dry_run: bool,
+}
+
+/// Exact-once cancellation SMS job planned when an incident transitions to FALSE_ALARM.
+@derive(Eq, Show, std.Json)
+pub struct CancelPlan {
+    pub incident_id: str,
+    pub contact_id: str,
+    pub destination: str,
+    pub cancel_template_id: str,
+    pub channel: ChannelKind,
+    pub is_test: bool,
+    pub dry_run: bool,
+}
+
+/// Hard safety configuration enforced at the lowest layer of the Hardware SMS adapter.
+@derive(Eq, Show, std.Json)
+pub struct SmsGuardrailConfig {
+    /// Mandatory redirect phone number for all `is_test == true` incidents.
+    pub test_redirect_phone: str = "",
+    pub test_prefix: str = "[TEST] ",
+}
+
+@derive(Copy, Eq, Show)
+pub enum SmsGuardrailError {
+    MissingTestRedirectPhone,
+    EmptyDestinationPhone,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SmsDispatchPlan {
+    pub destination_phone: str,
+    pub original_phone: str,
+    pub message: str,
+    pub redirected: bool,
+}
+
+/// Computes scaled delay in milliseconds for deterministic simulation (`time_scale` >= 1).
+pub fn scaled_delay_ms(delay_sec: u64, time_scale: u32) -> i64 {
+    let scale = if time_scale == 0u32 { 1u64 } else { time_scale.to_u64() }
+    let raw_ms = delay_sec * 1000u64
+    (raw_ms / scale).to_i64()
+}
+
+/// Hard low-level safety guardrail for Hardware SMS.
+/// For `is_test == true`, EVERY outgoing SMS is unconditionally redirected to
+/// `guardrail.test_redirect_phone` and prefixed with `[TEST] `, regardless of routing rules or contacts.
+/// If `test_redirect_phone` is blank, dispatch is refused with `MissingTestRedirectPhone`.
+pub fn apply_sms_test_guardrail(
+    is_test: bool,
+    destination_phone: str,
+    message: str,
+    guardrail: SmsGuardrailConfig,
+) -> SmsDispatchPlan fails { SmsGuardrailError } {
+    let clean_orig = destination_phone.trim()
+    if is_test {
+        let redirect = guardrail.test_redirect_phone.trim()
+        if redirect.is_empty() {
+            fail .MissingTestRedirectPhone
+        }
+        let prefix = if guardrail.test_prefix.is_empty() { "[TEST] " } else { guardrail.test_prefix.clone() }
+        let final_msg = if message.starts_with(prefix) {
+            message.clone()
+        } else {
+            "${prefix}${message}"
+        }
+        return SmsDispatchPlan {
+            destination_phone: redirect,
+            original_phone: clean_orig,
+            message: final_msg,
+            redirected: true,
+        }
+    }
+    if clean_orig.is_empty() {
+        fail .EmptyDestinationPhone
+    }
+    SmsDispatchPlan {
+        destination_phone: clean_orig.clone(),
+        original_phone: clean_orig,
+        message: message.clone(),
+        redirected: false,
+    }
+}
+
+/// Resolves all unique contact IDs targeted by an escalation step (direct contacts + contact groups).
+pub fn resolve_step_targets(step: EscalationStep, groups: [ContactGroup]) -> Vec<str> {
+    let out: Vec<str> = []
+    for cid in step.target_contact_ids {
+        if !out.contains(cid) {
+            out.push(cid.clone())
+        }
+    }
+    for gid in step.target_group_ids {
+        for i in 0..groups.len() {
+            if groups[i].id == gid {
+                for mid in groups[i].member_contact_ids {
+                    if !out.contains(mid) {
+                        out.push(mid.clone())
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Starts a new escalation run for an incident and path, respecting any active grace window.
+pub fn start_escalation_run(
+    run_id: str,
+    inc: Incident,
+    path: EscalationPath,
+    now_ms: i64,
+) -> EscalationRun {
+    if path.steps.is_empty() {
+        return EscalationRun {
+            id: run_id.clone(),
+            incident_id: inc.id.clone(),
+            escalation_path_id: path.id.clone(),
+            status: .Completed,
+            current_step_index: 0u32,
+            next_step_due_at_ms: .None,
+            started_at_ms: now_ms,
+            updated_at_ms: now_ms,
+        }
+    }
+
+    let first_delay = scaled_delay_ms(path.steps[0].delay_sec, inc.time_scale)
+    match inc.grace_until_ms {
+        .Some(grace_until) if now_ms < grace_until => EscalationRun {
+            id: run_id.clone(),
+            incident_id: inc.id.clone(),
+            escalation_path_id: path.id.clone(),
+            status: .PendingGrace,
+            current_step_index: 0u32,
+            next_step_due_at_ms: .Some(grace_until + first_delay),
+            started_at_ms: grace_until,
+            updated_at_ms: now_ms,
+        },
+        _ => EscalationRun {
+            id: run_id.clone(),
+            incident_id: inc.id.clone(),
+            escalation_path_id: path.id.clone(),
+            status: .Active,
+            current_step_index: 0u32,
+            next_step_due_at_ms: .Some(now_ms + first_delay),
+            started_at_ms: now_ms,
+            updated_at_ms: now_ms,
+        },
+    }
+}
+
+/// Returns true if the escalation run has a step due at `now_ms`.
+pub fn is_step_due(run: EscalationRun, inc: Incident, now_ms: i64) -> bool {
+    if inc.status != .New {
+        return false
+    }
+    match run.status {
+        .PendingGrace | .Active => match run.next_step_due_at_ms {
+            .Some(due) => now_ms >= due,
+            .None => false,
+        },
+        .Acked | .Completed | .Cancelled => false,
+    }
+}
+
+/// Advances the escalation run after executing `step_index`.
+/// - If `delivery_failed && step.on_delivery_error == AdvanceImmediately`: advances immediately with `due_at = now_ms`.
+/// - Otherwise schedules the next step relative to `run.started_at_ms + scaled_delay_ms(next_step.delay_sec)`.
+/// - If on the last step and `repeat_every_sec` is set, schedules repeat; else marks `Completed`.
+pub fn advance_escalation_run(
+    run: EscalationRun,
+    path: EscalationPath,
+    time_scale: u32,
+    delivery_failed: bool,
+    now_ms: i64,
+) -> EscalationRun {
+    if run.status == .Acked || run.status == .Cancelled || run.status == .Completed {
+        return run.clone()
+    }
+    let idx = run.current_step_index.to_u64()
+    if idx >= path.steps.len() {
+        return EscalationRun {
+            status: .Completed,
+            next_step_due_at_ms: .None,
+            updated_at_ms: now_ms,
+            ..run.clone()
+        }
+    }
+    let cur_step = path.steps[idx].clone()
+    let next_idx = idx + 1u64
+
+    if next_idx < path.steps.len() {
+        let next_step = path.steps[next_idx].clone()
+        let next_due = if delivery_failed && cur_step.on_delivery_error == .AdvanceImmediately {
+            now_ms
+        } else {
+            let scheduled = run.started_at_ms + scaled_delay_ms(next_step.delay_sec, time_scale)
+            if scheduled < now_ms { now_ms } else { scheduled }
+        }
+        return EscalationRun {
+            status: .Active,
+            current_step_index: next_idx.to_u32(),
+            next_step_due_at_ms: .Some(next_due),
+            updated_at_ms: now_ms,
+            ..run.clone()
+        }
+    }
+
+    // Last step reached
+    match cur_step.repeat_every_sec {
+        .Some(rep_sec) if rep_sec > 0u64 => {
+            let next_due = now_ms + scaled_delay_ms(rep_sec, time_scale)
+            EscalationRun {
+                status: .Active,
+                next_step_due_at_ms: .Some(next_due),
+                updated_at_ms: now_ms,
+                ..run.clone()
+            }
+        },
+        _ => EscalationRun {
+            status: .Completed,
+            current_step_index: path.steps.len().to_u32(),
+            next_step_due_at_ms: .None,
+            updated_at_ms: now_ms,
+            ..run.clone()
+        },
+    }
+}
+
+/// Computes exact-once cancellation notifications (`sms_cancel`) for all previously notified
+/// recipients whose delivery step specified a `cancel_template_id`.
+/// Idempotent across repeated calls and process restarts by filtering out any `(contact_id, destination)`
+/// that already has a recorded cancellation attempt (`is_cancel == true` and status `Sent` or `SkippedDryRun`).
+pub fn plan_false_alarm_cancels(
+    inc: Incident,
+    attempts: [DeliveryAttempt],
+) -> Vec<CancelPlan> {
+    if inc.status != .FalseAlarm {
+        return []
+    }
+
+    // Collect keys already cancelled
+    let already_cancelled: Set<str> = Set.new()
+    for i in 0..attempts.len() {
+        let a = attempts[i].clone()
+        if a.incident_id != inc.id {
+            continue
+        }
+        if a.is_cancel && (a.status == .Sent || a.status == .SkippedDryRun) {
+            let key = "${a.contact_id}|${a.destination}"
+            already_cancelled.insert(key)
+        }
+    }
+
+    let planned: Vec<CancelPlan> = []
+    let planned_keys: Set<str> = Set.new()
+    for i in 0..attempts.len() {
+        let a = attempts[i].clone()
+        if a.incident_id != inc.id || a.is_cancel {
+            continue
+        }
+        if a.status != .Sent && a.status != .SkippedDryRun {
+            continue
+        }
+        let .Some(cancel_tpl) = a.cancel_template_id else {
+            continue
+        }
+        if cancel_tpl.trim().is_empty() {
+            continue
+        }
+        let key = "${a.contact_id}|${a.destination}"
+        if already_cancelled.contains(key) || planned_keys.contains(key) {
+            continue
+        }
+        planned_keys.insert(key)
+        planned.push(CancelPlan {
+            incident_id: inc.id.clone(),
+            contact_id: a.contact_id,
+            destination: a.destination,
+            cancel_template_id: cancel_tpl,
+            channel: a.channel,
+            is_test: inc.is_test,
+            dry_run: inc.dry_run,
+        })
+    }
+
+    planned
+}

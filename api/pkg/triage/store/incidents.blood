@@ -1,0 +1,518 @@
+namespace triage.store
+
+priv const INCIDENT_SELECT_COLS: str = "id, source_type, source_id, correlation_key, title, summary, severity, status, activity_state, requires_ack, is_test, dry_run, time_scale, escalation_path_id, routing_rule_id, grace_until_ms, attributes_json, evidence_refs_json, signal_count, created_at_ms, updated_at_ms, last_signal_at_ms, acked_at_ms, acked_by, closed_at_ms, closed_by"
+
+priv fn decode_incident_row(rows: bsqlite.RowSet, row: u64) -> triage.core.Incident fails { Error } {
+    let sev_str = col_str(rows, row, 6u64)?
+    let .Some(severity) = triage.core.severity_from_str(sev_str) else {
+        fail Error.Decode("invalid severity: ${sev_str}")
+    }
+    let st_str = col_str(rows, row, 7u64)?
+    let .Some(status) = triage.core.incident_status_from_str(st_str) else {
+        fail Error.Decode("invalid status: ${st_str}")
+    }
+    let act_str = col_str(rows, row, 8u64)?
+    let .Some(activity_state) = triage.core.activity_state_from_str(act_str) else {
+        fail Error.Decode("invalid activity_state: ${act_str}")
+    }
+    let attrs_raw = col_str(rows, row, 16u64)?
+    let attributes: Map<str, str> = try { std.json.decode<Map<str, str>>(attrs_raw)? } catch {
+        std.json.Bad { .. } => fail Error.Decode("invalid attributes_json"),
+    }
+    let ev_raw = col_str(rows, row, 17u64)?
+    let evidence_refs: Vec<triage.core.EvidenceRef> = try { std.json.decode<Vec<triage.core.EvidenceRef>>(ev_raw)? } catch {
+        std.json.Bad { .. } => fail Error.Decode("invalid evidence_refs_json"),
+    }
+
+    triage.core.Incident {
+        id: col_str(rows, row, 0u64)?,
+        source_type: col_str(rows, row, 1u64)?,
+        source_id: col_str(rows, row, 2u64)?,
+        correlation_key: col_str(rows, row, 3u64)?,
+        title: col_str(rows, row, 4u64)?,
+        summary: col_str(rows, row, 5u64)?,
+        severity,
+        status,
+        activity_state,
+        requires_ack: col_bool(rows, row, 9u64),
+        is_test: col_bool(rows, row, 10u64),
+        dry_run: col_bool(rows, row, 11u64),
+        time_scale: col_i64_req(rows, row, 12u64)?.to_u32(),
+        escalation_path_id: col_opt_str(rows, row, 13u64),
+        routing_rule_id: col_opt_str(rows, row, 14u64),
+        grace_until_ms: col_i64(rows, row, 15u64),
+        attributes,
+        evidence_refs,
+        signal_count: col_i64_req(rows, row, 18u64)?.to_u64(),
+        created_at_ms: col_i64_req(rows, row, 19u64)?,
+        updated_at_ms: col_i64_req(rows, row, 20u64)?,
+        last_signal_at_ms: col_i64_req(rows, row, 21u64)?,
+        acked_at_ms: col_i64(rows, row, 22u64),
+        acked_by: col_opt_str(rows, row, 23u64),
+        closed_at_ms: col_i64(rows, row, 24u64),
+        closed_by: col_opt_str(rows, row, 25u64),
+    }
+}
+
+priv fn upsert_incident_tx(mut tx: bsqlite.Database, inc: triage.core.Incident) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let attrs_json = std.json.encode(inc.attributes)
+    let ev_json = std.json.encode(inc.evidence_refs)
+    let _ = tx.exec_params(
+        "INSERT OR REPLACE INTO incidents (
+            id, source_type, source_id, correlation_key, title, summary,
+            severity, status, activity_state, requires_ack, is_test, dry_run,
+            time_scale, escalation_path_id, routing_rule_id, grace_until_ms,
+            attributes_json, evidence_refs_json, signal_count,
+            created_at_ms, updated_at_ms, last_signal_at_ms,
+            acked_at_ms, acked_by, closed_at_ms, closed_by
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            val_text(inc.id),
+            val_text(inc.source_type),
+            val_text(inc.source_id),
+            val_text(inc.correlation_key),
+            val_text(inc.title),
+            val_text(inc.summary),
+            val_text(inc.severity.as_str()),
+            val_text(inc.status.as_str()),
+            val_text(inc.activity_state.as_str()),
+            val_bool(inc.requires_ack),
+            val_bool(inc.is_test),
+            val_bool(inc.dry_run),
+            val_i64(inc.time_scale.to_i64()),
+            val_opt_text(inc.escalation_path_id),
+            val_opt_text(inc.routing_rule_id),
+            val_opt_i64(inc.grace_until_ms),
+            val_text(attrs_json),
+            val_text(ev_json),
+            val_i64(inc.signal_count.to_i64()),
+            val_i64(inc.created_at_ms),
+            val_i64(inc.updated_at_ms),
+            val_i64(inc.last_signal_at_ms),
+            val_opt_i64(inc.acked_at_ms),
+            val_opt_text(inc.acked_by),
+            val_opt_i64(inc.closed_at_ms),
+            val_opt_text(inc.closed_by),
+        ],
+    )?
+}
+
+priv fn insert_event_tx(mut tx: bsqlite.Database, ev: triage.core.IncidentEvent) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = tx.exec_params(
+        "INSERT INTO incident_events (id, incident_id, event_type, actor, message, payload_json, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        [
+            val_text(ev.id),
+            val_text(ev.incident_id),
+            val_text(ev.event_type),
+            val_text(ev.actor),
+            val_text(ev.message),
+            val_text(ev.payload_json),
+            val_i64(ev.created_at_ms),
+        ],
+    )?
+}
+
+priv fn insert_audit_tx(mut tx: bsqlite.Database, entry: AuditEntry) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = tx.exec_params(
+        "INSERT INTO audit_log (id, operation_id, actor, scope, target_id, idempotency_key, outcome, detail_json, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            val_text(entry.id),
+            val_text(entry.operation_id),
+            val_text(entry.actor),
+            val_text(entry.scope),
+            val_text(entry.target_id),
+            val_opt_text(entry.idempotency_key),
+            val_text(entry.outcome),
+            val_text(entry.detail_json),
+            val_i64(entry.created_at_ms),
+        ],
+    )?
+}
+
+priv fn insert_idempotency_tx(mut tx: bsqlite.Database, rec: IdempotencyRecord) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = tx.exec_params(
+        "INSERT INTO idempotency_keys (key, operation_id, actor, request_hash, response_json, status_code, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        [
+            val_text(rec.key),
+            val_text(rec.operation_id),
+            val_text(rec.actor),
+            val_text(rec.request_hash),
+            val_text(rec.response_json),
+            val_i64(rec.status_code),
+            val_i64(rec.created_at_ms),
+        ],
+    )?
+}
+
+/// Atomically persists an incident mutation together with its timeline event,
+/// optional escalation run update, optional idempotency record, and audit entry.
+pub fn Store.commit_incident_transition(
+    mut store: Store,
+    inc: triage.core.Incident,
+    event: triage.core.IncidentEvent,
+    escalation_run: Option<triage.core.EscalationRun>,
+    idempotency: Option<IdempotencyRecord>,
+    audit: Option<AuditEntry>,
+) needs { std.sys.Fs } fails { Error } {
+    try {
+        store.db.transaction_immediate { mut tx =>
+            upsert_incident_tx(mut tx, inc)?
+            insert_event_tx(mut tx, event)?
+            if escalation_run is .Some(run) {
+                upsert_escalation_run_tx(mut tx, run)?
+            }
+            if idempotency is .Some(idem) {
+                insert_idempotency_tx(mut tx, idem)?
+            }
+            if audit is .Some(a) {
+                insert_audit_tx(mut tx, a)?
+            }
+        }?
+    } catch {
+        e => fail Error.Db(bsqlite.error_text(e)),
+    }
+}
+
+pub fn Store.save_incident(mut store: Store, inc: triage.core.Incident) needs { std.sys.Fs } fails { Error } {
+    try {
+        store.db.transaction_immediate { mut tx =>
+            upsert_incident_tx(mut tx, inc)?
+        }?
+    } catch {
+        e => fail Error.Db(bsqlite.error_text(e)),
+    }
+}
+
+pub fn Store.get_incident(mut store: Store, id: str) -> Option<triage.core.Incident> needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(
+        mut store.db,
+        "SELECT ${INCIDENT_SELECT_COLS} FROM incidents WHERE id = ?",
+        [val_text(id)],
+    )?
+    if rows.is_empty() {
+        return .None
+    }
+    .Some(decode_incident_row(rows, 0u64)?)
+}
+
+pub fn Store.find_active_by_correlation(
+    mut store: Store,
+    source_type: str,
+    correlation_key: str,
+    is_test: bool,
+) -> Option<triage.core.Incident> needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(
+        mut store.db,
+        "SELECT ${INCIDENT_SELECT_COLS} FROM incidents WHERE source_type = ? AND correlation_key = ? AND is_test = ? AND status IN ('new', 'acked') ORDER BY last_signal_at_ms DESC LIMIT 1",
+        [val_text(source_type), val_text(correlation_key), val_bool(is_test)],
+    )?
+    if rows.is_empty() {
+        return .None
+    }
+    .Some(decode_incident_row(rows, 0u64)?)
+}
+
+pub fn Store.list_incidents(
+    mut store: Store,
+    status_filter: Option<str>,
+    include_test: bool,
+    limit: u64,
+) -> Vec<triage.core.Incident> needs { std.sys.Fs } fails { Error } {
+    let lim = if limit == 0u64 { 100u64 } else { limit }
+    let rows = match (status_filter, include_test) {
+        (.Some(st), true) => query_sql(
+            mut store.db,
+            "SELECT ${INCIDENT_SELECT_COLS} FROM incidents WHERE status = ? ORDER BY updated_at_ms DESC LIMIT ?",
+            [val_text(st), val_i64(lim.to_i64())],
+        )?,
+        (.Some(st), false) => query_sql(
+            mut store.db,
+            "SELECT ${INCIDENT_SELECT_COLS} FROM incidents WHERE status = ? AND is_test = 0 ORDER BY updated_at_ms DESC LIMIT ?",
+            [val_text(st), val_i64(lim.to_i64())],
+        )?,
+        (.None, true) => query_sql(
+            mut store.db,
+            "SELECT ${INCIDENT_SELECT_COLS} FROM incidents ORDER BY updated_at_ms DESC LIMIT ?",
+            [val_i64(lim.to_i64())],
+        )?,
+        (.None, false) => query_sql(
+            mut store.db,
+            "SELECT ${INCIDENT_SELECT_COLS} FROM incidents WHERE is_test = 0 ORDER BY updated_at_ms DESC LIMIT ?",
+            [val_i64(lim.to_i64())],
+        )?,
+    }
+    let out: Vec<triage.core.Incident> = []
+    for i in 0..rows.len() {
+        out.push(decode_incident_row(rows, i)?)
+    }
+    out
+}
+
+pub fn Store.append_incident_event(mut store: Store, ev: triage.core.IncidentEvent) needs { std.sys.Fs } fails { Error } {
+    try {
+        store.db.transaction_immediate { mut tx =>
+            insert_event_tx(mut tx, ev)?
+        }?
+    } catch {
+        e => fail Error.Db(bsqlite.error_text(e)),
+    }
+}
+
+pub fn Store.list_incident_events(mut store: Store, incident_id: str) -> Vec<triage.core.IncidentEvent> needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(
+        mut store.db,
+        "SELECT id, incident_id, event_type, actor, message, payload_json, created_at_ms FROM incident_events WHERE incident_id = ? ORDER BY created_at_ms ASC, id ASC",
+        [val_text(incident_id)],
+    )?
+    let out: Vec<triage.core.IncidentEvent> = []
+    for i in 0..rows.len() {
+        out.push(triage.core.IncidentEvent {
+            id: col_str(rows, i, 0u64)?,
+            incident_id: col_str(rows, i, 1u64)?,
+            event_type: col_str(rows, i, 2u64)?,
+            actor: col_str(rows, i, 3u64)?,
+            message: col_str(rows, i, 4u64)?,
+            payload_json: col_str(rows, i, 5u64)?,
+            created_at_ms: col_i64_req(rows, i, 6u64)?,
+        })
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Escalation runs & delivery attempts
+// ---------------------------------------------------------------------------
+
+priv fn upsert_escalation_run_tx(mut tx: bsqlite.Database, run: triage.core.EscalationRun) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = tx.exec_params(
+        "INSERT OR REPLACE INTO escalation_runs (id, incident_id, escalation_path_id, status, current_step_index, next_step_due_at_ms, started_at_ms, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            val_text(run.id),
+            val_text(run.incident_id),
+            val_text(run.escalation_path_id),
+            val_text(run.status.as_str()),
+            val_i64(run.current_step_index.to_i64()),
+            val_opt_i64(run.next_step_due_at_ms),
+            val_i64(run.started_at_ms),
+            val_i64(run.updated_at_ms),
+        ],
+    )?
+}
+
+priv fn decode_escalation_run(rows: bsqlite.RowSet, i: u64) -> triage.core.EscalationRun fails { Error } {
+    let st_s = col_str(rows, i, 3u64)?
+    let .Some(status) = triage.core.escalation_run_status_from_str(st_s) else {
+        fail Error.Decode("invalid escalation run status: ${st_s}")
+    }
+    triage.core.EscalationRun {
+        id: col_str(rows, i, 0u64)?,
+        incident_id: col_str(rows, i, 1u64)?,
+        escalation_path_id: col_str(rows, i, 2u64)?,
+        status,
+        current_step_index: col_i64_req(rows, i, 4u64)?.to_u32(),
+        next_step_due_at_ms: col_i64(rows, i, 5u64),
+        started_at_ms: col_i64_req(rows, i, 6u64)?,
+        updated_at_ms: col_i64_req(rows, i, 7u64)?,
+    }
+}
+
+pub fn Store.save_escalation_run(mut store: Store, run: triage.core.EscalationRun) needs { std.sys.Fs } fails { Error } {
+    try {
+        store.db.transaction_immediate { mut tx =>
+            upsert_escalation_run_tx(mut tx, run)?
+        }?
+    } catch {
+        e => fail Error.Db(bsqlite.error_text(e)),
+    }
+}
+
+pub fn Store.get_escalation_run_for_incident(mut store: Store, incident_id: str) -> Option<triage.core.EscalationRun> needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(
+        mut store.db,
+        "SELECT id, incident_id, escalation_path_id, status, current_step_index, next_step_due_at_ms, started_at_ms, updated_at_ms FROM escalation_runs WHERE incident_id = ? ORDER BY updated_at_ms DESC LIMIT 1",
+        [val_text(incident_id)],
+    )?
+    if rows.is_empty() {
+        return .None
+    }
+    .Some(decode_escalation_run(rows, 0u64)?)
+}
+
+/// Returns all active or pending-grace escalation runs due at or before `now_ms`.
+/// Used on startup and periodic ticks to resume escalations deterministically after restarts.
+pub fn Store.list_due_escalation_runs(mut store: Store, now_ms: i64) -> Vec<triage.core.EscalationRun> needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(
+        mut store.db,
+        "SELECT id, incident_id, escalation_path_id, status, current_step_index, next_step_due_at_ms, started_at_ms, updated_at_ms FROM escalation_runs WHERE status IN ('pending_grace', 'active') AND next_step_due_at_ms IS NOT NULL AND next_step_due_at_ms <= ? ORDER BY next_step_due_at_ms ASC",
+        [val_i64(now_ms)],
+    )?
+    let out: Vec<triage.core.EscalationRun> = []
+    for i in 0..rows.len() {
+        out.push(decode_escalation_run(rows, i)?)
+    }
+    out
+}
+
+pub fn Store.record_delivery_attempt(mut store: Store, attempt: triage.core.DeliveryAttempt) needs { std.sys.Fs } fails { Error } {
+    let _ = exec_params(
+        mut store.db,
+        "INSERT OR REPLACE INTO delivery_attempts (id, incident_id, escalation_run_id, step_index, channel, contact_id, destination, template_id, cancel_template_id, is_cancel, status, rendered_text, error_message, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            val_text(attempt.id),
+            val_text(attempt.incident_id),
+            val_text(attempt.escalation_run_id),
+            val_i64(attempt.step_index.to_i64()),
+            val_text(attempt.channel.as_str()),
+            val_text(attempt.contact_id),
+            val_text(attempt.destination),
+            val_text(attempt.template_id),
+            val_opt_text(attempt.cancel_template_id),
+            val_bool(attempt.is_cancel),
+            val_text(attempt.status.as_str()),
+            val_text(attempt.rendered_text),
+            val_text(attempt.error_message),
+            val_i64(attempt.created_at_ms),
+        ],
+    )?
+}
+
+pub fn Store.list_delivery_attempts(mut store: Store, incident_id: str) -> Vec<triage.core.DeliveryAttempt> needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(
+        mut store.db,
+        "SELECT id, incident_id, escalation_run_id, step_index, channel, contact_id, destination, template_id, cancel_template_id, is_cancel, status, rendered_text, error_message, created_at_ms FROM delivery_attempts WHERE incident_id = ? ORDER BY created_at_ms ASC, id ASC",
+        [val_text(incident_id)],
+    )?
+    let out: Vec<triage.core.DeliveryAttempt> = []
+    for i in 0..rows.len() {
+        let ch_s = col_str(rows, i, 4u64)?
+        let .Some(channel) = triage.core.channel_kind_from_str(ch_s) else {
+            fail Error.Decode("invalid channel: ${ch_s}")
+        }
+        let st_s = col_str(rows, i, 10u64)?
+        let .Some(status) = triage.core.delivery_status_from_str(st_s) else {
+            fail Error.Decode("invalid delivery status: ${st_s}")
+        }
+        out.push(triage.core.DeliveryAttempt {
+            id: col_str(rows, i, 0u64)?,
+            incident_id: col_str(rows, i, 1u64)?,
+            escalation_run_id: col_str(rows, i, 2u64)?,
+            step_index: col_i64_req(rows, i, 3u64)?.to_u32(),
+            channel,
+            contact_id: col_str(rows, i, 5u64)?,
+            destination: col_str(rows, i, 6u64)?,
+            template_id: col_str(rows, i, 7u64)?,
+            cancel_template_id: col_opt_str(rows, i, 8u64),
+            is_cancel: col_bool(rows, i, 9u64),
+            status,
+            rendered_text: col_str(rows, i, 11u64)?,
+            error_message: col_str(rows, i, 12u64)?,
+            created_at_ms: col_i64_req(rows, i, 13u64)?,
+        })
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Idempotency, Audit Log & Source States (incl. HA alarm fail-safe cache)
+// ---------------------------------------------------------------------------
+
+pub fn Store.get_idempotency(mut store: Store, key: str) -> Option<IdempotencyRecord> needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(
+        mut store.db,
+        "SELECT key, operation_id, actor, request_hash, response_json, status_code, created_at_ms FROM idempotency_keys WHERE key = ?",
+        [val_text(key)],
+    )?
+    if rows.is_empty() {
+        return .None
+    }
+    .Some(IdempotencyRecord {
+        key: col_str(rows, 0u64, 0u64)?,
+        operation_id: col_str(rows, 0u64, 1u64)?,
+        actor: col_str(rows, 0u64, 2u64)?,
+        request_hash: col_str(rows, 0u64, 3u64)?,
+        response_json: col_str(rows, 0u64, 4u64)?,
+        status_code: col_i64_req(rows, 0u64, 5u64)?,
+        created_at_ms: col_i64_req(rows, 0u64, 6u64)?,
+    })
+}
+
+pub fn Store.save_idempotency(mut store: Store, rec: IdempotencyRecord) needs { std.sys.Fs } fails { Error } {
+    try {
+        store.db.transaction_immediate { mut tx =>
+            insert_idempotency_tx(mut tx, rec)?
+        }?
+    } catch {
+        e => fail Error.Db(bsqlite.error_text(e)),
+    }
+}
+
+pub fn Store.append_audit(mut store: Store, entry: AuditEntry) needs { std.sys.Fs } fails { Error } {
+    try {
+        store.db.transaction_immediate { mut tx =>
+            insert_audit_tx(mut tx, entry)?
+        }?
+    } catch {
+        e => fail Error.Db(bsqlite.error_text(e)),
+    }
+}
+
+pub fn Store.list_audit(mut store: Store, limit: u64) -> Vec<AuditEntry> needs { std.sys.Fs } fails { Error } {
+    let lim = if limit == 0u64 { 100u64 } else { limit }
+    let rows = query_sql(
+        mut store.db,
+        "SELECT id, operation_id, actor, scope, target_id, idempotency_key, outcome, detail_json, created_at_ms FROM audit_log ORDER BY created_at_ms DESC, id DESC LIMIT ?",
+        [val_i64(lim.to_i64())],
+    )?
+    let out: Vec<AuditEntry> = []
+    for i in 0..rows.len() {
+        out.push(AuditEntry {
+            id: col_str(rows, i, 0u64)?,
+            operation_id: col_str(rows, i, 1u64)?,
+            actor: col_str(rows, i, 2u64)?,
+            scope: col_str(rows, i, 3u64)?,
+            target_id: col_str(rows, i, 4u64)?,
+            idempotency_key: col_opt_str(rows, i, 5u64),
+            outcome: col_str(rows, i, 6u64)?,
+            detail_json: col_str(rows, i, 7u64)?,
+            created_at_ms: col_i64_req(rows, i, 8u64)?,
+        })
+    }
+    out
+}
+
+pub fn Store.upsert_source_state(mut store: Store, rec: SourceStateRecord) needs { std.sys.Fs } fails { Error } {
+    let _ = exec_params(
+        mut store.db,
+        "INSERT OR REPLACE INTO source_states (source_type, source_id, state_key, state_json, updated_at_ms) VALUES (?, ?, ?, ?, ?)",
+        [
+            val_text(rec.source_type),
+            val_text(rec.source_id),
+            val_text(rec.state_key),
+            val_text(rec.state_json),
+            val_i64(rec.updated_at_ms),
+        ],
+    )?
+}
+
+pub fn Store.get_source_state(
+    mut store: Store,
+    source_type: str,
+    source_id: str,
+    state_key: str,
+) -> Option<SourceStateRecord> needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(
+        mut store.db,
+        "SELECT source_type, source_id, state_key, state_json, updated_at_ms FROM source_states WHERE source_type = ? AND source_id = ? AND state_key = ?",
+        [val_text(source_type), val_text(source_id), val_text(state_key)],
+    )?
+    if rows.is_empty() {
+        return .None
+    }
+    .Some(SourceStateRecord {
+        source_type: col_str(rows, 0u64, 0u64)?,
+        source_id: col_str(rows, 0u64, 1u64)?,
+        state_key: col_str(rows, 0u64, 2u64)?,
+        state_json: col_str(rows, 0u64, 3u64)?,
+        updated_at_ms: col_i64_req(rows, 0u64, 4u64)?,
+    })
+}

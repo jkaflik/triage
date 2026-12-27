@@ -1,0 +1,263 @@
+namespace triage.store
+
+test "idempotent migrations on fresh and reopened database" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-store-mig-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+
+        {
+            let s1 = Store.open(db_path)?
+            defer { Store.close(move s1) }
+            assert s1.applied_schema_version()? == CURRENT_SCHEMA_VERSION
+        }
+
+        // Re-opening applies migrations idempotently
+        {
+            let s2 = Store.open(db_path)?
+            defer { Store.close(move s2) }
+            assert s2.applied_schema_version()? == CURRENT_SCHEMA_VERSION
+        }
+    }
+}
+
+test "atomic incident transition writes incident, event, escalation run, idempotency and audit" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-store-tx-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+
+        let store = Store.open(db_path)?
+        defer { Store.close(move store) }
+
+        let attrs: Map<str, str> = Map.new()
+        attrs.insert("alertname", "NodeDown")
+        let sig = triage.core.Signal {
+            source_type: "alertmanager",
+            source_id: "default",
+            correlation_key: "fp-node-down",
+            kind: .Trigger,
+            severity: .Critical,
+            title: "Node unreachable",
+            summary: "Worker node stopped responding",
+            attributes: attrs,
+            evidence_refs: [
+                triage.core.EvidenceRef { kind: "alert", id: "fp-node-down", label: "Alertmanager alert" },
+            ],
+        }
+        let inc = triage.core.create_incident_from_signal(
+            "inc-001",
+            sig,
+            10_000,
+            triage.core.CorrelatorConfig {},
+            false,
+            1u32,
+        )
+        let ev = triage.core.IncidentEvent {
+            id: "ev-001",
+            incident_id: "inc-001",
+            event_type: "incident_created",
+            actor: "source:alertmanager",
+            message: "Incident opened from alertmanager signal",
+            created_at_ms: 10_000,
+        }
+        let run = triage.core.EscalationRun {
+            id: "run-001",
+            incident_id: "inc-001",
+            escalation_path_id: "path-default",
+            status: .Active,
+            current_step_index: 0u32,
+            next_step_due_at_ms: .Some(10_000),
+            started_at_ms: 10_000,
+            updated_at_ms: 10_000,
+        }
+        let idem = IdempotencyRecord {
+            key: "idem-001",
+            operation_id: "incidents_ack",
+            actor: "owner",
+            request_hash: "sha256:abc",
+            response_json: "{\"ok\":true}",
+            status_code: 200,
+            created_at_ms: 10_000,
+        }
+        let audit = AuditEntry {
+            id: "aud-001",
+            operation_id: "incidents_ack",
+            actor: "owner",
+            scope: "incidents:write",
+            target_id: "inc-001",
+            idempotency_key: .Some("idem-001"),
+            outcome: "ok",
+            created_at_ms: 10_000,
+        }
+
+        store.commit_incident_transition(inc, ev, .Some(run), .Some(idem), .Some(audit))?
+
+        let loaded = store.get_incident("inc-001")?
+        let .Some(got) = loaded else {
+            assert false
+            return
+        }
+        assert got.title == "Node unreachable"
+        assert got.severity == .Critical
+        assert got.attributes.lookup("alertname") == .Some("NodeDown")
+        assert got.evidence_refs.len() == 1u64
+
+        let corr = store.find_active_by_correlation("alertmanager", "fp-node-down", false)?
+        assert corr is .Some(_)
+
+        let events = store.list_incident_events("inc-001")?
+        assert events.len() == 1u64
+        assert events[0].event_type == "incident_created"
+
+        let due = store.list_due_escalation_runs(10_000)?
+        assert due.len() == 1u64
+        assert due[0].id == "run-001"
+
+        let got_idem = store.get_idempotency("idem-001")?
+        assert got_idem is .Some(_)
+
+        let audits = store.list_audit(10u64)?
+        assert audits.len() == 1u64
+        assert audits[0].operation_id == "incidents_ack"
+    }
+}
+
+test "configuration tables CRUD and restart persistence" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-store-cfg-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+
+        {
+            let store = Store.open(db_path)?
+            defer { Store.close(move store) }
+
+            store.upsert_contact(triage.core.Contact {
+                id: "c-owner",
+                name: "Primary Responder",
+                role: "owner",
+                phone: "+15550100",
+                push_enabled: true,
+                sms_enabled: true,
+                is_external: false,
+            }, 1_000)?
+
+            store.upsert_contact_group(triage.core.ContactGroup {
+                id: "g-oncall",
+                name: "On-Call",
+                member_contact_ids: ["c-owner"],
+            }, 1_000)?
+
+            store.upsert_device(DeviceRecord {
+                id: "dev-1",
+                contact_id: "c-owner",
+                name: "iPhone",
+                platform: "ios",
+                apns_token: "deadbeef0123",
+                environment: "production",
+                critical_alerts_enabled: true,
+                live_activities_enabled: true,
+                registered_at_ms: 1_000,
+                last_seen_at_ms: 1_000,
+            })?
+
+            store.upsert_message_template(triage.core.MessageTemplate {
+                id: "tpl-crit",
+                name: "Critical Push",
+                channel: .IosCritical,
+                title_template: "[{{severity}}] {{title}}",
+                body_template: "Incident {{incident_id}}: {{summary}}",
+                max_length: 256u64,
+            }, 1_000)?
+
+            store.upsert_escalation_path(triage.core.EscalationPath {
+                id: "path-1",
+                name: "Critical Path",
+                description: "Push then Critical then SMS",
+                steps: [
+                    triage.core.EscalationStep {
+                        step_index: 0u32,
+                        delay_sec: 0u64,
+                        channel: .IosPush,
+                        target_contact_ids: ["c-owner"],
+                        template_id: "tpl-crit",
+                        on_delivery_error: .AdvanceImmediately,
+                    },
+                    triage.core.EscalationStep {
+                        step_index: 1u32,
+                        delay_sec: 60u64,
+                        channel: .HardwareSms,
+                        target_group_ids: ["g-oncall"],
+                        template_id: "tpl-crit",
+                        cancel_template_id: .Some("tpl-cancel"),
+                    },
+                ],
+            }, 1_000)?
+
+            store.upsert_routing_rule(triage.core.RoutingRule {
+                id: "rule-1",
+                name: "All critical",
+                priority: 10,
+                enabled: true,
+                source_type: "alertmanager",
+                min_severity: .Some(.Critical),
+                conditions: [
+                    triage.core.AttributeCondition { key: "severity", op: .Equals, value: "critical" },
+                ],
+                time_window: .Some(triage.core.TimeWindow { start_minute: 0u16, end_minute: 1440u16 }),
+                escalation_path_id: "path-1",
+                grace_window_sec: 0u64,
+                requires_ack: true,
+            }, 1_000)?
+
+            store.upsert_source_config(SourceConfigRecord {
+                source_type: "alertmanager",
+                source_id: "default",
+                enabled: true,
+                config_json: "{\"base_url\":\"http://alertmanager.example.com:9093\"}",
+                updated_at_ms: 1_000,
+            })?
+
+            store.upsert_source_state(SourceStateRecord {
+                source_type: "frigate",
+                source_id: "default",
+                state_key: "alarm_panel",
+                state_json: "{\"state\":\"armed_away\"}",
+                updated_at_ms: 1_000,
+            })?
+        }
+
+        // Reopen DB (simulating process restart) and verify all config & state persisted
+        let store2 = Store.open(db_path)?
+        defer { Store.close(move store2) }
+
+        assert store2.list_contacts()?.len() == 1u64
+        assert store2.list_contact_groups()?.len() == 1u64
+        assert store2.list_devices(.Some("c-owner"))?.len() == 1u64
+        assert store2.list_message_templates()?.len() == 1u64
+
+        let .Some(path) = store2.get_escalation_path("path-1")? else {
+            assert false
+            return
+        }
+        assert path.steps.len() == 2u64
+        assert path.steps[1].cancel_template_id == .Some("tpl-cancel")
+
+        let rules = store2.list_routing_rules()?
+        assert rules.len() == 1u64
+        assert rules[0].conditions.len() == 1u64
+
+        let .Some(scfg) = store2.get_source_config("alertmanager", "default")? else {
+            assert false
+            return
+        }
+        assert scfg.enabled
+
+        let .Some(sstate) = store2.get_source_state("frigate", "default", "alarm_panel")? else {
+            assert false
+            return
+        }
+        assert sstate.state_json.contains("armed_away")
+    }
+}

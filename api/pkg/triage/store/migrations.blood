@@ -1,0 +1,224 @@
+namespace triage.store
+
+priv fn run_migrations(mut store: Store) needs { std.sys.Fs } fails { Error } {
+    exec_sql(mut store.db, "PRAGMA journal_mode = WAL")?
+    exec_sql(mut store.db, "PRAGMA foreign_keys = ON")?
+    exec_sql(mut store.db, "PRAGMA synchronous = NORMAL")?
+
+    exec_sql(
+        mut store.db,
+        "CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at_ms INTEGER NOT NULL)",
+    )?
+
+    let current = store.applied_schema_version()?
+    if current < 1 {
+        apply_v1(mut store.db)?
+    }
+}
+
+priv fn apply_v1(mut db: bsqlite.Database) needs { std.sys.Fs } fails { Error } {
+    try {
+        db.transaction_immediate { mut tx =>
+            let _ = tx.exec("CREATE TABLE IF NOT EXISTS incidents (
+                id TEXT PRIMARY KEY,
+                source_type TEXT NOT NULL,
+                source_id TEXT NOT NULL,
+                correlation_key TEXT NOT NULL,
+                title TEXT NOT NULL,
+                summary TEXT NOT NULL,
+                severity TEXT NOT NULL,
+                status TEXT NOT NULL,
+                activity_state TEXT NOT NULL,
+                requires_ack INTEGER NOT NULL,
+                is_test INTEGER NOT NULL,
+                dry_run INTEGER NOT NULL,
+                time_scale INTEGER NOT NULL,
+                escalation_path_id TEXT,
+                routing_rule_id TEXT,
+                grace_until_ms INTEGER,
+                attributes_json TEXT NOT NULL,
+                evidence_refs_json TEXT NOT NULL,
+                signal_count INTEGER NOT NULL,
+                created_at_ms INTEGER NOT NULL,
+                updated_at_ms INTEGER NOT NULL,
+                last_signal_at_ms INTEGER NOT NULL,
+                acked_at_ms INTEGER,
+                acked_by TEXT,
+                closed_at_ms INTEGER,
+                closed_by TEXT
+            )")?
+            let _ = tx.exec("CREATE INDEX IF NOT EXISTS idx_incidents_status ON incidents(status, updated_at_ms)")?
+            let _ = tx.exec("CREATE INDEX IF NOT EXISTS idx_incidents_corr ON incidents(source_type, correlation_key, is_test, status)")?
+
+            let _ = tx.exec("CREATE TABLE IF NOT EXISTS incident_events (
+                id TEXT PRIMARY KEY,
+                incident_id TEXT NOT NULL REFERENCES incidents(id) ON DELETE CASCADE,
+                event_type TEXT NOT NULL,
+                actor TEXT NOT NULL,
+                message TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                created_at_ms INTEGER NOT NULL
+            )")?
+            let _ = tx.exec("CREATE INDEX IF NOT EXISTS idx_incident_events_inc ON incident_events(incident_id, created_at_ms)")?
+
+            let _ = tx.exec("CREATE TABLE IF NOT EXISTS escalation_runs (
+                id TEXT PRIMARY KEY,
+                incident_id TEXT NOT NULL REFERENCES incidents(id) ON DELETE CASCADE,
+                escalation_path_id TEXT NOT NULL,
+                status TEXT NOT NULL,
+                current_step_index INTEGER NOT NULL,
+                next_step_due_at_ms INTEGER,
+                started_at_ms INTEGER NOT NULL,
+                updated_at_ms INTEGER NOT NULL
+            )")?
+            let _ = tx.exec("CREATE INDEX IF NOT EXISTS idx_escalation_runs_due ON escalation_runs(status, next_step_due_at_ms)")?
+            let _ = tx.exec("CREATE INDEX IF NOT EXISTS idx_escalation_runs_inc ON escalation_runs(incident_id)")?
+
+            let _ = tx.exec("CREATE TABLE IF NOT EXISTS delivery_attempts (
+                id TEXT PRIMARY KEY,
+                incident_id TEXT NOT NULL REFERENCES incidents(id) ON DELETE CASCADE,
+                escalation_run_id TEXT NOT NULL,
+                step_index INTEGER NOT NULL,
+                channel TEXT NOT NULL,
+                contact_id TEXT NOT NULL,
+                destination TEXT NOT NULL,
+                template_id TEXT NOT NULL,
+                cancel_template_id TEXT,
+                is_cancel INTEGER NOT NULL,
+                status TEXT NOT NULL,
+                rendered_text TEXT NOT NULL,
+                error_message TEXT NOT NULL,
+                created_at_ms INTEGER NOT NULL
+            )")?
+            let _ = tx.exec("CREATE INDEX IF NOT EXISTS idx_delivery_attempts_inc ON delivery_attempts(incident_id, created_at_ms)")?
+
+            let _ = tx.exec("CREATE TABLE IF NOT EXISTS idempotency_keys (
+                key TEXT PRIMARY KEY,
+                operation_id TEXT NOT NULL,
+                actor TEXT NOT NULL,
+                request_hash TEXT NOT NULL,
+                response_json TEXT NOT NULL,
+                status_code INTEGER NOT NULL,
+                created_at_ms INTEGER NOT NULL
+            )")?
+
+            let _ = tx.exec("CREATE TABLE IF NOT EXISTS audit_log (
+                id TEXT PRIMARY KEY,
+                operation_id TEXT NOT NULL,
+                actor TEXT NOT NULL,
+                scope TEXT NOT NULL,
+                target_id TEXT NOT NULL,
+                idempotency_key TEXT,
+                outcome TEXT NOT NULL,
+                detail_json TEXT NOT NULL,
+                created_at_ms INTEGER NOT NULL
+            )")?
+            let _ = tx.exec("CREATE INDEX IF NOT EXISTS idx_audit_log_time ON audit_log(created_at_ms)")?
+
+            let _ = tx.exec("CREATE TABLE IF NOT EXISTS source_states (
+                source_type TEXT NOT NULL,
+                source_id TEXT NOT NULL,
+                state_key TEXT NOT NULL,
+                state_json TEXT NOT NULL,
+                updated_at_ms INTEGER NOT NULL,
+                PRIMARY KEY (source_type, source_id, state_key)
+            )")?
+
+            let _ = tx.exec("CREATE TABLE IF NOT EXISTS contacts (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                role TEXT NOT NULL,
+                phone TEXT NOT NULL,
+                push_enabled INTEGER NOT NULL,
+                sms_enabled INTEGER NOT NULL,
+                is_external INTEGER NOT NULL,
+                updated_at_ms INTEGER NOT NULL
+            )")?
+
+            let _ = tx.exec("CREATE TABLE IF NOT EXISTS contact_groups (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                member_contact_ids_json TEXT NOT NULL,
+                updated_at_ms INTEGER NOT NULL
+            )")?
+
+            let _ = tx.exec("CREATE TABLE IF NOT EXISTS devices (
+                id TEXT PRIMARY KEY,
+                contact_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                platform TEXT NOT NULL,
+                apns_token TEXT NOT NULL,
+                environment TEXT NOT NULL,
+                critical_alerts_enabled INTEGER NOT NULL,
+                live_activities_enabled INTEGER NOT NULL,
+                push_to_start_token TEXT NOT NULL,
+                registered_at_ms INTEGER NOT NULL,
+                last_seen_at_ms INTEGER NOT NULL
+            )")?
+            let _ = tx.exec("CREATE INDEX IF NOT EXISTS idx_devices_contact ON devices(contact_id)")?
+
+            let _ = tx.exec("CREATE TABLE IF NOT EXISTS message_templates (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                channel TEXT NOT NULL,
+                title_template TEXT NOT NULL,
+                body_template TEXT NOT NULL,
+                max_length INTEGER NOT NULL,
+                updated_at_ms INTEGER NOT NULL
+            )")?
+
+            let _ = tx.exec("CREATE TABLE IF NOT EXISTS escalation_paths (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                description TEXT NOT NULL,
+                updated_at_ms INTEGER NOT NULL
+            )")?
+
+            let _ = tx.exec("CREATE TABLE IF NOT EXISTS escalation_steps (
+                escalation_path_id TEXT NOT NULL REFERENCES escalation_paths(id) ON DELETE CASCADE,
+                step_index INTEGER NOT NULL,
+                delay_sec INTEGER NOT NULL,
+                channel TEXT NOT NULL,
+                target_contact_ids_json TEXT NOT NULL,
+                target_group_ids_json TEXT NOT NULL,
+                template_id TEXT NOT NULL,
+                repeat_every_sec INTEGER,
+                on_delivery_error TEXT NOT NULL,
+                cancel_template_id TEXT,
+                PRIMARY KEY (escalation_path_id, step_index)
+            )")?
+
+            let _ = tx.exec("CREATE TABLE IF NOT EXISTS routing_rules (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                priority INTEGER NOT NULL,
+                enabled INTEGER NOT NULL,
+                source_type TEXT NOT NULL,
+                min_severity TEXT,
+                conditions_json TEXT NOT NULL,
+                time_window_json TEXT,
+                escalation_path_id TEXT NOT NULL,
+                grace_window_sec INTEGER NOT NULL,
+                requires_ack INTEGER NOT NULL,
+                updated_at_ms INTEGER NOT NULL
+            )")?
+            let _ = tx.exec("CREATE INDEX IF NOT EXISTS idx_routing_rules_prio ON routing_rules(priority, id)")?
+
+            let _ = tx.exec("CREATE TABLE IF NOT EXISTS sources_config (
+                source_type TEXT NOT NULL,
+                source_id TEXT NOT NULL,
+                enabled INTEGER NOT NULL,
+                config_json TEXT NOT NULL,
+                updated_at_ms INTEGER NOT NULL,
+                PRIMARY KEY (source_type, source_id)
+            )")?
+
+            let _ = tx.exec_params(
+                "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at_ms) VALUES (?, ?, ?)",
+                [val_i64(1), val_text("v1_initial_schema"), val_i64(0)],
+            )?
+        }?
+    } catch {
+        e => fail Error.Db(bsqlite.error_text(e)),
+    }
+}
