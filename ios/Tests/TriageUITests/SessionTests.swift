@@ -5,7 +5,7 @@ import Testing
 @testable import TriageUI
 
 /// Runs tests in one language, whatever the machine speaks.
-private struct LanguageTrait: SuiteTrait, TestTrait, TestScoping {
+struct LanguageTrait: SuiteTrait, TestTrait, TestScoping {
     let language: String
 
     func provideScope(for test: Test, testCase: Test.Case?, performing function: @Sendable () async throws -> Void) async throws {
@@ -14,7 +14,7 @@ private struct LanguageTrait: SuiteTrait, TestTrait, TestScoping {
 }
 
 extension Trait where Self == LanguageTrait {
-    fileprivate static func language(_ language: String) -> Self { LanguageTrait(language: language) }
+    static func language(_ language: String) -> Self { LanguageTrait(language: language) }
 }
 
 /// Holds requests back until it is opened.
@@ -113,6 +113,10 @@ private final class FakeServer: HTTPTransport, @unchecked Sendable {
         if chunks == nil { continuation.finish() }
         return HTTPStream(response: HTTPURLResponse(url: request.url!, statusCode: chunks == nil ? status : 200, httpVersion: nil, headerFields: nil)!, body: body)
     }
+}
+
+private struct AlwaysOnline: NetworkPathMonitoring {
+    func updates() -> AsyncStream<NetworkPathStatus> { AsyncStream { $0.yield(.satisfied) } }
 }
 
 @MainActor
@@ -582,7 +586,7 @@ private func makeStore(_ server: FakeServer) throws -> IncidentStore {
     }
 
     private func session(_ credentials: InMemoryCredentialStore = .init(), critical: Bool = false) -> TriageSession {
-        TriageSession(credentials: credentials, transport: server, pushSystem: system(critical: critical), environment: .development, defaults: defaults)
+        TriageSession(credentials: credentials, transport: server, pushSystem: system(critical: critical), network: AlwaysOnline(), environment: .development, defaults: defaults)
     }
 
     private func signedIn(_ credentials: InMemoryCredentialStore = .init(), critical: Bool = false) async throws -> TriageSession {

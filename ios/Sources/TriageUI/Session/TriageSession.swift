@@ -26,12 +26,15 @@ public final class TriageSession {
         public let api: TriageAPIClient
         public let store: IncidentStore
         public let push: PushRegistration
+        public let health: APIHealthMonitor
+        fileprivate let identity: SessionIdentity
         fileprivate let transport: SessionTransport
 
         /// Cancels everything still running for this session and ignores what comes back anyway.
         fileprivate func invalidate() {
             store.invalidate()
             push.invalidate()
+            health.invalidate()
             transport.invalidate()
         }
     }
@@ -46,6 +49,8 @@ public final class TriageSession {
     public private(set) var pendingSwitch: PendingSwitch?
     public var isSigningOut: Bool { signingOut != nil }
     private var signingOut: Task<Void, any Error>?
+    /// Checks on the server while the app is closed, if turned on.
+    public let backgroundHealth: BackgroundHealthChecker
     /// Incident ids on the navigation stack.
     public var path: [String] = []
 
@@ -58,6 +63,7 @@ public final class TriageSession {
     private let vault: CredentialVault
     private let transport: any HTTPTransport
     private let pushSystem: PushSystem
+    private let network: any NetworkPathMonitoring
     private let environment: APNsEnvironment
     private let defaults: UserDefaults
     private let device: DeviceState
@@ -67,7 +73,11 @@ public final class TriageSession {
     /// Changes whenever a sign-in starts or the user signs out, so an abandoned sign-in cannot take effect.
     @ObservationIgnored private var signInAttempt = 0
 
+    /// Orders the attempts to store the Watchdog. Only the latest one says whether the stored one is current.
+    @ObservationIgnored private var watchdogWrites = 0
+
     private static let setUpKey = "triage.setup-complete"
+    private static let staleWatchdogKey = "triage.stale-watchdog-session"
     private static let pagingRetryInterval: Duration = .seconds(30)
 
     /// - Parameter allowInsecureLoopbackHTTP: For local development and tests. Lets servers and identity
@@ -76,6 +86,8 @@ public final class TriageSession {
         credentials: (any CredentialStore)? = nil,
         transport: any HTTPTransport = URLSessionTransport(),
         pushSystem: PushSystem = .live(),
+        network: any NetworkPathMonitoring = LiveNetworkPathMonitor(),
+        backgroundHealth: BackgroundHealthSystem = .live(),
         environment: APNsEnvironment = .production,
         defaults: UserDefaults = .standard,
         allowInsecureLoopbackHTTP: Bool = false
@@ -85,6 +97,8 @@ public final class TriageSession {
         vault = CredentialVault(store: credentials)
         self.transport = transport
         self.pushSystem = pushSystem
+        self.network = network
+        self.backgroundHealth = BackgroundHealthChecker(system: backgroundHealth, defaults: defaults)
         self.environment = environment
         self.defaults = defaults
         device = DeviceState(defaults: defaults)
@@ -101,7 +115,30 @@ public final class TriageSession {
         guard connected == nil, let stored = try? credentials.load(),
               stored.server.isPermitted(allowInsecureLoopbackHTTP: allowInsecureLoopbackHTTP)
         else { return }
-        connect(stored)
+        var session = stored
+        if hasStaleWatchdog(session.identity) { session.watchdog = nil }
+        connect(session)
+    }
+
+    // MARK: Watchdog
+
+    /// Writes the Watchdog in use to the Keychain. If that fails, what is stored there is marked as out of date, so
+    /// not even a relaunch brings it back, and the next refresh tries again.
+    private func storeWatchdog(of connected: Connected) async {
+        watchdogWrites += 1
+        let write = watchdogWrites
+        let isStored: Bool
+        do {
+            try await vault.setWatchdog(connected.health.watchdogConfig, for: connected.identity)
+            isStored = true
+        } catch { isStored = false }
+        guard write == watchdogWrites, connected.health === self.connected?.health else { return }
+        // Only the session's random ID, never the address or the token.
+        defaults.set(isStored ? nil : connected.identity.sessionID, forKey: Self.staleWatchdogKey)
+    }
+
+    private func hasStaleWatchdog(_ identity: SessionIdentity) -> Bool {
+        defaults.string(forKey: Self.staleWatchdogKey) == identity.sessionID
     }
 
     /// Runs a notification or Live Activity button in the background and reports a failure, all within `budget`.
@@ -194,10 +231,17 @@ public final class TriageSession {
         store.activitySink = activitySink
         store.account = account
         store.onUnauthenticated = { [weak self] in self?.needsSignIn = true }
+        let health = APIHealthMonitor(
+            api: api, transport: transport, network: network, watchdog: session.watchdog,
+            allowInsecureLoopbackHTTP: allowInsecureLoopbackHTTP
+        )
+        health.onContact = { [backgroundHealth] in backgroundHealth.recovered() }
+        store.onContact = { [weak health] in health?.recordContact() }
+        store.onFailure = { [weak health] in health?.reportFailure() }
         connected = Connected(
             api: api, store: store,
             push: PushRegistration(api: api, system: pushSystem, device: device, environment: environment),
-            transport: transport
+            health: health, identity: session.identity, transport: transport
         )
         principalRefresh = 0
         needsSignIn = false
@@ -211,6 +255,7 @@ public final class TriageSession {
         let number = connected.push.beginRefresh()
         let me = try? await connected.api.fetchMe()
         guard connected.push === self.connected?.push, !Task.isCancelled else { return }
+        if me != nil { connected.health.recordContact() }
         if let me, number > principalRefresh {
             principalRefresh = number
             principal = me
@@ -218,6 +263,10 @@ public final class TriageSession {
             // it must be there before a contact is chosen.
             if device.owner == nil, let server { device.owner = DeviceOwner(server: server, account: me.actor) }
             connected.store.account = account
+            connected.health.setWatchdog(me.watchdog)
+            await storeWatchdog(of: connected)
+        } else if hasStaleWatchdog(connected.identity) {
+            await storeWatchdog(of: connected)
         }
         await connected.push.refresh(principal: me, number: number)
     }
@@ -226,6 +275,35 @@ public final class TriageSession {
     public func requestNotifications() async {
         await connected?.push.requestPermission()
         await refreshPaging()
+    }
+
+    // MARK: Server health
+
+    public func setBackgroundHealthEnabled(_ isEnabled: Bool) {
+        backgroundHealth.setEnabled(isEnabled, isSignedIn: connected != nil)
+    }
+
+    /// Call when the app goes to the background, which is when iOS starts to count.
+    public func scheduleBackgroundHealthCheck() {
+        // Before the first unlock nobody knows whether someone is signed in. Then what is scheduled stays.
+        guard connected != nil || isSignedOut else { return }
+        backgroundHealth.updateSchedule(isSignedIn: connected != nil)
+    }
+
+    /// Runs the check iOS has launched the app for, and asks for the next one. Cancel the surrounding task when
+    /// the time is up.
+    @discardableResult
+    public func runBackgroundHealthCheck() async -> BackgroundHealthChecker.Outcome {
+        restore()
+        // First of all, because there may be no time for it later.
+        backgroundHealth.updateSchedule(isSignedIn: connected != nil || !isSignedOut)
+        guard let health = connected?.health else { return .skipped }
+        return await backgroundHealth.run(health)
+    }
+
+    /// Known for certain. The Keychain cannot always be read.
+    private var isSignedOut: Bool {
+        do { return try credentials.load() == nil } catch { return false }
     }
 
     // MARK: Push tokens
@@ -353,6 +431,8 @@ public final class TriageSession {
     private func adopt(
         _ session: StoredSession, principal me: Principal, owner: DeviceOwner, startsOver: Bool, attempt: Int
     ) async throws {
+        var session = session
+        session.watchdog = me.watchdog // from the new account's own reply, never what the last one left
         do {
             try checkCurrent(attempt)
             if startsOver {
@@ -375,6 +455,7 @@ public final class TriageSession {
         device.owner = owner
         principal = me
         connect(session)
+        connected?.health.recordContact()
     }
 
     private func forgetDevice() {
@@ -418,6 +499,9 @@ public final class TriageSession {
         needsSignIn = false
         isSetUp = false
         defaults.removeObject(forKey: Self.setUpKey)
+        defaults.removeObject(forKey: Self.staleWatchdogKey)
+        backgroundHealth.updateSchedule(isSignedIn: false)
+        backgroundHealth.recovered()
         forgetDevice()
         await activitySink?.endAll(except: [])
     }

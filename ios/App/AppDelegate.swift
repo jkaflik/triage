@@ -1,3 +1,4 @@
+import BackgroundTasks
 import TriageKit
 import TriageUI
 import UIKit
@@ -30,6 +31,11 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
         center.delegate = self
         center.setNotificationCategories(TriageNotificationContract.makeCategories())
 
+        // Likewise: iOS ends the app if it launches it for a task that nobody handles.
+        BGTaskScheduler.shared.register(forTaskWithIdentifier: BackgroundHealthSystem.taskIdentifier, using: .main) { task in
+            MainActor.assumeIsolated { self.checkHealth(for: task) }
+        }
+
         session.activitySink = activities
         LockScreenActions.handler = { [weak self] action, incidentID, origin in
             guard let self else { return .ignored }
@@ -45,6 +51,16 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
             }
         }
         return true
+    }
+
+    /// Completes the task exactly once: when the check is done, or soon after iOS has called time on it.
+    private func checkHealth(for task: BGTask) {
+        nonisolated(unsafe) let task = task // completed on the main actor only
+        let work = Task { [session] in
+            let outcome = await session.runBackgroundHealthCheck()
+            task.setTaskCompleted(success: outcome != .interrupted)
+        }
+        task.expirationHandler = { work.cancel() }
     }
 
     func application(_ application: UIApplication, didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data) {

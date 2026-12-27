@@ -124,6 +124,10 @@ public final class IncidentStore {
     public var actionError: String?
 
     @ObservationIgnored public var onUnauthenticated: () -> Void = {}
+    /// The server has answered, or an event stream has proven itself.
+    @ObservationIgnored var onContact: () -> Void = {}
+    /// A reload failed or the event stream broke off.
+    @ObservationIgnored var onFailure: () -> Void = {}
     @ObservationIgnored public weak var activitySink: (any IncidentActivitySink)?
     /// Who is signed in, once that is known.
     @ObservationIgnored var account: LocalAccount?
@@ -158,6 +162,8 @@ public final class IncidentStore {
     func invalidate() {
         isInvalidated = true
         onUnauthenticated = {}
+        onContact = {}
+        onFailure = {}
         activitySink = nil
     }
 
@@ -214,16 +220,22 @@ public final class IncidentStore {
                 Task { await reload() }
             case .connected:
                 isStreamDown = false
+                onContact()
                 // Nothing replays what happened between the last answer and this subscription.
                 Task { await reload() }
-            case .heartbeat: isStreamDown = false
+            case .heartbeat:
+                isStreamDown = false
+                onContact()
             case .overflowed:
                 if accessProblem == nil { resynchronize() }
-            case .disconnected: isStreamDown = true
+            case .disconnected:
+                isStreamDown = true
+                onFailure()
             case .unauthenticated: stop(.unauthenticated)
             case .forbidden: stop(.forbidden)
             case .event(let event):
                 isStreamDown = false
+                onContact()
                 await apply(event)
             }
         }
@@ -285,6 +297,7 @@ public final class IncidentStore {
         do {
             let open = try await api.fetchOpenIncidents()
             guard !isInvalidated else { return false }
+            onContact()
             let (isNews, isLatest) = reloads.succeed(request)
             guard isNews else { return false }
             let gone = merge(open, requestedAt: requestedAt)
@@ -316,6 +329,7 @@ public final class IncidentStore {
             guard !isInvalidated, reloads.fail(request) else { return false }
             isReachable = false
             loadError = error.localizedDescription
+            onFailure()
             switch error {
             case TriageAPIError.unauthenticated: stop(.unauthenticated)
             case TriageAPIError.server(403, _, _): stop(.forbidden)
@@ -373,7 +387,9 @@ public final class IncidentStore {
             async let detail = api.fetchIncident(id: id)
             async let timeline = api.fetchTimeline(incidentID: id)
             let (loaded, events) = try await (detail, timeline)
-            guard !isInvalidated, let (isNews, isLatest) = contextLoads[id]?.succeed(request), isNews else { return }
+            guard !isInvalidated else { return }
+            onContact()
+            guard let (isNews, isLatest) = contextLoads[id]?.succeed(request), isNews else { return }
             merge(loaded.incident)
             contexts[id] = IncidentContext(
                 run: loaded.escalationRun,
@@ -447,6 +463,7 @@ public final class IncidentStore {
             case .silence(let duration): try await api.createSilence(incidentID: id, duration: duration, note: note)
             }
             guard !isInvalidated else { return false }
+            onContact()
             completedActions += 1
             actionError = nil
             if contexts[id] != nil { await loadContext(id) }

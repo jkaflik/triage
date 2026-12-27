@@ -5,15 +5,17 @@ public struct IncidentListView: View {
     private let session: TriageSession
     @Bindable private var store: IncidentStore
     private let push: PushRegistration
+    private let health: APIHealthMonitor
     @ViewState private var filter: IncidentFilter = .active
     @ViewState private var showsSettings = false
     @ViewState private var showsSignIn = false
     @ViewState private var confirmingFalseAlarm: Incident?
 
-    public init(session: TriageSession, store: IncidentStore, push: PushRegistration) {
+    public init(session: TriageSession, store: IncidentStore, push: PushRegistration, health: APIHealthMonitor) {
         self.session = session
         self.store = store
         self.push = push
+        self.health = health
     }
 
     public var body: some View {
@@ -54,6 +56,7 @@ public struct IncidentListView: View {
         }
         .refreshable { await store.refresh() }
         .animation(.snappy, value: incidents)
+        .animation(.snappy, value: HealthBanner.isNeeded(for: health.state))
         .sensoryFeedback(.success, trigger: store.completedActions)
         .sensoryFeedback(.warning, trigger: store.openCount(.active)) { $1 > $0 }
         .sheet(isPresented: $showsSettings) { SettingsView(session: session, push: push) }
@@ -65,6 +68,12 @@ public struct IncidentListView: View {
 
     @ViewBuilder
     private var notices: some View {
+        HealthBanner(health: health, showsOldIncidents: store.hasLoaded) {
+            Task {
+                await health.checkNow()
+                if case .healthy = health.state { await store.refresh() }
+            }
+        }
         if session.needsSignIn {
             Button { showsSignIn = true } label: {
                 Notice(message: L("You’re signed out. Tap to sign in again."), symbol: "person.crop.circle.badge.exclamationmark", tint: TriageTheme.accentText)
@@ -75,7 +84,7 @@ public struct IncidentListView: View {
             Notice(message: L("There are more open incidents than this app can load (\(TriageAPIClient.maximumPageSize) at a time). Some are missing from this list."))
         }
         if let error = store.actionError { Notice(message: error) }
-        if let error = store.loadError, !session.needsSignIn {
+        if let error = store.loadError, !session.needsSignIn, !HealthBanner.isNeeded(for: health.state) {
             Notice(message: store.hasLoaded ? L("\(error) Showing the last known state.") : error, symbol: "wifi.exclamationmark")
         }
         if !store.isHistoryCurrent, store.loadError == nil {

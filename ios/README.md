@@ -159,6 +159,39 @@ them out. If there are more than the server returns at once (500), the list says
 Live Activity is ended just because its incident is not in it. They are shown as soon as they arrive. If history or
 drills fail to load, the list says so and stays usable. It says "All quiet" only if the open incidents are known.
 
+## Is the server up?
+
+Any answer from the server counts as contact. When a reload fails or the event stream breaks off, the app asks
+`GET /healthz` (5 seconds, no token, no redirects) and tells two cases apart:
+
+- **The phone has no network.** The list says so quietly. This never counts as an outage.
+- **The server doesn't answer.** The list shows a red notice with the reason, the time of the last contact, and what
+  the external Watchdog says.
+
+The Watchdog's address comes from the optional `watchdog` object in `/api/auth/me` (`public_url`, `instance_id`,
+`status_token`). There is nothing to enter in the app. The three are stored in the Keychain as part of the session, so
+they are there when the server is not, and disappear on sign-out, on a switch of accounts, and when the server stops
+publishing them. If the Keychain can't be updated, the old values are ignored until it can. The app reads `GET <public_url>/v1/status` over HTTPS within 6 seconds, follows no redirects, and
+sends only the `status_token`, never the sign-in. An address without HTTPS counts as "not configured".
+
+| Watchdog says | The app concludes |
+| --- | --- |
+| `alerting` | The outage is confirmed. |
+| `healthy` | The server is probably fine, and this phone has a routing or VPN problem. Shortly after a crash the Watchdog says this too, until its timeout has passed. |
+| `waiting`, an error, or not exactly the expected `instance_id` | Nothing. |
+| no answer | The phone's connection may be the problem. |
+
+### Background check
+
+"Background API health check" in Settings is off by default and applies to this phone. While it is on, the app asks
+iOS for a background refresh every 15 minutes at the earliest (`BGAppRefreshTask`, identifier
+`<bundle ID>.health-refresh`). If the server doesn't answer, the phone has a network, and the Watchdog confirms the
+outage, or a second try fails and the Watchdog doesn't say `healthy`, the app posts a time-sensitive notification. It
+does so at most every 30 minutes until the server has been reached again.
+
+**This is best effort.** iOS may wait for hours, and never runs it after the app was force-quit or while Background App
+Refresh is off. An external Watchdog that sends its own alerts remains the only guarantee for outages at night.
+
 ## Languages
 
 English and Polish, following the language iOS picks for the app. Text is wrapped in `L("…")` with the English

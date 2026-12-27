@@ -57,11 +57,17 @@ public struct StoredSession: Codable, Hashable, Sendable {
     public let server: ServerConfiguration
     public let sessionID: String
     public var credential: Credential
+    /// Kept here because it is needed when the server is down, holds a token, and must go when the session goes.
+    public var watchdog: WatchdogConfig?
 
-    public init(server: ServerConfiguration, sessionID: String = UUID().uuidString, credential: Credential) {
+    public init(
+        server: ServerConfiguration, sessionID: String = UUID().uuidString, credential: Credential,
+        watchdog: WatchdogConfig? = nil
+    ) {
         self.server = server
         self.sessionID = sessionID
         self.credential = credential
+        self.watchdog = watchdog
     }
 
     public var identity: SessionIdentity { SessionIdentity(server: server, sessionID: sessionID) }

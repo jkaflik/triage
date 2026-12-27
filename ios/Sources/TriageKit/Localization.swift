@@ -8,6 +8,11 @@ public enum Localization {
     /// Forces one of ``supported``, for tests and previews. `nil` follows the system.
     @TaskLocal public static var override: String?
 
+    /// For numbers and durations inside translated text, so that a sentence never mixes two languages.
+    public static var locale: Locale {
+        Locale(identifier: override ?? Bundle.module.preferredLocalizations.first ?? "en")
+    }
+
     /// - Parameter bundle: The resource bundle of the calling module.
     public static func string(_ key: String.LocalizationValue, in bundle: Bundle) -> String {
         guard let language = override, let path = bundle.path(forResource: language, ofType: "lproj"),

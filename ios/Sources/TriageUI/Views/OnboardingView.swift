@@ -69,7 +69,7 @@ public struct OnboardingView: View {
 
     private var subtitle: String {
         switch step {
-        case .server: L("Enter the address of your own Triage server. This app talks to nothing else.")
+        case .server: L("Enter the address of your own Triage server. This app contacts only that server and the services set up on it.")
         case .signIn: server?.baseURL.absoluteString ?? ""
         case .notifications: L("Triage pages you when something needs a response. Check that it can reach you.")
         }

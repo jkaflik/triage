@@ -24,6 +24,7 @@ public struct SettingsView: View {
                 VStack(alignment: .leading, spacing: 28) {
                     paging
                     connection
+                    if let health = session.connected?.health { HealthSection(session: session, health: health) }
                     otherDevices
                     signOut
                 }
@@ -36,6 +37,8 @@ public struct SettingsView: View {
                 await session.refreshPaging()
                 await loadDevices()
             }
+            // On its own, because the requests above take long when the server is down.
+            .task(id: session.connected?.health.watchdogConfig) { await session.connected?.health.refreshWatchdogStatus() }
         }
         .tint(TriageTheme.accentText)
     }

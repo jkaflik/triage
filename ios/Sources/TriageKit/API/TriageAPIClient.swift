@@ -79,6 +79,36 @@ public struct TriageAPIClient: Sendable {
         TriageAPIClient(server: server, tokens: tokens, transport: transport, retry: retry, timeout: timeout, makeKey: makeKey)
     }
 
+    // MARK: Health
+
+    /// Asks `GET /healthz` whether the server is up. Returns only if Triage itself says so.
+    ///
+    /// Sent once, without a token, and without following redirects, so that neither an expired sign-in nor a
+    /// login page in front of the server decides the answer.
+    public func checkHealth(timeout: TimeInterval = 5) async throws {
+        var request = URLRequest(url: server.url(path: ["healthz"]), timeoutInterval: timeout)
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        let data = try await Self.probe(request, using: transport, timeout: timeout)
+        let health: HealthBody = try decode(data)
+        guard health.status == "ok" else { throw TriageAPIError.invalidResponse("health status \(health.status)") }
+    }
+
+    private struct HealthBody: Decodable { let status: String }
+
+    /// One small `GET` that has to be answered with 200 within `timeout`, everything included.
+    static func probe(_ request: URLRequest, using transport: any HTTPTransport, timeout: TimeInterval) async throws -> Data {
+        do {
+            // `timeoutInterval` starts over with every byte that arrives. This one does not.
+            let (data, response) = try await withDeadline(.seconds(timeout)) {
+                try await transport.data(for: request, maximumBytes: 64 * 1024, redirects: .refuse)
+            }
+            guard response.statusCode == 200 else { throw error(status: response.statusCode, data: data) }
+            return data
+        } catch is DeadlineExceededError {
+            throw TriageAPIError.unreachable(.timedOut)
+        } catch { throw map(error) }
+    }
+
     // MARK: Account
 
     /// Public sign-in settings. Works without a token.

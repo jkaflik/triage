@@ -12,7 +12,7 @@ public struct RootView: View {
         Group {
             if let connected = session.connected, session.isSetUp {
                 NavigationStack(path: $session.path) {
-                    IncidentListView(session: session, store: connected.store, push: connected.push)
+                    IncidentListView(session: session, store: connected.store, push: connected.push, health: connected.health)
                         .navigationDestination(for: String.self) { id in
                             IncidentDetailView(incidentID: id, store: connected.store)
                         }
@@ -30,6 +30,9 @@ public struct RootView: View {
             guard scenePhase == .active else { return }
             session.restore()
             await session.runWhileActive()
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .background { session.scheduleBackgroundHealthCheck() }
         }
         .onOpenURL { session.open($0) }
     }

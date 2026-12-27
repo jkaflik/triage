@@ -35,6 +35,13 @@ public actor CredentialVault {
         if try store.load()?.identity == identity { try clear() }
     }
 
+    /// Remembers the Watchdog of a session, or forgets it. Does nothing once another session has taken over.
+    public func setWatchdog(_ watchdog: WatchdogConfig?, for identity: SessionIdentity) throws {
+        guard var session = try store.load(), session.identity == identity, session.watchdog != watchdog else { return }
+        session.watchdog = watchdog
+        try store.save(session)
+    }
+
     private func cancelRefresh() {
         refreshing?.task.cancel()
         refreshing = nil
@@ -93,8 +100,10 @@ public actor CredentialVault {
     }
 
     private func commit(_ fresh: OIDCTokens, replacing old: StoredSession) throws -> String {
-        guard fresh.issuer == old.issuer, try store.load() == old else { throw TriageAPIError.unauthenticated }
-        var updated = old
+        // Only the credential has to be the one that was refreshed. The Watchdog may have changed meanwhile.
+        guard fresh.issuer == old.issuer, var updated = try store.load(),
+              updated.identity == old.identity, updated.credential == old.credential
+        else { throw TriageAPIError.unauthenticated }
         updated.credential = .oidc(fresh)
         try store.save(updated)
         return fresh.bearerToken

@@ -69,16 +69,19 @@ public struct Principal: Codable, Hashable, Sendable {
     /// Empty when the server says there are none, `nil` when an older server says nothing about it.
     public var eligibleContacts: [Contact]?
     public var authMethod: String
+    /// The external Watchdog that listens for this server, or `nil` if the operator has not published one.
+    public var watchdog: WatchdogConfig?
 
     enum CodingKeys: String, CodingKey {
-        case actor, email, groups, scopes, role
+        case actor, email, groups, scopes, role, watchdog
         case eligibleContacts = "eligible_contacts"
         case authMethod = "auth_method"
     }
 
     public init(
         actor: String, email: String = "", groups: [String] = [],
-        scopes: [PrincipalScope], role: PrincipalRole? = nil, eligibleContacts: [Contact]? = nil, authMethod: String
+        scopes: [PrincipalScope], role: PrincipalRole? = nil, eligibleContacts: [Contact]? = nil, authMethod: String,
+        watchdog: WatchdogConfig? = nil
     ) {
         self.actor = actor
         self.email = email
@@ -87,6 +90,7 @@ public struct Principal: Codable, Hashable, Sendable {
         self.role = role ?? (scopes.contains(.admin) ? .admin : .responder)
         self.eligibleContacts = eligibleContacts
         self.authMethod = authMethod
+        self.watchdog = watchdog
     }
 
     public init(from decoder: any Decoder) throws {
@@ -98,7 +102,9 @@ public struct Principal: Codable, Hashable, Sendable {
             scopes: try c.value(.scopes, default: []),
             role: PrincipalRole(rawValue: try c.value(.role, default: "")),
             eligibleContacts: try c.decodeIfPresent([Contact].self, forKey: .eligibleContacts),
-            authMethod: try c.value(.authMethod, default: "")
+            authMethod: try c.value(.authMethod, default: ""),
+            // An extra. Nobody may be locked out of the app because of it.
+            watchdog: try? c.decodeIfPresent(WatchdogConfig.self, forKey: .watchdog)
         )
     }
 
