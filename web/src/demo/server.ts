@@ -5,6 +5,7 @@
  */
 import { evaluateRouting, isClosed, minuteOfDayUtc, planCancels, renderTemplate, resolveStepTargets, sanitizePlainText, scaledDelayMs, severityRank, snake } from "@/lib/domain";
 import { ApiError, type ApiRequest, type StreamHandlers, type Transport } from "@/lib/http";
+import { tStatic } from "@/lib/i18n";
 import type {
   AuditEntry,
   ChannelKind,
@@ -337,12 +338,12 @@ class DemoServer {
       if (!contact.sms_enabled) return false;
       const text = inc.is_test && !body.startsWith("[TEST] ") ? `[TEST] ${body}` : body;
       const reachable = Boolean(contact.phone.trim());
-      attempt(contact.phone, text, reachable ? "" : "empty destination phone");
+      attempt(contact.phone, text, reachable ? "" : tStatic("demo.errEmptyPhone"));
       return reachable;
     }
     if (!contact.push_enabled) return false;
     const devices = [...this.devices.values()].filter((d) => d.contact_id === contact.id);
-    if (!devices.length) attempt("no-device", body, "no registered iOS devices for contact");
+    if (!devices.length) attempt("no-device", body, tStatic("demo.errNoDevicesForContact"));
     for (const d of devices) attempt(d.id, body);
     return devices.length > 0;
   }
@@ -350,7 +351,7 @@ class DemoServer {
   private act(inc: Incident, kind: "ack" | "resolve" | "false-alarm", actor: string, note: string, now: number): Answer {
     const target = kind === "ack" ? "Acked" : kind === "resolve" ? "Resolved" : "FalseAlarm";
     if (inc.status !== target) {
-      if (isClosed(inc.status)) return fail(409, "already_terminal", "Incident is already closed");
+      if (isClosed(inc.status)) return fail(409, "already_terminal", tStatic("demo.errAlreadyClosed"));
       const next: Incident = { ...inc, status: target, updated_at_ms: now };
       if (kind === "ack") Object.assign(next, { acked_at_ms: now, acked_by: actor });
       else Object.assign(next, { activity_state: "Quiet", closed_at_ms: now, closed_by: actor });
@@ -515,7 +516,7 @@ class DemoServer {
     if (url.pathname === "/api/operations") return ok(operations);
     if (url.pathname === "/api/audit") return ok(this.audit.slice(0, 100));
     if (url.pathname === "/api/auth/me") {
-      return ok({ actor: ACTOR, email: "operator@example.com", groups: ["triage-admins"], scopes: ["Admin"], auth_method: "demo" });
+      return ok({ actor: ACTOR, email: "operator@example.com", groups: ["triage-admins"], scopes: ["Admin"], role: "admin", auth_method: "demo" });
     }
 
     const parts = url.pathname.split("/");
@@ -526,14 +527,14 @@ class DemoServer {
       params = parts.filter((_, i) => pattern[i]?.startsWith(":")).map(decodeURIComponent);
       return pattern.every((p, i) => p.startsWith(":") || p === parts[i]);
     });
-    if (!spec) return fail(404, "not_found", "Route not found");
+    if (!spec) return fail(404, "not_found", tStatic("demo.errRouteNotFound"));
 
     const fingerprint = `${req.path} ${JSON.stringify(req.body)}`;
     if (spec.is_command) {
-      if (!req.idempotencyKey) return fail(400, "idempotency_key_required", "This command requires an Idempotency-Key");
+      if (!req.idempotencyKey) return fail(400, "idempotency_key_required", tStatic("demo.errIdempotencyRequired"));
       const known = this.replies.get(req.idempotencyKey);
       if (known) {
-        return known.fingerprint === fingerprint ? known.answer : fail(409, "idempotency_conflict", "Idempotency key already used");
+        return known.fingerprint === fingerprint ? known.answer : fail(409, "idempotency_conflict", tStatic("demo.errIdempotencyConflict"));
       }
     }
     const answer = this.run(spec.operation_id, params, (req.body ?? {}) as Body, url.searchParams, now);
@@ -557,7 +558,7 @@ class DemoServer {
     const id = params[0] ?? "";
     const upsert = <T extends { id: string }>(map: Map<string, T>) => {
       const record = { ...body, id: id || String(body.id ?? "") } as T;
-      if (!record.id.trim()) return fail(400, "invalid_input", "An id is required");
+      if (!record.id.trim()) return fail(400, "invalid_input", tStatic("demo.errIdRequired"));
       map.set(record.id, record);
       return ok(record);
     };
@@ -567,7 +568,7 @@ class DemoServer {
 
     if (op.startsWith("incidents_") && op !== "incidents_list") {
       const inc = this.incidents.get(id);
-      if (!inc) return fail(404, "not_found", "Incident not found");
+      if (!inc) return fail(404, "not_found", tStatic("demo.errIncidentNotFound"));
       const note = String(body.note ?? "");
       switch (op) {
         case "incidents_get":
@@ -582,14 +583,14 @@ class DemoServer {
           return this.act(inc, "false-alarm", ACTOR, note, now);
         case "incidents_escalate_now": {
           const run = this.runs.get(id);
-          if (inc.status !== "New") return fail(409, "not_escalatable", "Only NEW incidents can be escalated");
-          if (!run) return fail(409, "no_escalation_run", "Incident has no escalation path attached");
+          if (inc.status !== "New") return fail(409, "not_escalatable", tStatic("demo.errNotEscalatable"));
+          if (!run) return fail(409, "no_escalation_run", tStatic("demo.errNoEscalationRun"));
           this.runs.set(id, { ...run, status: "Active", next_step_due_at_ms: now });
           this.runDue(now);
-          return ok(this.detail(id));
+          return ok(this.incidents.get(id) ?? inc);
         }
         case "incidents_add_note": {
-          if (!note.trim()) return fail(400, "empty_note", "Note cannot be empty");
+          if (!note.trim()) return fail(400, "empty_note", tStatic("demo.errEmptyNote"));
           const event = this.record(id, "operator_note", ACTOR, note.trim(), now);
           this.emit("incident.note", event);
           return ok(event, 201);
@@ -650,7 +651,7 @@ class DemoServer {
       case "devices_unregister":
         return remove(this.devices);
       case "devices_test_push":
-        return this.devices.has(id) ? ok({ status: "SkippedDryRun", dry_run: true, body: `[TEST] ${String(body.message)}` }) : fail(404, "not_found", "Device not found");
+        return this.devices.has(id) ? ok({ status: "SkippedDryRun", dry_run: true, body: `[TEST] ${String(body.message)}` }) : fail(404, "not_found", tStatic("demo.errDeviceNotFound"));
       case "sources_list":
         return ok(this.sources);
       case "sources_status":
@@ -686,8 +687,8 @@ class DemoServer {
       }
       case "test_incidents_inject_signal": {
         const inc = this.incidents.get(id);
-        if (!inc) return fail(404, "not_found", "Test incident not found");
-        if (!inc.is_test) return fail(400, "not_a_test_incident", "Cannot inject a simulated signal into a real incident");
+        if (!inc) return fail(404, "not_found", tStatic("demo.errTestIncidentNotFound"));
+        if (!inc.is_test) return fail(400, "not_a_test_incident", tStatic("demo.errNotATestIncident"));
         return ok(
           this.ingest({ ...(body as unknown as Signal), source_type: inc.source_type, correlation_key: inc.correlation_key, is_test: true }, now, inc.dry_run, inc.time_scale),
         );
@@ -699,7 +700,7 @@ class DemoServer {
         return ok({ now_ms: at, steps_executed: steps, dispatches: this.dispatches.slice(before) });
       }
       default:
-        return fail(501, "not_in_demo", "The demo does not support this operation.");
+        return fail(501, "not_in_demo", tStatic("demo.errNotInDemo"));
     }
   }
 }
@@ -713,7 +714,7 @@ export class DemoTransport implements Transport {
     server ??= new DemoServer();
     await new Promise((resolve) => setTimeout(resolve, 80));
     const answer = server.handle(structuredClone(req));
-    if (!answer) throw new ApiError(500, "demo_error", "The demo could not answer.");
+    if (!answer) throw new ApiError(500, "demo_error", tStatic("http.demoError"));
     return structuredClone(answer);
   }
 

@@ -10,6 +10,8 @@ priv const R_AUDIT: u32 = 6u32
 priv const R_GENERIC_OP: u32 = 7u32
 priv const R_AUTH_CONFIG: u32 = 8u32
 priv const R_AUTH_ME: u32 = 9u32
+priv const R_AUTH_OIDC_EXCHANGE: u32 = 18u32
+priv const R_AUTH_OIDC_REFRESH: u32 = 19u32
 
 priv const R_INCIDENTS_LIST: u32 = 10u32
 priv const R_INCIDENTS_GET: u32 = 11u32
@@ -177,13 +179,20 @@ priv fn auth_request_with_runtime(
                                 scopes.push(sc)
                             }
                         }
-                        .Some(Principal {
-                            actor: rec.actor,
-                            email: rec.email,
-                            groups: rec.groups,
-                            scopes,
-                            auth_method: "oauth_bearer",
-                        })
+                        if rec.subject.trim().is_empty() {
+                            .None
+                        } else {
+                            let role = derive_role(scopes)
+                            .Some(Principal {
+                                actor: rec.actor.clone(),
+                                subject: rec.subject.clone(),
+                                email: rec.email,
+                                groups: rec.groups,
+                                scopes,
+                                role,
+                                auth_method: "oauth_bearer",
+                            })
+                        }
                     },
                     _ => .None,
                 }
@@ -209,7 +218,7 @@ priv fn auth_request_with_runtime(
     }
 
     if bearer is .Some(jwt) {
-        if !jwt.trim().is_empty() && !auth_cfg.oidc.verify_relay_url.trim().is_empty() {
+        if auth_cfg.oidc.enabled && !jwt.trim().is_empty() && !auth_cfg.oidc.verify_relay_url.trim().is_empty() {
             if verify_oidc_via_relay(auth_cfg.oidc.verify_relay_url, relay_auth, jwt.trim()) is .Some(vres) {
                 if vres.valid {
                     let scopes = scopes_from_oidc_groups(auth_cfg.oidc, vres.groups)
@@ -217,11 +226,20 @@ priv fn auth_request_with_runtime(
                         fail .Forbidden
                     }
                     let actor = if !vres.actor.trim().is_empty() { vres.actor } else { vres.subject }
+                    let sub_clean = vres.subject.trim()
+                    let stable_sub = if !sub_clean.is_empty() {
+                        "${auth_cfg.oidc.issuer_url}|${sub_clean}"
+                    } else {
+                        "oidc_jwt:${ascii_lower(actor.trim())}"
+                    }
+                    let role = derive_role(scopes)
                     return Principal {
                         actor,
+                        subject: stable_sub,
                         email: vres.email,
                         groups: vres.groups,
                         scopes,
+                        role,
                         auth_method: "oidc_jwt",
                     }
                 }
@@ -242,6 +260,8 @@ pub fn register_triage_routes(mut b: http.RouterBuilder) fails { http.RouteConfl
     b.add(.Get, "/api/audit", R_AUDIT)?
     b.add(.Get, "/api/auth/config", R_AUTH_CONFIG)?
     b.add(.Get, "/api/auth/me", R_AUTH_ME)?
+    b.add(.Post, "/api/auth/oidc/exchange", R_AUTH_OIDC_EXCHANGE)?
+    b.add(.Post, "/api/auth/oidc/refresh", R_AUTH_OIDC_REFRESH)?
     b.add(.Post, "/api/ops/{operation_id}", R_GENERIC_OP)?
 
     b.add(.Get, "/api/incidents", R_INCIDENTS_LIST)?
@@ -337,6 +357,88 @@ pub layer TriageExchange(runtime: view std.sync.Mutex<Runtime>): http.Exchange n
         if meta.route_id == R_AUTH_CONFIG {
             let oidc_pub = runtime.with { mut rt => rt.config.auth.public_oidc() }
             return .Reply(json_response(200u16, std.json.encode(oidc_pub), cors))
+        }
+
+        if meta.route_id == R_AUTH_OIDC_EXCHANGE {
+            let (enabled, mode, relay_url, relay_auth) = runtime.with { mut rt =>
+                (
+                    rt.config.auth.oidc.enabled,
+                    rt.config.auth.oidc.token_exchange_mode.clone(),
+                    rt.config.auth.oidc.verify_relay_url.clone(),
+                    rt.config.apns_relay_auth_token.clone(),
+                )
+            }
+            if !enabled || mode != "server" || relay_url.trim().is_empty() {
+                return .Reply(
+                    json_response(503u16, "{\"error\":\"oidc_exchange_disabled\",\"message\":\"Server-side OIDC token exchange is not enabled\"}", cors)
+                        .with_header("Cache-Control", "no-store")
+                        .with_header("Pragma", "no-cache")
+                )
+            }
+            let body = req_body_str(req)
+            let ex_req = try { std.json.decode<OidcExchangeRequest>(body)? } catch {
+                std.json.Bad { .. } => return .Reply(
+                    json_response(400u16, "{\"error\":\"invalid_request\",\"message\":\"Invalid JSON for OIDC token exchange\"}", cors)
+                        .with_header("Cache-Control", "no-store")
+                        .with_header("Pragma", "no-cache")
+                ),
+            }
+            if ex_req.code.trim().is_empty()
+                || ex_req.redirect_uri.trim().is_empty()
+                || ex_req.code_verifier.trim().is_empty()
+                || ex_req.nonce.trim().is_empty()
+            {
+                return .Reply(
+                    json_response(400u16, "{\"error\":\"invalid_request\",\"message\":\"code, redirect_uri, code_verifier, and nonce are required\"}", cors)
+                        .with_header("Cache-Control", "no-store")
+                        .with_header("Pragma", "no-cache")
+                )
+            }
+            let (st, resp_body) = exchange_oidc_via_relay(relay_url, relay_auth, ex_req)
+            return .Reply(
+                json_response(st, resp_body, cors)
+                    .with_header("Cache-Control", "no-store")
+                    .with_header("Pragma", "no-cache")
+            )
+        }
+
+        if meta.route_id == R_AUTH_OIDC_REFRESH {
+            let (enabled, mode, relay_url, relay_auth) = runtime.with { mut rt =>
+                (
+                    rt.config.auth.oidc.enabled,
+                    rt.config.auth.oidc.token_exchange_mode.clone(),
+                    rt.config.auth.oidc.verify_relay_url.clone(),
+                    rt.config.apns_relay_auth_token.clone(),
+                )
+            }
+            if !enabled || mode != "server" || relay_url.trim().is_empty() {
+                return .Reply(
+                    json_response(503u16, "{\"error\":\"oidc_exchange_disabled\",\"message\":\"Server-side OIDC token refresh is not enabled\"}", cors)
+                        .with_header("Cache-Control", "no-store")
+                        .with_header("Pragma", "no-cache")
+                )
+            }
+            let body = req_body_str(req)
+            let rf_req = try { std.json.decode<OidcRefreshRequest>(body)? } catch {
+                std.json.Bad { .. } => return .Reply(
+                    json_response(400u16, "{\"error\":\"invalid_request\",\"message\":\"Invalid JSON for OIDC token refresh\"}", cors)
+                        .with_header("Cache-Control", "no-store")
+                        .with_header("Pragma", "no-cache")
+                ),
+            }
+            if rf_req.refresh_token.trim().is_empty() {
+                return .Reply(
+                    json_response(400u16, "{\"error\":\"invalid_request\",\"message\":\"refresh_token is required\"}", cors)
+                        .with_header("Cache-Control", "no-store")
+                        .with_header("Pragma", "no-cache")
+                )
+            }
+            let (st, resp_body) = refresh_oidc_via_relay(relay_url, relay_auth, rf_req)
+            return .Reply(
+                json_response(st, resp_body, cors)
+                    .with_header("Cache-Control", "no-store")
+                    .with_header("Pragma", "no-cache")
+            )
         }
 
         let now_ms = current_wall_ms()
@@ -562,7 +664,31 @@ pub layer TriageExchange(runtime: view std.sync.Mutex<Runtime>): http.Exchange n
         }
 
         if meta.route_id == R_AUTH_ME {
-            return .Reply(json_response(200u16, std.json.encode(principal), cors))
+            let is_admin = principal.has_scope(.Admin)
+            let eligible: Vec<EligibleContact> = runtime.with { mut rt =>
+                let contacts = try { rt.store.list_contacts()? } catch {
+                    triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => [],
+                }
+                let out: Vec<EligibleContact> = []
+                for c in contacts {
+                    if is_admin || contact_matches_principal(c.id, principal) {
+                        out.push(EligibleContact {
+                            id: c.id.clone(),
+                            name: c.name.clone(),
+                            role: c.role.clone(),
+                            push_enabled: c.push_enabled,
+                            is_external: c.is_external,
+                        })
+                    }
+                }
+                out
+            }
+            let enriched = Principal {
+                role: derive_role(principal.scopes),
+                eligible_contacts: eligible,
+                ..principal.clone()
+            }
+            return .Reply(json_response(200u16, std.json.encode(enriched), cors))
         }
 
         if meta.route_id == R_EVENTS {
@@ -581,12 +707,19 @@ pub layer TriageExchange(runtime: view std.sync.Mutex<Runtime>): http.Exchange n
         }
 
         if meta.route_id == R_OPERATIONS {
-            return .Reply(json_response(200u16, std.json.encode(list_operations()), cors))
+            let all_ops = list_operations()
+            let visible: Vec<OperationSpec> = []
+            for op in all_ops {
+                if principal.has_scope(op.required_scope) {
+                    visible.push(op.clone())
+                }
+            }
+            return .Reply(json_response(200u16, std.json.encode(visible), cors))
         }
 
         if meta.route_id == R_AUDIT {
-            if !principal.has_scope(.ConfigRead) {
-                return .Reply(json_response(403u16, "{\"error\":\"forbidden\",\"message\":\"Missing config:read scope\"}", cors))
+            if !principal.has_scope(.Admin) {
+                return .Reply(json_response(403u16, "{\"error\":\"forbidden\",\"message\":\"Admin scope required for audit log\"}", cors))
             }
             let body = runtime.with { mut rt =>
                 try {

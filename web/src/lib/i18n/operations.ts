@@ -1,0 +1,357 @@
+import type { Locale } from "./index";
+
+export interface OperationCopy {
+  label: string;
+  description: string;
+}
+
+const OPERATIONS_EN = {
+  incidents_list: {
+    label: "List incidents",
+    description: "List incidents filtered by optional status and test flag.",
+  },
+  incidents_get: {
+    label: "Get incident",
+    description: "Get full incident details including escalation run and delivery attempts.",
+  },
+  incidents_timeline: {
+    label: "Get incident timeline",
+    description: "Get ordered timeline events for an incident.",
+  },
+  incidents_ack: {
+    label: "Acknowledge incident",
+    description: "Acknowledge an active incident and stop further escalation steps.",
+  },
+  incidents_mark_false_alarm: {
+    label: "Mark false alarm",
+    description: "Mark an incident as a false alarm, trigger source callback, and dispatch exact-once cancellation notices.",
+  },
+  incidents_escalate_now: {
+    label: "Escalate incident now",
+    description: "Force immediate execution of the next pending escalation step for an incident.",
+  },
+  incidents_resolve: {
+    label: "Resolve incident",
+    description: "Resolve an incident and stop any remaining escalation.",
+  },
+  incidents_add_note: {
+    label: "Add incident note",
+    description: "Append an operator note to an incident timeline.",
+  },
+  devices_register: {
+    label: "Register iPhone",
+    description: "Register or update an iOS device APNs token and capabilities.",
+  },
+  devices_unregister: {
+    label: "Remove iPhone",
+    description: "Remove a registered iOS device.",
+  },
+  devices_list: {
+    label: "List iPhones",
+    description: "List registered iOS devices.",
+  },
+  devices_test_push: {
+    label: "Send test push",
+    description: "Send a test push or critical alert notification to a registered iOS device.",
+  },
+  contacts_list: {
+    label: "List contacts",
+    description: "List configured responder contacts.",
+  },
+  contacts_create: {
+    label: "Create contact",
+    description: "Create a responder contact.",
+  },
+  contacts_update: {
+    label: "Update contact",
+    description: "Update an existing responder contact.",
+  },
+  contacts_delete: {
+    label: "Delete contact",
+    description: "Delete a responder contact.",
+  },
+  contact_groups_list: {
+    label: "List contact groups",
+    description: "List contact groups.",
+  },
+  contact_groups_create: {
+    label: "Save contact group",
+    description: "Create or update a contact group.",
+  },
+  message_templates_list: {
+    label: "List templates",
+    description: "List text-only notification message templates.",
+  },
+  message_templates_create: {
+    label: "Create template",
+    description: "Create a text-only notification template.",
+  },
+  message_templates_update: {
+    label: "Update template",
+    description: "Update a text-only notification template.",
+  },
+  message_templates_delete: {
+    label: "Delete template",
+    description: "Delete a message template.",
+  },
+  escalation_paths_list: {
+    label: "List escalation paths",
+    description: "List configured multi-step escalation paths.",
+  },
+  escalation_paths_create: {
+    label: "Create escalation path",
+    description: "Create an escalation path with ordered steps.",
+  },
+  escalation_paths_update: {
+    label: "Update escalation path",
+    description: "Update an escalation path and its steps.",
+  },
+  escalation_paths_delete: {
+    label: "Delete escalation path",
+    description: "Delete an escalation path.",
+  },
+  routing_rules_list: {
+    label: "List routing rules",
+    description: "List signal routing rules ordered by priority.",
+  },
+  routing_rules_create: {
+    label: "Create routing rule",
+    description: "Create a signal routing rule.",
+  },
+  routing_rules_update: {
+    label: "Update routing rule",
+    description: "Update a signal routing rule.",
+  },
+  routing_rules_delete: {
+    label: "Delete routing rule",
+    description: "Delete a signal routing rule.",
+  },
+  sources_list: {
+    label: "List sources",
+    description: "List configured alert sources.",
+  },
+  sources_status: {
+    label: "Get source health",
+    description: "Get health status of configured alert sources.",
+  },
+  sources_config_get: {
+    label: "Get source configuration",
+    description: "Get configuration for a specific alert source.",
+  },
+  sources_config_update: {
+    label: "Update source configuration",
+    description: "Update configuration for an alert source.",
+  },
+  hardware_sms_status: {
+    label: "Get SMS gateway status",
+    description: "Get Hardware SMS gateway status and test safety guardrail configuration.",
+  },
+  hardware_sms_send_test: {
+    label: "Send test SMS",
+    description: "Send a test SMS strictly through the test_redirect_phone safety guardrail.",
+  },
+  alertmanager_create_silence: {
+    label: "Create Alertmanager silence",
+    description: "Create a Prometheus Alertmanager silence for an incident or explicit label matchers.",
+  },
+  alertmanager_troubleshoot: {
+    label: "Open Alertmanager troubleshooting",
+    description: "Generate a troubleshoot prompt and external provider link for an alert incident.",
+  },
+  test_incidents_start: {
+    label: "Start drill",
+    description: "Start a test incident (is_test=true) with dry_run and time_scale acceleration.",
+  },
+  test_incidents_inject_signal: {
+    label: "Inject drill signal",
+    description: "Inject a follow-up signal (UPDATE, CLEAR, SUPPRESS) into an active test incident.",
+  },
+  test_incidents_tick: {
+    label: "Fast-forward drills",
+    description: "Advance and run due escalations strictly for simulator test incidents (is_test=true).",
+  },
+} as const satisfies Record<string, OperationCopy>;
+
+export type KnownOperationId = keyof typeof OPERATIONS_EN;
+
+const OPERATIONS_PL: Record<KnownOperationId, OperationCopy> = {
+  incidents_list: {
+    label: "Lista incydentów",
+    description: "Pobiera listę incydentów z opcjonalnym filtrem statusu i flagi testowej.",
+  },
+  incidents_get: {
+    label: "Szczegóły incydentu",
+    description: "Pobiera pełne szczegóły incydentu wraz z przebiegiem eskalacji i próbami dostarczenia.",
+  },
+  incidents_timeline: {
+    label: "Oś czasu incydentu",
+    description: "Pobiera uporządkowane zdarzenia na osi czasu incydentu.",
+  },
+  incidents_ack: {
+    label: "Potwierdzenie incydentu",
+    description: "Potwierdza aktywny incydent i zatrzymuje kolejne kroki eskalacji.",
+  },
+  incidents_mark_false_alarm: {
+    label: "Oznaczenie fałszywego alarmu",
+    description: "Oznacza incydent jako fałszywy alarm, wywołuje callback źródła i wysyła jednorazowe odwołania.",
+  },
+  incidents_escalate_now: {
+    label: "Natychmiastowa eskalacja",
+    description: "Wymusza natychmiastowe wykonanie kolejnego oczekującego kroku eskalacji.",
+  },
+  incidents_resolve: {
+    label: "Rozwiązanie incydentu",
+    description: "Zamyka incydent jako rozwiązany i zatrzymuje pozostałą eskalację.",
+  },
+  incidents_add_note: {
+    label: "Dodanie notatki",
+    description: "Dopisuje notatkę operatora do osi czasu incydentu.",
+  },
+  devices_register: {
+    label: "Rejestracja iPhone'a",
+    description: "Rejestruje lub aktualizuje token APNs i możliwości urządzenia iOS.",
+  },
+  devices_unregister: {
+    label: "Usunięcie iPhone'a",
+    description: "Usuwa zarejestrowane urządzenie iOS.",
+  },
+  devices_list: {
+    label: "Lista iPhone'ów",
+    description: "Zwraca listę zarejestrowanych urządzeń iOS.",
+  },
+  devices_test_push: {
+    label: "Testowe powiadomienie push",
+    description: "Wysyła testowe powiadomienie push lub alert krytyczny na zarejestrowane urządzenie iOS.",
+  },
+  contacts_list: {
+    label: "Lista kontaktów",
+    description: "Zwraca listę skonfigurowanych kontaktów.",
+  },
+  contacts_create: {
+    label: "Utworzenie kontaktu",
+    description: "Tworzy nowy kontakt.",
+  },
+  contacts_update: {
+    label: "Aktualizacja kontaktu",
+    description: "Aktualizuje istniejący kontakt.",
+  },
+  contacts_delete: {
+    label: "Usunięcie kontaktu",
+    description: "Usuwa kontakt.",
+  },
+  contact_groups_list: {
+    label: "Lista grup kontaktów",
+    description: "Zwraca listę grup kontaktów.",
+  },
+  contact_groups_create: {
+    label: "Zapis grupy kontaktów",
+    description: "Tworzy lub aktualizuje grupę kontaktów.",
+  },
+  message_templates_list: {
+    label: "Lista szablonów",
+    description: "Zwraca listę tekstowych szablonów powiadomień.",
+  },
+  message_templates_create: {
+    label: "Utworzenie szablonu",
+    description: "Tworzy tekstowy szablon powiadomienia.",
+  },
+  message_templates_update: {
+    label: "Aktualizacja szablonu",
+    description: "Aktualizuje tekstowy szablon powiadomienia.",
+  },
+  message_templates_delete: {
+    label: "Usunięcie szablonu",
+    description: "Usuwa szablon wiadomości.",
+  },
+  escalation_paths_list: {
+    label: "Lista ścieżek eskalacji",
+    description: "Zwraca listę wieloetapowych ścieżek eskalacji.",
+  },
+  escalation_paths_create: {
+    label: "Utworzenie ścieżki eskalacji",
+    description: "Tworzy ścieżkę eskalacji z uporządkowanymi krokami.",
+  },
+  escalation_paths_update: {
+    label: "Aktualizacja ścieżki eskalacji",
+    description: "Aktualizuje ścieżkę eskalacji oraz jej kroki.",
+  },
+  escalation_paths_delete: {
+    label: "Usunięcie ścieżki eskalacji",
+    description: "Usuwa ścieżkę eskalacji.",
+  },
+  routing_rules_list: {
+    label: "Lista reguł routingu",
+    description: "Zwraca listę reguł routingu uporządkowaną według priorytetu.",
+  },
+  routing_rules_create: {
+    label: "Utworzenie reguły routingu",
+    description: "Tworzy regułę routingu sygnałów.",
+  },
+  routing_rules_update: {
+    label: "Aktualizacja reguły routingu",
+    description: "Aktualizuje regułę routingu sygnałów.",
+  },
+  routing_rules_delete: {
+    label: "Usunięcie reguły routingu",
+    description: "Usuwa regułę routingu sygnałów.",
+  },
+  sources_list: {
+    label: "Lista źródeł",
+    description: "Zwraca listę skonfigurowanych źródeł alertów.",
+  },
+  sources_status: {
+    label: "Stan źródeł",
+    description: "Zwraca stan zdrowia skonfigurowanych źródeł alertów.",
+  },
+  sources_config_get: {
+    label: "Pobranie konfiguracji źródła",
+    description: "Zwraca konfigurację wskazanego źródła alertów.",
+  },
+  sources_config_update: {
+    label: "Aktualizacja konfiguracji źródła",
+    description: "Aktualizuje konfigurację źródła alertów.",
+  },
+  hardware_sms_status: {
+    label: "Status bramki SMS",
+    description: "Zwraca status sprzętowej bramki SMS oraz zabezpieczenia numeru testowego.",
+  },
+  hardware_sms_send_test: {
+    label: "Wysłanie testowego SMS-a",
+    description: "Wysyła testowy SMS wyłącznie przez zabezpieczenie test_redirect_phone.",
+  },
+  alertmanager_create_silence: {
+    label: "Wyciszenie w Alertmanagerze",
+    description: "Tworzy wyciszenie w Prometheus Alertmanagerze dla incydentu lub podanych etykiet.",
+  },
+  alertmanager_troubleshoot: {
+    label: "Link diagnostyczny Alertmanagera",
+    description: "Generuje prompt diagnostyczny i link do zewnętrznego narzędzia dla incydentu.",
+  },
+  test_incidents_start: {
+    label: "Rozpoczęcie ćwiczenia",
+    description: "Uruchamia incydent testowy (is_test=true) z opcją dry_run i przyspieszeniem czasu.",
+  },
+  test_incidents_inject_signal: {
+    label: "Wstrzyknięcie sygnału ćwiczenia",
+    description: "Wstrzykuje kolejny sygnał (UPDATE, CLEAR, SUPPRESS) do aktywnego incydentu testowego.",
+  },
+  test_incidents_tick: {
+    label: "Przewinięcie czasu ćwiczeń",
+    description: "Przesuwa czas i wykonuje zaplanowane kroki wyłącznie dla incydentów testowych (is_test=true).",
+  },
+};
+
+export const OPERATIONS_COPY: Record<Locale, Record<KnownOperationId, OperationCopy>> = {
+  en: OPERATIONS_EN,
+  pl: OPERATIONS_PL,
+};
+
+export function operationLabel(operationId: string, locale: Locale, fallback: string): string {
+  const entry = (OPERATIONS_COPY[locale] as Record<string, OperationCopy | undefined>)[operationId];
+  return entry ? entry.label : fallback;
+}
+
+export function operationDescription(operationId: string, locale: Locale, fallback: string): string {
+  const entry = (OPERATIONS_COPY[locale] as Record<string, OperationCopy | undefined>)[operationId];
+  return entry ? entry.description : fallback;
+}

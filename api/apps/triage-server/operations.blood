@@ -70,7 +70,7 @@ pub struct DeviceRegisterInput {
     pub environment: str = "production",
     pub critical_alerts_enabled: bool = false,
     pub live_activities_enabled: bool = false,
-    pub push_to_start_token: str = "",
+    pub push_to_start_token: Option<str> = .None,
 }
 
 @derive(Eq, Show, std.Json)
@@ -274,7 +274,7 @@ pub fn list_operations() -> Vec<OperationSpec> {
             description: "List registered iOS devices.",
             http_method: "GET",
             http_path: "/api/devices",
-            required_scope: .ConfigRead,
+            required_scope: .DevicesWrite,
             is_command: false,
             input_schema_json: "{\"type\":\"object\",\"properties\":{\"contact_id\":{\"type\":\"string\"}}}",
         },
@@ -504,7 +504,7 @@ pub fn list_operations() -> Vec<OperationSpec> {
             description: "Send a test SMS strictly through the test_redirect_phone safety guardrail.",
             http_method: "POST",
             http_path: "/api/channels/hardware-sms/test",
-            required_scope: .SimulatorWrite,
+            required_scope: .Admin,
             is_command: true,
             input_schema_json: "{\"type\":\"object\",\"required\":[\"destination_phone\"],\"properties\":{\"destination_phone\":{\"type\":\"string\"},\"message\":{\"type\":\"string\"}}}",
         },
@@ -532,7 +532,7 @@ pub fn list_operations() -> Vec<OperationSpec> {
             description: "Start a test incident (is_test=true) with dry_run and time_scale acceleration.",
             http_method: "POST",
             http_path: "/api/test-incidents/start",
-            required_scope: .SimulatorWrite,
+            required_scope: .Admin,
             is_command: true,
             input_schema_json: "{\"type\":\"object\",\"properties\":{\"source_type\":{\"type\":\"string\"},\"correlation_key\":{\"type\":\"string\"},\"severity\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},\"summary\":{\"type\":\"string\"},\"attributes\":{\"type\":\"object\"},\"dry_run\":{\"type\":\"boolean\"},\"time_scale\":{\"type\":\"integer\"}}}",
         },
@@ -541,7 +541,7 @@ pub fn list_operations() -> Vec<OperationSpec> {
             description: "Inject a follow-up signal (UPDATE, CLEAR, SUPPRESS) into an active test incident.",
             http_method: "POST",
             http_path: "/api/test-incidents/:id/signals",
-            required_scope: .SimulatorWrite,
+            required_scope: .Admin,
             is_command: true,
             input_schema_json: "{\"type\":\"object\",\"required\":[\"incident_id\",\"kind\"],\"properties\":{\"incident_id\":{\"type\":\"string\"},\"kind\":{\"type\":\"string\"},\"severity\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},\"summary\":{\"type\":\"string\"},\"attributes\":{\"type\":\"object\"}}}",
         },
@@ -550,7 +550,7 @@ pub fn list_operations() -> Vec<OperationSpec> {
             description: "Advance and run due escalations strictly for simulator test incidents (is_test=true).",
             http_method: "POST",
             http_path: "/api/test-incidents/tick",
-            required_scope: .SimulatorWrite,
+            required_scope: .Admin,
             is_command: true,
             input_schema_json: "{\"type\":\"object\",\"properties\":{\"advance_ms\":{\"type\":\"integer\"},\"at_ms\":{\"type\":\"integer\"}}}",
         },
@@ -654,11 +654,12 @@ pub fn execute_operation(
         .Some(k) if !k.trim().is_empty() => .Some(k.trim()),
         _ => .None,
     }
+    let idem_owner = principal.owner_key()
     if spec.is_command {
         let .Some(ikey) = clean_idem else {
             return err_result(400u16, "idempotency_key_required", "Command '${operation_id}' requires an Idempotency-Key")
         }
-        let existing_idem = try { rt.store.get_idempotency(principal.actor, operation_id, ikey)? } catch {
+        let existing_idem = try { rt.store.get_idempotency(idem_owner, operation_id, ikey)? } catch {
             e => return err_result(500u16, "store_error", "Idempotency lookup failed: $e"),
         }
         if existing_idem is .Some(rec) {
@@ -689,7 +690,7 @@ pub fn execute_operation(
                 rt.store.save_idempotency(triage.store.IdempotencyRecord {
                     key: ikey.clone(),
                     operation_id: operation_id.clone(),
-                    actor: principal.actor.clone(),
+                    actor: idem_owner.clone(),
                     request_hash: req_hash,
                     response_json: res.body_json.clone(),
                     status_code: res.status.to_i64(),
@@ -930,26 +931,62 @@ priv fn dispatch_op_inner(
             let input = try { std.json.decode<DeviceRegisterInput>(params_json)? } catch {
                 std.json.Bad { .. } => return (err_result(400u16, "invalid_input", "Invalid JSON for devices_register"), ""),
             }
-            if input.id.trim().is_empty() || input.apns_token.trim().is_empty() {
-                return (err_result(400u16, "invalid_input", "Device id and apns_token are required"), input.id)
+            let canon_token = canonicalize_apns_token(input.apns_token)
+            if input.id.trim().is_empty() || canon_token.is_empty() || input.contact_id.trim().is_empty() {
+                return (err_result(400u16, "invalid_input", "Device id, contact_id, and apns_token are required"), input.id)
             }
-            if !principal.has_scope(.Admin) && input.contact_id != principal.actor {
+            if !principal.has_scope(.Admin) && !contact_matches_principal(input.contact_id, principal) {
                 return (err_result(403u16, "forbidden", "Responders may only register devices for their own contact_id"), input.id)
+            }
+            let contacts = rt.store.list_contacts()?
+            let matched_contact: Option<triage.core.Contact> = for c in contacts {
+                if c.id == input.contact_id {
+                    break .Some(c.clone())
+                }
+            } else {
+                .None
+            }
+            let .Some(contact) = matched_contact else {
+                return (err_result(400u16, "unknown_contact", "Contact not found: ${input.contact_id}"), input.id)
+            }
+            if !contact.push_enabled {
+                return (err_result(400u16, "push_disabled", "Contact has push notifications disabled"), input.id)
+            }
+            let existing = rt.store.get_device(input.id)?
+            if existing is .Some(prev) {
+                if !principal.has_scope(.Admin)
+                    && !device_owned_by_principal(prev, principal)
+                    && canonicalize_apns_token(prev.apns_token) != canon_token
+                {
+                    return (err_result(403u16, "forbidden", "Cannot overwrite a device owned by another user"), input.id)
+                }
+            }
+            let resolved_pts = match input.push_to_start_token {
+                .Some(tok) => tok,
+                .None => match existing {
+                    .Some(prev) if prev.contact_id == input.contact_id && device_owned_by_principal(prev, principal) => prev.push_to_start_token.clone(),
+                    _ => "",
+                },
+            }
+            let registered_at_ms = match existing {
+                .Some(prev) if prev.contact_id == input.contact_id && prev.registered_at_ms > 0 => prev.registered_at_ms,
+                _ => now_ms,
             }
             let dev = triage.store.DeviceRecord {
                 id: input.id.clone(),
                 contact_id: input.contact_id,
+                owner_actor: principal.owner_key(),
                 name: input.name,
                 platform: input.platform,
-                apns_token: input.apns_token,
+                apns_token: canon_token,
                 environment: input.environment,
                 critical_alerts_enabled: input.critical_alerts_enabled,
                 live_activities_enabled: input.live_activities_enabled,
-                push_to_start_token: input.push_to_start_token,
-                registered_at_ms: now_ms,
+                push_to_start_token: resolved_pts,
+                registered_at_ms,
                 last_seen_at_ms: now_ms,
             }
-            rt.store.upsert_device(dev)?
+            rt.store.upsert_device_dedup_token(dev)?
             (ok_json(200u16, redact_device(dev)), input.id)
         },
         "devices_unregister" => {
@@ -957,16 +994,11 @@ priv fn dispatch_op_inner(
                 std.json.Bad { .. } => return (err_result(400u16, "invalid_input", "Invalid JSON for devices_unregister"), ""),
             }
             if !principal.has_scope(.Admin) {
-                let devs = rt.store.list_devices(.None)?
-                let allowed = for d in devs {
-                    if d.id == input.device_id {
-                        break d.contact_id == principal.actor
+                let existing = rt.store.get_device(input.device_id)?
+                if existing is .Some(dev) {
+                    if !device_owned_by_principal(dev, principal) {
+                        return (err_result(403u16, "forbidden", "Cannot unregister a device owned by another user"), input.device_id)
                     }
-                } else {
-                    false
-                }
-                if !allowed {
-                    return (err_result(403u16, "forbidden", "Cannot unregister a device owned by another contact"), input.device_id)
                 }
             }
             let deleted = rt.store.delete_device(input.device_id)?
@@ -977,9 +1009,12 @@ priv fn dispatch_op_inner(
                 std.json.Bad { .. } => return (err_result(400u16, "invalid_input", "Invalid JSON for devices_list"), ""),
             }
             let items = rt.store.list_devices(input.contact_id)?
+            let is_admin = principal.has_scope(.Admin)
             let redacted: Vec<triage.store.DeviceRecord> = []
             for d in items {
-                redacted.push(redact_device(d))
+                if is_admin || device_owned_by_principal(d, principal) {
+                    redacted.push(redact_device(d))
+                }
             }
             (ok_json(200u16, redacted), "")
         },
@@ -987,16 +1022,11 @@ priv fn dispatch_op_inner(
             let input = try { std.json.decode<DeviceTestPushInput>(params_json)? } catch {
                 std.json.Bad { .. } => return (err_result(400u16, "invalid_input", "Invalid JSON for devices_test_push"), ""),
             }
-            let devices = rt.store.list_devices(.None)?
-            let found: Option<triage.store.DeviceRecord> = for d in devices {
-                if d.id == input.device_id {
-                    break .Some(d.clone())
-                }
-            } else {
-                .None
-            }
-            let .Some(dev) = found else {
+            let .Some(dev) = rt.store.get_device(input.device_id)? else {
                 return (err_result(404u16, "not_found", "Device not found"), input.device_id)
+            }
+            if !principal.has_scope(.Admin) && !device_owned_by_principal(dev, principal) {
+                return (err_result(403u16, "forbidden", "Cannot send test push to a device owned by another user"), input.device_id)
             }
             let ch: triage.core.ChannelKind = if input.critical { .IosCritical } else { .IosPush }
             let clean_msg = triage.core.sanitize_plain_text("[TEST] ${input.message}", 256u64)

@@ -21,6 +21,7 @@ pub struct OAuthConsentRecord {
     pub code_challenge_method: str,
     pub state: str = "",
     pub actor: str,
+    pub subject: str = "",
     pub email: str = "",
     pub groups: Vec<str> = [],
     pub scopes: Vec<str> = [],
@@ -36,6 +37,7 @@ pub struct OAuthCodeRecord {
     pub code_challenge: str,
     pub code_challenge_method: str,
     pub actor: str,
+    pub subject: str = "",
     pub email: str = "",
     pub groups: Vec<str> = [],
     pub scopes: Vec<str> = [],
@@ -48,6 +50,7 @@ pub struct OAuthAccessTokenRecord {
     pub token_hash: str,
     pub client_id: str,
     pub actor: str,
+    pub subject: str = "",
     pub email: str = "",
     pub groups: Vec<str> = [],
     pub scopes: Vec<str> = [],
@@ -108,7 +111,7 @@ pub fn Store.get_oauth_client(mut store: Store, client_id: str) -> Option<OAuthC
 pub fn Store.save_oauth_consent(mut store: Store, rec: OAuthConsentRecord) needs { std.sys.Fs } fails { Error } {
     let _ = exec_params(
         mut store.db,
-        "INSERT OR REPLACE INTO oauth_consents (nonce, client_id, redirect_uri, code_challenge, code_challenge_method, state, actor, email, groups_json, scopes_json, expires_at_ms, consumed) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT OR REPLACE INTO oauth_consents (nonce, client_id, redirect_uri, code_challenge, code_challenge_method, state, actor, subject, email, groups_json, scopes_json, expires_at_ms, consumed) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         [
             val_text(rec.nonce),
             val_text(rec.client_id),
@@ -117,6 +120,7 @@ pub fn Store.save_oauth_consent(mut store: Store, rec: OAuthConsentRecord) needs
             val_text(rec.code_challenge_method),
             val_text(rec.state),
             val_text(rec.actor),
+            val_text(rec.subject),
             val_text(rec.email),
             val_text(std.json.encode(rec.groups)),
             val_text(std.json.encode(rec.scopes)),
@@ -126,30 +130,30 @@ pub fn Store.save_oauth_consent(mut store: Store, rec: OAuthConsentRecord) needs
     )?
 }
 
-pub fn Store.consume_oauth_consent(mut store: Store, nonce: str, actor: str) -> Option<OAuthConsentRecord> needs { std.sys.Fs } fails { Error } {
+pub fn Store.consume_oauth_consent(mut store: Store, nonce: str, subject: str) -> Option<OAuthConsentRecord> needs { std.sys.Fs } fails { Error } {
     let rows = query_sql(
         mut store.db,
-        "SELECT nonce, client_id, redirect_uri, code_challenge, code_challenge_method, state, actor, email, groups_json, scopes_json, expires_at_ms, consumed FROM oauth_consents WHERE nonce = ? AND actor = ?",
-        [val_text(nonce), val_text(actor)],
+        "SELECT nonce, client_id, redirect_uri, code_challenge, code_challenge_method, state, actor, subject, email, groups_json, scopes_json, expires_at_ms, consumed FROM oauth_consents WHERE nonce = ? AND subject != '' AND subject = ?",
+        [val_text(nonce), val_text(subject)],
     )?
     if rows.is_empty() {
         return .None
     }
-    if col_bool(rows, 0u64, 11u64) {
+    if col_bool(rows, 0u64, 12u64) {
         return .None
     }
-    let groups_raw = col_str(rows, 0u64, 8u64)?
+    let groups_raw = col_str(rows, 0u64, 9u64)?
     let groups: Vec<str> = try { std.json.decode<Vec<str>>(groups_raw)? } catch {
         std.json.Bad { .. } => fail Error.Decode("invalid oauth_consents groups_json"),
     }
-    let scopes_raw = col_str(rows, 0u64, 9u64)?
+    let scopes_raw = col_str(rows, 0u64, 10u64)?
     let scopes: Vec<str> = try { std.json.decode<Vec<str>>(scopes_raw)? } catch {
         std.json.Bad { .. } => fail Error.Decode("invalid oauth_consents scopes_json"),
     }
     let changed = exec_params(
         mut store.db,
-        "UPDATE oauth_consents SET consumed = 1 WHERE nonce = ? AND actor = ? AND consumed = 0",
-        [val_text(nonce), val_text(actor)],
+        "UPDATE oauth_consents SET consumed = 1 WHERE nonce = ? AND subject != '' AND subject = ? AND consumed = 0",
+        [val_text(nonce), val_text(subject)],
     )?
     if changed == 0 {
         return .None
@@ -162,10 +166,11 @@ pub fn Store.consume_oauth_consent(mut store: Store, nonce: str, actor: str) -> 
         code_challenge_method: col_str(rows, 0u64, 4u64)?,
         state: col_str(rows, 0u64, 5u64)?,
         actor: col_str(rows, 0u64, 6u64)?,
-        email: col_str(rows, 0u64, 7u64)?,
+        subject: col_str(rows, 0u64, 7u64)?,
+        email: col_str(rows, 0u64, 8u64)?,
         groups,
         scopes,
-        expires_at_ms: col_i64_req(rows, 0u64, 10u64)?,
+        expires_at_ms: col_i64_req(rows, 0u64, 11u64)?,
         consumed: true,
     })
 }
@@ -173,7 +178,7 @@ pub fn Store.consume_oauth_consent(mut store: Store, nonce: str, actor: str) -> 
 pub fn Store.save_oauth_code(mut store: Store, rec: OAuthCodeRecord) needs { std.sys.Fs } fails { Error } {
     let _ = exec_params(
         mut store.db,
-        "INSERT OR REPLACE INTO oauth_codes (code_hash, client_id, redirect_uri, code_challenge, code_challenge_method, actor, email, groups_json, scopes_json, expires_at_ms, consumed) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT OR REPLACE INTO oauth_codes (code_hash, client_id, redirect_uri, code_challenge, code_challenge_method, actor, subject, email, groups_json, scopes_json, expires_at_ms, consumed) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         [
             val_text(rec.code_hash),
             val_text(rec.client_id),
@@ -181,6 +186,7 @@ pub fn Store.save_oauth_code(mut store: Store, rec: OAuthCodeRecord) needs { std
             val_text(rec.code_challenge),
             val_text(rec.code_challenge_method),
             val_text(rec.actor),
+            val_text(rec.subject),
             val_text(rec.email),
             val_text(std.json.encode(rec.groups)),
             val_text(std.json.encode(rec.scopes)),
@@ -195,17 +201,17 @@ pub fn Store.save_oauth_code(mut store: Store, rec: OAuthCodeRecord) needs { std
 pub fn Store.get_oauth_code(mut store: Store, code_hash: str) -> Option<OAuthCodeRecord> needs { std.sys.Fs } fails { Error } {
     let rows = query_sql(
         mut store.db,
-        "SELECT code_hash, client_id, redirect_uri, code_challenge, code_challenge_method, actor, email, groups_json, scopes_json, expires_at_ms, consumed FROM oauth_codes WHERE code_hash = ?",
+        "SELECT code_hash, client_id, redirect_uri, code_challenge, code_challenge_method, actor, subject, email, groups_json, scopes_json, expires_at_ms, consumed FROM oauth_codes WHERE code_hash = ?",
         [val_text(code_hash)],
     )?
     if rows.is_empty() {
         return .None
     }
-    let groups_raw = col_str(rows, 0u64, 7u64)?
+    let groups_raw = col_str(rows, 0u64, 8u64)?
     let groups: Vec<str> = try { std.json.decode<Vec<str>>(groups_raw)? } catch {
         std.json.Bad { .. } => fail Error.Decode("invalid oauth_codes groups_json"),
     }
-    let scopes_raw = col_str(rows, 0u64, 8u64)?
+    let scopes_raw = col_str(rows, 0u64, 9u64)?
     let scopes: Vec<str> = try { std.json.decode<Vec<str>>(scopes_raw)? } catch {
         std.json.Bad { .. } => fail Error.Decode("invalid oauth_codes scopes_json"),
     }
@@ -216,11 +222,12 @@ pub fn Store.get_oauth_code(mut store: Store, code_hash: str) -> Option<OAuthCod
         code_challenge: col_str(rows, 0u64, 3u64)?,
         code_challenge_method: col_str(rows, 0u64, 4u64)?,
         actor: col_str(rows, 0u64, 5u64)?,
-        email: col_str(rows, 0u64, 6u64)?,
+        subject: col_str(rows, 0u64, 6u64)?,
+        email: col_str(rows, 0u64, 7u64)?,
         groups,
         scopes,
-        expires_at_ms: col_i64_req(rows, 0u64, 9u64)?,
-        consumed: col_bool(rows, 0u64, 10u64),
+        expires_at_ms: col_i64_req(rows, 0u64, 10u64)?,
+        consumed: col_bool(rows, 0u64, 11u64),
     })
 }
 
@@ -241,11 +248,12 @@ pub fn Store.exchange_oauth_code_for_token(
                 return false
             }
             let _ = tx.exec_params(
-                "INSERT INTO oauth_access_tokens (token_hash, client_id, actor, email, groups_json, scopes_json, expires_at_ms, revoked) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO oauth_access_tokens (token_hash, client_id, actor, subject, email, groups_json, scopes_json, expires_at_ms, revoked) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 [
                     val_text(tok.token_hash),
                     val_text(tok.client_id),
                     val_text(tok.actor),
+                    val_text(tok.subject),
                     val_text(tok.email),
                     val_text(std.json.encode(tok.groups)),
                     val_text(std.json.encode(tok.scopes)),
@@ -263,17 +271,17 @@ pub fn Store.exchange_oauth_code_for_token(
 pub fn Store.get_oauth_access_token(mut store: Store, token_hash: str) -> Option<OAuthAccessTokenRecord> needs { std.sys.Fs } fails { Error } {
     let rows = query_sql(
         mut store.db,
-        "SELECT token_hash, client_id, actor, email, groups_json, scopes_json, expires_at_ms, revoked FROM oauth_access_tokens WHERE token_hash = ?",
+        "SELECT token_hash, client_id, actor, subject, email, groups_json, scopes_json, expires_at_ms, revoked FROM oauth_access_tokens WHERE token_hash = ?",
         [val_text(token_hash)],
     )?
     if rows.is_empty() {
         return .None
     }
-    let groups_raw = col_str(rows, 0u64, 4u64)?
+    let groups_raw = col_str(rows, 0u64, 5u64)?
     let groups: Vec<str> = try { std.json.decode<Vec<str>>(groups_raw)? } catch {
         std.json.Bad { .. } => fail Error.Decode("invalid oauth_access_tokens groups_json"),
     }
-    let scopes_raw = col_str(rows, 0u64, 5u64)?
+    let scopes_raw = col_str(rows, 0u64, 6u64)?
     let scopes: Vec<str> = try { std.json.decode<Vec<str>>(scopes_raw)? } catch {
         std.json.Bad { .. } => fail Error.Decode("invalid oauth_access_tokens scopes_json"),
     }
@@ -281,10 +289,11 @@ pub fn Store.get_oauth_access_token(mut store: Store, token_hash: str) -> Option
         token_hash: col_str(rows, 0u64, 0u64)?,
         client_id: col_str(rows, 0u64, 1u64)?,
         actor: col_str(rows, 0u64, 2u64)?,
-        email: col_str(rows, 0u64, 3u64)?,
+        subject: col_str(rows, 0u64, 3u64)?,
+        email: col_str(rows, 0u64, 4u64)?,
         groups,
         scopes,
-        expires_at_ms: col_i64_req(rows, 0u64, 6u64)?,
-        revoked: col_bool(rows, 0u64, 7u64),
+        expires_at_ms: col_i64_req(rows, 0u64, 7u64)?,
+        revoked: col_bool(rows, 0u64, 8u64),
     })
 }

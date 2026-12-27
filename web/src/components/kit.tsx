@@ -18,6 +18,7 @@ import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyTitle } from "
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Spinner } from "@/components/ui/spinner";
+import { useI18n } from "@/lib/i18n";
 import { useCan, type Scope } from "@/lib/session";
 
 /** `narrow` limits the content, not the page, so the left edge stays put between screens. */
@@ -59,11 +60,12 @@ export const Panel = ({ className, ...props }: ComponentProps<"div">) => (
 /** Button for a command. Without the scope it stays visible, off, and says why. */
 export function CommandButton({ scope, pending, disabled, title, children, ...props }: ComponentProps<typeof Button> & { scope: Scope; pending?: boolean }) {
   const allowed = useCan(scope);
+  const { t } = useI18n();
   return (
     <Button
       {...props}
       disabled={disabled || pending || !allowed}
-      title={allowed ? title : `Your session does not have the ${scope} permission`}
+      title={allowed ? title : t("kit.noPermission", { scope })}
       className={cn(!allowed && "pointer-events-auto cursor-not-allowed", props.className)}
     >
       {pending && <Spinner data-icon="inline-start" />}
@@ -93,16 +95,17 @@ interface QueryLike<T> {
 
 /** Loading, error and loaded states for one query. Stale data stays visible when a refresh fails. */
 export function Loaded<T>({ query, rows = 4, children }: { query: QueryLike<T>; rows?: number; children: (data: T) => ReactNode }) {
+  const { t } = useI18n();
   if (query.data !== undefined) return <>{children(query.data)}</>;
   if (query.error) {
     return (
       <Panel>
         <EmptyState
-          title="This did not load"
+          title={t("kit.loadFailed")}
           action={
             <Button variant="outline" onClick={() => void query.refetch()}>
               <RefreshCwIcon data-icon="inline-start" />
-              Try again
+              {t("common.tryAgain")}
             </Button>
           }
         >
@@ -131,6 +134,7 @@ export function ConfirmButton({ scope, title, description, confirm, onConfirm, i
   icon?: LucideIcon;
   label: string;
 }) {
+  const { t } = useI18n();
   const iconOnly = String(props.size ?? "").startsWith("icon");
   return (
     <AlertDialog>
@@ -148,7 +152,7 @@ export function ConfirmButton({ scope, title, description, confirm, onConfirm, i
           </AlertDialogDescription>
         </AlertDialogHeader>
         <AlertDialogFooter>
-          <AlertDialogCancel>Cancel</AlertDialogCancel>
+          <AlertDialogCancel>{t("common.cancel")}</AlertDialogCancel>
           <AlertDialogAction onClick={onConfirm}>{confirm}</AlertDialogAction>
         </AlertDialogFooter>
       </AlertDialogContent>

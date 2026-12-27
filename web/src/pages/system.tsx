@@ -1,6 +1,6 @@
 import { cn } from "cn";
-import { ChevronRightIcon, MoonIcon, SearchIcon, SunIcon, SunMoonIcon } from "lucide-react";
-import { useState } from "react";
+import { ChevronRightIcon, GlobeIcon, MoonIcon, SearchIcon, SunIcon, SunMoonIcon } from "lucide-react";
+import { useState, type ReactNode } from "react";
 import { Link } from "wouter";
 import { TextField } from "@/components/forms";
 import { TimeAgo } from "@/components/incident-badges";
@@ -12,8 +12,10 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { actorLabel, fullTime, sentence } from "@/lib/format";
 import { useTheme, type Theme } from "@/lib/hooks";
+import { useI18n, type LocalePreference, type TranslationKey } from "@/lib/i18n";
+import { operationDescription, operationLabel } from "@/lib/i18n/operations";
 import { useAudit, useOperations } from "@/lib/queries";
-import { scopeName, useApi, useSession } from "@/lib/session";
+import { scopeName, useApi, useIsAdmin, useSession } from "@/lib/session";
 import type { OperationSpec } from "@/lib/types";
 
 function SearchBox({ value, onChange, label }: { value: string; onChange: (v: string) => void; label: string }) {
@@ -27,49 +29,79 @@ function SearchBox({ value, onChange, label }: { value: string; onChange: (v: st
   );
 }
 
-const outcomeLabel = (outcome: string) => (outcome === "ok" ? "Done" : outcome === "forbidden" ? "Not permitted" : `Failed, ${outcome.replace("error_", "")}`);
-
 export function AuditPage() {
   const query = useAudit();
+  const { locale, t } = useI18n();
   const [search, setSearch] = useState("");
   const [outcome, setOutcome] = useState<"" | "ok" | "failed">("");
+
+  const outcomeLabel = (value: string) =>
+    value === "ok"
+      ? t("audit.outcomeDone")
+      : value === "forbidden"
+        ? t("audit.outcomeForbidden")
+        : t("audit.outcomeFailedCode", { code: value.replace("error_", "") });
+
   return (
     <Page>
-      <PageHeader title="Audit log" description="The last 100 changes made through this console, the iOS app, the API or MCP." />
+      <PageHeader title={t("audit.title")} description={t("audit.description")} />
       <div className="flex flex-wrap gap-3">
-        <SearchBox label="Person, operation or target" value={search} onChange={setSearch} />
-        <Picker size="sm" className="w-40" aria-label="Outcome" value={outcome} none="Any outcome" onChange={setOutcome} options={[{ value: "ok", label: "Done" }, { value: "failed", label: "Failed" }]} />
+        <SearchBox label={t("audit.searchLabel")} value={search} onChange={setSearch} />
+        <Picker
+          size="sm"
+          className="w-40"
+          aria-label={t("audit.outcomeAria")}
+          value={outcome}
+          none={t("audit.anyOutcome")}
+          onChange={setOutcome}
+          options={[
+            { value: "ok", label: t("audit.outcomeDone") },
+            { value: "failed", label: t("audit.outcomeFailed") },
+          ]}
+        />
       </div>
       <Loaded query={query}>
         {(entries) => {
-          const shown = entries.filter((e) => (!outcome || (e.outcome === "ok") === (outcome === "ok")) && `${e.actor} ${e.operation_id} ${e.target_id}`.toLowerCase().includes(search.toLowerCase()));
+          const shown = entries.filter((e) => {
+            const label = operationLabel(e.operation_id, locale, sentence(e.operation_id));
+            return (
+              (!outcome || (e.outcome === "ok") === (outcome === "ok")) &&
+              `${e.actor} ${e.operation_id} ${label} ${e.target_id}`.toLowerCase().includes(search.toLowerCase())
+            );
+          });
           return (
             <Panel className="overflow-hidden">
               {shown.length === 0 ? (
-                <EmptyState title={entries.length ? "No entries match" : "No changes yet"} />
+                <EmptyState title={entries.length ? t("audit.emptyFiltered") : t("audit.emptyNone")} />
               ) : (
                 <Table>
                   <TableHeader>
                     <TableRow>
-                      <TableHead className="pl-5">When</TableHead>
-                      <TableHead>Who</TableHead>
-                      <TableHead>What</TableHead>
-                      <TableHead>Target</TableHead>
-                      <TableHead className="pr-5">Outcome</TableHead>
+                      <TableHead className="pl-5">{t("audit.colWhen")}</TableHead>
+                      <TableHead>{t("audit.colWho")}</TableHead>
+                      <TableHead>{t("audit.colWhat")}</TableHead>
+                      <TableHead>{t("audit.colTarget")}</TableHead>
+                      <TableHead className="pr-5">{t("audit.colOutcome")}</TableHead>
                     </TableRow>
                   </TableHeader>
                   <TableBody>
                     {shown.map((e) => (
                       <TableRow key={e.id}>
-                        <TableCell className="py-2.5 pl-5 text-muted-foreground" title={fullTime(e.created_at_ms)}>
+                        <TableCell className="py-2.5 pl-5 text-muted-foreground" title={fullTime(e.created_at_ms, locale)}>
                           <TimeAgo ms={e.created_at_ms} />
                         </TableCell>
-                        <TableCell className="font-medium">{actorLabel(e.actor)}</TableCell>
-                        <TableCell title={e.operation_id}>{sentence(e.operation_id)}</TableCell>
+                        <TableCell className="font-medium">{actorLabel(e.actor, locale)}</TableCell>
+                        <TableCell title={e.operation_id}>{operationLabel(e.operation_id, locale, sentence(e.operation_id))}</TableCell>
                         <TableCell className="max-w-64 truncate font-mono text-xs">
-                          {e.target_id.startsWith("inc_") ? <Link href={`/incidents/${e.target_id}`} className="underline underline-offset-3">{e.target_id}</Link> : e.target_id || <span className="text-muted-foreground">none</span>}
+                          {e.target_id.startsWith("inc_") ? (
+                            <Link href={`/incidents/${e.target_id}`} className="underline underline-offset-3">{e.target_id}</Link>
+                          ) : (
+                            e.target_id || <span className="text-muted-foreground">{t("common.noneLower")}</span>
+                          )}
                         </TableCell>
-                        <TableCell className={cn("pr-5", e.outcome === "ok" ? "text-muted-foreground" : "font-medium text-critical")}>{outcomeLabel(e.outcome)}</TableCell>
+                        <TableCell className={cn("pr-5", e.outcome === "ok" ? "text-muted-foreground" : "font-medium text-critical")}>
+                          {outcomeLabel(e.outcome)}
+                        </TableCell>
                       </TableRow>
                     ))}
                   </TableBody>
@@ -99,7 +131,9 @@ function parseSchema(json: string): Schema {
 const exampleValue = (type?: string) => (type === "boolean" ? true : type === "integer" || type === "number" ? 1 : type === "array" ? [] : type === "object" ? {} : "…");
 
 function OperationRow({ op, baseUrl }: { op: OperationSpec; baseUrl: string }) {
+  const { locale, t } = useI18n();
   const [tab, setTab] = useState<"http" | "mcp">("http");
+  const description = operationDescription(op.operation_id, locale, op.description);
   const schema = parseSchema(op.input_schema_json);
   const fields = Object.entries(schema.properties ?? {});
   const example = Object.fromEntries(fields.filter(([k]) => schema.required?.includes(k)).map(([k, v]) => [k, exampleValue(v.type)]));
@@ -120,23 +154,29 @@ function OperationRow({ op, baseUrl }: { op: OperationSpec; baseUrl: string }) {
           <ChevronRightIcon className="size-4 text-muted-foreground transition-transform group-open:rotate-90" aria-hidden="true" />
           <span className="flex min-w-0 flex-col">
             <code className="truncate font-mono text-[0.8125rem] font-semibold">{op.operation_id}</code>
-            <span className="text-sm text-muted-foreground">{op.description}</span>
+            <span className="text-sm text-muted-foreground">{description}</span>
           </span>
-          <Badge variant={op.is_command ? "secondary" : "outline"}>{op.is_command ? "Changes data" : "Read only"}</Badge>
+          <Badge variant={op.is_command ? "secondary" : "outline"}>
+            {op.is_command ? t("operations.changesData") : t("operations.readOnly")}
+          </Badge>
         </summary>
         <div className="grid gap-6 border-t bg-muted/40 px-5 py-5 pl-12 md:grid-cols-[14rem_minmax(0,1fr)]">
           <div className="flex flex-col gap-4 text-sm">
             <div>
-              <p className="text-muted-foreground">Permission</p>
+              <p className="text-muted-foreground">{t("operations.permission")}</p>
               <code className="font-mono text-xs">{scopeName(op.required_scope)}</code>
             </div>
             <div>
-              <p className="mb-1 text-muted-foreground">Input</p>
-              {fields.length === 0 && "None"}
+              <p className="mb-1 text-muted-foreground">{t("operations.input")}</p>
+              {fields.length === 0 && t("common.none")}
               <ul className="flex flex-col gap-1 font-mono text-xs">
                 {fields.map(([name, { type }]) => (
                   <li key={name}>
-                    <span className={cn(schema.required?.includes(name) && "font-semibold")}>{name}</span> <span className="text-muted-foreground">{type}{schema.required?.includes(name) && ", required"}</span>
+                    <span className={cn(schema.required?.includes(name) && "font-semibold")}>{name}</span>{" "}
+                    <span className="text-muted-foreground">
+                      {type}
+                      {schema.required?.includes(name) && `, ${t("common.required")}`}
+                    </span>
                   </li>
                 ))}
               </ul>
@@ -144,11 +184,11 @@ function OperationRow({ op, baseUrl }: { op: OperationSpec; baseUrl: string }) {
           </div>
           <div className="flex min-w-0 flex-col gap-2">
             <div className="flex items-center justify-between">
-              <ToggleGroup type="single" size="sm" variant="outline" value={tab} onValueChange={(v) => v && setTab(v as typeof tab)} aria-label="Protocol" className="bg-card">
+              <ToggleGroup type="single" size="sm" variant="outline" value={tab} onValueChange={(v) => v && setTab(v as typeof tab)} aria-label={t("operations.protocolAria")} className="bg-card">
                 <ToggleGroupItem value="http">HTTP</ToggleGroupItem>
                 <ToggleGroupItem value="mcp">MCP</ToggleGroupItem>
               </ToggleGroup>
-              <CopyButton text={code} label="Copy example" />
+              <CopyButton text={code} label={t("operations.copyExample")} />
             </div>
             <pre className="overflow-x-auto rounded-md border bg-card p-3 font-mono text-xs/5">{code}</pre>
           </div>
@@ -159,36 +199,40 @@ function OperationRow({ op, baseUrl }: { op: OperationSpec; baseUrl: string }) {
 }
 
 /** Operation ids share a prefix with their area: `incidents_ack`, `contact_groups_list`. */
-const AREAS: [string, string][] = [
-  ["incidents_", "Incidents"],
-  ["alertmanager_", "Incidents"],
-  ["contact", "Contacts and groups"],
-  ["message_templates_", "Templates"],
-  ["escalation_paths_", "Escalation paths"],
-  ["routing_rules_", "Routing rules"],
-  ["devices_", "iPhones"],
-  ["sources_", "Sources"],
-  ["hardware_sms_", "SMS gateway"],
-  ["test_incidents_", "Simulator"],
+const AREAS: [string, TranslationKey][] = [
+  ["incidents_", "operations.areaIncidents"],
+  ["alertmanager_", "operations.areaIncidents"],
+  ["contact", "operations.areaContacts"],
+  ["message_templates_", "operations.areaTemplates"],
+  ["escalation_paths_", "operations.areaPaths"],
+  ["routing_rules_", "operations.areaRouting"],
+  ["devices_", "operations.areaDevices"],
+  ["sources_", "operations.areaSources"],
+  ["hardware_sms_", "operations.areaSms"],
+  ["test_incidents_", "operations.areaSimulator"],
 ];
 
 export function OperationsPage() {
   const query = useOperations();
   const { baseUrl } = useSession();
+  const { locale, t } = useI18n();
   const [search, setSearch] = useState("");
   return (
     <Page>
-      <PageHeader title="Operations" description="Everything this console can do is also open to scripts and AI agents. Each operation has the same name, permission and rules over HTTP and MCP." />
-      <SearchBox label="Find an operation" value={search} onChange={setSearch} />
+      <PageHeader title={t("operations.title")} description={t("operations.description")} />
+      <SearchBox label={t("operations.searchLabel")} value={search} onChange={setSearch} />
       <Loaded query={query}>
         {(operations) => {
           const groups = new Map<string, OperationSpec[]>();
           for (const op of operations) {
-            if (!`${op.operation_id} ${op.description} ${op.http_path}`.toLowerCase().includes(search.toLowerCase())) continue;
-            const area = AREAS.find(([prefix]) => op.operation_id.startsWith(prefix))?.[1] ?? "Other";
+            const label = operationLabel(op.operation_id, locale, "");
+            const desc = operationDescription(op.operation_id, locale, op.description);
+            if (!`${op.operation_id} ${label} ${desc} ${op.description} ${op.http_path}`.toLowerCase().includes(search.toLowerCase())) continue;
+            const areaKey = AREAS.find(([prefix]) => op.operation_id.startsWith(prefix))?.[1] ?? "common.other";
+            const area = t(areaKey);
             groups.set(area, [...(groups.get(area) ?? []), op]);
           }
-          if (!groups.size) return <Panel><EmptyState title="No operation matches" /></Panel>;
+          if (!groups.size) return <Panel><EmptyState title={t("operations.emptyFiltered")} /></Panel>;
           return [...groups].map(([area, ops]) => (
             <Section key={area} title={area}>
               <Panel className="overflow-hidden">
@@ -206,48 +250,78 @@ export function OperationsPage() {
   );
 }
 
-const AUTH_METHOD: Record<string, string> = {
-  bearer: "API token",
-  oauth_bearer: "OAuth access token",
-  oidc: "Single sign-on",
-  oidc_proxy: "Single sign-on, through your proxy",
-  anonymous_dev: "None, open development server",
-  demo: "Demo",
+const AUTH_METHOD_KEYS: Record<string, TranslationKey> = {
+  bearer: "settings.authBearer",
+  oauth_bearer: "settings.authOauthBearer",
+  oidc: "settings.authOidc",
+  oidc_proxy: "settings.authOidcProxy",
+  anonymous_dev: "settings.authAnonymousDev",
+  demo: "settings.authDemo",
 };
 
 export function SettingsPage() {
   const { me, demo } = useApi();
+  const admin = useIsAdmin();
   const { baseUrl, setBaseUrl, signOut } = useSession();
   const { theme, setTheme } = useTheme();
+  const { preference, setPreference, t } = useI18n();
   const [url, setUrl] = useState(baseUrl);
-  const urlError = url.trim() && !/^https?:\/\/[^/\s]+/.test(url.trim()) ? "Start with https:// or http://." : undefined;
+  const urlError = url.trim() && !/^https?:\/\/[^/\s]+/.test(url.trim()) ? t("settings.serverAddressError") : undefined;
+  const authMethodKey = AUTH_METHOD_KEYS[me.auth_method];
   return (
     <Page narrow>
-      <PageHeader title="Settings" description="Kept in this browser. Nobody else is affected." />
-      <Section title="Session">
+      <PageHeader title={t("settings.title")} description={t("settings.description")} />
+      <Section title={t("settings.session")}>
         <Panel className="flex flex-col gap-5 p-5">
           <Facts
             items={[
-              ["Signed in as", <span className="font-medium">{me.actor}</span>],
-              ...(me.email ? ([["Email", me.email]] as [string, string][]) : []),
-              ["Method", AUTH_METHOD[me.auth_method] ?? me.auth_method],
-              ...(me.groups?.length ? ([["Groups", me.groups.join(", ")]] as [string, string][]) : []),
-              ["Permissions", <span className="flex flex-wrap justify-end gap-1">{me.scopes.map((s) => <Badge key={s} variant="secondary" className="font-mono font-normal">{scopeName(s)}</Badge>)}</span>],
+              [t("settings.signedInAs"), <span className="font-medium">{me.actor}</span>],
+              [
+                t("settings.role"),
+                <Badge variant={admin ? "default" : "secondary"}>{admin ? t("role.admin") : t("role.responder")}</Badge>,
+              ],
+              ...(me.email ? ([[t("settings.email"), me.email]] as [ReactNode, ReactNode][]) : []),
+              [t("settings.method"), authMethodKey ? t(authMethodKey) : me.auth_method],
+              ...(me.groups?.length ? ([[t("settings.groups"), me.groups.join(", ")]] as [ReactNode, ReactNode][]) : []),
+              [
+                t("settings.permissions"),
+                <span className="flex flex-wrap justify-end gap-1">
+                  {me.scopes.map((s) => (
+                    <Badge key={s} variant="secondary" className="font-mono font-normal">
+                      {scopeName(s)}
+                    </Badge>
+                  ))}
+                </span>,
+              ],
             ]}
           />
           <Button variant="outline" className="w-fit" onClick={signOut}>
-            {demo ? "Leave the demo" : "Sign out"}
+            {demo ? t("settings.leaveDemo") : t("settings.signOut")}
           </Button>
         </Panel>
       </Section>
-      <Section title="Appearance">
-        <ToggleGroup type="single" variant="outline" value={theme} onValueChange={(v) => v && setTheme(v as Theme)} aria-label="Theme" className="bg-card">
-          <ToggleGroupItem value="light"><SunIcon />Light</ToggleGroupItem>
-          <ToggleGroupItem value="dark"><MoonIcon />Dark</ToggleGroupItem>
-          <ToggleGroupItem value="system"><SunMoonIcon />Match system</ToggleGroupItem>
+      <Section title={t("settings.appearance")}>
+        <ToggleGroup type="single" variant="outline" value={theme} onValueChange={(v) => v && setTheme(v as Theme)} aria-label={t("settings.themeAria")} className="bg-card">
+          <ToggleGroupItem value="light"><SunIcon />{t("settings.themeLight")}</ToggleGroupItem>
+          <ToggleGroupItem value="dark"><MoonIcon />{t("settings.themeDark")}</ToggleGroupItem>
+          <ToggleGroupItem value="system"><SunMoonIcon />{t("settings.themeSystem")}</ToggleGroupItem>
         </ToggleGroup>
       </Section>
-      <Section title="Server">
+      <Section title={t("settings.language")}>
+        <ToggleGroup
+          type="single"
+          variant="outline"
+          value={preference}
+          onValueChange={(v) => v && setPreference(v as LocalePreference)}
+          aria-label={t("settings.languageAria")}
+          className="bg-card"
+        >
+          <ToggleGroupItem value="system"><GlobeIcon />{t("settings.languageSystem")}</ToggleGroupItem>
+          <ToggleGroupItem value="en">{t("settings.languageEn")}</ToggleGroupItem>
+          <ToggleGroupItem value="pl">{t("settings.languagePl")}</ToggleGroupItem>
+        </ToggleGroup>
+      </Section>
+      <Section title={t("settings.server")}>
         <form
           noValidate
           className="flex flex-col gap-4"
@@ -256,9 +330,19 @@ export function SettingsPage() {
             if (!urlError) setBaseUrl(url);
           }}
         >
-          <TextField id="settings-url" label="Triage server address" type="url" inputMode="url" placeholder={window.location.origin} value={url} onChange={setUrl} error={urlError} description="Leave empty when the server hosts this console. Changing it signs you out. Live updates need the console and the server on the same address; otherwise the console checks every 5 seconds." />
+          <TextField
+            id="settings-url"
+            label={t("settings.serverAddress")}
+            type="url"
+            inputMode="url"
+            placeholder={window.location.origin}
+            value={url}
+            onChange={setUrl}
+            error={urlError}
+            description={t("settings.serverAddressDesc")}
+          />
           <Button type="submit" variant="outline" className="w-fit" disabled={url.trim().replace(/\/+$/, "") === baseUrl && !demo}>
-            Connect
+            {t("settings.connect")}
           </Button>
         </form>
       </Section>

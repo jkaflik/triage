@@ -22,12 +22,16 @@ priv fn encode_rpc_err(id_raw: str, code: i32, message: str) -> str {
     "{\"jsonrpc\":\"2.0\",\"id\":${id_raw},\"error\":{\"code\":${code},\"message\":${json_escape_str(message)}}}"
 }
 
-priv fn build_tools_list_json() -> str {
+priv fn build_tools_list_json(principal: Principal) -> str {
     let ops = list_operations()
     let out = "{\"tools\":["
+    let count = 0u64
     for i in 0..ops.len() {
         let op = ops[i].clone()
-        if i > 0u64 {
+        if !principal.has_scope(op.required_scope) {
+            continue
+        }
+        if count > 0u64 {
             out.push(",")
         }
         out.push("{\"name\":")
@@ -37,6 +41,7 @@ priv fn build_tools_list_json() -> str {
         out.push(",\"inputSchema\":")
         out.push(op.input_schema_json)
         out.push("}")
+        count += 1u64
     }
     out.push("]}")
     out
@@ -114,7 +119,7 @@ pub fn handle_mcp_request(
             (200u16, encode_rpc_ok(id_raw, res))
         },
         "tools/list" => {
-            (200u16, encode_rpc_ok(id_raw, build_tools_list_json()))
+            (200u16, encode_rpc_ok(id_raw, build_tools_list_json(principal)))
         },
         "tools/call" => {
             let .Some(pv) = params_val else {

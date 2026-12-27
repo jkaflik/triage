@@ -1,21 +1,31 @@
-import { useQueryClient } from "@tanstack/react-query";
+import { useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { createContext, use, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { apiOrigin, clearCredentials, currentToken, readCredentials, saveSignIn } from "./credentials";
+import {
+  apiOrigin,
+  clearCredentials,
+  CREDENTIALS_KEY,
+  currentToken,
+  isCredentialCompatible,
+  readCredentials,
+  saveSignIn,
+  type Credentials,
+} from "./credentials";
 import { ApiClient, ApiError, HttpTransport, type ConnectionState } from "./http";
-import { finishSignIn, isCallback, normalizeIssuer, startSignIn } from "./oidc";
-import type { AuthConfig, Principal } from "./types";
+import { exchangeModeOf, finishSignIn, isCallback, normalizeIssuer, startSignIn } from "./oidc";
+import { getRole, hasScope, isAdmin, scopeName, type Scope } from "./permissions";
+import type { AuthConfig, Principal, PrincipalRole } from "./types";
 
-const BASE_URL_KEY = "triage.baseUrl";
+export const BASE_URL_KEY = "triage.baseUrl";
 const DEMO_KEY = "triage.demo";
 
 export const readBaseUrl = () => localStorage.getItem(BASE_URL_KEY) ?? "";
 
 export type SignInProblem = "unreachable" | "expired" | "rejected" | "sso";
 
-type State =
+export type SessionState =
   | { phase: "boot" }
   | { phase: "signin"; config: AuthConfig | null; problem?: SignInProblem; detail?: string }
-  | { phase: "ready"; client: ApiClient; me: Principal };
+  | { phase: "ready"; client: ApiClient; me: Principal; sessionId: string | null };
 
 interface SessionActions {
   baseUrl: string;
@@ -27,19 +37,164 @@ interface SessionActions {
   retry: () => void;
 }
 
-const SessionContext = createContext<(SessionActions & { state: State }) | null>(null);
+const SessionContext = createContext<(SessionActions & { state: SessionState }) | null>(null);
+
+/** Stable identity fingerprint used to detect actor/role/permission changes across refreshes or tabs. */
+export function identityKey(me: Principal): string {
+  const role = getRole(me);
+  const scopes = [...me.scopes].map(scopeName).sort().join(",");
+  return `${me.actor}|${role}|${scopes}`;
+}
+
+/**
+ * Applies a newly fetched `/api/auth/me` result for an active session, clearing cached queries whenever
+ * the authenticated session or effective permissions changed (e.g. admin → responder).
+ */
+export function reconcileIdentity(
+  previous: { sessionId: string | null; identity: string | null },
+  next: { sessionId: string | null; me: Principal },
+  queryClient: Pick<QueryClient, "clear">,
+): { changed: boolean; identity: string } {
+  const nextIdentity = identityKey(next.me);
+  const changed =
+    previous.sessionId !== next.sessionId ||
+    (previous.identity !== null && previous.identity !== nextIdentity);
+  if (changed) queryClient.clear();
+  return { changed, identity: nextIdentity };
+}
+
+/** Immediate UI transition when storage changes across tabs so stale admin UI never renders a single frame. */
+export function nextStateForStorageChange(
+  nextCredentials: Credentials | null,
+  lastConfig: AuthConfig | null,
+): SessionState {
+  if (nextCredentials) return { phase: "boot" };
+  if (lastConfig && !lastConfig.proxy_auth_enabled) {
+    return { phase: "signin", config: lastConfig, problem: "expired" };
+  }
+  return { phase: "boot" };
+}
+
+export interface IdentityRevalidator {
+  trigger: () => void;
+  retryIfStale: () => void;
+  isStale: () => boolean;
+  dispose: () => void;
+}
+
+/**
+ * Revalidates `/api/auth/me` after a token refresh. Transient errors mark identity stale and retry with
+ * bounded exponential backoff (as well as on window focus/online or subsequent requests); 401/403 calls `onDenied`.
+ */
+export function createIdentityRevalidator(options: {
+  fetchMe: () => Promise<Principal>;
+  onSuccess: (me: Principal) => void;
+  onDenied: (status: number) => void;
+  baseDelayMs?: number;
+  maxDelayMs?: number;
+  listenToWindow?: boolean;
+}): IdentityRevalidator {
+  const baseDelayMs = options.baseDelayMs ?? 2_000;
+  const maxDelayMs = options.maxDelayMs ?? 30_000;
+  let stale = false;
+  let inFlight = false;
+  let disposed = false;
+  let attempt = 0;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+
+  const clearTimer = () => {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  };
+
+  const run = () => {
+    if (disposed || inFlight) return;
+    inFlight = true;
+    clearTimer();
+    void options
+      .fetchMe()
+      .then(
+        (me) => {
+          inFlight = false;
+          if (disposed) return;
+          stale = false;
+          attempt = 0;
+          options.onSuccess(me);
+        },
+        (error: unknown) => {
+          inFlight = false;
+          if (disposed) return;
+          if (error instanceof ApiError && error.code === "session_changed") {
+            stale = false;
+            return;
+          }
+          if (error instanceof ApiError && (error.status === 401 || error.status === 403)) {
+            stale = false;
+            options.onDenied(error.status);
+            return;
+          }
+          stale = true;
+          const wait = Math.min(maxDelayMs, baseDelayMs * 2 ** attempt++);
+          timer = setTimeout(run, wait);
+        },
+      );
+  };
+
+  const onWake = () => {
+    if (stale) run();
+  };
+  const listen = options.listenToWindow ?? typeof window !== "undefined";
+  if (listen && typeof window !== "undefined" && typeof window.addEventListener === "function") {
+    window.addEventListener("focus", onWake);
+    window.addEventListener("online", onWake);
+  }
+
+  return {
+    trigger: () => {
+      attempt = 0;
+      run();
+    },
+    retryIfStale: () => {
+      if (stale) run();
+    },
+    isStale: () => stale,
+    dispose: () => {
+      disposed = true;
+      stale = false;
+      clearTimer();
+      if (listen && typeof window !== "undefined" && typeof window.removeEventListener === "function") {
+        window.removeEventListener("focus", onWake);
+        window.removeEventListener("online", onWake);
+      }
+    },
+  };
+}
 
 export function SessionProvider({ children }: { children: ReactNode }) {
-  const [state, setState] = useState<State>({ phase: "boot" });
+  const [state, setState] = useState<SessionState>({ phase: "boot" });
   const [baseUrl, setBaseUrlState] = useState(readBaseUrl);
   const queryClient = useQueryClient();
   const bootId = useRef(0);
+  const lastConfigRef = useRef<AuthConfig | null>(null);
+  const revalidatorRef = useRef<IdentityRevalidator | null>(null);
+  const activeRef = useRef<{ sessionId: string | null; identity: string | null }>({
+    sessionId: null,
+    identity: null,
+  });
+
+  const disposeRevalidator = useCallback(() => {
+    revalidatorRef.current?.dispose();
+    revalidatorRef.current = null;
+  }, []);
 
   const boot = useCallback(
     async (bearer?: { token: string; remember: boolean }) => {
       // Signing out, changing server and retrying all start a new boot; an older one must not touch anything.
       const id = ++bootId.current;
       const isStale = () => id !== bootId.current;
+      disposeRevalidator();
       const url = readBaseUrl();
       const origin = apiOrigin(url);
 
@@ -48,38 +203,59 @@ export function SessionProvider({ children }: { children: ReactNode }) {
         const { DemoTransport } = await import("@/demo/server");
         const client = new ApiClient(new DemoTransport(), () => {});
         const me = await client.query<Principal>("/api/auth/me");
-        if (!isStale()) setState({ phase: "ready", client, me });
+        if (isStale()) return;
+        const { identity } = reconcileIdentity(activeRef.current, { sessionId: "demo", me }, queryClient);
+        activeRef.current = { sessionId: "demo", identity };
+        setState({ phase: "ready", client, me, sessionId: "demo" });
         return;
       }
 
       let config: AuthConfig | null = null;
-      const transport = new HttpTransport(url, () => currentToken(origin, config));
-      const probe = new ApiClient(transport, () => {});
+      const probeTransport = new HttpTransport(url, () => currentToken(origin, config));
+      const probe = new ApiClient(probeTransport, () => {});
       try {
         const answer = await probe.query<AuthConfig>("/api/auth/config");
         if (isStale()) return;
         config = answer;
+        lastConfigRef.current = answer;
       } catch (error) {
         if (!isStale()) setState({ phase: "signin", config: null, problem: "unreachable", detail: (error as Error).message });
         return;
       }
 
       const saved = readCredentials(origin);
-      const issuerChanged = saved?.kind === "oidc" && (!config.enabled || saved.issuer !== normalizeIssuer(config.issuer_url));
-      if (issuerChanged) clearCredentials();
+      if (saved && !isCredentialCompatible(saved, config)) {
+        clearCredentials();
+        queryClient.clear();
+      }
 
       const isSsoReturn = isCallback();
       if (isSsoReturn) {
         try {
           const tokens = await finishSignIn(config, origin);
           if (isStale()) return;
-          saveSignIn({ ...tokens, kind: "oidc", origin, issuer: normalizeIssuer(config.issuer_url), remember: true });
+          queryClient.clear();
+          saveSignIn({
+            ...tokens,
+            kind: "oidc",
+            origin,
+            issuer: normalizeIssuer(config.issuer_url),
+            clientId: config.client_id,
+            exchangeMode: exchangeModeOf(config),
+            remember: true,
+          });
         } catch (error) {
           if (!isStale()) setState({ phase: "signin", config, problem: "sso", detail: (error as Error).message });
           return;
         }
       }
-      if (bearer) saveSignIn({ ...bearer, kind: "bearer", origin });
+      if (bearer) {
+        queryClient.clear();
+        saveSignIn({ ...bearer, kind: "bearer", origin });
+      }
+
+      const activeCreds = readCredentials(origin);
+      const sessionId = activeCreds?.session ?? null;
 
       try {
         const me = await probe.query<Principal>("/api/auth/me");
@@ -87,11 +263,61 @@ export function SessionProvider({ children }: { children: ReactNode }) {
         const onDenied = (status: number) => {
           if (isStale()) return;
           bootId.current++;
+          disposeRevalidator();
           clearCredentials();
+          activeRef.current = { sessionId: null, identity: null };
           queryClient.clear();
           setState({ phase: "signin", config, problem: status === 403 ? "rejected" : "expired" });
         };
-        setState({ phase: "ready", client: new ApiClient(transport, onDenied), me });
+
+        const onSessionChanged = () => {
+          if (isStale()) return;
+          bootId.current++;
+          disposeRevalidator();
+          activeRef.current = { sessionId: null, identity: null };
+          const nextCreds = readCredentials(origin);
+          setState(nextStateForStorageChange(nextCreds, config));
+          queryClient.clear();
+          void boot();
+        };
+
+        // Bind the active client strictly to `sessionId` so it can never send another user's token.
+        let revalidator: IdentityRevalidator | null = null;
+        const sessionTransport = new HttpTransport(url, async () => {
+          const token = await currentToken(origin, config, undefined, {
+            expectedSession: sessionId ?? undefined,
+            onSessionChanged,
+            onRefreshed: (refreshedSession) => {
+              if (!isStale() && refreshedSession === activeRef.current.sessionId) {
+                revalidator?.trigger();
+              }
+            },
+          });
+          revalidator?.retryIfStale();
+          return token;
+        });
+
+        const client = new ApiClient(sessionTransport, onDenied);
+        const { identity } = reconcileIdentity(activeRef.current, { sessionId, me }, queryClient);
+        activeRef.current = { sessionId, identity };
+
+        revalidator = createIdentityRevalidator({
+          fetchMe: () => client.query<Principal>("/api/auth/me"),
+          onSuccess: (nextMe) => {
+            if (isStale() || sessionId !== activeRef.current.sessionId) return;
+            const result = reconcileIdentity(activeRef.current, { sessionId, me: nextMe }, queryClient);
+            activeRef.current = { sessionId, identity: result.identity };
+            if (result.changed) {
+              setState((prev) =>
+                prev.phase === "ready" && prev.sessionId === sessionId ? { ...prev, me: nextMe } : prev,
+              );
+            }
+          },
+          onDenied,
+        });
+        revalidatorRef.current = revalidator;
+
+        setState({ phase: "ready", client, me, sessionId });
       } catch (error) {
         if (isStale()) return;
         const status = error instanceof ApiError ? error.status : 0;
@@ -100,16 +326,38 @@ export function SessionProvider({ children }: { children: ReactNode }) {
           return;
         }
         clearCredentials();
+        activeRef.current = { sessionId: null, identity: null };
+        queryClient.clear();
         const isNew = Boolean(bearer) || isSsoReturn;
         setState({ phase: "signin", config, problem: status === 403 || isNew ? "rejected" : saved ? "expired" : undefined });
       }
     },
-    [queryClient],
+    [disposeRevalidator, queryClient],
   );
 
   useEffect(() => {
     void boot();
-  }, [boot]);
+    return disposeRevalidator;
+  }, [boot, disposeRevalidator]);
+
+  // Synchronize sign-in, sign-out, or identity switches across browser tabs immediately.
+  useEffect(() => {
+    const onStorage = (event: StorageEvent) => {
+      if (event.key !== null && event.key !== CREDENTIALS_KEY && event.key !== BASE_URL_KEY) return;
+      bootId.current++;
+      disposeRevalidator();
+      const nextBaseUrl = readBaseUrl();
+      setBaseUrlState(nextBaseUrl);
+      activeRef.current = { sessionId: null, identity: null };
+      const nextCreds = readCredentials(apiOrigin(nextBaseUrl));
+      // Immediately leave `"ready"` before clearing queries and re-bootstrapping so stale UI never renders.
+      setState(nextStateForStorageChange(nextCreds, lastConfigRef.current));
+      queryClient.clear();
+      void boot();
+    };
+    window.addEventListener("storage", onStorage);
+    return () => window.removeEventListener("storage", onStorage);
+  }, [boot, disposeRevalidator, queryClient]);
 
   const value = useMemo(
     () => ({
@@ -121,12 +369,18 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       },
       startDemo: () => {
         sessionStorage.setItem(DEMO_KEY, "1");
+        disposeRevalidator();
+        activeRef.current = { sessionId: null, identity: null };
+        setState({ phase: "boot" });
         queryClient.clear();
         void boot();
       },
       signOut: () => {
         sessionStorage.removeItem(DEMO_KEY);
+        disposeRevalidator();
         clearCredentials();
+        activeRef.current = { sessionId: null, identity: null };
+        setState(nextStateForStorageChange(null, lastConfigRef.current));
         queryClient.clear();
         if (window.location.search) window.history.replaceState(null, "", window.location.pathname);
         void boot();
@@ -138,13 +392,16 @@ export function SessionProvider({ children }: { children: ReactNode }) {
         if (clean) localStorage.setItem(BASE_URL_KEY, clean);
         else localStorage.removeItem(BASE_URL_KEY);
         sessionStorage.removeItem(DEMO_KEY);
+        disposeRevalidator();
         setBaseUrlState(clean);
+        activeRef.current = { sessionId: null, identity: null };
+        setState({ phase: "boot" });
         queryClient.clear();
         void boot();
       },
       retry: () => void boot(),
     }),
-    [state, baseUrl, boot, queryClient],
+    [state, baseUrl, boot, disposeRevalidator, queryClient],
   );
 
   return <SessionContext value={value}>{children}</SessionContext>;
@@ -163,21 +420,21 @@ export function useApi() {
   return { client: state.client, me: state.me, demo: state.client.transport.mode === "demo" };
 }
 
-export type Scope =
-  | "incidents:read"
-  | "incidents:write"
-  | "devices:write"
-  | "config:read"
-  | "config:write"
-  | "simulator:write";
-
-/** The API encodes scopes as enum names (`IncidentsWrite`); tokens are configured as `incidents:write`. */
-export const scopeName = (raw: string) => raw.replace(/([a-z])([A-Z])/g, "$1:$2").toLowerCase();
+export { scopeName, type Scope };
 
 export function useCan(scope: Scope): boolean {
   const { me } = useApi();
-  const held = me.scopes.map(scopeName);
-  return held.includes("admin") || held.includes("*") || held.includes(scope);
+  return hasScope(me, scope);
+}
+
+export function useRole(): PrincipalRole {
+  const { me } = useApi();
+  return getRole(me);
+}
+
+export function useIsAdmin(): boolean {
+  const { me } = useApi();
+  return isAdmin(me);
 }
 
 export const ConnectionContext = createContext<ConnectionState>("reconnecting");

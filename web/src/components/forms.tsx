@@ -10,6 +10,7 @@ import { Sheet, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetT
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
 import type { ApiClient } from "@/lib/http";
+import { useI18n } from "@/lib/i18n";
 import type { Contact, ContactGroup } from "@/lib/types";
 import { Picker } from "./kit";
 
@@ -77,17 +78,19 @@ export function SwitchField({ id, label, description, checked, onChange, disable
 }
 
 const UNITS = [
-  { value: "1", label: "seconds" },
-  { value: "60", label: "minutes" },
-  { value: "3600", label: "hours" },
+  { value: "1", keys: { one: "forms.secondOne", few: "forms.secondFew", many: "forms.secondMany" } },
+  { value: "60", keys: { one: "forms.minuteOne", few: "forms.minuteFew", many: "forms.minuteMany" } },
+  { value: "3600", keys: { one: "forms.hourOne", few: "forms.hourFew", many: "forms.hourMany" } },
 ] as const;
 type Unit = (typeof UNITS)[number]["value"];
 
 const naturalUnit = (seconds: number): Unit => (seconds && seconds % 3600 === 0 ? "3600" : seconds && seconds % 60 === 0 ? "60" : "1");
 
 export function DurationInput({ id, seconds, onChange, "aria-label": label }: { id: string; seconds: number; onChange: (seconds: number) => void; "aria-label"?: string }) {
+  const { t, tp } = useI18n();
   const [unit, setUnit] = useState<Unit>(() => naturalUnit(seconds));
   const shown = seconds % Number(unit) === 0 ? unit : naturalUnit(seconds);
+  const displayValue = seconds / Number(shown);
   return (
     <div className="flex gap-2">
       <Input
@@ -98,16 +101,16 @@ export function DurationInput({ id, seconds, onChange, "aria-label": label }: { 
         step={1}
         inputMode="numeric"
         className="w-24 bg-card tabular-nums"
-        value={seconds / Number(shown)}
+        value={displayValue}
         onChange={(e) => onChange(Math.max(0, Math.round((Number(e.target.value) || 0) * Number(shown))))}
       />
       <Picker
-        aria-label="Unit"
+        aria-label={t("forms.unit")}
         className="w-32"
         value={shown}
-        options={UNITS}
+        options={UNITS.map((u) => ({ value: u.value, label: tp(displayValue, u.keys) }))}
         onChange={(next) => {
-          onChange((seconds / Number(shown)) * Number(next));
+          onChange(displayValue * Number(next));
           setUnit(next);
         }}
       />
@@ -116,7 +119,7 @@ export function DurationInput({ id, seconds, onChange, "aria-label": label }: { 
 }
 
 /** Multi-select of people and groups, shown as removable names. */
-export function PeoplePicker({ id, contacts, groups = [], contactIds, groupIds = [], onChange, label = "Add people" }: {
+export function PeoplePicker({ id, contacts, groups = [], contactIds, groupIds = [], onChange, label }: {
   id?: string;
   contacts: Contact[];
   groups?: ContactGroup[];
@@ -125,14 +128,16 @@ export function PeoplePicker({ id, contacts, groups = [], contactIds, groupIds =
   onChange: (next: { contactIds: string[]; groupIds: string[] }) => void;
   label?: string;
 }) {
+  const { t } = useI18n();
+  const buttonLabel = label ?? t("forms.addPeople");
   const toggle = (list: string[], item: string) => (list.includes(item) ? list.filter((x) => x !== item) : [...list, item]);
   const toggleContact = (cid: string) => onChange({ contactIds: toggle(contactIds, cid), groupIds });
   const toggleGroup = (gid: string) => onChange({ contactIds, groupIds: toggle(groupIds, gid) });
   const chip = (key: string, name: string, remove: () => void, isGroup: boolean) => (
     <span key={key} className="inline-flex h-7 items-center gap-1.5 rounded-md bg-secondary pr-1 pl-2.5 text-sm font-medium">
-      {isGroup && <UsersIcon className="size-3.5 text-muted-foreground" aria-label="Group" />}
+      {isGroup && <UsersIcon className="size-3.5 text-muted-foreground" aria-label={t("forms.group")} />}
       {name}
-      <button type="button" onClick={remove} aria-label={`Remove ${name}`} className="grid size-5 place-items-center rounded-sm text-muted-foreground hover:bg-foreground/10 hover:text-foreground">
+      <button type="button" onClick={remove} aria-label={t("forms.removePerson", { name })} className="grid size-5 place-items-center rounded-sm text-muted-foreground hover:bg-foreground/10 hover:text-foreground">
         <XIcon className="size-3.5" />
       </button>
     </span>
@@ -145,16 +150,16 @@ export function PeoplePicker({ id, contacts, groups = [], contactIds, groupIds =
         <PopoverTrigger asChild>
           <Button id={id} type="button" variant="outline" size="sm" className="h-7">
             <PlusIcon data-icon="inline-start" />
-            {label}
+            {buttonLabel}
           </Button>
         </PopoverTrigger>
         <PopoverContent className="w-72 p-0" align="start">
           <Command>
-            <CommandInput placeholder="Search" />
+            <CommandInput placeholder={t("common.search")} />
             <CommandList>
-              <CommandEmpty>Nobody by that name.</CommandEmpty>
+              <CommandEmpty>{t("forms.nobodyFound")}</CommandEmpty>
               {groups.length > 0 && (
-                <CommandGroup heading="Groups">
+                <CommandGroup heading={t("forms.groups")}>
                   {groups.map((g) => (
                     <CommandItem key={g.id} value={`${g.name} ${g.id}`} onSelect={() => toggleGroup(g.id)}>
                       <UsersIcon />
@@ -165,11 +170,11 @@ export function PeoplePicker({ id, contacts, groups = [], contactIds, groupIds =
                   ))}
                 </CommandGroup>
               )}
-              <CommandGroup heading="Contacts">
+              <CommandGroup heading={t("forms.contacts")}>
                 {contacts.map((c) => (
                   <CommandItem key={c.id} value={`${c.name} ${c.id}`} onSelect={() => toggleContact(c.id)}>
                     {c.name}
-                    {c.is_external && <span className="text-xs text-muted-foreground">external</span>}
+                    {c.is_external && <span className="text-xs text-muted-foreground">{t("forms.external")}</span>}
                     <CheckIcon className={cn("ml-auto", !contactIds.includes(c.id) && "invisible")} />
                   </CommandItem>
                 ))}

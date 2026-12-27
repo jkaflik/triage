@@ -10,12 +10,11 @@ import { Button } from "@/components/ui/button";
 import { Field, FieldDescription, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { CHANNELS, checkPath, resolveStepTargets, type PathIssue } from "@/lib/domain";
-import { CHANNEL_LABEL, duration, listOf, plural, slugify } from "@/lib/format";
+import { channelLabel, duration, listOf, slugify } from "@/lib/format";
 import { useDraft } from "@/lib/hooks";
+import { useI18n } from "@/lib/i18n";
 import { useCommand, useDevices, useDirectory, usePaths, useRules } from "@/lib/queries";
 import type { EscalationPath, EscalationStep } from "@/lib/types";
-
-const offset = (sec: number) => (sec === 0 ? "Straight away" : `After ${duration(sec * 1000)}`);
 
 /** Longer waits get taller gaps, on a log scale, so the rhythm of a path is visible at a glance. */
 const gapHeight = (sec: number) => (sec <= 0 ? 8 : Math.min(64, 8 + Math.log2(1 + sec / 15) * 8));
@@ -23,16 +22,22 @@ const gapHeight = (sec: number) => (sec <= 0 ? 8 : Math.min(64, 8 + Math.log2(1 
 function PathCard({ path }: { path: EscalationPath }) {
   const summarize = useStepSummary();
   const { groups, contacts, templates } = useDirectory();
+  const { locale, t, tp } = useI18n();
   const rules = useRules().data?.filter((r) => r.escalation_path_id === path.id) ?? [];
-  const errors = checkPath(path, { groups, contacts, templates }).filter((i) => i.level === "error").length;
+  const errors = checkPath(path, { groups, contacts, templates }, locale).filter((i) => i.level === "error").length;
+  const offset = (sec: number) => (sec === 0 ? t("escalation.straightAway") : t("escalation.after", { duration: duration(sec * 1000, locale) }));
   return (
     <li>
       <Link href={`/paths/${path.id}`} className="flex flex-col gap-4 px-5 py-5 outline-none transition-colors hover:bg-muted/50 focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset">
         <div className="flex flex-wrap items-baseline justify-between gap-x-6 gap-y-1">
           <span className="text-lg font-semibold tracking-[-0.012em]">{path.name}</span>
           <span className="text-sm text-muted-foreground">
-            {errors > 0 && <span className="mr-3 font-medium text-critical">{plural(errors, "problem")}</span>}
-            {rules.length ? `Used by ${listOf(rules.map((r) => r.name))}` : "Not used by any rule"}
+            {errors > 0 && (
+              <span className="mr-3 font-medium text-critical">
+                {tp(errors, { one: "paths.problemOne", few: "paths.problemFew", many: "paths.problemMany" })}
+              </span>
+            )}
+            {rules.length ? t("paths.usedBy", { rules: listOf(rules.map((r) => r.name), locale) }) : t("paths.notUsed")}
           </span>
         </div>
         <ol className="flex flex-col gap-3 sm:flex-row sm:gap-0">
@@ -61,20 +66,21 @@ function PathCard({ path }: { path: EscalationPath }) {
 
 export function PathsPage() {
   const query = usePaths();
+  const { t } = useI18n();
   return (
     <Page>
-      <PageHeader title="Escalation paths" description="Who is paged, in what order, until somebody acknowledges.">
+      <PageHeader title={t("paths.title")} description={t("paths.description")}>
         <Button asChild>
           <Link href="/paths/new">
             <PlusIcon data-icon="inline-start" />
-            New path
+            {t("paths.newPath")}
           </Link>
         </Button>
       </PageHeader>
       <Loaded query={query} rows={3}>
         {(paths) => (
           <Panel className="overflow-hidden">
-            {paths.length === 0 && <EmptyState title="No escalation paths yet">Until one exists, incidents are recorded but nobody is paged.</EmptyState>}
+            {paths.length === 0 && <EmptyState title={t("paths.emptyTitle")}>{t("paths.emptyDesc")}</EmptyState>}
             <ul className="divide-y">
               {paths.map((p) => (
                 <PathCard key={p.id} path={p} />
@@ -99,25 +105,32 @@ const newStep = (previous?: EscalationStep): EscalationStep => ({
 
 function StepForm({ step, index, isLast, onChange }: { step: EscalationStep; index: number; isLast: boolean; onChange: (step: EscalationStep) => void }) {
   const { contacts, groups, templates } = useDirectory();
+  const { locale, t } = useI18n();
   const patch = (p: Partial<EscalationStep>) => onChange({ ...step, ...p });
   const id = (name: string) => `step-${index}-${name}`;
-  const fits = (sms: boolean) => templates.filter((t) => (t.channel === "HardwareSms") === sms).map((t) => ({ value: t.id, label: t.name }));
+  const fits = (sms: boolean) => templates.filter((tpl) => (tpl.channel === "HardwareSms") === sms).map((tpl) => ({ value: tpl.id, label: tpl.name }));
   const sms = step.channel === "HardwareSms";
+  const channelDesc = {
+    IosPush: t("paths.channelDescIosPush"),
+    IosCritical: t("paths.channelDescIosCritical"),
+    HardwareSms: t("paths.channelDescHardwareSms"),
+  }[step.channel];
+
   return (
     <FieldGroup className="border-t p-5">
       <div className="grid gap-5 md:grid-cols-2">
         <Field>
-          <FieldLabel htmlFor={id("delay")}>Runs after</FieldLabel>
+          <FieldLabel htmlFor={id("delay")}>{t("paths.runsAfter")}</FieldLabel>
           <DurationInput id={id("delay")} seconds={step.delay_sec} onChange={(delay_sec) => patch({ delay_sec })} />
-          <FieldDescription>Counted from the start of the incident.</FieldDescription>
+          <FieldDescription>{t("paths.runsAfterDesc")}</FieldDescription>
         </Field>
         <Field>
-          <FieldLabel>Channel</FieldLabel>
+          <FieldLabel>{t("common.channel")}</FieldLabel>
           <ToggleGroup
             type="single"
             variant="outline"
             value={step.channel}
-            aria-label="Channel"
+            aria-label={t("common.channel")}
             onValueChange={(v) => {
               if (!v) return;
               const channel = v as EscalationStep["channel"];
@@ -127,39 +140,39 @@ function StepForm({ step, index, isLast, onChange }: { step: EscalationStep; ind
           >
             {CHANNELS.map((c) => (
               <ToggleGroupItem key={c} value={c}>
-                {CHANNEL_LABEL[c]}
+                {channelLabel(c, locale)}
               </ToggleGroupItem>
             ))}
           </ToggleGroup>
-          <FieldDescription>{{ IosPush: "A time-sensitive notification.", IosCritical: "Sounds even when the phone is silent.", HardwareSms: "Works without internet." }[step.channel]}</FieldDescription>
+          <FieldDescription>{channelDesc}</FieldDescription>
         </Field>
       </div>
       <Field>
-        <FieldLabel htmlFor={id("people")}>Notify</FieldLabel>
+        <FieldLabel htmlFor={id("people")}>{t("paths.notify")}</FieldLabel>
         <PeoplePicker id={id("people")} contacts={contacts} groups={groups} contactIds={step.target_contact_ids} groupIds={step.target_group_ids} onChange={({ contactIds, groupIds }) => patch({ target_contact_ids: contactIds, target_group_ids: groupIds })} />
       </Field>
       <div className="grid gap-5 md:grid-cols-2">
         <Field>
-          <FieldLabel htmlFor={id("template")}>Message</FieldLabel>
-          <Picker id={id("template")} value={step.template_id} placeholder="Choose a template" options={fits(sms)} onChange={(template_id) => patch({ template_id })} />
+          <FieldLabel htmlFor={id("template")}>{t("common.message")}</FieldLabel>
+          <Picker id={id("template")} value={step.template_id} placeholder={t("paths.chooseTemplate")} options={fits(sms)} onChange={(template_id) => patch({ template_id })} />
         </Field>
         <Field>
-          <FieldLabel htmlFor={id("cancel")}>If it was a false alarm</FieldLabel>
-          <Picker id={id("cancel")} value={step.cancel_template_id ?? ""} none="Send nothing" options={fits(sms)} onChange={(v) => patch({ cancel_template_id: v || null })} />
-          <FieldDescription>Sent once to each person this step reached.</FieldDescription>
+          <FieldLabel htmlFor={id("cancel")}>{t("paths.ifFalseAlarm")}</FieldLabel>
+          <Picker id={id("cancel")} value={step.cancel_template_id ?? ""} none={t("paths.sendNothing")} options={fits(sms)} onChange={(v) => patch({ cancel_template_id: v || null })} />
+          <FieldDescription>{t("paths.ifFalseAlarmDesc")}</FieldDescription>
         </Field>
       </div>
       <SwitchField
         id={id("skip")}
-        label="Skip ahead when nothing gets through"
-        description="Runs the next step at once if every delivery here fails."
+        label={t("paths.skipAhead")}
+        description={t("paths.skipAheadDesc")}
         checked={step.on_delivery_error === "AdvanceImmediately"}
         onChange={(on) => patch({ on_delivery_error: on ? "AdvanceImmediately" : "WaitNormal" })}
       />
       {(isLast || Boolean(step.repeat_every_sec)) && (
         <div className="flex flex-col gap-3">
-          <SwitchField id={id("repeat")} label="Repeat until acknowledged" description="Only the last step can repeat." checked={Boolean(step.repeat_every_sec)} onChange={(on) => patch({ repeat_every_sec: on ? 900 : null })} />
-          {Boolean(step.repeat_every_sec) && <DurationInput id={id("repeat-every")} aria-label="Repeat every" seconds={step.repeat_every_sec ?? 0} onChange={(s) => patch({ repeat_every_sec: Math.max(1, s) })} />}
+          <SwitchField id={id("repeat")} label={t("paths.repeatUntilAck")} description={t("paths.repeatUntilAckDesc")} checked={Boolean(step.repeat_every_sec)} onChange={(on) => patch({ repeat_every_sec: on ? 900 : null })} />
+          {Boolean(step.repeat_every_sec) && <DurationInput id={id("repeat-every")} aria-label={t("paths.repeatEveryAria")} seconds={step.repeat_every_sec ?? 0} onChange={(s) => patch({ repeat_every_sec: Math.max(1, s) })} />}
         </div>
       )}
     </FieldGroup>
@@ -167,11 +180,12 @@ function StepForm({ step, index, isLast, onChange }: { step: EscalationStep; ind
 }
 
 function IssueList({ issues }: { issues: PathIssue[] }) {
+  const { t } = useI18n();
   return (
     <ul className="flex flex-col gap-1">
       {issues.map((i, n) => (
         <li key={n} className={cn("flex gap-2 text-sm", i.level === "error" ? "text-critical" : "text-warning")}>
-          <TriangleAlertIcon className="mt-0.5 size-3.5 shrink-0" aria-label={i.level === "error" ? "Problem" : "Warning"} />
+          <TriangleAlertIcon className="mt-0.5 size-3.5 shrink-0" aria-label={i.level === "error" ? t("paths.issueErrorAria") : t("paths.issueWarningAria")} />
           {i.message}
         </li>
       ))}
@@ -188,10 +202,13 @@ function PathEditor({ saved, isNew }: { saved: EscalationPath; isNew: boolean })
   const devices = useDevices().data;
   const rules = useRules().data?.filter((r) => r.escalation_path_id === saved.id) ?? [];
   const summarize = useStepSummary();
+  const { locale, t, tp } = useI18n();
+
+  const offset = (sec: number) => (sec === 0 ? t("escalation.straightAway") : t("escalation.after", { duration: duration(sec * 1000, locale) }));
 
   const id = isNew ? slugify(draft.name) : draft.id;
-  const nameError = !id ? "Enter a name." : isNew && paths.some((p) => p.id === id) ? "Another path already uses this name." : undefined;
-  const issues = checkPath(draft, { contacts, groups, templates, devices });
+  const nameError = !id ? t("common.enterName") : isNew && paths.some((p) => p.id === id) ? t("paths.nameTaken") : undefined;
+  const issues = checkPath(draft, { contacts, groups, templates, devices }, locale);
   const blocked = issues.some((i) => i.level === "error");
   const { steps } = draft;
   const last = steps[steps.length - 1];
@@ -211,7 +228,7 @@ function PathEditor({ saved, isNew }: { saved: EscalationPath; isNew: boolean })
   };
 
   const save = useCommand((c, p: EscalationPath) => saveRecord(c, "/api/escalation-paths", p, isNew), {
-    success: "Escalation path saved.",
+    success: () => t("paths.savedToast"),
     refresh: ["escalation-paths"],
     onDone: (_, p) => {
       clear();
@@ -219,7 +236,7 @@ function PathEditor({ saved, isNew }: { saved: EscalationPath; isNew: boolean })
     },
   });
   const remove = useCommand((c) => c.command("DELETE", `/api/escalation-paths/${encodeURIComponent(saved.id)}`), {
-    success: "Escalation path deleted.",
+    success: () => t("paths.deletedToast"),
     refresh: ["escalation-paths"],
     onDone: () => {
       clear();
@@ -241,8 +258,28 @@ function PathEditor({ saved, isNew }: { saved: EscalationPath; isNew: boolean })
   return (
     <>
       <PageHeader
-        title={isNew ? "New escalation path" : saved.name}
-        description={last && (reached.size ? `Reaches ${plural(reached.size, "person", "people")}. The last step runs ${last.delay_sec ? `${duration(last.delay_sec * 1000)} in` : "straight away"}${last.repeat_every_sec ? ` and repeats every ${duration(last.repeat_every_sec * 1000)}` : ""}.` : "Reaches nobody yet.")}
+        title={isNew ? t("paths.newTitle") : saved.name}
+        description={
+          last &&
+          (reached.size
+            ? tp(
+                reached.size,
+                {
+                  one: "paths.reachesSummaryOne",
+                  few: "paths.reachesSummaryFew",
+                  many: "paths.reachesSummaryMany",
+                },
+                {
+                  when: last.delay_sec
+                    ? t("paths.whenIn", { duration: duration(last.delay_sec * 1000, locale) })
+                    : t("paths.whenStraightAway"),
+                  repeat: last.repeat_every_sec
+                    ? t("paths.repeatsEvery", { duration: duration(last.repeat_every_sec * 1000, locale) })
+                    : "",
+                },
+              )
+            : t("paths.reachesNobody"))
+        }
       >
         {!isNew && (
           <ConfirmButton
@@ -250,18 +287,28 @@ function PathEditor({ saved, isNew }: { saved: EscalationPath; isNew: boolean })
             variant="ghost"
             className="text-destructive"
             icon={Trash2Icon}
-            label="Delete"
-            title={`Delete ${saved.name}?`}
-            description={<p>{rules.length ? `${listOf(rules.map((r) => r.name))} will match incidents but page nobody.` : "No routing rule uses this path."}</p>}
-            confirm="Delete path"
+            label={t("common.delete")}
+            title={t("paths.deleteTitle", { name: saved.name })}
+            description={
+              <p>
+                {rules.length
+                  ? tp(
+                      rules.length,
+                      { one: "paths.deleteUsedOne", few: "paths.deleteUsedFew", many: "paths.deleteUsedMany" },
+                      { rules: listOf(rules.map((r) => r.name), locale) },
+                    )
+                  : t("paths.deleteUnusedDesc")}
+              </p>
+            }
+            confirm={t("paths.deleteConfirm")}
             pending={remove.isPending}
             onConfirm={() => remove.mutate()}
           />
         )}
       </PageHeader>
       <div className="grid gap-5 sm:grid-cols-2">
-        <TextField id="path-name" label="Name" value={draft.name} autoFocus={isNew} onChange={(name) => set({ ...draft, name })} error={submitted ? nameError : undefined} />
-        <TextField id="path-description" label="Description" value={draft.description} onChange={(description) => set({ ...draft, description })} />
+        <TextField id="path-name" label={t("common.name")} value={draft.name} autoFocus={isNew} onChange={(name) => set({ ...draft, name })} error={submitted ? nameError : undefined} />
+        <TextField id="path-description" label={t("common.description")} value={draft.description} onChange={(description) => set({ ...draft, description })} />
       </div>
       <div className="flex flex-col">
         <ol className="flex flex-col">
@@ -279,31 +326,38 @@ function PathEditor({ saved, isNew }: { saved: EscalationPath; isNew: boolean })
                     <span aria-hidden="true" className="justify-self-center border-l-[1.5px] border-input" />
                   </div>
                 )}
-                <div className="flex flex-col items-center pt-4.5">
-                  <RailNode tone={failed ? "failed" : "waiting"}>{i + 1}</RailNode>
-                  <span aria-hidden="true" className={cn("flex-1 border-l-[1.5px]", i < steps.length - 1 ? "border-input" : "border-dashed border-input")} />
+                <div className="flex flex-col items-center">
+                  <div className="mt-4">
+                    <RailNode tone={failed && (submitted || !isNew || dirty) ? "failed" : "waiting"}>{i + 1}</RailNode>
+                  </div>
+                  <span aria-hidden="true" className="flex-1 border-l-[1.5px] border-input" />
                 </div>
-                <Panel className={cn("overflow-hidden transition-shadow", open && "shadow-md")}>
+                <Panel className="overflow-hidden">
                   <div className="flex items-center gap-1 pr-2">
                     <button type="button" aria-expanded={open} onClick={() => setOpenStep(open ? null : i)} className="flex min-w-0 flex-1 items-center gap-4 py-3.5 pl-5 text-left outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset">
                       <span className="flex min-w-0 flex-col">
-                        <span className="text-sm text-muted-foreground">{offset(step.delay_sec)}{step.repeat_every_sec && i === steps.length - 1 ? `, then every ${duration(step.repeat_every_sec * 1000)}` : ""}</span>
+                        <span className="text-sm text-muted-foreground">
+                          {offset(step.delay_sec)}
+                          {step.repeat_every_sec && i === steps.length - 1
+                            ? t("escalation.thenEvery", { duration: duration(step.repeat_every_sec * 1000, locale) })
+                            : ""}
+                        </span>
                         <span className="flex items-center gap-2 font-medium">
                           <Icon className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
-                          <span className="truncate">{channel} to {names}</span>
+                          <span className="truncate">{t("channel.to", { channel, names })}</span>
                         </span>
                       </span>
                     </button>
-                    <Button type="button" variant="ghost" size="icon-sm" aria-label={`Move step ${i + 1} up`} title="Move up" disabled={i === 0} onClick={() => move(i, i - 1)} className="hidden sm:inline-flex">
+                    <Button type="button" variant="ghost" size="icon-sm" aria-label={t("paths.moveUpAria", { step: i + 1 })} title={t("paths.moveUp")} disabled={i === 0} onClick={() => move(i, i - 1)} className="hidden sm:inline-flex">
                       <ArrowUpIcon />
                     </Button>
-                    <Button type="button" variant="ghost" size="icon-sm" aria-label={`Move step ${i + 1} down`} title="Move down" disabled={i === steps.length - 1} onClick={() => move(i, i + 1)} className="hidden sm:inline-flex">
+                    <Button type="button" variant="ghost" size="icon-sm" aria-label={t("paths.moveDownAria", { step: i + 1 })} title={t("paths.moveDown")} disabled={i === steps.length - 1} onClick={() => move(i, i + 1)} className="hidden sm:inline-flex">
                       <ArrowDownIcon />
                     </Button>
-                    <Button type="button" variant="ghost" size="icon-sm" aria-label={`Duplicate step ${i + 1}`} title="Duplicate" onClick={() => { setSteps([...steps.slice(0, i + 1), { ...step }, ...steps.slice(i + 1)]); setOpenStep(i + 1); }} className="hidden sm:inline-flex">
+                    <Button type="button" variant="ghost" size="icon-sm" aria-label={t("paths.duplicateAria", { step: i + 1 })} title={t("paths.duplicate")} onClick={() => { setSteps([...steps.slice(0, i + 1), { ...step }, ...steps.slice(i + 1)]); setOpenStep(i + 1); }} className="hidden sm:inline-flex">
                       <CopyIcon />
                     </Button>
-                    <Button type="button" variant="ghost" size="icon-sm" aria-label={`Remove step ${i + 1}`} title="Remove" onClick={() => { setSteps(steps.filter((_, n) => n !== i)); setOpenStep(null); }}>
+                    <Button type="button" variant="ghost" size="icon-sm" aria-label={t("paths.removeStepAria", { step: i + 1 })} title={t("paths.remove")} onClick={() => { setSteps(steps.filter((_, n) => n !== i)); setOpenStep(null); }}>
                       <Trash2Icon />
                     </Button>
                   </div>
@@ -318,22 +372,22 @@ function PathEditor({ saved, isNew }: { saved: EscalationPath; isNew: boolean })
           <span aria-hidden="true" className={cn("h-full justify-self-center border-l-[1.5px] border-dashed border-input", !steps.length && "invisible")} />
           <Button type="button" variant="outline" className="mt-4 w-fit" onClick={() => { setSteps([...steps, newStep(last)]); setOpenStep(steps.length); }}>
             <PlusIcon data-icon="inline-start" />
-            Add step
+            {t("paths.addStep")}
           </Button>
         </div>
       </div>
       {submitted && <IssueList issues={issues.filter((i) => i.step === null)} />}
       <div className="sticky bottom-0 flex items-center gap-2 border-t bg-background py-4">
         <CommandButton scope="config:write" pending={save.isPending} disabled={!dirty && !isNew} onClick={submit}>
-          Save path
+          {t("paths.savePath")}
         </CommandButton>
         {dirty && (
           <Button variant="ghost" onClick={() => { clear(); setOpenStep(null); }}>
-            Discard changes
+            {t("common.discardChanges")}
           </Button>
         )}
         <span role="status" className={cn("ml-auto text-sm", submitted && blocked ? "text-critical" : "text-muted-foreground")}>
-          {submitted && blocked ? "Fix the problems above to save." : dirty && !isNew ? "Unsaved changes. Running escalations use the new version as soon as you save." : ""}
+          {submitted && blocked ? t("paths.fixProblems") : dirty && !isNew ? t("paths.unsavedChanges") : ""}
         </span>
       </div>
     </>
@@ -344,17 +398,18 @@ const BLANK: EscalationPath = { id: "", name: "", description: "", steps: [newSt
 
 export function PathPage({ id }: { id: string }) {
   const query = usePaths();
+  const { t } = useI18n();
   const isNew = id === "new";
   return (
     <Page narrow className="gap-6 pb-0">
       <Link href="/paths" className="flex w-fit items-center gap-1.5 text-sm text-muted-foreground hover:text-foreground">
         <ArrowLeftIcon className="size-4" />
-        Escalation paths
+        {t("paths.title")}
       </Link>
       <Loaded query={query}>
         {(paths) => {
           const saved = isNew ? BLANK : paths.find((p) => p.id === id);
-          return saved ? <PathEditor key={id} saved={saved} isNew={isNew} /> : <Panel><EmptyState title="This path does not exist" /></Panel>;
+          return saved ? <PathEditor key={id} saved={saved} isNew={isNew} /> : <Panel><EmptyState title={t("paths.notFound")} /></Panel>;
         }}
       </Loaded>
     </Page>

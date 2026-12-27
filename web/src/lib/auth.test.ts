@@ -1,7 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { apiOrigin, clearCredentials, currentToken, readCredentials, saveSignIn, type SignIn } from "./credentials";
-import { finishSignIn, startSignIn, type OidcTokens } from "./oidc";
-import type { AuthConfig } from "./types";
+import { apiOrigin, clearCredentials, currentToken, isCredentialCompatible, readCredentials, saveSignIn, type SignIn } from "./credentials";
+import { ApiError } from "./http";
+import { setActiveLocale } from "./i18n";
+import { finishSignIn, fetchBodyWithTimeout, OidcError, refreshTokens, startSignIn, type OidcTokens } from "./oidc";
+import { createIdentityRevalidator, nextStateForStorageChange, reconcileIdentity } from "./session";
+import type { AuthConfig, Principal } from "./types";
 
 function memoryStorage() {
   const items = new Map<string, string>();
@@ -16,11 +19,13 @@ function memoryStorage() {
 const API = "https://triage.example.com";
 const ISSUER = "https://id.example.com";
 const config = { enabled: true, issuer_url: `${ISSUER}/`, client_id: "triage", scopes: "openid" } as AuthConfig;
+const serverConfig: AuthConfig = { ...config, token_exchange_mode: "server" };
 let local: ReturnType<typeof memoryStorage>;
 let assign: ReturnType<typeof vi.fn>;
 let location: { origin: string; pathname: string; search: string; hash: string; assign: typeof assign };
 
 beforeEach(() => {
+  setActiveLocale("en");
   local = memoryStorage();
   assign = vi.fn();
   location = { origin: "https://console.example.com", pathname: "/", search: "", hash: "", assign };
@@ -28,10 +33,24 @@ beforeEach(() => {
   vi.stubGlobal("sessionStorage", memoryStorage());
   vi.stubGlobal("window", { location, history: { replaceState: vi.fn() } });
 });
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  setActiveLocale(null);
+  vi.unstubAllGlobals();
+});
 
 describe("credentials", () => {
-  const expiring = (over: Partial<SignIn> = {}): SignIn => ({ kind: "oidc", token: "old", origin: API, issuer: ISSUER, refreshToken: "r1", expiresAtMs: Date.now() + 1000, remember: true, ...over });
+  const expiring = (over: Partial<SignIn> = {}): SignIn => ({
+    kind: "oidc",
+    token: "old",
+    origin: API,
+    issuer: ISSUER,
+    clientId: "triage",
+    exchangeMode: "direct",
+    refreshToken: "r1",
+    expiresAtMs: Date.now() + 1000,
+    remember: true,
+    ...over,
+  });
   const deferred = () => {
     let resolve!: (t: OidcTokens) => void;
     const promise = new Promise<OidcTokens>((r) => (resolve = r));
@@ -60,6 +79,65 @@ describe("credentials", () => {
     expect(readCredentials(API)).toMatchObject({ token: "new", refreshToken: "r2" });
     expect(local.dump()).toContain("new");
     expect(local.dump()).not.toMatch(/r1|r2|refreshToken/);
+  });
+  it("uses authoritative server exchangeMode and invokes onRefreshed on renewal", async () => {
+    saveSignIn(expiring({ exchangeMode: "server" }));
+    const onRefreshed = vi.fn();
+    const { refresh, resolve } = deferred();
+    const tokenPromise = currentToken(API, serverConfig, refresh, { onRefreshed });
+    resolve(renewed);
+    expect(await tokenPromise).toBe("new");
+    expect(refresh).toHaveBeenCalledWith(serverConfig, "r1", API, "server");
+    expect(onRefreshed).toHaveBeenCalledOnce();
+  });
+  it("invalidates credentials when issuer, clientId, or exchangeMode no longer matches server config", async () => {
+    saveSignIn(expiring({ exchangeMode: "direct", clientId: "triage" }));
+    const saved = readCredentials(API)!;
+    expect(isCredentialCompatible(saved, config)).toBe(true);
+    expect(isCredentialCompatible(saved, { ...config, issuer_url: "https://evil.example.com" })).toBe(false);
+    expect(isCredentialCompatible(saved, { ...config, client_id: "other-client" })).toBe(false);
+    expect(isCredentialCompatible(saved, serverConfig)).toBe(false);
+
+    // Does not send refresh token to mismatched server config.
+    const { refresh } = deferred();
+    expect(await currentToken(API, serverConfig, refresh)).toBe("old");
+    expect(refresh).not.toHaveBeenCalled();
+  });
+  it("preserves existing refresh token when renewal response omits it", async () => {
+    saveSignIn(expiring({ exchangeMode: "server" }));
+    expect(
+      await currentToken(API, serverConfig, async () => ({ token: "new-no-rot", expiresAtMs: Date.now() + 3_600_000 })),
+    ).toBe("new-no-rot");
+    expect(readCredentials(API)).toMatchObject({ token: "new-no-rot", refreshToken: "r1" });
+  });
+  it("preserves refresh credential on transient 502/network failure and throws unreachable when expired", async () => {
+    saveSignIn(expiring({ exchangeMode: "server", expiresAtMs: Date.now() - 5_000 }));
+    const transientFailure = vi.fn(async () => {
+      throw new OidcError("transient", "Bad gateway", 502);
+    });
+    await expect(currentToken(API, serverConfig, transientFailure)).rejects.toMatchObject({
+      name: "ApiError",
+      status: 0,
+      code: "unreachable",
+    } satisfies Partial<ApiError>);
+    // Stored refresh token MUST still be preserved!
+    expect(readCredentials(API)).toMatchObject({ token: "old", refreshToken: "r1" });
+  });
+  it("still uses an unexpired token when proactive refresh hits a transient failure", async () => {
+    saveSignIn(expiring({ exchangeMode: "server", expiresAtMs: Date.now() + 30_000 }));
+    const transientFailure = vi.fn(async () => {
+      throw new OidcError("transient", "Network timeout");
+    });
+    expect(await currentToken(API, serverConfig, transientFailure)).toBe("old");
+    expect(readCredentials(API)).toMatchObject({ token: "old", refreshToken: "r1" });
+  });
+  it("clears stored credentials on terminal 400 invalid_grant refresh failure", async () => {
+    saveSignIn(expiring({ exchangeMode: "server", expiresAtMs: Date.now() - 5_000 }));
+    const terminalFailure = vi.fn(async () => {
+      throw new OidcError("terminal", "invalid_grant", 400);
+    });
+    expect(await currentToken(API, serverConfig, terminalFailure)).toBeNull();
+    expect(readCredentials(API)).toBeNull();
   });
   it("does not send the refresh token to another issuer", async () => {
     saveSignIn(expiring());
@@ -103,11 +181,125 @@ describe("credentials", () => {
     expect(await token).toBeNull();
     expect(readCredentials(API)).toBeNull();
   });
+  it("clears cached queries on admin-to-responder session or role replacement", () => {
+    const clear = vi.fn();
+    const adminMe: Principal = { actor: "alice@example.com", role: "admin", scopes: ["Admin"], auth_method: "oidc" };
+    const responderMe: Principal = {
+      actor: "bob@example.com",
+      role: "responder",
+      scopes: ["IncidentsRead", "IncidentsWrite"],
+      auth_method: "oidc",
+    };
+
+    const s1 = saveSignIn({ kind: "bearer", token: "admin-tok", origin: API, remember: true });
+    const first = reconcileIdentity({ sessionId: null, identity: null }, { sessionId: s1, me: adminMe }, { clear });
+    expect(first.changed).toBe(true);
+    expect(clear).toHaveBeenCalledTimes(1);
+
+    // Same session + same identity does not clear cache.
+    const same = reconcileIdentity({ sessionId: s1, identity: first.identity }, { sessionId: s1, me: adminMe }, { clear });
+    expect(same.changed).toBe(false);
+    expect(clear).toHaveBeenCalledTimes(1);
+
+    // Replacing admin session with responder session clears cache immediately.
+    const s2 = saveSignIn({ kind: "bearer", token: "resp-tok", origin: API, remember: true });
+    expect(s2).not.toBe(s1);
+    const replaced = reconcileIdentity({ sessionId: s1, identity: first.identity }, { sessionId: s2, me: responderMe }, { clear });
+    expect(replaced.changed).toBe(true);
+    expect(clear).toHaveBeenCalledTimes(2);
+
+    // Same session after token refresh where server demoted role from admin to responder also clears cache.
+    const demoted = reconcileIdentity(
+      { sessionId: s1, identity: first.identity },
+      { sessionId: s1, me: { ...adminMe, role: "responder", scopes: ["IncidentsRead", "IncidentsWrite"] } },
+      { clear },
+    );
+    expect(demoted.changed).toBe(true);
+    expect(clear).toHaveBeenCalledTimes(3);
+  });
+  it("rejects with session_changed and refuses to send the new user's token when expectedSession mismatches", async () => {
+    const adminSession = saveSignIn({ kind: "bearer", token: "admin-tok", origin: API, remember: true });
+    expect(await currentToken(API, null, undefined, { expectedSession: adminSession })).toBe("admin-tok");
+
+    // Another tab replaces the stored credentials with a responder session.
+    saveSignIn({ kind: "bearer", token: "responder-tok", origin: API, remember: true });
+    const onSessionChanged = vi.fn();
+    await expect(
+      currentToken(API, null, undefined, { expectedSession: adminSession, onSessionChanged }),
+    ).rejects.toMatchObject({ status: 401, code: "session_changed" });
+    expect(onSessionChanged).toHaveBeenCalledOnce();
+    // Must not have erased the new responder credentials.
+    expect(readCredentials(API)?.token).toBe("responder-tok");
+  });
+  it("immediately suspends authenticated UI on cross-tab storage replacement or clear", () => {
+    const s1 = saveSignIn({ kind: "bearer", token: "resp-tok", origin: API, remember: true });
+    expect(nextStateForStorageChange(readCredentials(API), config)).toEqual({ phase: "boot" });
+    expect(s1).toBeTruthy();
+
+    clearCredentials();
+    expect(nextStateForStorageChange(readCredentials(API), { ...config, proxy_auth_enabled: false })).toEqual({
+      phase: "signin",
+      config: { ...config, proxy_auth_enabled: false },
+      problem: "expired",
+    });
+  });
+  it("retries transient /api/auth/me revalidation failures after token refresh and signs out on 401/403", async () => {
+    vi.useFakeTimers();
+    try {
+      const responderMe: Principal = {
+        actor: "alice@example.com",
+        role: "responder",
+        scopes: ["IncidentsRead", "IncidentsWrite"],
+        auth_method: "oidc",
+      };
+      const fetchMe = vi
+        .fn<() => Promise<Principal>>()
+        .mockRejectedValueOnce(new ApiError(0, "unreachable", "offline"))
+        .mockResolvedValueOnce(responderMe);
+      const onSuccess = vi.fn();
+      const onDenied = vi.fn();
+
+      const rev = createIdentityRevalidator({ fetchMe, onSuccess, onDenied, baseDelayMs: 500, listenToWindow: false });
+      rev.trigger();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(rev.isStale()).toBe(true);
+      expect(onSuccess).not.toHaveBeenCalled();
+      expect(onDenied).not.toHaveBeenCalled();
+
+      await vi.advanceTimersByTimeAsync(500);
+      expect(rev.isStale()).toBe(false);
+      expect(onSuccess).toHaveBeenCalledWith(responderMe);
+      rev.dispose();
+
+      // Terminal 403 immediately triggers onDenied.
+      const onDenied403 = vi.fn();
+      const revDenied = createIdentityRevalidator({
+        fetchMe: async () => {
+          throw new ApiError(403, "forbidden", "Forbidden");
+        },
+        onSuccess: vi.fn(),
+        onDenied: onDenied403,
+        listenToWindow: false,
+      });
+      revDenied.trigger();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(onDenied403).toHaveBeenCalledWith(403);
+      revDenied.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe("OIDC", () => {
+  const futureExp = Math.floor(Date.now() / 1000) + 3600;
   const jwt = (claims: object) => `h.${btoa(JSON.stringify(claims))}.s`;
-  const provider = (over: object = {}, tokens: (nonce: string) => object = (nonce) => ({ id_token: jwt({ nonce, exp: 2_000_000_000 }) })) => {
+  const provider = (
+    over: object = {},
+    tokens: (nonce: string) => object = (nonce) => ({ id_token: jwt({ nonce, exp: 2_000_000_000 }) }),
+  ) => {
     const fetched: string[] = [];
     vi.stubGlobal("fetch", async (url: string) => {
       fetched.push(url);
@@ -123,10 +315,10 @@ describe("OIDC", () => {
     const sent = new URL(String(assign.mock.calls[0]![0]));
     location.search = `?code=c&state=${sent.searchParams.get("state")}`;
   };
-  const roundTrip = async () => {
-    await startSignIn(config, API);
+  const roundTrip = async (cfg: AuthConfig = config, origin: string = API) => {
+    await startSignIn(cfg, origin);
     comeBack();
-    return finishSignIn(config, API);
+    return finishSignIn(cfg, origin);
   };
 
   it("accepts an ID token that repeats the nonce", async () => {
@@ -142,8 +334,13 @@ describe("OIDC", () => {
     provider({}, tokens);
     await expect(roundTrip()).rejects.toThrow(message);
   });
-  it("rejects a callback for another server or issuer without sending the code", async () => {
-    for (const [cfg, origin] of [[config, "https://other.example.com"], [{ ...config, issuer_url: "https://evil.example.com" }, API]] as const) {
+  it("rejects a callback for another server, issuer, client_id, or mode without sending the code", async () => {
+    for (const [cfg, origin] of [
+      [config, "https://other.example.com"],
+      [{ ...config, issuer_url: "https://evil.example.com" }, API],
+      [{ ...config, client_id: "other-client" }, API],
+      [serverConfig, API],
+    ] as const) {
       const fetched = provider();
       assign.mockClear();
       await startSignIn(config, API);
@@ -152,7 +349,12 @@ describe("OIDC", () => {
       expect(fetched.filter((u) => !u.startsWith(`${ISSUER}/.well-known`))).toEqual([]);
     }
   });
-  it.each([{ authorization_endpoint: "http://id.example.com/auth" }, { token_endpoint: "http://id.example.com/token" }, { token_endpoint: "http://localhost.example.com/token" }, { token_endpoint: undefined }])("rejects an insecure endpoint: %o", async (over) => {
+  it.each([
+    { authorization_endpoint: "http://id.example.com/auth" },
+    { token_endpoint: "http://id.example.com/token" },
+    { token_endpoint: "http://localhost.example.com/token" },
+    { token_endpoint: undefined },
+  ])("rejects an insecure endpoint: %o", async (over) => {
     provider(over);
     await expect(startSignIn(config, API)).rejects.toThrow("must use HTTPS");
     expect(assign).not.toHaveBeenCalled();
@@ -162,5 +364,202 @@ describe("OIDC", () => {
     await expect(startSignIn({ ...config, issuer_url: "http://id.example.com" }, API)).rejects.toThrow("must use HTTPS");
     expect(fetched).toEqual([]);
     await expect(startSignIn({ ...config, issuer_url: "http://localhost:9000" }, API)).resolves.toBeUndefined();
+  });
+
+  describe("server token exchange mode", () => {
+    const serverFetch = (tokenHandler: (url: string, body: Record<string, string>) => Response) => {
+      const calls: { url: string; method?: string; body?: Record<string, string> }[] = [];
+      vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+        const parsedBody = typeof init?.body === "string" ? (JSON.parse(init.body) as Record<string, string>) : undefined;
+        calls.push({ url, method: init?.method, body: parsedBody });
+        if (url.includes(".well-known")) {
+          return new Response(
+            JSON.stringify({ issuer: ISSUER, authorization_endpoint: `${ISSUER}/auth`, token_endpoint: `${ISSUER}/token` }),
+          );
+        }
+        return tokenHandler(url, parsedBody ?? {});
+      });
+      return calls;
+    };
+
+    it("exchanges code via POST /api/auth/oidc/exchange without calling IdP token_endpoint", async () => {
+      const calls = serverFetch((_url, body) =>
+        new Response(
+          JSON.stringify({
+            id_token: jwt({ iss: ISSUER, aud: "triage", nonce: body.nonce, exp: futureExp }),
+            refresh_token: "srv-refresh-1",
+            expires_in: 3600,
+          }),
+        ),
+      );
+      const result = await roundTrip(serverConfig);
+      expect(result).toMatchObject({
+        refreshToken: "srv-refresh-1",
+        expiresAtMs: futureExp * 1000,
+      });
+      expect(calls.map((c) => c.url)).toEqual([
+        `${ISSUER}/.well-known/openid-configuration`,
+        `${API}/api/auth/oidc/exchange`,
+      ]);
+      expect(calls[1]).toMatchObject({
+        method: "POST",
+        body: {
+          code: "c",
+          redirect_uri: "https://console.example.com/",
+        },
+      });
+      expect(calls[1]?.body?.code_verifier).toBeTruthy();
+      expect(calls[1]?.body?.nonce).toBeTruthy();
+    });
+
+    it("rejects non-HTTPS server relay origins on startSignIn and refreshTokens, allowing loopback", async () => {
+      const calls = serverFetch(() =>
+        new Response(JSON.stringify({ id_token: jwt({ iss: ISSUER, aud: "triage", exp: futureExp }) })),
+      );
+      await expect(startSignIn(serverConfig, "http://triage.example.com")).rejects.toThrow("must use HTTPS");
+      await expect(refreshTokens(serverConfig, "r1", "http://triage.example.com", "server")).rejects.toThrow("must use HTTPS");
+      expect(calls).toEqual([]);
+
+      // Loopback HTTP is allowed for local development.
+      for (const loopback of ["http://localhost:8080", "http://127.0.0.1:8080", "http://[::1]:8080"]) {
+        await expect(refreshTokens(serverConfig, "r1", loopback, "server")).resolves.toMatchObject({ refreshToken: "r1" });
+      }
+    });
+
+    it("strictly validates aud (rejects missing, empty, non-string, mismatched, and azp-without-aud)", async () => {
+      const badAudiences: [string, (nonce: string) => object][] = [
+        ["missing aud with matching azp", (nonce) => ({ iss: ISSUER, azp: "triage", nonce, exp: futureExp })],
+        ["empty string aud", (nonce) => ({ iss: ISSUER, aud: "", azp: "triage", nonce, exp: futureExp })],
+        ["empty array aud", (nonce) => ({ iss: ISSUER, aud: [], azp: "triage", nonce, exp: futureExp })],
+        ["non-string aud entry", (nonce) => ({ iss: ISSUER, aud: ["triage", 123], azp: "triage", nonce, exp: futureExp })],
+        ["non-string aud scalar", (nonce) => ({ iss: ISSUER, aud: 42, nonce, exp: futureExp })],
+        ["mismatched aud", (nonce) => ({ iss: ISSUER, aud: "other-app", nonce, exp: futureExp })],
+        ["multi-aud missing azp", (nonce) => ({ iss: ISSUER, aud: ["triage", "other"], nonce, exp: futureExp })],
+        ["multi-aud mismatched azp", (nonce) => ({ iss: ISSUER, aud: ["triage", "other"], azp: "other", nonce, exp: futureExp })],
+      ];
+      for (const [, makeClaims] of badAudiences) {
+        assign.mockClear();
+        serverFetch((_url, body) =>
+          new Response(JSON.stringify({ id_token: jwt(makeClaims(body.nonce ?? "")) })),
+        );
+        await expect(roundTrip(serverConfig)).rejects.toThrow("not issued for this application");
+      }
+
+      // Single-element string array and multi-element array with matching azp succeed.
+      for (const goodAud of [
+        { aud: ["triage"] },
+        { aud: ["triage", "other"], azp: "triage" },
+      ]) {
+        assign.mockClear();
+        serverFetch((_url, body) =>
+          new Response(JSON.stringify({ id_token: jwt({ iss: ISSUER, ...goodAud, nonce: body.nonce, exp: futureExp }) })),
+        );
+        await expect(roundTrip(serverConfig)).resolves.toMatchObject({ expiresAtMs: futureExp * 1000 });
+      }
+    });
+
+    it("validates id_token iss, nonce, and exp in server mode", async () => {
+      const cases: [string, (nonce: string) => object, string][] = [
+        ["wrong issuer", (nonce) => ({ iss: "https://evil.example.com", aud: "triage", nonce, exp: futureExp }), "issuer"],
+        ["expired token", (nonce) => ({ iss: ISSUER, aud: "triage", nonce, exp: Math.floor(Date.now() / 1000) - 60 }), "expired"],
+        ["mismatched nonce", () => ({ iss: ISSUER, aud: "triage", nonce: "wrong", exp: futureExp }), "did not match"],
+      ];
+      for (const [, makeClaims, expectedError] of cases) {
+        assign.mockClear();
+        serverFetch((_url, body) =>
+          new Response(JSON.stringify({ id_token: jwt(makeClaims(body.nonce ?? "")) })),
+        );
+        await expect(roundTrip(serverConfig)).rejects.toThrow(expectedError);
+      }
+    });
+
+    it("surfaces server error descriptions on exchange failure and classifies 400 vs 502", async () => {
+      serverFetch(
+        () =>
+          new Response(JSON.stringify({ error: "invalid_grant", error_description: "Authorization code expired" }), {
+            status: 400,
+          }),
+      );
+      await expect(roundTrip(serverConfig)).rejects.toMatchObject({
+        name: "OidcError",
+        kind: "terminal",
+        message: "Authorization code expired",
+      });
+
+      serverFetch(() => new Response(JSON.stringify({ message: "Upstream unavailable" }), { status: 502 }));
+      await expect(refreshTokens(serverConfig, "r1", API, "server")).rejects.toMatchObject({
+        name: "OidcError",
+        kind: "transient",
+        status: 502,
+      });
+    });
+
+    it("requires a strictly validated id_token on server-mode refresh (never falls back to access_token)", async () => {
+      const invalidRefreshBodies: [string, object, string][] = [
+        ["missing id_token with access_token", { access_token: "opaque-access", expires_in: 3600 }, "did not return an ID token"],
+        ["malformed id_token", { id_token: "not-a-jwt", access_token: "opaque-access" }, "did not match"],
+        ["expired id_token", { id_token: jwt({ iss: ISSUER, aud: "triage", exp: Math.floor(Date.now() / 1000) - 60 }) }, "expired"],
+        ["wrong-audience id_token", { id_token: jwt({ iss: ISSUER, aud: "other-app", exp: futureExp }) }, "not issued for this application"],
+      ];
+      for (const [, body, expectedError] of invalidRefreshBodies) {
+        serverFetch(() => new Response(JSON.stringify(body)));
+        await expect(refreshTokens(serverConfig, "r1", API, "server")).rejects.toThrow(expectedError);
+      }
+    });
+
+    it("refreshes via POST /api/auth/oidc/refresh and preserves refresh_token when not rotated", async () => {
+      const calls = serverFetch(() =>
+        new Response(
+          JSON.stringify({
+            id_token: jwt({ iss: ISSUER, aud: "triage", exp: futureExp }),
+            expires_in: 3600,
+          }),
+        ),
+      );
+      const refreshed = await refreshTokens(serverConfig, "keep-me", API, "server");
+      expect(refreshed).toMatchObject({
+        refreshToken: "keep-me",
+        expiresAtMs: futureExp * 1000,
+      });
+      expect(calls).toHaveLength(1);
+      expect(calls[0]).toMatchObject({
+        url: `${API}/api/auth/oidc/refresh`,
+        method: "POST",
+        body: { refresh_token: "keep-me" },
+      });
+    });
+
+    it("rotates refresh_token when server refresh returns a new one", async () => {
+      serverFetch(() =>
+        new Response(
+          JSON.stringify({
+            id_token: jwt({ iss: ISSUER, aud: "triage", exp: futureExp }),
+            refresh_token: "rotated-refresh",
+          }),
+        ),
+      );
+      const refreshed = await refreshTokens(serverConfig, "old-refresh", API, "server");
+      expect(refreshed.refreshToken).toBe("rotated-refresh");
+    });
+
+    it("keeps the abort timer active while reading a stalled response body", async () => {
+      vi.useFakeTimers();
+      try {
+        vi.stubGlobal("fetch", async (_url: string, init?: RequestInit) => ({
+          ok: true,
+          status: 200,
+          text: () =>
+            new Promise<string>((_resolve, reject) => {
+              init?.signal?.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")));
+            }),
+        }));
+        const pending = fetchBodyWithTimeout(`${API}/api/auth/oidc/refresh`, { method: "POST" }, 50);
+        const caught = pending.catch((err: unknown) => err);
+        await vi.advanceTimersByTimeAsync(60);
+        await expect(caught).resolves.toMatchObject({ name: "OidcError", kind: "transient" });
+      } finally {
+        vi.useRealTimers();
+      }
+    });
   });
 });

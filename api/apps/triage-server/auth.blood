@@ -51,6 +51,7 @@ pub struct OidcPublicConfig {
     pub client_id: str = "",
     pub scopes: str = "openid profile email groups",
     pub proxy_auth_enabled: bool = false,
+    pub token_exchange_mode: str = "direct",
 }
 
 @derive(Eq, Show)
@@ -60,6 +61,7 @@ pub struct OidcConfig {
     pub client_id: str = "",
     pub scopes: str = "openid profile email groups",
     pub verify_relay_url: str = "",
+    pub token_exchange_mode: str = "direct",
     pub admin_groups: Vec<str> = ["triage-admins", "admins"],
     pub responder_groups: Vec<str> = ["triage-responders", "responders"],
     pub viewer_groups: Vec<str> = ["triage-viewers", "viewers"],
@@ -82,22 +84,120 @@ pub struct AuthConfig {
 }
 
 pub fn AuthConfig.public_oidc(cfg: AuthConfig) -> OidcPublicConfig {
+    let mode = if cfg.oidc.enabled && cfg.oidc.token_exchange_mode == "server" && !cfg.oidc.verify_relay_url.trim().is_empty() {
+        "server"
+    } else {
+        "direct"
+    }
     OidcPublicConfig {
         enabled: cfg.oidc.enabled,
         issuer_url: cfg.oidc.issuer_url.clone(),
         client_id: cfg.oidc.client_id.clone(),
         scopes: cfg.oidc.scopes.clone(),
         proxy_auth_enabled: cfg.trust_proxy_headers,
+        token_exchange_mode: mode,
     }
+}
+
+/// Safe contact projection returned in `GET /api/auth/me` so responders can select
+/// their verified push-enabled contact without needing global `config:read`.
+@derive(Eq, Show, std.Json)
+pub struct EligibleContact {
+    pub id: str,
+    pub name: str,
+    pub role: str = "responder",
+    pub push_enabled: bool = true,
+    pub is_external: bool = false,
 }
 
 @derive(Eq, Show, std.Json)
 pub struct Principal {
     pub actor: str,
+    pub subject: str = "",
     pub email: str = "",
     pub groups: Vec<str> = [],
     pub scopes: Vec<Scope>,
+    pub role: str = "responder",
+    pub eligible_contacts: Vec<EligibleContact> = [],
     pub auth_method: str,
+}
+
+pub fn Principal.owner_key(p: Principal) -> str {
+    let s = p.subject.trim()
+    if !s.is_empty() {
+        return s
+    }
+    "${p.auth_method}:${ascii_lower(p.actor.trim())}"
+}
+
+pub fn canonicalize_apns_token(raw: str) -> str {
+    ascii_lower(raw.trim())
+}
+
+pub fn derive_role(scopes: [Scope]) -> str {
+    for i in 0..scopes.len() {
+        if scopes[i] == .Admin {
+            return "admin"
+        }
+    }
+    "responder"
+}
+
+pub fn ascii_lower(s: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            buf.push_byte(b + 32u8)
+        } else {
+            buf.push_byte(b)
+        }
+    }
+    try { buf.to_str()? } catch {
+        std.Malformed { .. } => s.clone(),
+    }
+}
+
+pub fn contact_matches_principal(contact_id: str, p: Principal) -> bool {
+    let cid = ascii_lower(contact_id.trim())
+    if cid.is_empty() {
+        return false
+    }
+    if cid == ascii_lower(p.actor.trim()) {
+        return true
+    }
+    let email = ascii_lower(p.email.trim())
+    if !email.is_empty() {
+        if cid == email {
+            return true
+        }
+        let at_idx: Option<u64> = try { .Some(email.find("@")?) } catch {
+            NotFound { .. } => .None,
+        }
+        if at_idx is .Some(pos) && pos > 0u64 {
+            let local_part = email[0..pos]
+            if cid == local_part {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn device_owned_by_principal(dev: triage.store.DeviceRecord, p: Principal) -> bool {
+    let stored = dev.owner_actor.trim()
+    if !stored.is_empty() {
+        let key = p.owner_key()
+        if stored == key {
+            return true
+        }
+        // Only allow legacy plain-actor fallback for pre-subject records (no delimiter)
+        if !stored.contains("|") && !stored.contains(":") {
+            return ascii_lower(stored) == ascii_lower(p.actor.trim())
+        }
+        return false
+    }
+    contact_matches_principal(dev.contact_id, p)
 }
 
 pub fn Principal.has_scope(p: Principal, required: Scope) -> bool {
@@ -177,6 +277,7 @@ priv fn push_unique_scope(mut scopes: Vec<Scope>, s: Scope) {
 
 /// Maps OIDC groups strictly to Triage RBAC scopes according to `OidcConfig`.
 /// Fail-closed: missing or unrecognized groups yield ZERO scopes (403 Forbidden).
+/// `admin` gets full access; `responder` gets incident response & own-device management only.
 pub fn scopes_from_oidc_groups(oidc: OidcConfig, groups: [str]) -> Vec<Scope> {
     let scopes: Vec<Scope> = []
     for i in 0..groups.len() {
@@ -188,12 +289,9 @@ pub fn scopes_from_oidc_groups(oidc: OidcConfig, groups: [str]) -> Vec<Scope> {
             push_unique_scope(mut scopes, .IncidentsRead)
             push_unique_scope(mut scopes, .IncidentsWrite)
             push_unique_scope(mut scopes, .DevicesWrite)
-            push_unique_scope(mut scopes, .ConfigRead)
-            push_unique_scope(mut scopes, .SimulatorWrite)
         }
         if oidc.viewer_groups.contains(g) {
             push_unique_scope(mut scopes, .IncidentsRead)
-            push_unique_scope(mut scopes, .ConfigRead)
         }
     }
     scopes
@@ -239,9 +337,12 @@ pub fn authenticate(
         if !clean.is_empty() {
             for spec in config.tokens {
                 if constant_time_eq(spec.token, clean) {
+                    let role = derive_role(spec.scopes)
                     return Principal {
                         actor: spec.actor.clone(),
+                        subject: "bearer:${ascii_lower(spec.actor.trim())}",
                         scopes: spec.scopes.clone(),
+                        role,
                         auth_method: "bearer",
                     }
                 }
@@ -266,11 +367,14 @@ pub fn authenticate(
                 if scopes.is_empty() {
                     fail .Forbidden
                 }
+                let role = derive_role(scopes)
                 return Principal {
-                    actor: clean_user,
+                    actor: clean_user.clone(),
+                    subject: "oidc_proxy:${ascii_lower(clean_user)}",
                     email,
                     groups,
                     scopes,
+                    role,
                     auth_method: "oidc_proxy",
                 }
             }
@@ -281,6 +385,7 @@ pub fn authenticate(
         return Principal {
             actor: "dev-local",
             scopes: [.Admin],
+            role: "admin",
             auth_method: "anonymous_dev",
         }
     }

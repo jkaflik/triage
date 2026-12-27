@@ -2,6 +2,7 @@
  * Pure ports of the server's domain rules (`api/pkg/triage/core`). The console uses them for previews
  * and validation, and the demo server uses them to behave like the real one. The API stays authoritative.
  */
+import { getCurrentLocale, translate, type Locale } from "./i18n";
 import type {
   ChannelKind,
   Contact,
@@ -134,16 +135,18 @@ export interface RoutingInput {
 }
 
 /** Returns why a rule does not match, or `null` when it does. */
-export function ruleMismatch(rule: RoutingRule, input: RoutingInput): string | null {
-  if (!rule.enabled) return "Rule is off";
-  if (rule.source_type && rule.source_type !== input.source_type) return `Source is not ${rule.source_type}`;
-  if (rule.min_severity && severityRank(input.severity) < severityRank(rule.min_severity)) {
-    return `Severity is below ${rule.min_severity}`;
+export function ruleMismatch(rule: RoutingRule, input: RoutingInput, locale: Locale = getCurrentLocale()): string | null {
+  if (!rule.enabled) return translate(locale, "domain.ruleOff");
+  if (rule.source_type && rule.source_type !== input.source_type) {
+    return translate(locale, "domain.sourceNot", { source: rule.source_type });
   }
-  if (rule.time_window && !windowContains(rule.time_window, input.minute)) return "Outside its hours";
+  if (rule.min_severity && severityRank(input.severity) < severityRank(rule.min_severity)) {
+    return translate(locale, "domain.severityBelow", { severity: translate(locale, `severity.${rule.min_severity}`) });
+  }
+  if (rule.time_window && !windowContains(rule.time_window, input.minute)) return translate(locale, "domain.outsideHours");
   for (const c of rule.conditions) {
     const actual = input.attributes[c.key];
-    if (actual === undefined) return `No “${c.key}” attribute`;
+    if (actual === undefined) return translate(locale, "domain.noAttribute", { key: c.key });
     const ok =
       c.op === "Equals"
         ? actual === c.value
@@ -152,7 +155,7 @@ export function ruleMismatch(rule: RoutingRule, input: RoutingInput): string | n
           : c.op === "Prefix"
             ? actual.startsWith(c.value)
             : actual.includes(c.value);
-    if (!ok) return `“${c.key}” does not match`;
+    if (!ok) return translate(locale, "domain.attributeMismatch", { key: c.key });
   }
   return null;
 }
@@ -201,40 +204,41 @@ export interface PathIssue {
 export function checkPath(
   path: EscalationPath,
   ctx: { contacts: Contact[]; groups: ContactGroup[]; templates: MessageTemplate[]; devices?: Device[] },
+  locale: Locale = getCurrentLocale(),
 ): PathIssue[] {
   const issues: PathIssue[] = [];
   if (path.steps.length === 0) {
-    issues.push({ step: null, level: "error", message: "A path without steps never notifies anyone." });
+    issues.push({ step: null, level: "error", message: translate(locale, "domain.pathNoSteps") });
   }
   path.steps.forEach((step, i) => {
     const add = (level: PathIssue["level"], message: string) => issues.push({ step: i, level, message });
     const previous = path.steps[i - 1];
     if (previous && step.delay_sec < previous.delay_sec) {
-      add("error", "Starts before the step above it. Times count from the start of the incident.");
+      add("error", translate(locale, "domain.stepBeforePrev"));
     }
     const targetIds = resolveStepTargets(step, ctx.groups);
     const targets = targetIds.flatMap((id) => ctx.contacts.find((c) => c.id === id) ?? []);
-    if (targetIds.length === 0) add("error", "Nobody is selected.");
-    else if (targets.length < targetIds.length) add("warning", "Includes a contact that no longer exists.");
+    if (targetIds.length === 0) add("error", translate(locale, "domain.stepNobodySelected"));
+    else if (targets.length < targetIds.length) add("warning", translate(locale, "domain.stepMissingContact"));
 
     const template = ctx.templates.find((t) => t.id === step.template_id);
-    if (!step.template_id) add("error", "Choose a message template.");
-    else if (!template) add("warning", "The template no longer exists. A generic message will be sent.");
+    if (!step.template_id) add("error", translate(locale, "domain.stepChooseTemplate"));
+    else if (!template) add("warning", translate(locale, "domain.stepMissingTemplate"));
     else if ((template.channel === "HardwareSms") !== (step.channel === "HardwareSms")) {
-      add("warning", "The template was written for a different channel.");
+      add("warning", translate(locale, "domain.stepWrongChannel"));
     }
 
     for (const c of targets) {
       if (step.channel === "HardwareSms") {
-        if (!c.sms_enabled) add("warning", `${c.name} has SMS turned off and will be skipped.`);
-        else if (!c.phone.trim()) add("warning", `${c.name} has no phone number.`);
-      } else if (!c.push_enabled) add("warning", `${c.name} has push turned off and will be skipped.`);
+        if (!c.sms_enabled) add("warning", translate(locale, "domain.contactSmsOff", { name: c.name }));
+        else if (!c.phone.trim()) add("warning", translate(locale, "domain.contactNoPhone", { name: c.name }));
+      } else if (!c.push_enabled) add("warning", translate(locale, "domain.contactPushOff", { name: c.name }));
       else if (ctx.devices && !ctx.devices.some((d) => d.contact_id === c.id)) {
-        add("warning", `${c.name} has no registered iPhone.`);
+        add("warning", translate(locale, "domain.contactNoIphone", { name: c.name }));
       }
     }
     if (step.repeat_every_sec && i < path.steps.length - 1) {
-      add("warning", "Only the last step can repeat. This repeat will be ignored.");
+      add("warning", translate(locale, "domain.onlyLastStepRepeats"));
     }
   });
   return issues;

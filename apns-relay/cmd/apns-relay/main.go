@@ -40,7 +40,7 @@ func main() {
 		_ = srv.Shutdown(shutdownCtx)
 	}()
 
-	log.Printf("apns-relay listening on %s (apns_configured=%t oidc_configured=%t)", cfg.Addr, cfg.APNS.Enabled, cfg.OIDC.IssuerURL != "")
+	log.Printf("apns-relay listening on %s (apns_configured=%t oidc_configured=%t oidc_exchange_configured=%t)", cfg.Addr, cfg.APNS.Enabled, cfg.OIDC.IssuerURL != "", cfg.OIDC.IssuerURL != "" && cfg.OIDC.ClientID != "" && cfg.OIDC.ClientSecret != "")
 	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatalf("apns-relay failed: %v", err)
 	}

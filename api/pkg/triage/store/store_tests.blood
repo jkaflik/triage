@@ -264,3 +264,68 @@ test "configuration tables CRUD and restart persistence" {
         assert sstate.state_json.contains("armed_away")
     }
 }
+
+test "populated v1 database migrates cleanly to v2 with normalized apns_token and preserved devices" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-store-v1-v2-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("legacy.db")?
+
+        // Seed a real v1 database with a legacy device row (no owner_actor column, mixed-case padded token)
+        {
+            let db = bsqlite.Database.open_rw(db_path)?
+            defer { bsqlite.Database.close(move db) }
+            let _ = db.exec("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at_ms INTEGER NOT NULL)")?
+            apply_v1(mut db)?
+            let _ = db.exec_params(
+                "INSERT INTO devices (id, contact_id, name, platform, apns_token, environment, critical_alerts_enabled, live_activities_enabled, push_to_start_token, registered_at_ms, last_seen_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    val_text("legacy-dev-1"),
+                    val_text("alice"),
+                    val_text("Legacy Phone"),
+                    val_text("ios"),
+                    val_text("  \t\nAABBCC112233\r\n  "),
+                    val_text("production"),
+                    val_bool(true),
+                    val_bool(true),
+                    val_text("pts-legacy-1"),
+                    val_i64(1_000),
+                    val_i64(2_000),
+                ],
+            )?
+        }
+
+        // Open through Store.open -> must upgrade v1 -> v2, normalize apns_token, preserve fields, and create index
+        {
+            let s1 = Store.open(db_path)?
+            defer { Store.close(move s1) }
+            assert s1.applied_schema_version()? == 2
+            let .Some(dev) = s1.get_device("legacy-dev-1")? else {
+                assert false
+                return
+            }
+            assert dev.contact_id == "alice"
+            assert dev.owner_actor == ""
+            assert dev.apns_token == "aabbcc112233"
+            assert dev.push_to_start_token == "pts-legacy-1"
+            let idx_rows = query_sql(
+                mut s1.db,
+                "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_devices_apns_token'",
+                [],
+            )?
+            assert idx_rows.len() == 1u64
+        }
+
+        // Reopen again to verify idempotency
+        {
+            let s2 = Store.open(db_path)?
+            defer { Store.close(move s2) }
+            assert s2.applied_schema_version()? == 2
+            let .Some(dev) = s2.get_device("legacy-dev-1")? else {
+                assert false
+                return
+            }
+            assert dev.apns_token == "aabbcc112233"
+        }
+    }
+}

@@ -519,6 +519,8 @@ func clearRelayEnv(t *testing.T) {
 		"OIDC_ISSUER_URL",
 		"OIDC_AUDIENCE",
 		"OIDC_CLIENT_ID",
+		"OIDC_CLIENT_SECRET",
+		"OIDC_REDIRECT_URIS",
 		"OIDC_GROUPS_CLAIM",
 	} {
 		t.Setenv(key, "")

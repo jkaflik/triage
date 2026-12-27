@@ -962,6 +962,73 @@ func TestVerifyStrictDiscoveryIssuerAndHTTPS(t *testing.T) {
 	})
 }
 
+func TestVerifyMultiAudienceAZP(t *testing.T) {
+	ecKey := mustECKey(t)
+	server := newOIDCTestServer(t, []jwkJSON{ecJWK(&ecKey.PublicKey, "ec-1")})
+	now := time.Unix(1_800_000_000, 0).UTC()
+	verifier, err := NewVerifier(Config{
+		IssuerURL:                   server.issuerURL(),
+		Audience:                    "triage-web",
+		AllowInsecureHTTPForTesting: true,
+		Now:                         fixedClock(now),
+	})
+	if err != nil {
+		t.Fatalf("new verifier: %v", err)
+	}
+
+	baseClaims := func() map[string]any {
+		return map[string]any{
+			"iss":    server.issuerURL(),
+			"aud":    []string{"triage-web", "triage-api"},
+			"sub":    "user-1",
+			"email":  "alice@example.com",
+			"groups": []string{"triage-responders"},
+			"exp":    now.Add(time.Hour).Unix(),
+		}
+	}
+
+	t.Run("matching azp succeeds", func(t *testing.T) {
+		claims := baseClaims()
+		claims["azp"] = "triage-web"
+		result := verifier.Verify(context.Background(), signES256Token(t, ecKey, "ec-1", claims))
+		if !result.Valid {
+			t.Fatalf("expected multi-audience token with matching azp to verify: %q", result.Error)
+		}
+	})
+
+	t.Run("missing azp rejected", func(t *testing.T) {
+		claims := baseClaims()
+		result := verifier.Verify(context.Background(), signES256Token(t, ecKey, "ec-1", claims))
+		if result.Valid {
+			t.Fatal("expected multi-audience token without azp to be rejected")
+		}
+		if !strings.Contains(strings.ToLower(result.Error), "azp") {
+			t.Fatalf("expected azp error, got %q", result.Error)
+		}
+	})
+
+	t.Run("mismatched azp rejected", func(t *testing.T) {
+		claims := baseClaims()
+		claims["azp"] = "triage-api"
+		result := verifier.Verify(context.Background(), signES256Token(t, ecKey, "ec-1", claims))
+		if result.Valid {
+			t.Fatal("expected multi-audience token with mismatched azp to be rejected")
+		}
+		if !strings.Contains(strings.ToLower(result.Error), "azp") {
+			t.Fatalf("expected azp error, got %q", result.Error)
+		}
+	})
+
+	t.Run("single audience array without azp succeeds", func(t *testing.T) {
+		claims := baseClaims()
+		claims["aud"] = []string{"triage-web"}
+		result := verifier.Verify(context.Background(), signES256Token(t, ecKey, "ec-1", claims))
+		if !result.Valid {
+			t.Fatalf("expected single-audience array without azp to verify: %q", result.Error)
+		}
+	})
+}
+
 func TestVerifyScalarGroupsWhitespacePreserved(t *testing.T) {
 	ecKey := mustECKey(t)
 	server := newOIDCTestServer(t, []jwkJSON{ecJWK(&ecKey.PublicKey, "ec-1")})

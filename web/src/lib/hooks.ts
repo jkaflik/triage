@@ -58,16 +58,19 @@ export function useDraft<T>(key: string, saved: T) {
 
 export type Theme = "light" | "dark" | "system";
 const THEME_KEY = "triage.theme";
-const systemDark = window.matchMedia("(prefers-color-scheme: dark)");
+const systemDark = typeof window !== "undefined" && typeof window.matchMedia === "function"
+  ? window.matchMedia("(prefers-color-scheme: dark)")
+  : null;
 const themeListeners = new Set<() => void>();
 
-const readTheme = () => (localStorage.getItem(THEME_KEY) as Theme | null) ?? "system";
+const readTheme = () => (typeof window !== "undefined" ? (localStorage.getItem(THEME_KEY) as Theme | null) : null) ?? "system";
 
 export function applyTheme() {
+  if (typeof document === "undefined") return;
   const theme = readTheme();
-  document.documentElement.classList.toggle("dark", theme === "dark" || (theme === "system" && systemDark.matches));
+  document.documentElement.classList.toggle("dark", theme === "dark" || (theme === "system" && Boolean(systemDark?.matches)));
 }
-systemDark.addEventListener("change", applyTheme);
+systemDark?.addEventListener("change", applyTheme);
 
 export function useTheme() {
   const theme = useSyncExternalStore((notify) => {

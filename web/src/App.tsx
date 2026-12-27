@@ -1,4 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import type { ReactNode } from "react";
 import { Toaster } from "sonner";
 import { Link, Redirect, Route, Router, Switch } from "wouter";
 import { useHashLocation } from "wouter/use-hash-location";
@@ -7,7 +8,8 @@ import { Shell } from "@/components/shell";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
 import { ApiError } from "@/lib/http";
-import { SessionProvider, useSession } from "@/lib/session";
+import { LocaleProvider, useI18n } from "@/lib/i18n";
+import { SessionProvider, useIsAdmin, useSession } from "@/lib/session";
 import { ContactsPage } from "@/pages/contacts";
 import { IncidentPage } from "@/pages/incident";
 import { IncidentsPage } from "@/pages/incidents";
@@ -29,11 +31,34 @@ const queryClient = new QueryClient({
   },
 });
 
+function RequireAdmin({ children }: { children: ReactNode }) {
+  const admin = useIsAdmin();
+  const { t } = useI18n();
+  if (admin) return <>{children}</>;
+  return (
+    <Page>
+      <Panel>
+        <EmptyState
+          title={t("app.restrictedTitle")}
+          action={
+            <Button variant="outline" asChild>
+              <Link href="/incidents">{t("app.goToIncidents")}</Link>
+            </Button>
+          }
+        >
+          {t("app.restrictedDescription")}
+        </EmptyState>
+      </Panel>
+    </Page>
+  );
+}
+
 function Screens() {
   const { state } = useSession();
+  const { t } = useI18n();
   if (state.phase === "boot") {
     return (
-      <div className="grid min-h-dvh place-items-center" role="status" aria-label="Loading">
+      <div className="grid min-h-dvh place-items-center" role="status" aria-label={t("common.loading")}>
         <Spinner className="size-5 text-muted-foreground" />
       </div>
     );
@@ -47,24 +72,66 @@ function Screens() {
         </Route>
         <Route path="/incidents" component={IncidentsPage} />
         <Route path="/incidents/:id">{({ id }) => <IncidentPage key={id} id={id} />}</Route>
-        <Route path="/simulator/:id?">{({ id }) => <SimulatorPage id={id} />}</Route>
-        <Route path="/routing" component={RoutingPage} />
-        <Route path="/paths" component={PathsPage} />
-        <Route path="/paths/:id">{({ id }) => <PathPage key={id} id={id} />}</Route>
-        <Route path="/contacts" component={ContactsPage} />
-        <Route path="/templates/:id?">{({ id }) => <TemplatesPage id={id} />}</Route>
-        <Route path="/sources" component={SourcesPage} />
-        <Route path="/audit" component={AuditPage} />
-        <Route path="/operations" component={OperationsPage} />
+        <Route path="/simulator/:id?">
+          {({ id }) => (
+            <RequireAdmin>
+              <SimulatorPage id={id} />
+            </RequireAdmin>
+          )}
+        </Route>
+        <Route path="/routing">
+          <RequireAdmin>
+            <RoutingPage />
+          </RequireAdmin>
+        </Route>
+        <Route path="/paths">
+          <RequireAdmin>
+            <PathsPage />
+          </RequireAdmin>
+        </Route>
+        <Route path="/paths/:id">
+          {({ id }) => (
+            <RequireAdmin>
+              <PathPage key={id} id={id} />
+            </RequireAdmin>
+          )}
+        </Route>
+        <Route path="/contacts">
+          <RequireAdmin>
+            <ContactsPage />
+          </RequireAdmin>
+        </Route>
+        <Route path="/templates/:id?">
+          {({ id }) => (
+            <RequireAdmin>
+              <TemplatesPage id={id} />
+            </RequireAdmin>
+          )}
+        </Route>
+        <Route path="/sources">
+          <RequireAdmin>
+            <SourcesPage />
+          </RequireAdmin>
+        </Route>
+        <Route path="/audit">
+          <RequireAdmin>
+            <AuditPage />
+          </RequireAdmin>
+        </Route>
+        <Route path="/operations">
+          <RequireAdmin>
+            <OperationsPage />
+          </RequireAdmin>
+        </Route>
         <Route path="/settings" component={SettingsPage} />
         <Route>
           <Page>
             <Panel>
               <EmptyState
-                title="There is nothing at this address"
+                title={t("app.notFoundTitle")}
                 action={
                   <Button variant="outline" asChild>
-                    <Link href="/incidents">Go to incidents</Link>
+                    <Link href="/incidents">{t("app.goToIncidents")}</Link>
                   </Button>
                 }
               />
@@ -79,22 +146,24 @@ function Screens() {
 /** Hash routes, so any static host can serve the console and a sign-in redirect always finds it. */
 export function App() {
   return (
-    <QueryClientProvider client={queryClient}>
-      <SessionProvider>
-        <Router hook={useHashLocation}>
-          <Screens />
-        </Router>
-        <Toaster
-          position="bottom-right"
-          toastOptions={{
-            classNames: {
-              toast: "!bg-popover !text-popover-foreground !border-border !font-sans !shadow-lg",
-              description: "!text-muted-foreground",
-              actionButton: "!bg-primary !text-primary-foreground",
-            },
-          }}
-        />
-      </SessionProvider>
-    </QueryClientProvider>
+    <LocaleProvider>
+      <QueryClientProvider client={queryClient}>
+        <SessionProvider>
+          <Router hook={useHashLocation}>
+            <Screens />
+          </Router>
+          <Toaster
+            position="bottom-right"
+            toastOptions={{
+              classNames: {
+                toast: "!bg-popover !text-popover-foreground !border-border !font-sans !shadow-lg",
+                description: "!text-muted-foreground",
+                actionButton: "!bg-primary !text-primary-foreground",
+              },
+            }}
+          />
+        </SessionProvider>
+      </QueryClientProvider>
+    </LocaleProvider>
   );
 }

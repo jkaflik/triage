@@ -1,7 +1,25 @@
-/** OIDC Authorization Code flow with PKCE for a public browser client. */
-import type { AuthConfig } from "./types";
+/** OIDC Authorization Code flow with PKCE for direct browser or server-assisted token exchange. */
+import { tStatic } from "./i18n";
+import type { AuthConfig, TokenExchangeMode } from "./types";
 
 const PENDING_KEY = "triage.oidc.pending";
+const OIDC_TIMEOUT_MS = 15_000;
+
+export type OidcErrorKind = "terminal" | "transient";
+
+export class OidcError extends Error {
+  constructor(
+    readonly kind: OidcErrorKind,
+    message: string,
+    readonly status?: number,
+  ) {
+    super(message);
+    this.name = "OidcError";
+  }
+}
+
+export const isTerminalOidcError = (error: unknown): boolean =>
+  error instanceof OidcError && error.kind === "terminal";
 
 export interface OidcTokens {
   token: string;
@@ -12,17 +30,38 @@ export interface OidcTokens {
 interface Discovery {
   issuer: string;
   authorization_endpoint: string;
-  token_endpoint: string;
+  token_endpoint?: string;
 }
 
 interface Pending {
-  /** API address and issuer the sign-in was started for. */
+  /** API address, issuer, client and mode the sign-in was started for. */
   origin: string;
   issuer: string;
+  clientId: string;
+  exchangeMode: TokenExchangeMode;
   state: string;
   nonce: string;
   verifier: string;
   returnTo: string;
+}
+
+interface TokenResponse {
+  id_token?: string;
+  access_token?: string;
+  refresh_token?: string;
+  expires_in?: number;
+  token_type?: string;
+  error?: string;
+  error_description?: string;
+  message?: string;
+}
+
+interface IdTokenClaims {
+  iss?: unknown;
+  aud?: unknown;
+  azp?: unknown;
+  nonce?: unknown;
+  exp?: unknown;
 }
 
 const base64Url = (bytes: Uint8Array) =>
@@ -37,31 +76,80 @@ const redirectUri = () => window.location.origin + window.location.pathname;
 
 export const normalizeIssuer = (url: string) => url.trim().replace(/\/+$/, "");
 
-/** Codes and tokens travel to these addresses, so plain HTTP is only allowed on this computer. */
-function requireSecure(url: string | undefined, what: string) {
+export const exchangeModeOf = (config: Pick<AuthConfig, "token_exchange_mode"> | null | undefined): TokenExchangeMode =>
+  config?.token_exchange_mode === "server" ? "server" : "direct";
+
+const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "::1", "[::1]"]);
+
+export function isSecureUrl(url: string | undefined): boolean {
   const parsed = url && URL.canParse(url) ? new URL(url) : null;
-  const local = parsed?.protocol === "http:" && ["localhost", "127.0.0.1"].includes(parsed.hostname);
-  if (parsed?.protocol !== "https:" && !local) throw new Error(`The identity provider's ${what} must use HTTPS.`);
+  if (!parsed) return false;
+  if (parsed.protocol === "https:") return true;
+  return parsed.protocol === "http:" && LOOPBACK_HOSTS.has(parsed.hostname);
+}
+
+/** Codes and tokens travel to these addresses, so plain HTTP is only allowed on loopback. */
+function requireSecure(url: string | undefined, what: string) {
+  if (!isSecureUrl(url)) throw new OidcError("terminal", tStatic("oidc.httpsRequired", { what }));
+}
+
+function requireSecureRelay(origin: string) {
+  if (!isSecureUrl(origin)) throw new OidcError("terminal", tStatic("oidc.relayHttpsRequired"));
+}
+
+/** Keeps the abort timer active across both header receipt and full response body reading. */
+export async function fetchBodyWithTimeout(
+  url: string,
+  init: RequestInit,
+  timeoutMs = OIDC_TIMEOUT_MS,
+): Promise<{ ok: boolean; status: number; text: string }> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, { ...init, signal: controller.signal });
+    const text = await res.text();
+    return { ok: res.ok, status: res.status, text };
+  } catch {
+    throw new OidcError("transient", tStatic("http.unreachable"));
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function parseJsonBody<T>(text: string): T | null {
+  if (!text) return null;
+  try {
+    return JSON.parse(text) as T;
+  } catch {
+    return null;
+  }
 }
 
 async function discover(config: AuthConfig): Promise<Discovery> {
   const issuer = normalizeIssuer(config.issuer_url);
-  requireSecure(issuer, "address");
-  const res = await fetch(`${issuer}/.well-known/openid-configuration`, { redirect: "error" }).catch(() => null);
-  if (!res?.ok) throw new Error("Could not reach the identity provider. Check its address and CORS settings.");
-  const doc = (await res.json()) as Discovery;
-  if (normalizeIssuer(doc.issuer ?? "") !== issuer) throw new Error("The identity provider reports a different issuer.");
-  requireSecure(doc.authorization_endpoint, "sign-in address");
-  requireSecure(doc.token_endpoint, "token address");
+  requireSecure(issuer, tStatic("oidc.whatAddress"));
+  const res = await fetchBodyWithTimeout(`${issuer}/.well-known/openid-configuration`, { redirect: "error" }).catch(() => null);
+  if (!res?.ok) throw new OidcError("transient", tStatic("oidc.discoveryFailed"), res?.status);
+  const doc = parseJsonBody<Discovery>(res.text);
+  if (!doc) throw new OidcError("transient", tStatic("oidc.discoveryFailed"), res.status);
+  if (normalizeIssuer(doc.issuer ?? "") !== issuer) throw new OidcError("terminal", tStatic("oidc.issuerMismatch"));
+  requireSecure(doc.authorization_endpoint, tStatic("oidc.whatAuth"));
+  if (exchangeModeOf(config) === "direct") {
+    requireSecure(doc.token_endpoint, tStatic("oidc.whatToken"));
+  }
   return doc;
 }
 
 export async function startSignIn(config: AuthConfig, origin: string): Promise<void> {
-  if (!crypto.subtle) throw new Error("Single sign-on needs HTTPS or localhost. Use an API token instead.");
+  if (!crypto.subtle) throw new OidcError("terminal", tStatic("oidc.subtleRequired"));
+  const mode = exchangeModeOf(config);
+  if (mode === "server") requireSecureRelay(origin);
   const doc = await discover(config);
   const pending: Pending = {
     origin,
     issuer: normalizeIssuer(config.issuer_url),
+    clientId: config.client_id,
+    exchangeMode: mode,
     state: random(),
     nonce: random(),
     verifier: random(),
@@ -84,47 +172,178 @@ export async function startSignIn(config: AuthConfig, origin: string): Promise<v
   window.location.assign(url);
 }
 
-function claims(jwt: string): { nonce?: string; exp?: number } {
+function parseClaims(jwt: string): IdTokenClaims | null {
   try {
-    const payload = (jwt.split(".")[1] ?? "").replace(/-/g, "+").replace(/_/g, "/");
-    return JSON.parse(atob(payload)) as { nonce?: string; exp?: number };
+    const parts = jwt.split(".");
+    if (parts.length !== 3 || !parts[1]) return null;
+    const base64 = parts[1].replace(/-/g, "+").replace(/_/g, "/");
+    const padded = base64.padEnd(base64.length + ((4 - (base64.length % 4)) % 4), "=");
+    const binary = atob(padded);
+    const bytes = Uint8Array.from(binary, (c) => c.charCodeAt(0));
+    const parsed = JSON.parse(new TextDecoder().decode(bytes)) as unknown;
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as IdTokenClaims) : null;
   } catch {
-    return {};
+    return null;
   }
 }
 
-/** `nonce` is set for a new sign-in, which must return an ID token that repeats it. */
-async function requestTokens(config: AuthConfig, params: Record<string, string>, nonce?: string): Promise<OidcTokens> {
-  const doc = await discover(config);
-  const res = await fetch(doc.token_endpoint, {
-    method: "POST",
-    redirect: "error",
-    body: new URLSearchParams({ client_id: config.client_id, ...params }),
-  }).catch(() => null);
-  if (!res?.ok) throw new Error("The identity provider refused the sign-in. Try again.");
-  const body = (await res.json()) as {
-    id_token?: string;
-    access_token?: string;
-    refresh_token?: string;
-    expires_in?: number;
-  };
-  if (nonce !== undefined) {
-    if (!body.id_token) throw new Error("The identity provider did not return an ID token. Check that the openid scope is allowed.");
-    if (claims(body.id_token).nonce !== nonce) throw new Error("The sign-in response did not match this request. Try again.");
+function validateAudience(claims: IdTokenClaims, clientId: string): boolean {
+  const { aud, azp } = claims;
+  if (azp !== undefined && (typeof azp !== "string" || azp !== clientId)) {
+    return false;
   }
-  // Triage only knows its client id, and the ID token is the one issued for that audience.
-  const token = body.id_token ?? body.access_token;
-  if (!token) throw new Error("The identity provider did not return a token.");
-  const exp = body.id_token ? claims(body.id_token).exp : undefined;
+  if (typeof aud === "string") {
+    return aud.length > 0 && aud === clientId;
+  }
+  if (Array.isArray(aud)) {
+    if (aud.length === 0) return false;
+    if (!aud.every((entry): entry is string => typeof entry === "string" && entry.length > 0)) return false;
+    if (!aud.includes(clientId)) return false;
+    if (aud.length > 1 && azp !== clientId) return false;
+    return true;
+  }
+  return false;
+}
+
+function validateIdToken(
+  idToken: string,
+  config: AuthConfig,
+  options: { nonce?: string; strict: boolean },
+): { exp?: number } {
+  const claims = parseClaims(idToken);
+  if (!claims) throw new OidcError("terminal", tStatic("oidc.nonceMismatch"));
+  if (options.nonce !== undefined && claims.nonce !== options.nonce) {
+    throw new OidcError("terminal", tStatic("oidc.nonceMismatch"));
+  }
+  if (options.strict || claims.iss !== undefined) {
+    if (typeof claims.iss !== "string" || !claims.iss || normalizeIssuer(claims.iss) !== normalizeIssuer(config.issuer_url)) {
+      throw new OidcError("terminal", tStatic("oidc.tokenIssuerMismatch"));
+    }
+  }
+  if (options.strict || claims.aud !== undefined || claims.azp !== undefined) {
+    if (!validateAudience(claims, config.client_id)) {
+      throw new OidcError("terminal", tStatic("oidc.tokenAudienceMismatch"));
+    }
+  }
+  if (options.strict || claims.exp !== undefined) {
+    if (typeof claims.exp !== "number" || !Number.isFinite(claims.exp) || claims.exp * 1000 <= Date.now()) {
+      throw new OidcError("terminal", tStatic("oidc.tokenExpired"));
+    }
+  }
+  return { exp: typeof claims.exp === "number" ? claims.exp : undefined };
+}
+
+function extractTokens(
+  body: TokenResponse,
+  config: AuthConfig,
+  options: { nonce?: string; strict: boolean; fallbackRefreshToken?: string },
+): OidcTokens {
+  const rawIdToken = typeof body.id_token === "string" ? body.id_token.trim() : "";
+  const requireIdToken = options.strict || options.nonce !== undefined;
+
+  let idClaims: { exp?: number } | undefined;
+  if (requireIdToken) {
+    if (!rawIdToken) throw new OidcError("terminal", tStatic("oidc.noIdToken"));
+    idClaims = validateIdToken(rawIdToken, config, { nonce: options.nonce, strict: options.strict });
+  } else if (rawIdToken) {
+    idClaims = validateIdToken(rawIdToken, config, { strict: false });
+  }
+
+  // Server mode strictly uses the validated ID token; never fall back to an unvalidated access_token.
+  const token = options.strict ? rawIdToken : rawIdToken || (typeof body.access_token === "string" ? body.access_token.trim() : "");
+  if (!token) throw new OidcError("terminal", tStatic("oidc.noToken"));
+  const exp = idClaims?.exp;
   return {
     token,
-    refreshToken: body.refresh_token,
+    refreshToken: body.refresh_token || options.fallbackRefreshToken,
     expiresAtMs: exp ? exp * 1000 : body.expires_in ? Date.now() + body.expires_in * 1000 : undefined,
   };
 }
 
-export const refreshTokens = (config: AuthConfig, refreshToken: string) =>
-  requestTokens(config, { grant_type: "refresh_token", refresh_token: refreshToken });
+function errorKindForStatus(status: number): OidcErrorKind {
+  return status === 400 || status === 401 || status === 403 ? "terminal" : "transient";
+}
+
+function errorMessageFromText(text: string, fallback: string): string {
+  const body = parseJsonBody<TokenResponse>(text);
+  return body?.error_description || body?.message || body?.error || fallback;
+}
+
+/** `nonce` is set for a new sign-in, which must return an ID token that repeats it. */
+async function requestDirectTokens(
+  config: AuthConfig,
+  params: Record<string, string>,
+  options: { nonce?: string; fallbackRefreshToken?: string } = {},
+): Promise<OidcTokens> {
+  const doc = await discover(config);
+  const res = await fetchBodyWithTimeout(doc.token_endpoint!, {
+    method: "POST",
+    redirect: "error",
+    body: new URLSearchParams({ client_id: config.client_id, ...params }),
+  });
+  if (!res.ok) {
+    throw new OidcError(
+      errorKindForStatus(res.status),
+      errorMessageFromText(res.text, tStatic("oidc.refused")),
+      res.status,
+    );
+  }
+  const body = parseJsonBody<TokenResponse>(res.text);
+  if (!body) throw new OidcError("transient", tStatic("oidc.refused"), res.status);
+  return extractTokens(body, config, { ...options, strict: false });
+}
+
+async function requestServerTokens(
+  config: AuthConfig,
+  origin: string,
+  path: string,
+  payload: Record<string, string>,
+  fallbackError: string,
+  options: { nonce?: string; fallbackRefreshToken?: string } = {},
+): Promise<OidcTokens> {
+  requireSecureRelay(origin);
+  const cleanOrigin = origin.replace(/\/+$/, "");
+  const res = await fetchBodyWithTimeout(`${cleanOrigin}${path}`, {
+    method: "POST",
+    redirect: "error",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    throw new OidcError(
+      errorKindForStatus(res.status),
+      errorMessageFromText(res.text, fallbackError),
+      res.status,
+    );
+  }
+  const body = parseJsonBody<TokenResponse>(res.text);
+  if (!body) throw new OidcError("transient", fallbackError, res.status);
+  return extractTokens(body, config, { ...options, strict: true });
+}
+
+export async function refreshTokens(
+  config: AuthConfig,
+  refreshToken: string,
+  origin?: string,
+  exchangeMode: TokenExchangeMode = exchangeModeOf(config),
+): Promise<OidcTokens> {
+  if (exchangeMode === "server") {
+    const targetOrigin = origin || (typeof window !== "undefined" ? window.location.origin : "");
+    return requestServerTokens(
+      config,
+      targetOrigin,
+      "/api/auth/oidc/refresh",
+      { refresh_token: refreshToken },
+      tStatic("oidc.refreshFailed"),
+      { fallbackRefreshToken: refreshToken },
+    );
+  }
+  return requestDirectTokens(
+    config,
+    { grant_type: "refresh_token", refresh_token: refreshToken },
+    { fallbackRefreshToken: refreshToken },
+  );
+}
 
 /** True when this page load is the identity provider sending the user back. */
 export function isCallback(): boolean {
@@ -137,13 +356,35 @@ export async function finishSignIn(config: AuthConfig, origin: string): Promise<
   const pending = JSON.parse(sessionStorage.getItem(PENDING_KEY) ?? "null") as Pending | null;
   sessionStorage.removeItem(PENDING_KEY);
   window.history.replaceState(null, "", window.location.pathname + (pending?.returnTo ?? ""));
-  if (!pending || params.get("state") !== pending.state) throw new Error("That sign-in link has expired. Try again.");
+  if (!pending || params.get("state") !== pending.state) throw new OidcError("terminal", tStatic("oidc.linkExpired"));
   const failure = params.get("error");
-  if (failure) throw new Error(params.get("error_description") ?? `Sign-in failed: ${failure}`);
-  if (!pending.nonce || pending.origin !== origin || pending.issuer !== normalizeIssuer(config.issuer_url)) {
-    throw new Error("That sign-in was started for a different server. Try again.");
+  if (failure) throw new OidcError("terminal", params.get("error_description") ?? tStatic("oidc.failedWith", { error: failure }));
+  const mode = exchangeModeOf(config);
+  if (
+    !pending.nonce ||
+    pending.origin !== origin ||
+    pending.issuer !== normalizeIssuer(config.issuer_url) ||
+    pending.clientId !== config.client_id ||
+    pending.exchangeMode !== mode
+  ) {
+    throw new OidcError("terminal", tStatic("oidc.differentServer"));
   }
-  return requestTokens(
+  if (mode === "server") {
+    return requestServerTokens(
+      config,
+      origin,
+      "/api/auth/oidc/exchange",
+      {
+        code: params.get("code") ?? "",
+        code_verifier: pending.verifier,
+        redirect_uri: redirectUri(),
+        nonce: pending.nonce,
+      },
+      tStatic("oidc.exchangeFailed"),
+      { nonce: pending.nonce },
+    );
+  }
+  return requestDirectTokens(
     config,
     {
       grant_type: "authorization_code",
@@ -151,6 +392,6 @@ export async function finishSignIn(config: AuthConfig, origin: string): Promise<
       redirect_uri: redirectUri(),
       code_verifier: pending.verifier,
     },
-    pending.nonce,
+    { nonce: pending.nonce },
   );
 }

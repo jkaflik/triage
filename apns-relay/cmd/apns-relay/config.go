@@ -30,9 +30,12 @@ type apnsEnvConfig struct {
 }
 
 type oidcEnvConfig struct {
-	IssuerURL   string
-	Audience    string
-	GroupsClaim string
+	IssuerURL    string
+	Audience     string
+	ClientID     string
+	ClientSecret string
+	RedirectURIs []string
+	GroupsClaim  string
 	// AllowInsecureHTTPForTesting is never populated from environment variables;
 	// unit tests may set it explicitly to use HTTP httptest servers.
 	AllowInsecureHTTPForTesting bool
@@ -76,9 +79,22 @@ func loadAppConfigFromEnv() (appConfig, error) {
 	}
 
 	issuer := strings.TrimSpace(os.Getenv("OIDC_ISSUER_URL"))
+	clientID := strings.TrimSpace(os.Getenv("OIDC_CLIENT_ID"))
+	clientSecret := strings.TrimSpace(os.Getenv("OIDC_CLIENT_SECRET"))
 	audience := strings.TrimSpace(os.Getenv("OIDC_AUDIENCE"))
 	if audience == "" {
-		audience = strings.TrimSpace(os.Getenv("OIDC_CLIENT_ID"))
+		audience = clientID
+	}
+	if clientSecret != "" {
+		if issuer == "" && clientID == "" {
+			return appConfig{}, fmt.Errorf("OIDC_CLIENT_SECRET requires OIDC_ISSUER_URL and OIDC_CLIENT_ID")
+		}
+		if issuer == "" {
+			return appConfig{}, fmt.Errorf("OIDC_CLIENT_SECRET requires OIDC_ISSUER_URL")
+		}
+		if clientID == "" {
+			return appConfig{}, fmt.Errorf("OIDC_CLIENT_SECRET requires OIDC_CLIENT_ID")
+		}
 	}
 	if issuer != "" && audience == "" {
 		return appConfig{}, fmt.Errorf("OIDC_AUDIENCE (or OIDC_CLIENT_ID) is required when OIDC_ISSUER_URL is configured")
@@ -88,11 +104,24 @@ func loadAppConfigFromEnv() (appConfig, error) {
 		groupsClaim = oidc.DefaultGroupsClaim
 	}
 	cfg.OIDC = oidcEnvConfig{
-		IssuerURL:   issuer,
-		Audience:    audience,
-		GroupsClaim: groupsClaim,
+		IssuerURL:    issuer,
+		Audience:     audience,
+		ClientID:     clientID,
+		ClientSecret: clientSecret,
+		RedirectURIs: parseCSVList(os.Getenv("OIDC_REDIRECT_URIS")),
+		GroupsClaim:  groupsClaim,
 	}
 	return cfg, nil
+}
+
+func parseCSVList(raw string) []string {
+	var result []string
+	for _, part := range strings.Split(raw, ",") {
+		if trimmed := strings.TrimSpace(part); trimmed != "" {
+			result = append(result, trimmed)
+		}
+	}
+	return result
 }
 
 func envOrDefault(key, fallback string) string {
@@ -188,9 +217,38 @@ func buildHandler(cfg appConfig) (http.Handler, error) {
 		}
 	}
 
+	var oidcExchanger *oidc.Exchanger
+	if oidcVerifier != nil && strings.TrimSpace(cfg.OIDC.ClientID) != "" && strings.TrimSpace(cfg.OIDC.ClientSecret) != "" {
+		exchangeVerifier := oidcVerifier
+		if cfg.OIDC.Audience != cfg.OIDC.ClientID {
+			var err error
+			exchangeVerifier, err = oidc.NewVerifier(oidc.Config{
+				IssuerURL:                   cfg.OIDC.IssuerURL,
+				Audience:                    cfg.OIDC.ClientID,
+				GroupsClaim:                 cfg.OIDC.GroupsClaim,
+				AllowInsecureHTTPForTesting: cfg.OIDC.AllowInsecureHTTPForTesting,
+			})
+			if err != nil {
+				return nil, err
+			}
+		}
+		var err error
+		oidcExchanger, err = oidc.NewExchanger(oidc.ExchangeConfig{
+			ClientID:                    cfg.OIDC.ClientID,
+			ClientSecret:                cfg.OIDC.ClientSecret,
+			RedirectURIs:                cfg.OIDC.RedirectURIs,
+			Verifier:                    exchangeVerifier,
+			AllowInsecureHTTPForTesting: cfg.OIDC.AllowInsecureHTTPForTesting,
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	return newHandler(serverConfig{
-		APNS:      apnsClient,
-		OIDC:      oidcVerifier,
-		AuthToken: cfg.AuthToken,
+		APNS:         apnsClient,
+		OIDC:         oidcVerifier,
+		OIDCExchange: oidcExchanger,
+		AuthToken:    cfg.AuthToken,
 	}), nil
 }

@@ -16,16 +16,18 @@ import (
 const maxRequestBodyBytes = 64 << 10 // 64 KiB
 
 type healthResponse struct {
-	Status         string `json:"status"`
-	Service        string `json:"service"`
-	APNSConfigured bool   `json:"apns_configured"`
-	OIDCConfigured bool   `json:"oidc_configured"`
+	Status                 string `json:"status"`
+	Service                string `json:"service"`
+	APNSConfigured         bool   `json:"apns_configured"`
+	OIDCConfigured         bool   `json:"oidc_configured"`
+	OIDCExchangeConfigured bool   `json:"oidc_exchange_configured"`
 }
 
 type serverConfig struct {
-	APNS      *apns.Client
-	OIDC      *oidc.Verifier
-	AuthToken string
+	APNS         *apns.Client
+	OIDC         *oidc.Verifier
+	OIDCExchange *oidc.Exchanger
+	AuthToken    string
 }
 
 type apiServer struct {
@@ -38,15 +40,18 @@ func newHandler(cfg serverConfig) http.Handler {
 	mux.HandleFunc("GET /healthz", s.handleHealthz)
 	mux.HandleFunc("POST /v1/apns/send", s.requireAuth(s.handleAPNSSend))
 	mux.HandleFunc("POST /v1/oidc/verify", s.requireAuth(s.handleOIDCVerify))
+	mux.HandleFunc("POST /v1/oidc/exchange", s.requireAuth(s.handleOIDCExchange))
+	mux.HandleFunc("POST /v1/oidc/refresh", s.requireAuth(s.handleOIDCRefresh))
 	return mux
 }
 
 func (s *apiServer) handleHealthz(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, healthResponse{
-		Status:         "ok",
-		Service:        "apns-relay",
-		APNSConfigured: s.cfg.APNS != nil,
-		OIDCConfigured: s.cfg.OIDC != nil,
+		Status:                 "ok",
+		Service:                "apns-relay",
+		APNSConfigured:         s.cfg.APNS != nil,
+		OIDCConfigured:         s.cfg.OIDC != nil,
+		OIDCExchangeConfigured: s.cfg.OIDCExchange != nil,
 	})
 }
 
@@ -164,6 +169,122 @@ func (s *apiServer) handleOIDCVerify(w http.ResponseWriter, r *http.Request) {
 
 	result := s.cfg.OIDC.Verify(r.Context(), token)
 	writeJSON(w, http.StatusOK, result)
+}
+
+type oidcExchangeRequest struct {
+	Code         string `json:"code"`
+	CodeVerifier string `json:"code_verifier"`
+	RedirectURI  string `json:"redirect_uri"`
+	Nonce        string `json:"nonce"`
+}
+
+type oidcRefreshRequest struct {
+	RefreshToken string `json:"refresh_token"`
+}
+
+func (s *apiServer) handleOIDCExchange(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.OIDCExchange == nil {
+		writeNoStoreJSON(w, http.StatusServiceUnavailable, &oidc.ExchangeError{
+			StatusCode: http.StatusServiceUnavailable,
+			Code:       "oidc_exchange_not_configured",
+			Reason:     "OIDC token exchange is not configured",
+		})
+		return
+	}
+
+	body, err := readRequestBody(w, r)
+	if err != nil {
+		if errors.Is(err, errBodyTooLarge) {
+			writeNoStoreJSON(w, http.StatusRequestEntityTooLarge, &oidc.ExchangeError{
+				StatusCode: http.StatusRequestEntityTooLarge,
+				Code:       "request_too_large",
+				Reason:     "request body too large",
+			})
+			return
+		}
+		writeNoStoreJSON(w, http.StatusBadRequest, &oidc.ExchangeError{
+			StatusCode: http.StatusBadRequest,
+			Code:       "invalid_request",
+			Reason:     "failed to read request body",
+		})
+		return
+	}
+
+	var req oidcExchangeRequest
+	if err := json.Unmarshal(body, &req); err != nil {
+		writeNoStoreJSON(w, http.StatusBadRequest, &oidc.ExchangeError{
+			StatusCode: http.StatusBadRequest,
+			Code:       "invalid_request",
+			Reason:     "invalid JSON request",
+		})
+		return
+	}
+
+	resp, exchangeErr := s.cfg.OIDCExchange.ExchangeCode(r.Context(), req.Code, req.CodeVerifier, req.RedirectURI, req.Nonce)
+	if exchangeErr != nil {
+		writeNoStoreJSON(w, exchangeErrorStatus(exchangeErr), exchangeErr)
+		return
+	}
+	writeNoStoreJSON(w, http.StatusOK, resp)
+}
+
+func (s *apiServer) handleOIDCRefresh(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.OIDCExchange == nil {
+		writeNoStoreJSON(w, http.StatusServiceUnavailable, &oidc.ExchangeError{
+			StatusCode: http.StatusServiceUnavailable,
+			Code:       "oidc_exchange_not_configured",
+			Reason:     "OIDC token exchange is not configured",
+		})
+		return
+	}
+
+	body, err := readRequestBody(w, r)
+	if err != nil {
+		if errors.Is(err, errBodyTooLarge) {
+			writeNoStoreJSON(w, http.StatusRequestEntityTooLarge, &oidc.ExchangeError{
+				StatusCode: http.StatusRequestEntityTooLarge,
+				Code:       "request_too_large",
+				Reason:     "request body too large",
+			})
+			return
+		}
+		writeNoStoreJSON(w, http.StatusBadRequest, &oidc.ExchangeError{
+			StatusCode: http.StatusBadRequest,
+			Code:       "invalid_request",
+			Reason:     "failed to read request body",
+		})
+		return
+	}
+
+	var req oidcRefreshRequest
+	if err := json.Unmarshal(body, &req); err != nil {
+		writeNoStoreJSON(w, http.StatusBadRequest, &oidc.ExchangeError{
+			StatusCode: http.StatusBadRequest,
+			Code:       "invalid_request",
+			Reason:     "invalid JSON request",
+		})
+		return
+	}
+
+	resp, exchangeErr := s.cfg.OIDCExchange.Refresh(r.Context(), req.RefreshToken)
+	if exchangeErr != nil {
+		writeNoStoreJSON(w, exchangeErrorStatus(exchangeErr), exchangeErr)
+		return
+	}
+	writeNoStoreJSON(w, http.StatusOK, resp)
+}
+
+func exchangeErrorStatus(exchangeErr *oidc.ExchangeError) int {
+	if exchangeErr != nil && exchangeErr.StatusCode >= 400 && exchangeErr.StatusCode <= 599 {
+		return exchangeErr.StatusCode
+	}
+	return http.StatusBadGateway
+}
+
+func writeNoStoreJSON(w http.ResponseWriter, status int, payload any) {
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Pragma", "no-cache")
+	writeJSON(w, status, payload)
 }
 
 var errBodyTooLarge = errors.New("request body too large")

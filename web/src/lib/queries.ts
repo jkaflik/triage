@@ -1,8 +1,10 @@
 import { useMutation, useQueries, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { useEffect } from "react";
 import { toast } from "sonner";
+import { severityLabel } from "./format";
 import type { ApiClient, ConnectionState } from "./http";
-import { useApi, useCan, useConnection } from "./session";
+import { tStatic } from "./i18n";
+import { useApi, useCan, useConnection, type Scope } from "./session";
 import type {
   AuditEntry,
   Contact,
@@ -108,21 +110,26 @@ export function useTimeline(id: string) {
   });
 }
 
-function useList<T>(name: string, path: string) {
+function useList<T>(name: string, path: string, requiredScope?: Scope) {
   const { client } = useApi();
-  return useQuery({ queryKey: [name], queryFn: () => client.query<T>(path) });
+  const allowed = useCan(requiredScope ?? "incidents:read");
+  return useQuery({
+    queryKey: [name],
+    queryFn: () => client.query<T>(path),
+    enabled: requiredScope ? allowed : true,
+  });
 }
 
-export const useContacts = () => useList<Contact[]>("contacts", "/api/contacts");
-export const useGroups = () => useList<ContactGroup[]>("contact-groups", "/api/contact-groups");
-export const useTemplates = () => useList<MessageTemplate[]>("templates", "/api/templates");
-export const usePaths = () => useList<EscalationPath[]>("escalation-paths", "/api/escalation-paths");
-export const useRules = () => useList<RoutingRule[]>("routing-rules", "/api/routing-rules");
-export const useSources = () => useList<SourceConfig[]>("sources", "/api/sources");
-export const useSourceHealth = () => useList<SourceHealth[]>("source-health", "/api/sources/status");
-export const useDevices = () => useList<Device[]>("devices", "/api/devices");
-export const useSmsStatus = () => useList<HardwareSmsStatus>("sms-status", "/api/channels/hardware-sms/status");
-export const useAudit = () => useList<AuditEntry[]>("audit", "/api/audit");
+export const useContacts = () => useList<Contact[]>("contacts", "/api/contacts", "config:read");
+export const useGroups = () => useList<ContactGroup[]>("contact-groups", "/api/contact-groups", "config:read");
+export const useTemplates = () => useList<MessageTemplate[]>("templates", "/api/templates", "config:read");
+export const usePaths = () => useList<EscalationPath[]>("escalation-paths", "/api/escalation-paths", "config:read");
+export const useRules = () => useList<RoutingRule[]>("routing-rules", "/api/routing-rules", "config:read");
+export const useSources = () => useList<SourceConfig[]>("sources", "/api/sources", "config:read");
+export const useSourceHealth = () => useList<SourceHealth[]>("source-health", "/api/sources/status", "config:read");
+export const useDevices = () => useList<Device[]>("devices", "/api/devices", "config:read");
+export const useSmsStatus = () => useList<HardwareSmsStatus>("sms-status", "/api/channels/hardware-sms/status", "config:read");
+export const useAudit = () => useList<AuditEntry[]>("audit", "/api/audit", "config:read");
 export const useOperations = () => useList<OperationSpec[]>("operations", "/api/operations");
 
 /** Link the server builds for investigating an alert. */
@@ -231,8 +238,8 @@ export function useLiveUpdates(onState: (state: ConnectionState) => void) {
           refreshIncident(queryClient, incident.id);
           if (name === "incident.created" && incident.status === "New" && !incident.is_test) {
             toast.error(incident.title, {
-              description: `New ${incident.severity.toLowerCase()} incident`,
-              action: { label: "Open", onClick: () => (window.location.hash = `/incidents/${incident.id}`) },
+              description: tStatic("toast.newIncident", { severity: severityLabel(incident.severity).toLowerCase() }),
+              action: { label: tStatic("common.open"), onClick: () => (window.location.hash = `/incidents/${incident.id}`) },
             });
           }
         }

@@ -250,18 +250,24 @@ export interface OperationSpec {
   input_schema_json: string;
 }
 
+export type TokenExchangeMode = "direct" | "server";
+
 export interface AuthConfig {
   enabled: boolean;
   issuer_url: string;
   client_id: string;
   scopes: string;
   proxy_auth_enabled: boolean;
+  token_exchange_mode?: TokenExchangeMode;
 }
+
+export type PrincipalRole = "admin" | "responder";
 
 export interface Principal {
   actor: string;
   email?: string;
   groups?: string[];
   scopes: string[];
+  role?: PrincipalRole;
   auth_method: string;
 }

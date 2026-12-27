@@ -7,6 +7,7 @@ import (
 	"crypto/elliptic"
 	"crypto/rsa"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -87,8 +88,9 @@ type Verifier struct {
 }
 
 type discoveryDocument struct {
-	Issuer  string `json:"issuer"`
-	JWKSURI string `json:"jwks_uri"`
+	Issuer        string `json:"issuer"`
+	JWKSURI       string `json:"jwks_uri"`
+	TokenEndpoint string `json:"token_endpoint"`
 }
 
 type jwksDocument struct {
@@ -219,6 +221,12 @@ func invalidResult(format string, args ...any) Result {
 
 // Verify validates a compact JWS/JWT and returns structured identity claims.
 func (v *Verifier) Verify(ctx context.Context, token string) Result {
+	return v.VerifyWithNonce(ctx, token, "")
+}
+
+// VerifyWithNonce validates a compact JWS/JWT and, when expectedNonce is
+// non-empty, requires the token's nonce claim to be a string matching it.
+func (v *Verifier) VerifyWithNonce(ctx context.Context, token, expectedNonce string) Result {
 	token = strings.TrimSpace(token)
 	if token == "" {
 		return invalidResult("token is required")
@@ -293,11 +301,34 @@ func (v *Verifier) Verify(ctx context.Context, token string) Result {
 		if err != nil || !containsString(audiences, v.audience) {
 			return invalidResult("audience mismatch")
 		}
+		if len(audiences) > 1 {
+			azp, err := requiredStringClaim(claims, "azp")
+			if err != nil {
+				return invalidResult("missing azp claim for multi-audience token")
+			}
+			if azp != v.audience {
+				return invalidResult("azp mismatch")
+			}
+		}
 	}
 
 	subject, err := requiredStringClaim(claims, "sub")
 	if err != nil {
 		return invalidResult("%v", err)
+	}
+
+	if expectedNonce != "" {
+		rawNonce, ok := claims["nonce"]
+		if !ok || len(rawNonce) == 0 || string(rawNonce) == "null" {
+			return invalidResult("missing nonce claim")
+		}
+		var nonce string
+		if err := json.Unmarshal(rawNonce, &nonce); err != nil {
+			return invalidResult("missing nonce claim")
+		}
+		if subtle.ConstantTimeCompare([]byte(nonce), []byte(expectedNonce)) != 1 {
+			return invalidResult("nonce mismatch")
+		}
 	}
 
 	signature, err := base64.RawURLEncoding.DecodeString(parts[2])
@@ -557,6 +588,55 @@ func (v *Verifier) getKeys(ctx context.Context, forceRefresh bool) ([]verificati
 		}
 		if loaded {
 			return keys, nil
+		}
+	}
+}
+
+// getDiscovery returns the cached discovery document, fetching it when absent
+// or expired. It shares the refresh coordination lock with getKeys so only one
+// metadata fetch is in flight at a time.
+func (v *Verifier) getDiscovery(ctx context.Context) (*discoveryDocument, error) {
+	for {
+		v.mu.Lock()
+		now := v.now()
+		if v.discovery != nil && !v.metadataExpired(v.discoveryFetched, now) {
+			doc := *v.discovery
+			v.mu.Unlock()
+			return &doc, nil
+		}
+		if v.refreshing != nil {
+			wait := v.refreshing
+			v.mu.Unlock()
+			select {
+			case <-wait:
+				continue
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+
+		refreshCh := make(chan struct{})
+		v.refreshing = refreshCh
+		v.mu.Unlock()
+
+		newDiscovery, fetchErr := v.fetchDiscovery(ctx)
+
+		v.mu.Lock()
+		if fetchErr == nil && newDiscovery != nil {
+			v.discovery = newDiscovery
+			v.discoveryFetched = v.now()
+		}
+		v.refreshing = nil
+		close(refreshCh)
+		doc := v.discovery
+		v.mu.Unlock()
+
+		if fetchErr != nil {
+			return nil, fetchErr
+		}
+		if doc != nil {
+			copyDoc := *doc
+			return &copyDoc, nil
 		}
 	}
 }

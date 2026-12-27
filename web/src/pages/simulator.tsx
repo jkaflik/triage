@@ -1,7 +1,7 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { cn } from "cn";
 import { FastForwardIcon, FlaskConicalIcon, RotateCcwIcon, ShieldCheckIcon, TriangleAlertIcon } from "lucide-react";
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { Link, useLocation } from "wouter";
 import { Countdown, EscalationLadder, escalationState } from "@/components/escalation";
 import { SwitchField, TextField } from "@/components/forms";
@@ -12,13 +12,15 @@ import { Button } from "@/components/ui/button";
 import { Field, FieldDescription, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { evaluateRouting, isClosed, minuteOfDayUtc, SEVERITIES } from "@/lib/domain";
-import { CHANNEL_LABEL, DELIVERY_LABEL, duration, plural, sourceLabel, time } from "@/lib/format";
+import { channelLabel, deliveryLabel, duration, severityLabel, sourceLabel, time } from "@/lib/format";
 import { serverNow } from "@/lib/http";
+import { useI18n } from "@/lib/i18n";
 import { refreshIncident, storeIncident, useCommand, useDirectory, useIncident, useIncidents, useRules, useSmsStatus, useSources } from "@/lib/queries";
 import type { DispatchedNotification, Incident, IncidentDetail, Severity, SignalKind, TickResult } from "@/lib/types";
 import { useAck } from "./incidents";
 
 interface Scenario {
+  id: string;
   label: string;
   source_type: string;
   severity: Severity;
@@ -27,20 +29,48 @@ interface Scenario {
   attributes: string;
 }
 
-const SCENARIOS: Scenario[] = [
-  { label: "Person at the door", source_type: "frigate", severity: "Critical", title: "Person at front entrance", summary: "Someone has been at the door for a minute.", attributes: "camera=front-entrance\nlabel=person\nzones=front-entrance" },
-  { label: "Server problem", source_type: "alertmanager", severity: "High", title: "API error rate above 5%", summary: "Errors have been rising for 10 minutes.", attributes: "alertname=HighErrorRate\nservice=api" },
-  { label: "Minor movement", source_type: "frigate", severity: "Info", title: "Movement by the side gate", summary: "Short motion, no person seen.", attributes: "camera=side-gate\nlabel=cat\nzones=side-gate" },
-];
-const FIRST = SCENARIOS[0] as Scenario;
-
 const parseAttributes = (text: string) =>
   Object.fromEntries(text.split("\n").flatMap((l) => (l.indexOf("=") > 0 ? [[l.slice(0, l.indexOf("=")).trim(), l.slice(l.indexOf("=") + 1).trim()]] : [])));
 
 function StartForm() {
   const [, navigate] = useLocation();
   const queryClient = useQueryClient();
-  const [form, setForm] = useState<Scenario>(FIRST);
+  const { locale, t } = useI18n();
+
+  const scenarios = useMemo<Scenario[]>(
+    () => [
+      {
+        id: "door",
+        label: t("simulator.scenarioDoorLabel"),
+        source_type: "frigate",
+        severity: "Critical",
+        title: t("simulator.scenarioDoorTitle"),
+        summary: t("simulator.scenarioDoorSummary"),
+        attributes: "camera=front-entrance\nlabel=person\nzones=front-entrance",
+      },
+      {
+        id: "server",
+        label: t("simulator.scenarioServerLabel"),
+        source_type: "alertmanager",
+        severity: "High",
+        title: t("simulator.scenarioServerTitle"),
+        summary: t("simulator.scenarioServerSummary"),
+        attributes: "alertname=HighErrorRate\nservice=api",
+      },
+      {
+        id: "motion",
+        label: t("simulator.scenarioMotionLabel"),
+        source_type: "frigate",
+        severity: "Info",
+        title: t("simulator.scenarioMotionTitle"),
+        summary: t("simulator.scenarioMotionSummary"),
+        attributes: "camera=side-gate\nlabel=cat\nzones=side-gate",
+      },
+    ],
+    [t],
+  );
+
+  const [form, setForm] = useState<Scenario>(() => scenarios[0]!);
   const [dryRun, setDryRun] = useState(true);
   const [speed, setSpeed] = useState("10");
   const rules = useRules().data ?? [];
@@ -63,7 +93,7 @@ function StartForm() {
         time_scale: Number(speed),
       }),
     {
-      success: "Drill started.",
+      success: () => t("simulator.startedToast"),
       onDone: (incident) => {
         storeIncident(queryClient, incident);
         navigate(`/simulator/${incident.id}`);
@@ -80,10 +110,10 @@ function StartForm() {
         }}
         className="flex flex-col gap-5 p-5"
       >
-        <h2 className="text-lg font-semibold tracking-[-0.012em]">Start a drill</h2>
-        <div className="flex flex-wrap gap-1.5" role="group" aria-label="Scenarios">
-          {SCENARIOS.map((s) => (
-            <Button key={s.label} type="button" size="sm" variant={form.title === s.title ? "secondary" : "outline"} onClick={() => setForm(s)}>
+        <h2 className="text-lg font-semibold tracking-[-0.012em]">{t("simulator.startHeading")}</h2>
+        <div className="flex flex-wrap gap-1.5" role="group" aria-label={t("simulator.scenariosAria")}>
+          {scenarios.map((s) => (
+            <Button key={s.id} type="button" size="sm" variant={form.id === s.id ? "secondary" : "outline"} onClick={() => setForm(s)}>
               {s.label}
             </Button>
           ))}
@@ -91,32 +121,36 @@ function StartForm() {
         <FieldGroup>
           <div className="grid gap-5 sm:grid-cols-2">
             <Field>
-              <FieldLabel htmlFor="sim-source">Pretend it came from</FieldLabel>
-              <Picker id="sim-source" value={form.source_type} options={sourceTypes.map((s) => ({ value: s, label: sourceLabel(s) }))} onChange={(source_type) => patch({ source_type })} />
+              <FieldLabel htmlFor="sim-source">{t("simulator.pretendFrom")}</FieldLabel>
+              <Picker id="sim-source" value={form.source_type} options={sourceTypes.map((s) => ({ value: s, label: sourceLabel(s, locale) }))} onChange={(source_type) => patch({ source_type })} />
             </Field>
             <Field>
-              <FieldLabel htmlFor="sim-severity">Severity</FieldLabel>
+              <FieldLabel htmlFor="sim-severity">{t("common.severity")}</FieldLabel>
               <Picker id="sim-severity" value={form.severity} options={SEVERITIES.map((s) => ({ value: s, label: <SeverityLabel severity={s} /> }))} onChange={(severity) => patch({ severity })} />
             </Field>
           </div>
-          <TextField id="sim-title" label="Title" value={form.title} onChange={(title) => patch({ title })} />
-          <TextField id="sim-summary" label="Summary" value={form.summary} onChange={(summary) => patch({ summary })} />
-          <TextField id="sim-attributes" label="Attributes, one per line" multiline={3} mono value={form.attributes} onChange={(attributes) => patch({ attributes })} />
+          <TextField id="sim-title" label={t("common.title")} value={form.title} onChange={(title) => patch({ title })} />
+          <TextField id="sim-summary" label={t("common.summary")} value={form.summary} onChange={(summary) => patch({ summary })} />
+          <TextField id="sim-attributes" label={t("simulator.attributesLabel")} multiline={3} mono value={form.attributes} onChange={(attributes) => patch({ attributes })} />
           <Field>
-            <FieldLabel>Speed</FieldLabel>
-            <ToggleGroup type="single" variant="outline" value={speed} onValueChange={(v) => v && setSpeed(v)} aria-label="Speed">
+            <FieldLabel>{t("simulator.speedLabel")}</FieldLabel>
+            <ToggleGroup type="single" variant="outline" value={speed} onValueChange={(v) => v && setSpeed(v)} aria-label={t("simulator.speedLabel")}>
               {["1", "10", "60"].map((s) => (
                 <ToggleGroupItem key={s} value={s}>
-                  {s === "1" ? "Real time" : `${s}×`}
+                  {s === "1" ? t("simulator.speedRealTime") : t("common.speedShort", { scale: s })}
                 </ToggleGroupItem>
               ))}
             </ToggleGroup>
-            <FieldDescription>{speed === "1" ? "Waits are as long as in a real incident." : `A 10-minute wait takes ${duration(600_000 / Number(speed))}.`}</FieldDescription>
+            <FieldDescription>
+              {speed === "1"
+                ? t("simulator.speedRealTimeDesc")
+                : t("simulator.speedScaledDesc", { duration: duration(600_000 / Number(speed), locale) })}
+            </FieldDescription>
           </Field>
           <SwitchField
             id="sim-dry"
-            label="Dry run"
-            description={dryRun ? "Records every message without sending anything." : "Pushes go to real iPhones. Texts go to the test phone only."}
+            label={t("common.dryRun")}
+            description={dryRun ? t("simulator.dryRunDescOn") : t("simulator.dryRunDescOff")}
             checked={dryRun}
             onChange={setDryRun}
           />
@@ -124,15 +158,17 @@ function StartForm() {
         <p className="border-t pt-4 text-sm text-muted-foreground">
           {path ? (
             <>
-              Your rules send this through <span className="font-medium text-foreground">{path.name}</span>, because “{rule?.name}” matches.
+              {t("simulator.routesThrough")}
+              <span className="font-medium text-foreground">{path.name}</span>
+              {t("simulator.routesBecause", { rule: rule?.name ?? "" })}
             </>
           ) : (
-            "No routing rule matches this signal, so the drill will not page anyone."
+            t("simulator.routesNone")
           )}
         </p>
         <CommandButton scope="simulator:write" type="submit" pending={start.isPending} disabled={!form.title.trim()}>
           {!start.isPending && <FlaskConicalIcon data-icon="inline-start" />}
-          Start drill
+          {t("simulator.startButton")}
         </CommandButton>
       </form>
     </Panel>
@@ -141,22 +177,23 @@ function StartForm() {
 
 /** What each fast-forward sent, newest first. The server only reports this in the tick response. */
 function DispatchLog({ entries }: { entries: (DispatchedNotification & { at: number })[] }) {
+  const { locale, t } = useI18n();
   if (!entries.length) return null;
   return (
     <div className="flex flex-col gap-3 border-t pt-5">
-      <h3 className="font-semibold">Messages from fast-forwarding</h3>
+      <h3 className="font-semibold">{t("simulator.dispatchHeading")}</h3>
       <ul className="flex flex-col gap-3 text-sm">
         {entries.map((d, i) => (
           <li key={i} className="flex flex-col gap-0.5">
             <span className="flex flex-wrap items-baseline gap-x-2">
               <span className="font-medium">
-                {CHANNEL_LABEL[d.channel]} to {d.destination}
+                {t("channel.to", { channel: channelLabel(d.channel, locale), names: d.destination })}
               </span>
               <span className="text-xs text-muted-foreground">
-                {DELIVERY_LABEL[d.status]}
-                {d.redirected && `, redirected from ${d.original_destination}`}
+                {deliveryLabel(d.status, locale)}
+                {d.redirected && t("simulator.redirectedFrom", { phone: d.original_destination })}
               </span>
-              <span className="ml-auto text-xs text-muted-foreground tabular-nums">{time(d.at)}</span>
+              <span className="ml-auto text-xs text-muted-foreground tabular-nums">{time(d.at, locale)}</span>
             </span>
             <span className="text-muted-foreground">{d.body}</span>
           </li>
@@ -170,14 +207,15 @@ function DrillConsole({ detail }: { detail: IncidentDetail }) {
   const { incident } = detail;
   const queryClient = useQueryClient();
   const { paths } = useDirectory();
+  const { locale, t, tp } = useI18n();
   const [log, setLog] = useState<(DispatchedNotification & { at: number })[]>([]);
   const [severity, setSeverity] = useState<Severity>(incident.severity);
   const state = escalationState(detail, paths);
   const open = !isClosed(incident.status);
 
   const ack = useAck();
-  const finish = useCommand((c) => c.command<Incident>("POST", `/api/incidents/${incident.id}/resolve`, { note: "Drill finished" }), {
-    success: "Drill finished.",
+  const finish = useCommand((c) => c.command<Incident>("POST", `/api/incidents/${incident.id}/resolve`, { note: t("simulator.drillFinishedNote") }), {
+    success: () => t("simulator.drillFinishedToast"),
     onDone: (next) => {
       storeIncident(queryClient, next);
       refreshIncident(queryClient, next.id);
@@ -188,7 +226,12 @@ function DrillConsole({ detail }: { detail: IncidentDetail }) {
       c.command<Incident>("POST", `/api/test-incidents/${incident.id}/signals`, {
         kind,
         severity: kind === "Update" ? severity : incident.severity,
-        title: kind === "Update" ? `${incident.title} (update)` : kind === "Clear" ? "Source cleared" : "Source suppressed this",
+        title:
+          kind === "Update"
+            ? t("simulator.updateSuffix", { title: incident.title })
+            : kind === "Clear"
+              ? t("simulator.clearTitle")
+              : t("simulator.suppressTitle"),
       }),
     {
       onDone: (next) => {
@@ -198,7 +241,14 @@ function DrillConsole({ detail }: { detail: IncidentDetail }) {
     },
   );
   const tick = useCommand((c, advance_ms: number) => c.command<TickResult>("POST", "/api/test-incidents/tick", { advance_ms }), {
-    success: (r) => (r.steps_executed ? `${plural(r.steps_executed, "step")} ran.` : "No step was due in that time."),
+    success: (r) =>
+      r.steps_executed
+        ? tp(r.steps_executed, {
+            one: "simulator.stepsRanOne",
+            few: "simulator.stepsRanFew",
+            many: "simulator.stepsRanMany",
+          })
+        : t("simulator.noStepDue"),
     onDone: (r) => {
       setLog((l) => [...r.dispatches.map((d) => ({ ...d, at: serverNow() })).reverse(), ...l]);
       refreshIncident(queryClient, incident.id);
@@ -206,9 +256,9 @@ function DrillConsole({ detail }: { detail: IncidentDetail }) {
   });
 
   const ticks: [string, () => number][] = [
-    ...(state?.dueMs ? ([["To the next step", () => Math.max(0, (state.dueMs ?? 0) - serverNow()) + 50]] as [string, () => number][]) : []),
-    ["10 seconds", () => 10_000],
-    ["1 minute", () => 60_000],
+    ...(state?.dueMs ? ([[t("simulator.tickNextStep"), () => Math.max(0, (state.dueMs ?? 0) - serverNow()) + 50]] as [string, () => number][]) : []),
+    [t("simulator.tick10s"), () => 10_000],
+    [t("simulator.tick1m"), () => 60_000],
   ];
 
   return (
@@ -218,16 +268,17 @@ function DrillConsole({ detail }: { detail: IncidentDetail }) {
           <TestBadge />
           <StatusBadge status={incident.status} />
           {open && <ActivityIndicator incident={incident} />}
-          <Badge variant="outline">{incident.dry_run ? "Dry run" : "Sends for real"}</Badge>
-          {incident.time_scale > 1 && <Badge variant="outline">{incident.time_scale}× speed</Badge>}
+          <Badge variant="outline">{incident.dry_run ? t("common.dryRun") : t("common.sendsForReal")}</Badge>
+          {incident.time_scale > 1 && <Badge variant="outline">{t("common.speed", { scale: incident.time_scale })}</Badge>}
           <Link href={`/incidents/${incident.id}`} className="ml-auto text-sm font-medium underline underline-offset-4">
-            Open incident
+            {t("simulator.openIncident")}
           </Link>
         </div>
         <h2 className="text-xl font-semibold tracking-[-0.018em]">{incident.title}</h2>
         {state?.dueMs != null && (
           <p className="text-muted-foreground">
-            Next step in <Countdown dueMs={state.dueMs} className="text-foreground" />
+            {t("simulator.nextStepIn")}
+            <Countdown dueMs={state.dueMs} className="text-foreground" />
           </p>
         )}
       </div>
@@ -236,38 +287,45 @@ function DrillConsole({ detail }: { detail: IncidentDetail }) {
           {open ? (
             <>
               <div className="flex flex-col gap-2.5">
-                <h3 className="font-semibold">Respond</h3>
+                <h3 className="font-semibold">{t("simulator.respond")}</h3>
                 <div className="flex flex-wrap gap-2">
                   {incident.status === "New" && (
                     <CommandButton scope="incidents:write" size="sm" pending={ack.isPending} onClick={() => ack.mutate(incident)}>
-                      Acknowledge
+                      {t("incidents.acknowledge")}
                     </CommandButton>
                   )}
                   <CommandButton scope="incidents:write" size="sm" variant="outline" pending={finish.isPending} onClick={() => finish.mutate()}>
-                    Finish drill
+                    {t("simulator.finishDrill")}
                   </CommandButton>
                 </div>
               </div>
               <div className="flex flex-col gap-2.5">
-                <h3 className="font-semibold">Send a signal</h3>
-                <p className="text-sm text-muted-foreground">Act as the source and see what the incident does.</p>
+                <h3 className="font-semibold">{t("simulator.sendSignal")}</h3>
+                <p className="text-sm text-muted-foreground">{t("simulator.sendSignalDesc")}</p>
                 <div className="flex flex-wrap gap-2">
-                  <Picker size="sm" className="w-32" aria-label="Update severity" value={severity} options={SEVERITIES.map((s) => ({ value: s, label: s }))} onChange={setSeverity} />
+                  <Picker
+                    size="sm"
+                    className="w-36"
+                    aria-label={t("simulator.updateSeverityAria")}
+                    value={severity}
+                    options={SEVERITIES.map((s) => ({ value: s, label: severityLabel(s, locale) }))}
+                    onChange={setSeverity}
+                  />
                   <CommandButton scope="simulator:write" size="sm" variant="outline" disabled={signal.isPending} onClick={() => signal.mutate("Update")}>
-                    Update
+                    {t("simulator.signalUpdate")}
                   </CommandButton>
-                  <CommandButton scope="simulator:write" size="sm" variant="outline" disabled={signal.isPending} title="The problem has stopped" onClick={() => signal.mutate("Clear")}>
-                    Clear
+                  <CommandButton scope="simulator:write" size="sm" variant="outline" disabled={signal.isPending} title={t("simulator.signalClearTitle")} onClick={() => signal.mutate("Clear")}>
+                    {t("simulator.signalClear")}
                   </CommandButton>
-                  <CommandButton scope="simulator:write" size="sm" variant="outline" disabled={signal.isPending} title="Called off, for example by disarming the alarm. Only works in the grace period." onClick={() => signal.mutate("Suppress")}>
-                    Suppress
+                  <CommandButton scope="simulator:write" size="sm" variant="outline" disabled={signal.isPending} title={t("simulator.signalSuppressTitle")} onClick={() => signal.mutate("Suppress")}>
+                    {t("simulator.signalSuppress")}
                   </CommandButton>
                 </div>
               </div>
               {incident.status === "New" && (
                 <div className="flex flex-col gap-2.5">
-                  <h3 className="font-semibold">Fast-forward</h3>
-                  <p className="text-sm text-muted-foreground">Runs the steps due in that time. Real incidents are not affected.</p>
+                  <h3 className="font-semibold">{t("simulator.fastForward")}</h3>
+                  <p className="text-sm text-muted-foreground">{t("simulator.fastForwardDesc")}</p>
                   <div className="flex flex-wrap gap-2">
                     {ticks.map(([label, ms]) => (
                       <CommandButton key={label} scope="simulator:write" size="sm" variant="outline" disabled={tick.isPending} onClick={() => tick.mutate(ms())}>
@@ -282,12 +340,20 @@ function DrillConsole({ detail }: { detail: IncidentDetail }) {
           ) : (
             <div className="flex flex-col items-start gap-3">
               <p className="text-muted-foreground">
-                This drill is over. It ran for {duration((incident.closed_at_ms ?? incident.updated_at_ms) - incident.created_at_ms)} and sent {plural(detail.delivery_attempts.length, "message")}.
+                {tp(
+                  detail.delivery_attempts.length,
+                  {
+                    one: "simulator.drillOverOne",
+                    few: "simulator.drillOverFew",
+                    many: "simulator.drillOverMany",
+                  },
+                  { duration: duration((incident.closed_at_ms ?? incident.updated_at_ms) - incident.created_at_ms, locale) },
+                )}
               </p>
               <Button variant="outline" size="sm" asChild>
                 <Link href="/simulator">
                   <RotateCcwIcon data-icon="inline-start" />
-                  Start another
+                  {t("simulator.startAnother")}
                 </Link>
               </Button>
             </div>
@@ -295,7 +361,7 @@ function DrillConsole({ detail }: { detail: IncidentDetail }) {
           <DispatchLog entries={log} />
         </div>
         <div className="border-t p-5 md:border-t-0">
-          <h3 className="mb-4 font-semibold">Escalation</h3>
+          <h3 className="mb-4 font-semibold">{t("incident.escalation")}</h3>
           <EscalationLadder detail={detail} />
         </div>
       </div>
@@ -311,36 +377,37 @@ function DrillView({ id }: { id: string }) {
 export function SimulatorPage({ id }: { id?: string }) {
   const drills = (useIncidents().data ?? []).filter((i) => i.is_test);
   const sms = useSmsStatus().data;
+  const { t } = useI18n();
   return (
     <Page>
-      <PageHeader title="Simulator" description="Practise an incident from first signal to resolution, using your real rules and paths.">
+      <PageHeader title={t("simulator.title")} description={t("simulator.description")}>
         {id && (
           <Button variant="outline" asChild>
             <Link href="/simulator">
               <FlaskConicalIcon data-icon="inline-start" />
-              New drill
+              {t("simulator.newDrill")}
             </Link>
           </Button>
         )}
       </PageHeader>
       {sms && (
         <p className={cn("flex items-start gap-2.5 text-sm", sms.test_redirect_phone_configured ? "text-muted-foreground" : "text-warning")}>
-          {sms.test_redirect_phone_configured ? <ShieldCheckIcon className="mt-0.5 size-4 shrink-0 text-ok" aria-hidden="true" /> : <TriangleAlertIcon className="mt-0.5 size-4 shrink-0" aria-hidden="true" />}
+          {sms.test_redirect_phone_configured ? <ShieldCheckIcon className="mt-0.5 size-4 shrink-0 text-ok" aria-hidden="true" /> : <TriangleAlertIcon className="mt-0.5 size-4 shrink-0 text-critical" aria-hidden="true" />}
           <span>
             <span className="mr-2 inline-flex align-middle">
               <TestBadge />
             </span>
-            {sms.test_redirect_phone_configured ? "Drills never text your contacts. Every text goes to the test phone and starts with [TEST]." : "No test phone is set, so the server blocks every text in a drill. SMS steps will show as failed."}
+            {sms.test_redirect_phone_configured ? t("simulator.smsGuarded") : t("simulator.smsBlocked")}
           </span>
         </p>
       )}
       <div className="grid items-start gap-8 lg:grid-cols-[minmax(0,1fr)_17rem]">
         {id ? <DrillView id={id} /> : <StartForm />}
         <section className="flex flex-col gap-2.5">
-          <h2 className="font-semibold">Recent drills</h2>
+          <h2 className="font-semibold">{t("simulator.recentDrills")}</h2>
           {drills.length === 0 ? (
             <Panel>
-              <EmptyState title="No drills yet" />
+              <EmptyState title={t("simulator.noDrills")} />
             </Panel>
           ) : (
             <Panel className="overflow-hidden">
@@ -352,7 +419,8 @@ export function SimulatorPage({ id }: { id?: string }) {
                       <span className="flex min-w-0 flex-col">
                         <span className="truncate font-medium">{d.title}</span>
                         <span className="text-muted-foreground">
-                          {isClosed(d.status) ? "Finished" : d.status === "Acked" ? "Acknowledged" : "Running"}, <TimeAgo ms={d.created_at_ms} />
+                          {isClosed(d.status) ? t("simulator.statusFinished") : d.status === "Acked" ? t("simulator.statusAcked") : t("simulator.statusRunning")},{" "}
+                          <TimeAgo ms={d.created_at_ms} />
                         </span>
                       </span>
                     </Link>

@@ -13,8 +13,10 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { Field, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { Textarea } from "@/components/ui/textarea";
 import { isClosed, planCancels } from "@/lib/domain";
-import { actorLabel, duration, fullTime, listOf, plural, sourceLabel } from "@/lib/format";
+import { actorLabel, duration, formatNumber, fullTime, listOf, sourceLabel } from "@/lib/format";
+import { useI18n } from "@/lib/i18n";
 import { refreshIncident, storeIncident, useCommand, useDirectory, useIncident, useOperations, useRules, useTimeline, useTroubleshootUrl } from "@/lib/queries";
+import { useCan, useIsAdmin } from "@/lib/session";
 import type { FalseAlarmResult, Incident, IncidentDetail } from "@/lib/types";
 import { useAck } from "./incidents";
 
@@ -50,6 +52,7 @@ function ActionDialog({ trigger, title, consequence, confirm, notePlaceholder, p
   onConfirm: (note: string) => Promise<unknown>;
   children?: ReactNode;
 }) {
+  const { t } = useI18n();
   const [open, setOpen] = useState(false);
   const [note, setNote] = useState("");
   const submit = (e: FormEvent) => {
@@ -74,13 +77,13 @@ function ActionDialog({ trigger, title, consequence, confirm, notePlaceholder, p
           <FieldGroup>
             {children}
             <Field>
-              <FieldLabel htmlFor="action-note">Note (optional)</FieldLabel>
+              <FieldLabel htmlFor="action-note">{t("incident.noteOptional")}</FieldLabel>
               <Textarea id="action-note" rows={3} placeholder={notePlaceholder} value={note} onChange={(e) => setNote(e.target.value)} />
             </Field>
           </FieldGroup>
           <DialogFooter>
             <Button type="button" variant="outline" onClick={() => setOpen(false)}>
-              Cancel
+              {t("common.cancel")}
             </Button>
             <CommandButton scope="incidents:write" type="submit" pending={pending}>
               {confirm}
@@ -93,10 +96,10 @@ function ActionDialog({ trigger, title, consequence, confirm, notePlaceholder, p
 }
 
 const SILENCE_HOURS = [
-  { value: "1", label: "1 hour" },
-  { value: "4", label: "4 hours" },
-  { value: "24", label: "1 day" },
-  { value: "168", label: "1 week" },
+  { value: "1", key: "incident.silence1h" },
+  { value: "4", key: "incident.silence4h" },
+  { value: "24", key: "incident.silence1d" },
+  { value: "168", key: "incident.silence1w" },
 ] as const;
 
 function Actions({ detail }: { detail: IncidentDetail }) {
@@ -105,6 +108,7 @@ function Actions({ detail }: { detail: IncidentDetail }) {
   const { paths, contactName } = useDirectory();
   const summarize = useStepSummary();
   const operations = useOperations().data;
+  const { locale, t, tp } = useI18n();
   const [hours, setHours] = useState<(typeof SILENCE_HOURS)[number]["value"]>("4");
   const path = `/api/incidents/${incident.id}`;
   const settle = (next: Incident) => {
@@ -113,26 +117,42 @@ function Actions({ detail }: { detail: IncidentDetail }) {
   };
 
   const ack = useAck();
-  const resolve = useCommand((c, note: string) => c.command<Incident>("POST", `${path}/resolve`, { note }), { success: "Resolved.", onDone: settle });
+  const resolve = useCommand((c, note: string) => c.command<Incident>("POST", `${path}/resolve`, { note }), {
+    success: () => t("incident.resolvedToast"),
+    onDone: settle,
+  });
   const falseAlarm = useCommand((c, note: string) => c.command<FalseAlarmResult>("POST", `${path}/false-alarm`, { note }), {
-    success: (r) => (r.cancels_dispatched ? `Marked as a false alarm. ${plural(r.cancels_dispatched, "person", "people")} notified.` : "Marked as a false alarm."),
+    success: (r) =>
+      r.cancels_dispatched
+        ? tp(r.cancels_dispatched, {
+            one: "incident.falseAlarmToastNotifiedOne",
+            few: "incident.falseAlarmToastNotifiedFew",
+            many: "incident.falseAlarmToastNotifiedMany",
+          })
+        : t("incident.falseAlarmToast"),
     onDone: (r) => settle(r.incident),
   });
-  const escalate = useCommand((c, note: string) => c.command<IncidentDetail>("POST", `${path}/escalate`, { note }), {
-    success: "Next step sent.",
-    onDone: () => refreshIncident(queryClient, incident.id),
+  const escalate = useCommand((c, note: string) => c.command<Incident>("POST", `${path}/escalate`, { note }), {
+    success: () => t("incident.escalatedToast"),
+    onDone: settle,
   });
   const silence = useCommand(
     (c, comment: string) =>
       c.command<{ dispatched: boolean }>("POST", "/api/ops/alertmanager_create_silence", {
         incident_id: incident.id,
         duration_sec: Number(hours) * 3600,
-        ...(comment ? { comment } : {}),
+        comment,
       }),
-    { success: (r) => (r.dispatched ? "Silence requested. Check Alertmanager to confirm it." : "Nothing was silenced: this server has no Alertmanager address."), onDone: () => refreshIncident(queryClient, incident.id) },
+    {
+      success: (r) => (r.dispatched ? t("incident.silenceDispatched") : t("incident.silenceNoUrl")),
+      onDone: () => refreshIncident(queryClient, incident.id),
+    },
   );
 
-  const next = escalationState(detail, paths)?.next;
+  const canReadConfig = useCan("config:read");
+  const state = escalationState(detail, paths, { canReadConfig });
+  const next = state?.next;
+  const nextSummary = next ? summarize(next) : null;
   const cancels = planCancels(attempts);
   const link = useTroubleshootLink(incident);
   const canSilence = incident.source_type === "alertmanager" || "alertname" in incident.attributes;
@@ -144,7 +164,7 @@ function Actions({ detail }: { detail: IncidentDetail }) {
       {incident.status === "New" && (
         <CommandButton scope="incidents:write" pending={ack.isPending} onClick={() => ack.mutate(incident)}>
           {!ack.isPending && <CheckIcon data-icon="inline-start" />}
-          Acknowledge
+          {t("incidents.acknowledge")}
         </CommandButton>
       )}
       {open && (
@@ -152,13 +172,13 @@ function Actions({ detail }: { detail: IncidentDetail }) {
           trigger={
             <CommandButton scope="incidents:write" variant={incident.status === "Acked" ? "default" : "outline"}>
               <CheckCheckIcon data-icon="inline-start" />
-              Resolve
+              {t("incident.resolve")}
             </CommandButton>
           }
-          title="Resolve this incident?"
-          consequence={incident.status === "New" ? "Paging stops and the incident closes." : "The incident closes. It cannot be reopened."}
-          confirm="Resolve"
-          notePlaceholder="What fixed it?"
+          title={t("incident.resolveTitle")}
+          consequence={incident.status === "New" ? t("incident.resolveDescNew") : t("incident.resolveDescAcked")}
+          confirm={t("incident.resolve")}
+          notePlaceholder={t("incident.resolvePlaceholder")}
           pending={resolve.isPending}
           onConfirm={resolve.mutateAsync}
         />
@@ -168,33 +188,39 @@ function Actions({ detail }: { detail: IncidentDetail }) {
           trigger={
             <CommandButton scope="incidents:write" variant="outline">
               <Undo2Icon data-icon="inline-start" />
-              False alarm
+              {t("incident.falseAlarm")}
             </CommandButton>
           }
-          title="Mark as a false alarm?"
+          title={t("incident.falseAlarmTitle")}
           consequence={
             cancels.length
-              ? `Paging stops and the incident closes. ${listOf(cancels.map((a) => contactName(a.contact_id)))} will be told it was a false alarm.`
-              : "Paging stops and the incident closes. Nobody needs a cancellation message."
+              ? t("incident.falseAlarmDescCancels", { names: listOf(cancels.map((a) => contactName(a.contact_id)), locale) })
+              : t("incident.falseAlarmDescNoCancels")
           }
-          confirm="Mark false alarm"
-          notePlaceholder="What was it?"
+          confirm={t("incident.falseAlarmConfirm")}
+          notePlaceholder={t("incident.falseAlarmPlaceholder")}
           pending={falseAlarm.isPending}
           onConfirm={falseAlarm.mutateAsync}
         />
       )}
-      {next && (
+      {state?.canEscalate && (
         <ActionDialog
           trigger={
             <CommandButton scope="incidents:write" variant="outline">
               <FastForwardIcon data-icon="inline-start" />
-              Escalate now
+              {t("incident.escalateNow")}
             </CommandButton>
           }
-          title="Run the next step now?"
-          consequence={`This sends a ${summarize(next).channel === "SMS" ? "text" : summarize(next).channel.toLowerCase()} to ${summarize(next).names} without waiting.`}
-          confirm="Escalate now"
-          notePlaceholder="Why now?"
+          title={t("incident.escalateTitle")}
+          consequence={
+            nextSummary
+              ? nextSummary.channelKind === "HardwareSms"
+                ? t("incident.escalateDescSms", { names: nextSummary.names })
+                : t("incident.escalateDescOther", { channel: nextSummary.channel.toLowerCase(), names: nextSummary.names })
+              : t("incident.escalateDescGeneric")
+          }
+          confirm={t("incident.escalateNow")}
+          notePlaceholder={t("incident.escalatePlaceholder")}
           pending={escalate.isPending}
           onConfirm={escalate.mutateAsync}
         />
@@ -206,22 +232,22 @@ function Actions({ detail }: { detail: IncidentDetail }) {
               scope="incidents:write"
               variant="outline"
               disabled={!silenceSupported}
-              title={silenceSupported ? undefined : "This server does not offer Alertmanager silences"}
+              title={silenceSupported ? undefined : t("incident.silenceUnsupported")}
             >
               <BellOffIcon data-icon="inline-start" />
-              Silence alert
+              {t("incident.silenceAlert")}
             </CommandButton>
           }
-          title="Silence this alert in Alertmanager?"
-          consequence="Alertmanager stops sending it for the chosen time. This incident stays open."
-          confirm="Silence"
-          notePlaceholder="Shown in Alertmanager"
+          title={t("incident.silenceTitle")}
+          consequence={t("incident.silenceDesc")}
+          confirm={t("incident.silenceConfirm")}
+          notePlaceholder={t("incident.silencePlaceholder")}
           pending={silence.isPending}
           onConfirm={silence.mutateAsync}
         >
           <Field>
-            <FieldLabel htmlFor="silence-hours">For how long</FieldLabel>
-            <Picker id="silence-hours" value={hours} onChange={setHours} options={SILENCE_HOURS} />
+            <FieldLabel htmlFor="silence-hours">{t("incident.silenceDuration")}</FieldLabel>
+            <Picker id="silence-hours" value={hours} onChange={setHours} options={SILENCE_HOURS.map((o) => ({ value: o.value, label: t(o.key) }))} />
           </Field>
         </ActionDialog>
       )}
@@ -229,7 +255,7 @@ function Actions({ detail }: { detail: IncidentDetail }) {
         <Button variant="outline" asChild>
           <a href={link} target="_blank" rel="noreferrer">
             <ExternalLinkIcon data-icon="inline-start" />
-            Troubleshoot
+            {t("incident.troubleshoot")}
           </a>
         </Button>
       )}
@@ -241,39 +267,69 @@ function Actions({ detail }: { detail: IncidentDetail }) {
 function ResponsePanel({ detail }: { detail: IncidentDetail }) {
   const { incident } = detail;
   const { paths } = useDirectory();
+  const canReadConfig = useCan("config:read");
   const summarize = useStepSummary();
-  const state = escalationState(detail, paths);
+  const { locale, t } = useI18n();
+  const state = escalationState(detail, paths, { canReadConfig });
 
   let title: ReactNode;
   let text: ReactNode;
   if (incident.status === "New") {
-    title = "Nobody has acknowledged this yet";
+    title = t("incident.nobodyAcked");
     if (state?.next && state.dueMs !== null) {
       const { channel, names } = summarize(state.next);
       const grace = state.run.status === "PendingGrace";
       text = (
         <>
-          {grace ? "In its grace period. " : ""}
-          {state.repeating ? "Repeats: " : "Next: "}
-          {channel} to {names} in <Countdown dueMs={state.dueMs} className="text-foreground" />
+          {grace ? t("incident.inGrace") : ""}
+          {state.repeating ? t("incident.repeatsPrefix") : t("incident.nextPrefix")}
+          {t("incidents.nextPageIn", { channel, names })}
+          <Countdown dueMs={state.dueMs} className="text-foreground" />
         </>
       );
+    } else if (state?.pending) {
+      const grace = state.run.status === "PendingGrace";
+      const stepNumber = state.run.current_step_index + 1;
+      text =
+        state.dueMs !== null ? (
+          <>
+            {grace ? t("incident.inGrace") : ""}
+            {state.repeating ? t("incident.repeatsPrefix") : t("incident.nextPrefix")}
+            {t("incident.nextStepDuePrefix", { step: stepNumber })}
+            <Countdown dueMs={state.dueMs} className="text-foreground" />
+          </>
+        ) : (
+          <>
+            {grace ? t("incident.inGrace") : ""}
+            {t("incident.escalationActiveStep", { step: stepNumber })}
+          </>
+        );
     } else {
-      text = state ? "Every escalation step has run. No more pages will go out." : "No routing rule matched, so nobody is being paged.";
+      text = state ? t("incident.allStepsRan") : t("incident.noRuleMatched");
     }
   } else if (incident.status === "Acked") {
-    title = `${incident.acked_by ?? "Someone"} is handling this`;
+    title = t("incident.isHandling", { actor: incident.acked_by ?? t("common.someone") });
     text = (
       <>
-        Acknowledged {incident.acked_at_ms ? <TimeAgo ms={incident.acked_at_ms} /> : ""}
-        {incident.acked_at_ms ? `, ${duration(incident.acked_at_ms - incident.created_at_ms)} after it opened` : ""}. Paging has stopped.
+        {t("incident.ackedPrefix")}
+        {incident.acked_at_ms ? <TimeAgo ms={incident.acked_at_ms} /> : ""}
+        {incident.acked_at_ms ? t("incident.ackedAfterOpen", { duration: duration(incident.acked_at_ms - incident.created_at_ms, locale) }) : ""}
+        {t("incident.pagingStopped")}
       </>
     );
   } else {
-    title = { Resolved: "Resolved", FalseAlarm: "False alarm", AutoSuppressed: "Suppressed before anyone was paged" }[incident.status];
+    title = {
+      Resolved: t("status.Resolved"),
+      FalseAlarm: t("status.FalseAlarm"),
+      AutoSuppressed: t("incident.autoSuppressedTitle"),
+    }[incident.status];
     text = incident.closed_at_ms && (
       <>
-        Closed by {actorLabel(incident.closed_by ?? "system:")} after {duration(incident.closed_at_ms - incident.created_at_ms)}, <TimeAgo ms={incident.closed_at_ms} />.
+        {t("incident.closedByPrefix", {
+          actor: actorLabel(incident.closed_by ?? "system:", locale),
+          duration: duration(incident.closed_at_ms - incident.created_at_ms, locale),
+        })}
+        <TimeAgo ms={incident.closed_at_ms} />.
       </>
     );
   }
@@ -295,6 +351,7 @@ function ResponsePanel({ detail }: { detail: IncidentDetail }) {
 }
 
 function NoteComposer({ incidentId }: { incidentId: string }) {
+  const { t } = useI18n();
   const [note, setNote] = useState("");
   const queryClient = useQueryClient();
   const add = useCommand((c, text: string) => c.command("POST", `/api/incidents/${incidentId}/notes`, { note: text }), {
@@ -313,8 +370,8 @@ function NoteComposer({ incidentId }: { incidentId: string }) {
       className="flex items-end gap-2 rounded-lg border bg-card p-2 focus-within:border-ring"
     >
       <Textarea
-        aria-label="Add a note"
-        placeholder="Add a note for whoever looks at this next"
+        aria-label={t("incident.addNoteAria")}
+        placeholder={t("incident.addNotePlaceholder")}
         rows={1}
         value={note}
         onChange={(e) => setNote(e.target.value)}
@@ -324,7 +381,7 @@ function NoteComposer({ incidentId }: { incidentId: string }) {
         className="min-h-8 resize-none border-0 bg-transparent px-2 py-1.5 shadow-none focus-visible:ring-0 dark:bg-transparent"
       />
       <CommandButton scope="incidents:write" type="submit" size="sm" variant="secondary" pending={add.isPending} disabled={!note.trim()}>
-        Add note
+        {t("incident.addNote")}
       </CommandButton>
     </form>
   );
@@ -341,6 +398,8 @@ function SideSection({ title, children }: { title: ReactNode; children: ReactNod
 
 function IncidentView({ detail }: { detail: IncidentDetail }) {
   const { incident } = detail;
+  const admin = useIsAdmin();
+  const { locale, t } = useI18n();
   const timeline = useTimeline(incident.id);
   const { paths } = useDirectory();
   const rule = useRules().data?.find((r) => r.id === incident.routing_rule_id);
@@ -357,9 +416,10 @@ function IncidentView({ detail }: { detail: IncidentDetail }) {
           <SeverityLabel severity={incident.severity} />
           {!isClosed(incident.status) && <ActivityIndicator incident={incident} />}
           {incident.is_test && <TestBadge />}
-          {incident.dry_run && <Badge variant="outline">Dry run</Badge>}
+          {incident.dry_run && <Badge variant="outline">{t("common.dryRun")}</Badge>}
           <span className="text-sm text-muted-foreground">
-            {sourceLabel(incident.source_type)}, opened <TimeAgo ms={incident.created_at_ms} />
+            {t("incident.openedMeta", { source: sourceLabel(incident.source_type, locale) })}
+            <TimeAgo ms={incident.created_at_ms} />
           </span>
         </div>
       </header>
@@ -372,18 +432,22 @@ function IncidentView({ detail }: { detail: IncidentDetail }) {
           <SideSection
             title={
               path ? (
-                <Link href={`/paths/${path.id}`} className="underline-offset-4 hover:underline">
-                  {path.name} escalation
-                </Link>
+                admin ? (
+                  <Link href={`/paths/${path.id}`} className="underline-offset-4 hover:underline">
+                    {t("incident.pathEscalation", { name: path.name })}
+                  </Link>
+                ) : (
+                  t("incident.pathEscalation", { name: path.name })
+                )
               ) : (
-                "Escalation"
+                t("incident.escalation")
               )
             }
           >
             <EscalationLadder detail={detail} />
           </SideSection>
           {incident.evidence_refs.length > 0 && (
-            <SideSection title="Evidence">
+            <SideSection title={t("incident.evidence")}>
               <ul className="flex flex-col gap-2 text-sm">
                 {incident.evidence_refs.map((e) => {
                   const url = safeUrl(e.local_path);
@@ -397,25 +461,44 @@ function IncidentView({ detail }: { detail: IncidentDetail }) {
                   );
                 })}
               </ul>
-              <p className="text-xs text-muted-foreground">Media stays on your network. Notifications never include it.</p>
+              <p className="text-xs text-muted-foreground">{t("incident.evidencePrivacy")}</p>
             </SideSection>
           )}
-          <SideSection title="Details">
+          <SideSection title={t("incident.details")}>
             <Facts
               items={[
-                ["Incident", <span className="inline-flex max-w-full items-center gap-1"><code className="truncate font-mono text-xs" title={incident.id}>{incident.id}</code><CopyButton text={incident.id} label="Copy incident id" /></span>],
-                ["Source", `${sourceLabel(incident.source_type)} (${incident.source_id || "default"})`],
-                ["Routed by", rule ? <Link href="/routing" className="underline underline-offset-4">{rule.name}</Link> : (incident.routing_rule_id ?? "No rule")],
-                ["Opened", fullTime(incident.created_at_ms)],
-                ["Last signal", <TimeAgo ms={incident.last_signal_at_ms} />],
-                ["Signals", incident.signal_count],
-                ["Correlation key", <code className="font-mono text-xs break-all">{incident.correlation_key}</code>],
-                ...(incident.time_scale > 1 ? ([["Speed", `${incident.time_scale}×`]] as [ReactNode, ReactNode][]) : []),
+                [
+                  t("incident.factIncident"),
+                  <span className="inline-flex max-w-full items-center gap-1">
+                    <code className="truncate font-mono text-xs" title={incident.id}>{incident.id}</code>
+                    <CopyButton text={incident.id} label={t("incident.copyId")} />
+                  </span>,
+                ],
+                [t("incident.factSource"), `${sourceLabel(incident.source_type, locale)} (${incident.source_id || t("incident.defaultSource")})`],
+                [
+                  t("incident.factRoutedBy"),
+                  rule ? (
+                    admin ? (
+                      <Link href="/routing" className="underline underline-offset-4">{rule.name}</Link>
+                    ) : (
+                      rule.name
+                    )
+                  ) : (
+                    incident.routing_rule_id ?? t("incident.noRule")
+                  ),
+                ],
+                [t("incident.factOpened"), fullTime(incident.created_at_ms, locale)],
+                [t("incident.factLastSignal"), <TimeAgo ms={incident.last_signal_at_ms} />],
+                [t("incident.factSignals"), formatNumber(incident.signal_count, locale)],
+                [t("incident.factCorrelationKey"), <code className="font-mono text-xs break-all">{incident.correlation_key}</code>],
+                ...(incident.time_scale > 1
+                  ? ([[t("incident.factSpeed"), t("common.speedShort", { scale: incident.time_scale })]] as [ReactNode, ReactNode][])
+                  : []),
               ]}
             />
           </SideSection>
           {attributes.length > 0 && (
-            <SideSection title="Attributes">
+            <SideSection title={t("incident.attributes")}>
               <dl className="flex flex-col gap-3 font-mono text-xs">
                 {attributes.map(([key, value]) => {
                   const url = safeUrl(value);
@@ -429,11 +512,11 @@ function IncidentView({ detail }: { detail: IncidentDetail }) {
               </dl>
             </SideSection>
           )}
-          {incident.is_test && (
+          {admin && incident.is_test && (
             <Button variant="outline" asChild>
               <Link href={`/simulator/${incident.id}`}>
                 <PlayIcon data-icon="inline-start" />
-                Open in simulator
+                {t("incident.openInSimulator")}
               </Link>
             </Button>
           )}
@@ -445,14 +528,15 @@ function IncidentView({ detail }: { detail: IncidentDetail }) {
 
 export function IncidentPage({ id }: { id: string }) {
   const query = useIncident(id);
+  const { t } = useI18n();
   return (
     <Page className="gap-6">
       <Link href="/incidents" className="flex w-fit items-center gap-1.5 text-sm text-muted-foreground hover:text-foreground">
         <ArrowLeftIcon className="size-4" />
-        Incidents
+        {t("incident.back")}
       </Link>
       <Loaded query={query}>
-        {(detail) => (detail.incident ? <IncidentView detail={detail} /> : <EmptyState title="This incident does not exist" />)}
+        {(detail) => (detail.incident ? <IncidentView detail={detail} /> : <EmptyState title={t("incident.notFound")} />)}
       </Loaded>
     </Page>
   );

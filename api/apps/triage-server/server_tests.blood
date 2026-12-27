@@ -784,3 +784,493 @@ test "alertmanager_create_silence enforces source type, real matchers, and real 
         assert rt.store.list_incident_events(am_inc.id)?.len() == before_events
     }
 }
+
+test "RBAC admin vs responder, eligible_contacts, device contact validation, token deduplication, and push_to_start retention" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-rbac-dev-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+        let cfg = test_config(db_path)
+        cfg.auth.oidc.token_exchange_mode = "server"
+        cfg.auth.oidc.verify_relay_url = ""
+        let rt = Runtime.open(cfg)?
+        let shared = std.sync.Mutex.new(move rt)
+        defer {
+            let inner = std.sync.Mutex.into_inner(move shared)
+            Runtime.close(move inner)
+        }
+        let now_ms: i64 = 1_767_200_000_000
+        let seeded = shared.with { mut rt =>
+            try {
+                rt.store.upsert_contact(triage.core.Contact {
+                    id: "alice",
+                    name: "Alice Responder",
+                    role: "responder",
+                    push_enabled: true,
+                }, now_ms)?
+                rt.store.upsert_contact(triage.core.Contact {
+                    id: "bob",
+                    name: "Bob Responder",
+                    role: "responder",
+                    push_enabled: true,
+                }, now_ms)?
+                rt.store.upsert_contact(triage.core.Contact {
+                    id: "nopush",
+                    name: "SMS Only Contact",
+                    role: "responder",
+                    push_enabled: false,
+                    sms_enabled: true,
+                }, now_ms)?
+                true
+            } catch {
+                triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => false,
+            }
+        }
+        assert seeded
+        provide {
+            http.DnsLookup,
+            http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+            http.SseHub.None,
+            TriageExchange(shared),
+        } {
+            let srv = http.TestServer.new()?
+
+            // 1. /api/auth/config stays "direct" when verify_relay_url is empty, and advertises "server" once configured
+            let r_cfg = srv.get("/api/auth/config")
+            assert r_cfg.status == 200u16
+            let pub_cfg = std.json.decode<OidcPublicConfig>(body_str(r_cfg))?
+            assert pub_cfg.token_exchange_mode == "direct"
+
+            // 2. /api/auth/oidc/exchange and /refresh fail-closed with 503 + no-store when relay URL unconfigured
+            let r_ex = srv.call(
+                http.TestReq.post("/api/auth/oidc/exchange")
+                    .header("Content-Type", "application/json")
+                    .body_json("{\"code\":\"abc\",\"redirect_uri\":\"https://triage.example.com/\"}")
+            )
+            assert r_ex.status == 503u16
+            assert header_val(r_ex, "Cache-Control") == .Some("no-store")
+
+            let r_rf = srv.call(
+                http.TestReq.post("/api/auth/oidc/refresh")
+                    .header("Content-Type", "application/json")
+                    .body_json("{\"refresh_token\":\"rt-1\"}")
+            )
+            assert r_rf.status == 503u16
+            assert header_val(r_rf, "Cache-Control") == .Some("no-store")
+
+            // Once verify_relay_url is set, /api/auth/config advertises token_exchange_mode = "server"
+            let _ = shared.with { mut rt =>
+                rt.config.auth.oidc.verify_relay_url = "http://127.0.0.1:8091"
+                true
+            }
+            let r_cfg_srv = srv.get("/api/auth/config")
+            assert r_cfg_srv.status == 200u16
+            let pub_cfg_srv = std.json.decode<OidcPublicConfig>(body_str(r_cfg_srv))?
+            assert pub_cfg_srv.token_exchange_mode == "server"
+
+            // Missing code_verifier or nonce on /api/auth/oidc/exchange returns 400 before contacting relay
+            let r_ex_no_pkce = srv.call(
+                http.TestReq.post("/api/auth/oidc/exchange")
+                    .header("Content-Type", "application/json")
+                    .body_json("{\"code\":\"abc\",\"redirect_uri\":\"https://triage.example.com/\",\"nonce\":\"n-1\"}")
+            )
+            assert r_ex_no_pkce.status == 400u16
+            assert header_val(r_ex_no_pkce, "Cache-Control") == .Some("no-store")
+
+            let r_ex_no_nonce = srv.call(
+                http.TestReq.post("/api/auth/oidc/exchange")
+                    .header("Content-Type", "application/json")
+                    .body_json("{\"code\":\"abc\",\"redirect_uri\":\"https://triage.example.com/\",\"code_verifier\":\"v-1\"}")
+            )
+            assert r_ex_no_nonce.status == 400u16
+            assert header_val(r_ex_no_nonce, "Cache-Control") == .Some("no-store")
+
+            // When OIDC is disabled even with verify_relay_url set, public config stays "direct" and exchange returns 503
+            let _ = shared.with { mut rt =>
+                rt.config.auth.oidc.enabled = false
+                true
+            }
+            let r_cfg_disabled = srv.get("/api/auth/config")
+            assert r_cfg_disabled.status == 200u16
+            let pub_cfg_disabled = std.json.decode<OidcPublicConfig>(body_str(r_cfg_disabled))?
+            assert pub_cfg_disabled.token_exchange_mode == "direct"
+            let r_ex_disabled = srv.call(
+                http.TestReq.post("/api/auth/oidc/exchange")
+                    .header("Content-Type", "application/json")
+                    .body_json("{\"code\":\"abc\",\"redirect_uri\":\"https://triage.example.com/\",\"code_verifier\":\"v-1\",\"nonce\":\"n-1\"}")
+            )
+            assert r_ex_disabled.status == 503u16
+            let _ = shared.with { mut rt =>
+                rt.config.auth.oidc.enabled = true
+                true
+            }
+
+            // 3. GET /api/auth/me exposes explicit role and scoped eligible_contacts
+            let r_me_admin = srv.call(
+                http.TestReq.get("/api/auth/me")
+                    .header("Authorization", "Bearer tok-admin")
+            )
+            assert r_me_admin.status == 200u16
+            let p_admin = std.json.decode<Principal>(body_str(r_me_admin))?
+            assert p_admin.role == "admin"
+            assert p_admin.eligible_contacts.len() == 3u64
+
+            let r_me_alice = srv.call(
+                http.TestReq.get("/api/auth/me")
+                    .header("X-Auth-Request-User", "alice@example.com")
+                    .header("X-Auth-Request-Email", "alice@example.com")
+                    .header("X-Auth-Request-Groups", "triage-responders")
+            )
+            assert r_me_alice.status == 200u16
+            let p_alice = std.json.decode<Principal>(body_str(r_me_alice))?
+            assert p_alice.role == "responder"
+            assert p_alice.eligible_contacts.len() == 1u64
+            assert p_alice.eligible_contacts[0].id == "alice"
+
+            // 4. Responder is blocked from admin-only endpoints: audit, config, simulator, hardware SMS test
+            let r_audit_resp = srv.call(
+                http.TestReq.get("/api/audit")
+                    .header("X-Auth-Request-User", "alice@example.com")
+                    .header("X-Auth-Request-Email", "alice@example.com")
+                    .header("X-Auth-Request-Groups", "triage-responders")
+            )
+            assert r_audit_resp.status == 403u16
+
+            let r_sim_resp = srv.call(
+                http.TestReq.post("/api/test-incidents/start")
+                    .header("X-Auth-Request-User", "alice@example.com")
+                    .header("X-Auth-Request-Email", "alice@example.com")
+                    .header("X-Auth-Request-Groups", "triage-responders")
+                    .header("Idempotency-Key", "idem-sim-resp")
+                    .body_json("{\"title\":\"Unauthorized drill\"}")
+            )
+            assert r_sim_resp.status == 403u16
+
+            let r_sms_resp = srv.call(
+                http.TestReq.post("/api/channels/hardware-sms/test")
+                    .header("X-Auth-Request-User", "alice@example.com")
+                    .header("X-Auth-Request-Email", "alice@example.com")
+                    .header("X-Auth-Request-Groups", "triage-responders")
+                    .header("Idempotency-Key", "idem-sms-resp")
+                    .body_json("{\"destination_phone\":\"+15550100\"}")
+            )
+            assert r_sms_resp.status == 403u16
+
+            let r_contacts_resp = srv.call(
+                http.TestReq.get("/api/contacts")
+                    .header("X-Auth-Request-User", "alice@example.com")
+                    .header("X-Auth-Request-Email", "alice@example.com")
+                    .header("X-Auth-Request-Groups", "triage-responders")
+            )
+            assert r_contacts_resp.status == 403u16
+
+            // 5. /api/operations and MCP tools/list filter operations by principal scopes
+            let r_ops_resp = srv.call(
+                http.TestReq.get("/api/operations")
+                    .header("X-Auth-Request-User", "alice@example.com")
+                    .header("X-Auth-Request-Email", "alice@example.com")
+                    .header("X-Auth-Request-Groups", "triage-responders")
+            )
+            assert r_ops_resp.status == 200u16
+            assert !body_str(r_ops_resp).contains("test_incidents_start")
+            assert !body_str(r_ops_resp).contains("contacts_create")
+            assert body_str(r_ops_resp).contains("incidents_ack")
+
+            let r_mcp_resp = srv.call(
+                http.TestReq.post("/mcp")
+                    .header("X-Auth-Request-User", "alice@example.com")
+                    .header("X-Auth-Request-Email", "alice@example.com")
+                    .header("X-Auth-Request-Groups", "triage-responders")
+                    .header("Content-Type", "application/json")
+                    .body_json("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}")
+            )
+            assert r_mcp_resp.status == 200u16
+            assert !body_str(r_mcp_resp).contains("test_incidents_start")
+            assert !body_str(r_mcp_resp).contains("hardware_sms_send_test")
+            assert !body_str(r_mcp_resp).contains("contacts_create")
+            assert body_str(r_mcp_resp).contains("incidents_ack")
+
+            // 6. Device registration validates contact existence and push_enabled (H3)
+            let r_unknown_contact = srv.call(
+                http.TestReq.post("/api/devices")
+                    .header("Authorization", "Bearer tok-admin")
+                    .header("Idempotency-Key", "idem-dev-unk")
+                    .body_json("{\"id\":\"dev-u\",\"contact_id\":\"ghost\",\"name\":\"Phone\",\"apns_token\":\"tok-ghost-123456\"}")
+            )
+            assert r_unknown_contact.status == 400u16
+            assert body_str(r_unknown_contact).contains("unknown_contact")
+
+            let r_nopush = srv.call(
+                http.TestReq.post("/api/devices")
+                    .header("Authorization", "Bearer tok-admin")
+                    .header("Idempotency-Key", "idem-dev-nopush")
+                    .body_json("{\"id\":\"dev-np\",\"contact_id\":\"nopush\",\"name\":\"Phone\",\"apns_token\":\"tok-nopush-123456\"}")
+            )
+            assert r_nopush.status == 400u16
+            assert body_str(r_nopush).contains("push_disabled")
+
+            // 7. Responder registers own device with push_to_start_token; omitting it later preserves it (M8)
+            let r_reg_alice = srv.call(
+                http.TestReq.post("/api/devices")
+                    .header("X-Auth-Request-User", "alice@example.com")
+                    .header("X-Auth-Request-Email", "alice@example.com")
+                    .header("X-Auth-Request-Groups", "triage-responders")
+                    .header("Idempotency-Key", "idem-dev-a1")
+                    .body_json("{\"id\":\"dev-alice\",\"contact_id\":\"alice\",\"name\":\"Alice iPhone\",\"apns_token\":\"apns-shared-phone-001\",\"push_to_start_token\":\"pts-secret-999\"}")
+            )
+            assert r_reg_alice.status == 200u16
+
+            let r_reg_alice_keep = srv.call(
+                http.TestReq.post("/api/devices")
+                    .header("X-Auth-Request-User", "alice@example.com")
+                    .header("X-Auth-Request-Email", "alice@example.com")
+                    .header("X-Auth-Request-Groups", "triage-responders")
+                    .header("Idempotency-Key", "idem-dev-a2")
+                    .body_json("{\"id\":\"dev-alice\",\"contact_id\":\"alice\",\"name\":\"Alice iPhone Renamed\",\"apns_token\":\"apns-shared-phone-001\"}")
+            )
+            assert r_reg_alice_keep.status == 200u16
+            let kept_pts = shared.with { mut rt =>
+                let d = try { rt.store.get_device("dev-alice")? } catch {
+                    triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => .None,
+                }
+                match d {
+                    .Some(rec) => rec.push_to_start_token,
+                    .None => "",
+                }
+            }
+            assert kept_pts == "pts-secret-999"
+
+            // 8. Bob cannot test-push or unregister Alice's device (403) and cannot see it in devices_list
+            let r_bob_tp = srv.call(
+                http.TestReq.post("/api/devices/dev-alice/test-push")
+                    .header("X-Auth-Request-User", "bob@example.com")
+                    .header("X-Auth-Request-Email", "bob@example.com")
+                    .header("X-Auth-Request-Groups", "triage-responders")
+                    .header("Idempotency-Key", "idem-bob-tp")
+                    .body_json("{\"critical\":false}")
+            )
+            assert r_bob_tp.status == 403u16
+
+            let r_bob_del = srv.call(
+                http.TestReq.delete("/api/devices/dev-alice")
+                    .header("X-Auth-Request-User", "bob@example.com")
+                    .header("X-Auth-Request-Email", "bob@example.com")
+                    .header("X-Auth-Request-Groups", "triage-responders")
+                    .header("Idempotency-Key", "idem-bob-del")
+            )
+            assert r_bob_del.status == 403u16
+
+            let r_bob_list = srv.call(
+                http.TestReq.get("/api/devices")
+                    .header("X-Auth-Request-User", "bob@example.com")
+                    .header("X-Auth-Request-Email", "bob@example.com")
+                    .header("X-Auth-Request-Groups", "triage-responders")
+            )
+            assert r_bob_list.status == 200u16
+            assert !body_str(r_bob_list).contains("dev-alice")
+
+            // 9. Account switch / APNs token canonicalization & deduplication (H2, Finding 4):
+            // registering dev-bob with uppercase/whitespace variant of the same physical apns_token atomically removes dev-alice
+            let r_reg_bob = srv.call(
+                http.TestReq.post("/api/devices")
+                    .header("X-Auth-Request-User", "bob@example.com")
+                    .header("X-Auth-Request-Email", "bob@example.com")
+                    .header("X-Auth-Request-Groups", "triage-responders")
+                    .header("Idempotency-Key", "idem-dev-b1")
+                    .body_json("{\"id\":\"dev-bob\",\"contact_id\":\"bob\",\"name\":\"Bob iPhone\",\"apns_token\":\"  APNS-SHARED-PHONE-001  \"}")
+            )
+            assert r_reg_bob.status == 200u16
+
+            let alice_still_exists = shared.with { mut rt =>
+                let d = try { rt.store.get_device("dev-alice")? } catch {
+                    triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => .None,
+                }
+                d is .Some(_)
+            }
+            assert !alice_still_exists
+
+            // 10. Explicit empty push_to_start_token clears it; cross-contact transfer with same device ID does not leak push_to_start_token
+            let r_bob_pts = srv.call(
+                http.TestReq.post("/api/devices")
+                    .header("X-Auth-Request-User", "bob@example.com")
+                    .header("X-Auth-Request-Email", "bob@example.com")
+                    .header("X-Auth-Request-Groups", "triage-responders")
+                    .header("Idempotency-Key", "idem-dev-b2")
+                    .body_json("{\"id\":\"dev-bob\",\"contact_id\":\"bob\",\"name\":\"Bob iPhone\",\"apns_token\":\"apns-shared-phone-001\",\"push_to_start_token\":\"pts-bob-1\"}")
+            )
+            assert r_bob_pts.status == 200u16
+
+            let r_bob_clear = srv.call(
+                http.TestReq.post("/api/devices")
+                    .header("X-Auth-Request-User", "bob@example.com")
+                    .header("X-Auth-Request-Email", "bob@example.com")
+                    .header("X-Auth-Request-Groups", "triage-responders")
+                    .header("Idempotency-Key", "idem-dev-b3")
+                    .body_json("{\"id\":\"dev-bob\",\"contact_id\":\"bob\",\"name\":\"Bob iPhone\",\"apns_token\":\"apns-shared-phone-001\",\"push_to_start_token\":\"\"}")
+            )
+            assert r_bob_clear.status == 200u16
+            let cleared_pts = shared.with { mut rt =>
+                let d = try { rt.store.get_device("dev-bob")? } catch {
+                    triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => .None,
+                }
+                match d {
+                    .Some(rec) => rec.push_to_start_token,
+                    .None => "missing",
+                }
+            }
+            assert cleared_pts == ""
+
+            // Re-set Bob's push_to_start_token, then transfer SAME device ID to Alice (with same APNs token) omitting push_to_start_token -> must NOT leak Bob's token
+            let r_bob_pts2 = srv.call(
+                http.TestReq.post("/api/devices")
+                    .header("X-Auth-Request-User", "bob@example.com")
+                    .header("X-Auth-Request-Email", "bob@example.com")
+                    .header("X-Auth-Request-Groups", "triage-responders")
+                    .header("Idempotency-Key", "idem-dev-b4")
+                    .body_json("{\"id\":\"dev-bob\",\"contact_id\":\"bob\",\"name\":\"Bob iPhone\",\"apns_token\":\"apns-shared-phone-001\",\"push_to_start_token\":\"pts-bob-secret\"}")
+            )
+            assert r_bob_pts2.status == 200u16
+
+            let r_xfer_alice = srv.call(
+                http.TestReq.post("/api/devices")
+                    .header("X-Auth-Request-User", "alice@example.com")
+                    .header("X-Auth-Request-Email", "alice@example.com")
+                    .header("X-Auth-Request-Groups", "triage-responders")
+                    .header("Idempotency-Key", "idem-dev-a3")
+                    .body_json("{\"id\":\"dev-bob\",\"contact_id\":\"alice\",\"name\":\"Alice Takeover\",\"apns_token\":\"apns-shared-phone-001\"}")
+            )
+            assert r_xfer_alice.status == 200u16
+            let xfer_pts = shared.with { mut rt =>
+                let d = try { rt.store.get_device("dev-bob")? } catch {
+                    triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => .None,
+                }
+                match d {
+                    .Some(rec) => rec.push_to_start_token,
+                    .None => "missing",
+                }
+            }
+            assert xfer_pts == ""
+
+            // 11. Distinct OIDC subjects with identical display names do NOT share device ownership (Finding 3)
+            let p_sub1 = Principal {
+                actor: "Same Name",
+                subject: "https://idp.example.com|sub-111",
+                email: "alice@example.com",
+                scopes: [.IncidentsRead, .IncidentsWrite, .DevicesWrite],
+                role: "responder",
+                auth_method: "oidc_jwt",
+            }
+            let p_sub2 = Principal {
+                actor: "Same Name",
+                subject: "https://idp.example.com|sub-222",
+                email: "alice@other.example",
+                scopes: [.IncidentsRead, .IncidentsWrite, .DevicesWrite],
+                role: "responder",
+                auth_method: "oidc_jwt",
+            }
+            let own_dev = triage.store.DeviceRecord {
+                id: "dev-sub1",
+                contact_id: "alice",
+                owner_actor: p_sub1.owner_key(),
+                name: "Sub1 Phone",
+                apns_token: "aabb1122",
+            }
+            assert device_owned_by_principal(own_dev, p_sub1)
+            assert !device_owned_by_principal(own_dev, p_sub2)
+        }
+    }
+}
+
+test "API-to-relay OIDC exchange and refresh forward credentials, payloads, and no-store headers" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-oidc-relay-fwd-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+        let cfg = test_config(db_path)
+        cfg.auth.oidc.enabled = true
+        cfg.auth.oidc.token_exchange_mode = "server"
+        cfg.auth.oidc.verify_relay_url = "http://127.0.0.1:8091"
+        cfg.apns_relay_auth_token = "relay-internal-secret"
+        let rt = Runtime.open(cfg)?
+        let shared = std.sync.Mutex.new(move rt)
+        defer {
+            let inner = std.sync.Mutex.into_inner(move shared)
+            Runtime.close(move inner)
+        }
+
+        let stub_cfg = http.ClientStubConfig {
+            routes: [
+                http.StubRoute {
+                    method: .Some(.Post),
+                    matcher: .Exact { path: "/v1/oidc/exchange" },
+                    reply: .Ok {
+                        status: 200u16,
+                        headers: http.ClientHeaders.new(),
+                        body: std.bytes.of_str("{\"id_token\":\"hdr.pay.sig\",\"refresh_token\":\"rt-new-1\",\"expires_in\":300,\"token_type\":\"Bearer\"}"),
+                    },
+                },
+                http.StubRoute {
+                    method: .Some(.Post),
+                    matcher: .Exact { path: "/v1/oidc/refresh" },
+                    reply: .Ok {
+                        status: 200u16,
+                        headers: http.ClientHeaders.new(),
+                        body: std.bytes.of_str("{\"id_token\":\"hdr.pay.sig2\",\"refresh_token\":\"rt-new-2\",\"expires_in\":300,\"token_type\":\"Bearer\"}"),
+                    },
+                },
+            ],
+            chunk_size: 0u64,
+            default_reply: .None,
+        }
+
+        provide {
+            http.Client.Stub(move stub_cfg),
+            http.SseHub.None,
+            TriageExchange(shared),
+        } {
+            let srv = http.TestServer.new()?
+
+            let r_ex = srv.call(
+                http.TestReq.post("/api/auth/oidc/exchange")
+                    .header("Content-Type", "application/json")
+                    .body_json("{\"code\":\"code-xyz\",\"code_verifier\":\"ver-123\",\"redirect_uri\":\"https://triage.example.com/\",\"nonce\":\"nonce-abc\"}")
+            )
+            assert r_ex.status == 200u16
+            assert header_val(r_ex, "Cache-Control") == .Some("no-store")
+            assert header_val(r_ex, "Pragma") == .Some("no-cache")
+            assert body_str(r_ex).contains("\"id_token\":\"hdr.pay.sig\"")
+            assert body_str(r_ex).contains("\"refresh_token\":\"rt-new-1\"")
+
+            let r_rf = srv.call(
+                http.TestReq.post("/api/auth/oidc/refresh")
+                    .header("Content-Type", "application/json")
+                    .body_json("{\"refresh_token\":\"rt-new-1\"}")
+            )
+            assert r_rf.status == 200u16
+            assert header_val(r_rf, "Cache-Control") == .Some("no-store")
+            assert header_val(r_rf, "Pragma") == .Some("no-cache")
+            assert body_str(r_rf).contains("\"id_token\":\"hdr.pay.sig2\"")
+            assert body_str(r_rf).contains("\"refresh_token\":\"rt-new-2\"")
+
+            let reqs = http.ClientStubCtrl.requests()
+            assert reqs.len() == 2u64
+            assert reqs[0].url == "http://127.0.0.1:8091/v1/oidc/exchange"
+            assert reqs[0].headers.get("Authorization") == .Some("Bearer relay-internal-secret")
+            let ex_body = match reqs[0].body {
+                .Json { data } | .Text { data } => data,
+                .Bytes { data } => std.text.from_utf8_lossy(data),
+                .Empty => "",
+            }
+            assert ex_body.contains("\"code_verifier\":\"ver-123\"")
+            assert ex_body.contains("\"nonce\":\"nonce-abc\"")
+            assert reqs[1].url == "http://127.0.0.1:8091/v1/oidc/refresh"
+            assert reqs[1].headers.get("Authorization") == .Some("Bearer relay-internal-secret")
+            let rf_body = match reqs[1].body {
+                .Json { data } | .Text { data } => data,
+                .Bytes { data } => std.text.from_utf8_lossy(data),
+                .Empty => "",
+            }
+            assert rf_body.contains("\"refresh_token\":\"rt-new-1\"")
+        }
+    }
+}

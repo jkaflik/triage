@@ -1,3 +1,4 @@
+import { tStatic } from "./i18n";
 import { SseParser } from "./sse";
 
 export type ConnectionState = "live" | "reconnecting" | "demo";
@@ -85,14 +86,14 @@ export class HttpTransport implements Transport {
       });
       text = await res.text();
     } catch {
-      throw new ApiError(0, "unreachable", "The Triage server did not answer.");
+      throw new ApiError(0, "unreachable", tStatic("http.unreachable"));
     }
     readServerClock(res);
     try {
       return { status: res.status, body: text ? (JSON.parse(text) as unknown) : null };
     } catch {
       // A proxy error page, a login page or a static host's fallback: not the Triage API.
-      throw new ApiError(res.ok ? 0 : res.status, "not_triage", "Something answered, but it was not the Triage API.");
+      throw new ApiError(res.ok ? 0 : res.status, "not_triage", tStatic("http.notTriage"));
     }
   }
 
@@ -183,6 +184,6 @@ export class ApiClient {
     if (status >= 200 && status < 300) return body as T;
     const { error, message } = (body ?? {}) as { error?: string; message?: string };
     if (status === 401) this.onDenied(status);
-    throw new ApiError(status, error ?? "error", message ?? `The server answered with status ${status}.`);
+    throw new ApiError(status, error ?? "error", message ?? tStatic("http.statusError", { status: String(status) }));
   }
 }

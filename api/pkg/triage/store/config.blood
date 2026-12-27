@@ -84,10 +84,11 @@ pub fn Store.list_contact_groups(mut store: Store) -> Vec<triage.core.ContactGro
 pub fn Store.upsert_device(mut store: Store, d: DeviceRecord) needs { std.sys.Fs } fails { Error } {
     let _ = exec_params(
         mut store.db,
-        "INSERT OR REPLACE INTO devices (id, contact_id, name, platform, apns_token, environment, critical_alerts_enabled, live_activities_enabled, push_to_start_token, registered_at_ms, last_seen_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT OR REPLACE INTO devices (id, contact_id, owner_actor, name, platform, apns_token, environment, critical_alerts_enabled, live_activities_enabled, push_to_start_token, registered_at_ms, last_seen_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         [
             val_text(d.id),
             val_text(d.contact_id),
+            val_text(d.owner_actor),
             val_text(d.name),
             val_text(d.platform),
             val_text(d.apns_token),
@@ -101,21 +102,84 @@ pub fn Store.upsert_device(mut store: Store, d: DeviceRecord) needs { std.sys.Fs
     )?
 }
 
+pub fn Store.get_device(mut store: Store, id: str) -> Option<DeviceRecord> needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(
+        mut store.db,
+        "SELECT id, contact_id, owner_actor, name, platform, apns_token, environment, critical_alerts_enabled, live_activities_enabled, push_to_start_token, registered_at_ms, last_seen_at_ms FROM devices WHERE id = ?",
+        [val_text(id)],
+    )?
+    if rows.is_empty() {
+        return .None
+    }
+    .Some(DeviceRecord {
+        id: col_str(rows, 0u64, 0u64)?,
+        contact_id: col_str(rows, 0u64, 1u64)?,
+        owner_actor: col_str(rows, 0u64, 2u64)?,
+        name: col_str(rows, 0u64, 3u64)?,
+        platform: col_str(rows, 0u64, 4u64)?,
+        apns_token: col_str(rows, 0u64, 5u64)?,
+        environment: col_str(rows, 0u64, 6u64)?,
+        critical_alerts_enabled: col_bool(rows, 0u64, 7u64),
+        live_activities_enabled: col_bool(rows, 0u64, 8u64),
+        push_to_start_token: col_str(rows, 0u64, 9u64)?,
+        registered_at_ms: col_i64_req(rows, 0u64, 10u64)?,
+        last_seen_at_ms: col_i64_req(rows, 0u64, 11u64)?,
+    })
+}
+
 pub fn Store.delete_device(mut store: Store, id: str) -> bool needs { std.sys.Fs } fails { Error } {
     let n = exec_params(mut store.db, "DELETE FROM devices WHERE id = ?", [val_text(id)])?
     n > 0
+}
+
+pub fn Store.upsert_device_dedup_token(mut store: Store, d: DeviceRecord) needs { std.sys.Fs } fails { Error } {
+    try {
+        store.db.transaction_immediate { mut tx =>
+            let _ = tx.exec_params(
+                "DELETE FROM devices WHERE apns_token = ? AND id != ?",
+                [val_text(d.apns_token), val_text(d.id)],
+            )?
+            let _ = tx.exec_params(
+                "INSERT OR REPLACE INTO devices (id, contact_id, owner_actor, name, platform, apns_token, environment, critical_alerts_enabled, live_activities_enabled, push_to_start_token, registered_at_ms, last_seen_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    val_text(d.id),
+                    val_text(d.contact_id),
+                    val_text(d.owner_actor),
+                    val_text(d.name),
+                    val_text(d.platform),
+                    val_text(d.apns_token),
+                    val_text(d.environment),
+                    val_bool(d.critical_alerts_enabled),
+                    val_bool(d.live_activities_enabled),
+                    val_text(d.push_to_start_token),
+                    val_i64(d.registered_at_ms),
+                    val_i64(d.last_seen_at_ms),
+                ],
+            )?
+        }?
+    } catch {
+        e => fail Error.Db(bsqlite.error_text(e)),
+    }
+}
+
+pub fn Store.delete_devices_by_apns_token_except(mut store: Store, apns_token: str, keep_id: str) -> i64 needs { std.sys.Fs } fails { Error } {
+    exec_params(
+        mut store.db,
+        "DELETE FROM devices WHERE apns_token = ? AND id != ?",
+        [val_text(apns_token), val_text(keep_id)],
+    )?
 }
 
 pub fn Store.list_devices(mut store: Store, contact_id: Option<str>) -> Vec<DeviceRecord> needs { std.sys.Fs } fails { Error } {
     let rows = match contact_id {
         .Some(cid) => query_sql(
             mut store.db,
-            "SELECT id, contact_id, name, platform, apns_token, environment, critical_alerts_enabled, live_activities_enabled, push_to_start_token, registered_at_ms, last_seen_at_ms FROM devices WHERE contact_id = ? ORDER BY registered_at_ms DESC",
+            "SELECT id, contact_id, owner_actor, name, platform, apns_token, environment, critical_alerts_enabled, live_activities_enabled, push_to_start_token, registered_at_ms, last_seen_at_ms FROM devices WHERE contact_id = ? ORDER BY registered_at_ms DESC",
             [val_text(cid)],
         )?,
         .None => query_sql(
             mut store.db,
-            "SELECT id, contact_id, name, platform, apns_token, environment, critical_alerts_enabled, live_activities_enabled, push_to_start_token, registered_at_ms, last_seen_at_ms FROM devices ORDER BY registered_at_ms DESC",
+            "SELECT id, contact_id, owner_actor, name, platform, apns_token, environment, critical_alerts_enabled, live_activities_enabled, push_to_start_token, registered_at_ms, last_seen_at_ms FROM devices ORDER BY registered_at_ms DESC",
             [],
         )?,
     }
@@ -124,15 +188,16 @@ pub fn Store.list_devices(mut store: Store, contact_id: Option<str>) -> Vec<Devi
         out.push(DeviceRecord {
             id: col_str(rows, i, 0u64)?,
             contact_id: col_str(rows, i, 1u64)?,
-            name: col_str(rows, i, 2u64)?,
-            platform: col_str(rows, i, 3u64)?,
-            apns_token: col_str(rows, i, 4u64)?,
-            environment: col_str(rows, i, 5u64)?,
-            critical_alerts_enabled: col_bool(rows, i, 6u64),
-            live_activities_enabled: col_bool(rows, i, 7u64),
-            push_to_start_token: col_str(rows, i, 8u64)?,
-            registered_at_ms: col_i64_req(rows, i, 9u64)?,
-            last_seen_at_ms: col_i64_req(rows, i, 10u64)?,
+            owner_actor: col_str(rows, i, 2u64)?,
+            name: col_str(rows, i, 3u64)?,
+            platform: col_str(rows, i, 4u64)?,
+            apns_token: col_str(rows, i, 5u64)?,
+            environment: col_str(rows, i, 6u64)?,
+            critical_alerts_enabled: col_bool(rows, i, 7u64),
+            live_activities_enabled: col_bool(rows, i, 8u64),
+            push_to_start_token: col_str(rows, i, 9u64)?,
+            registered_at_ms: col_i64_req(rows, i, 10u64)?,
+            last_seen_at_ms: col_i64_req(rows, i, 11u64)?,
         })
     }
     out

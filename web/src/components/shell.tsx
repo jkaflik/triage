@@ -14,43 +14,65 @@ import {
   UsersIcon,
   type LucideIcon,
 } from "lucide-react";
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { Link, useLocation } from "wouter";
 import { SeverityMeter } from "@/components/incident-badges";
 import { Button } from "@/components/ui/button";
 import { CommandDialog, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList } from "@/components/ui/command";
 import { Sheet, SheetContent, SheetDescription, SheetTitle, SheetTrigger } from "@/components/ui/sheet";
-import { STATUS_LABEL } from "@/lib/format";
+import { statusLabel } from "@/lib/format";
 import type { ConnectionState } from "@/lib/http";
+import { useI18n, type TranslationKey } from "@/lib/i18n";
 import { useCappedIncidents, useIncidents, useLiveUpdates } from "@/lib/queries";
-import { ConnectionContext, useApi, useConnection, useSession } from "@/lib/session";
+import { ConnectionContext, useApi, useConnection, useIsAdmin, useSession } from "@/lib/session";
 
-const NAV: { heading?: string; items: { href: string; label: string; icon: LucideIcon }[] }[] = [
+interface NavItem {
+  href: string;
+  labelKey: TranslationKey;
+  icon: LucideIcon;
+  adminOnly?: boolean;
+}
+
+interface NavGroup {
+  headingKey?: TranslationKey;
+  items: NavItem[];
+}
+
+const NAV: NavGroup[] = [
   {
     items: [
-      { href: "/incidents", label: "Incidents", icon: ActivityIcon },
-      { href: "/simulator", label: "Simulator", icon: FlaskConicalIcon },
+      { href: "/incidents", labelKey: "nav.incidents", icon: ActivityIcon },
+      { href: "/simulator", labelKey: "nav.simulator", icon: FlaskConicalIcon, adminOnly: true },
     ],
   },
   {
-    heading: "Who gets paged",
+    headingKey: "nav.headingPaging",
     items: [
-      { href: "/routing", label: "Routing rules", icon: RouteIcon },
-      { href: "/paths", label: "Escalation paths", icon: ListOrderedIcon },
-      { href: "/contacts", label: "Contacts", icon: UsersIcon },
-      { href: "/templates", label: "Templates", icon: MessageSquareTextIcon },
+      { href: "/routing", labelKey: "nav.routing", icon: RouteIcon, adminOnly: true },
+      { href: "/paths", labelKey: "nav.paths", icon: ListOrderedIcon, adminOnly: true },
+      { href: "/contacts", labelKey: "nav.contacts", icon: UsersIcon, adminOnly: true },
+      { href: "/templates", labelKey: "nav.templates", icon: MessageSquareTextIcon, adminOnly: true },
     ],
   },
   {
-    heading: "System",
+    headingKey: "nav.headingSystem",
     items: [
-      { href: "/sources", label: "Sources and channels", icon: PlugIcon },
-      { href: "/audit", label: "Audit log", icon: ScrollTextIcon },
-      { href: "/operations", label: "Operations", icon: BlocksIcon },
-      { href: "/settings", label: "Settings", icon: Settings2Icon },
+      { href: "/sources", labelKey: "nav.sources", icon: PlugIcon, adminOnly: true },
+      { href: "/audit", labelKey: "nav.audit", icon: ScrollTextIcon, adminOnly: true },
+      { href: "/operations", labelKey: "nav.operations", icon: BlocksIcon, adminOnly: true },
+      { href: "/settings", labelKey: "nav.settings", icon: Settings2Icon },
     ],
   },
 ];
+
+function useVisibleNav(): NavGroup[] {
+  const admin = useIsAdmin();
+  return useMemo(() => {
+    if (admin) return NAV;
+    const items = NAV.flatMap((g) => g.items.filter((item) => !item.adminOnly));
+    return [{ items }];
+  }, [admin]);
+}
 
 export function Logo({ className }: { className?: string }) {
   return (
@@ -65,13 +87,14 @@ export function Logo({ className }: { className?: string }) {
 function ConnectionStatus() {
   const connection = useConnection();
   const { signOut } = useSession();
+  const { t } = useI18n();
   if (connection === "demo") {
     return (
       <div className="flex flex-col items-start gap-1 rounded-md border border-dashed border-sidebar-muted/50 p-3 text-xs/4.5">
-        <span className="font-semibold text-sidebar-strong">Offline demo</span>
-        <span className="text-sidebar-muted">Invented data. No one is being paged.</span>
+        <span className="font-semibold text-sidebar-strong">{t("shell.offlineDemo")}</span>
+        <span className="text-sidebar-muted">{t("shell.offlineDemoNote")}</span>
         <button type="button" onClick={signOut} className="mt-1 font-medium text-sidebar-strong underline underline-offset-3">
-          Connect a server
+          {t("shell.connectServer")}
         </button>
       </div>
     );
@@ -80,8 +103,8 @@ function ConnectionStatus() {
   return (
     <div role="status" className="flex items-center gap-2 px-2 text-xs text-sidebar-muted">
       <span className={cn("size-2 rounded-full", live ? "bg-[oklch(0.72_0.11_160)]" : "beacon bg-[oklch(0.78_0.12_75)]")} />
-      <span className="font-medium text-sidebar-foreground">{live ? "LIVE" : "Reconnecting"}</span>
-      {!live && <span>checking every 5 s</span>}
+      <span className="font-medium text-sidebar-foreground">{live ? t("shell.live") : t("shell.reconnecting")}</span>
+      {!live && <span>{t("shell.checkingEvery")}</span>}
     </div>
   );
 }
@@ -89,6 +112,9 @@ function ConnectionStatus() {
 function Sidebar({ onNavigate }: { onNavigate?: () => void }) {
   const [location] = useLocation();
   const { me } = useApi();
+  const admin = useIsAdmin();
+  const nav = useVisibleNav();
+  const { t, tp } = useI18n();
   const waiting = useIncidents().data?.filter((i) => i.status === "New" && !i.is_test).length ?? 0;
   const more = useCappedIncidents()?.new ? "+" : "";
   return (
@@ -97,11 +123,11 @@ function Sidebar({ onNavigate }: { onNavigate?: () => void }) {
         <Logo />
         <span className="text-lg font-semibold tracking-[-0.02em]">Triage</span>
       </Link>
-      <nav aria-label="Main" className="flex flex-col gap-5">
-        {NAV.map((group, i) => (
+      <nav aria-label={t("nav.mainAria")} className="flex flex-col gap-5">
+        {nav.map((group, i) => (
           <div key={i} className="flex flex-col gap-px">
-            {group.heading && <div className="px-2 pb-1.5 text-xs text-sidebar-muted">{group.heading}</div>}
-            {group.items.map(({ href, label, icon: Icon }) => {
+            {group.headingKey && <div className="px-2 pb-1.5 text-xs text-sidebar-muted">{t(group.headingKey)}</div>}
+            {group.items.map(({ href, labelKey, icon: Icon }) => {
               const active = location === href || location.startsWith(`${href}/`);
               return (
                 <Link
@@ -115,11 +141,19 @@ function Sidebar({ onNavigate }: { onNavigate?: () => void }) {
                   )}
                 >
                   <Icon className={cn("size-4", !active && "text-sidebar-muted")} />
-                  {label}
+                  {t(labelKey)}
                   {href === "/incidents" && waiting > 0 && (
                     <span
                       className="ml-auto min-w-5 rounded-full bg-sidebar-strong px-1.5 text-center text-xs/5 font-semibold text-sidebar tabular-nums"
-                      aria-label={`${waiting}${more} waiting for acknowledgement`}
+                      aria-label={tp(
+                        waiting,
+                        {
+                          one: "shell.waitingBadgeOne",
+                          few: "shell.waitingBadgeFew",
+                          many: "shell.waitingBadgeMany",
+                        },
+                        { count: `${waiting}${more}` },
+                      )}
                     >
                       {waiting}
                       {more}
@@ -133,8 +167,23 @@ function Sidebar({ onNavigate }: { onNavigate?: () => void }) {
       </nav>
       <div className="mt-auto flex flex-col gap-4">
         <ConnectionStatus />
-        <Link href="/settings" onClick={onNavigate} className="truncate border-t border-sidebar-border px-2 pt-4 text-xs text-sidebar-muted hover:text-sidebar-strong">
-          Signed in as {me.actor}
+        <Link
+          href="/settings"
+          onClick={onNavigate}
+          title={t("shell.signedInAs", { actor: me.actor })}
+          className="flex items-center justify-between gap-2 border-t border-sidebar-border px-2 pt-4 text-xs text-sidebar-muted hover:text-sidebar-strong"
+        >
+          <span className="truncate">{me.actor}</span>
+          <span
+            className={cn(
+              "shrink-0 rounded px-1.5 py-0.5 text-[0.6875rem]/4 font-medium tracking-[0.01em]",
+              admin
+                ? "bg-sidebar-accent text-sidebar-strong ring-1 ring-inset ring-sidebar-muted/35"
+                : "bg-sidebar-accent/60 text-sidebar-foreground",
+            )}
+          >
+            {admin ? t("role.admin") : t("role.responder")}
+          </span>
         </Link>
       </div>
     </div>
@@ -144,29 +193,34 @@ function Sidebar({ onNavigate }: { onNavigate?: () => void }) {
 function CommandMenu({ open, onOpenChange }: { open: boolean; onOpenChange: (open: boolean) => void }) {
   const [, navigate] = useLocation();
   const incidents = useIncidents().data ?? [];
+  const nav = useVisibleNav();
+  const { locale, t } = useI18n();
   const go = (href: string) => {
     onOpenChange(false);
     navigate(href);
   };
   return (
-    <CommandDialog open={open} onOpenChange={onOpenChange} title="Go to" description="Search incidents and screens" showCloseButton={false}>
-      <CommandInput placeholder="Search incidents and screens" />
+    <CommandDialog open={open} onOpenChange={onOpenChange} title={t("shell.paletteTitle")} description={t("shell.paletteDescription")} showCloseButton={false}>
+      <CommandInput placeholder={t("shell.palettePlaceholder")} />
       <CommandList>
-        <CommandEmpty>Nothing matches.</CommandEmpty>
-        <CommandGroup heading="Screens">
-          {NAV.flatMap((g) => g.items).map(({ href, label, icon: Icon }) => (
-            <CommandItem key={href} value={label} onSelect={() => go(href)}>
-              <Icon />
-              {label}
-            </CommandItem>
-          ))}
+        <CommandEmpty>{t("shell.paletteEmpty")}</CommandEmpty>
+        <CommandGroup heading={t("shell.paletteScreens")}>
+          {nav.flatMap((g) => g.items).map(({ href, labelKey, icon: Icon }) => {
+            const label = t(labelKey);
+            return (
+              <CommandItem key={href} value={label} onSelect={() => go(href)}>
+                <Icon />
+                {label}
+              </CommandItem>
+            );
+          })}
         </CommandGroup>
-        <CommandGroup heading="Incidents">
+        <CommandGroup heading={t("shell.paletteIncidents")}>
           {incidents.slice(0, 50).map((i) => (
             <CommandItem key={i.id} value={`${i.title} ${i.id}`} onSelect={() => go(`/incidents/${i.id}`)}>
               <SeverityMeter severity={i.severity} />
               <span className="truncate">{i.title}</span>
-              <span className="ml-auto text-xs text-muted-foreground">{STATUS_LABEL[i.status]}</span>
+              <span className="ml-auto text-xs text-muted-foreground">{statusLabel(i.status, locale)}</span>
             </CommandItem>
           ))}
         </CommandGroup>
@@ -181,6 +235,7 @@ function ShellFrame({ children }: { children: ReactNode }) {
   const [location] = useLocation();
   const waiting = useIncidents().data?.filter((i) => i.status === "New" && !i.is_test).length ?? 0;
   const connection = useConnection();
+  const { t } = useI18n();
 
   useEffect(() => {
     document.title = waiting ? `(${waiting}) Triage` : "Triage";
@@ -203,15 +258,15 @@ function ShellFrame({ children }: { children: ReactNode }) {
   return (
     <div className="lg:grid lg:min-h-dvh lg:grid-cols-[15rem_minmax(0,1fr)]">
       <a href="#main" onClick={(e) => { e.preventDefault(); document.getElementById("main")?.focus(); }} className="sr-only z-50 rounded-md bg-card px-3 py-2 focus:not-sr-only focus:fixed focus:top-3 focus:left-3">
-        Skip to content
+        {t("shell.skipToContent")}
       </a>
       <aside className="sticky top-0 hidden h-dvh lg:block">
         <Sidebar />
         <button
           type="button"
           onClick={() => setPalette(true)}
-          aria-label="Search incidents and screens"
-          title="Search (⌘K or Ctrl K)"
+          aria-label={t("shell.searchAria")}
+          title={t("shell.searchTitle")}
           className="absolute top-4.5 right-3 grid size-8 place-items-center rounded-md text-sidebar-muted transition-colors hover:bg-sidebar-accent hover:text-sidebar-strong"
         >
           <SearchIcon className="size-4" />
@@ -220,22 +275,22 @@ function ShellFrame({ children }: { children: ReactNode }) {
       <div className="sticky top-0 z-30 flex h-14 items-center gap-3 bg-sidebar px-3 text-sidebar-strong lg:hidden">
         <Sheet open={menu} onOpenChange={setMenu}>
           <SheetTrigger asChild>
-            <Button variant="ghost" size="icon" aria-label="Open menu" className="hover:bg-sidebar-accent hover:text-sidebar-strong">
+            <Button variant="ghost" size="icon" aria-label={t("shell.openMenu")} className="hover:bg-sidebar-accent hover:text-sidebar-strong">
               <MenuIcon />
             </Button>
           </SheetTrigger>
           <SheetContent side="left" showCloseButton={false} className="w-64 border-0 p-0 sm:max-w-64">
-            <SheetTitle className="sr-only">Menu</SheetTitle>
-            <SheetDescription className="sr-only">Screens in the Triage console</SheetDescription>
+            <SheetTitle className="sr-only">{t("shell.menuTitle")}</SheetTitle>
+            <SheetDescription className="sr-only">{t("shell.menuDescription")}</SheetDescription>
             <Sidebar onNavigate={() => setMenu(false)} />
           </SheetContent>
         </Sheet>
         <Logo />
         <span className="font-semibold">Triage</span>
         <span className="ml-auto text-xs text-sidebar-foreground">
-          {connection === "live" ? "LIVE" : connection === "demo" ? "Offline demo" : "Reconnecting"}
+          {connection === "live" ? t("shell.live") : connection === "demo" ? t("shell.offlineDemo") : t("shell.reconnecting")}
         </span>
-        <Button variant="ghost" size="icon" aria-label="Search" onClick={() => setPalette(true)} className="hover:bg-sidebar-accent hover:text-sidebar-strong">
+        <Button variant="ghost" size="icon" aria-label={t("shell.searchShort")} onClick={() => setPalette(true)} className="hover:bg-sidebar-accent hover:text-sidebar-strong">
           <SearchIcon />
         </Button>
       </div>

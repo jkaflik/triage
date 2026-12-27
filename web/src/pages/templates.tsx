@@ -1,6 +1,6 @@
 import { cn } from "cn";
 import { ImageOffIcon, PlusIcon, Trash2Icon } from "lucide-react";
-import { useRef, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { Link, useLocation } from "wouter";
 import { saveRecord, TextField } from "@/components/forms";
 import { CHANNEL_ICON } from "@/components/incident-badges";
@@ -12,36 +12,16 @@ import { Field, FieldDescription, FieldGroup, FieldLabel } from "@/components/ui
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { byteLength, CHANNELS, fillTemplate, MAX_MESSAGE_BYTES, renderTemplate, smsSegments, snake, TEMPLATE_VARIABLES, unresolvedPlaceholders } from "@/lib/domain";
-import { CHANNEL_LABEL, listOf, plural, slugify } from "@/lib/format";
+import { channelLabel, listOf, slugify } from "@/lib/format";
 import { useDraft } from "@/lib/hooks";
+import { useI18n } from "@/lib/i18n";
 import { useCommand, useDirectory, useIncidents, useTemplates } from "@/lib/queries";
 import type { Incident, MessageTemplate } from "@/lib/types";
-
-const SAMPLE: Incident = {
-  id: "inc_1700000000000_42",
-  source_type: "frigate",
-  source_id: "default",
-  correlation_key: "front-entrance",
-  title: "Person at front entrance",
-  summary: "Someone has been at the door for over a minute.",
-  severity: "Critical",
-  status: "New",
-  activity_state: "Live",
-  requires_ack: true,
-  is_test: false,
-  dry_run: false,
-  time_scale: 1,
-  attributes: { camera: "front-entrance", zones: "front-entrance", label: "person" },
-  evidence_refs: [],
-  signal_count: 1,
-  created_at_ms: 0,
-  updated_at_ms: 0,
-  last_signal_at_ms: 0,
-};
 
 const BLANK: MessageTemplate = { id: "", name: "", channel: "IosPush", title_template: "[{{severity}}] {{title}}", body_template: "{{summary}}", max_length: 240 };
 
 function Preview({ template, incident }: { template: MessageTemplate; incident: Incident }) {
+  const { t } = useI18n();
   const sms = template.channel === "HardwareSms";
   const body = renderTemplate(template.body_template, incident, template.max_length);
   // Without a title template the server falls back to "[severity] title".
@@ -49,7 +29,9 @@ function Preview({ template, incident }: { template: MessageTemplate; incident: 
   if (sms) {
     return (
       <div className="flex min-h-40 flex-col justify-end rounded-lg bg-muted p-5">
-        <p className="max-w-[85%] rounded-2xl rounded-bl-sm bg-card px-3.5 py-2.5 text-[0.9375rem]/5.5 break-words shadow-sm">{body || <span className="text-muted-foreground">The message is empty</span>}</p>
+        <p className="max-w-[85%] rounded-2xl rounded-bl-sm bg-card px-3.5 py-2.5 text-[0.9375rem]/5.5 break-words shadow-sm">
+          {body || <span className="text-muted-foreground">{t("templates.emptyMessage")}</span>}
+        </p>
       </div>
     );
   }
@@ -61,7 +43,7 @@ function Preview({ template, incident }: { template: MessageTemplate; incident: 
         </span>
         <div className="min-w-0 break-words">
           <p className="font-semibold">{title}</p>
-          <p>{body || <span className="text-muted-foreground">The message is empty</span>}</p>
+          <p>{body || <span className="text-muted-foreground">{t("templates.emptyMessage")}</span>}</p>
         </div>
       </div>
     </div>
@@ -76,9 +58,35 @@ function Editor({ saved, isNew }: { saved: MessageTemplate; isNew: boolean }) {
   const bodyRef = useRef<HTMLTextAreaElement>(null);
   const incidents = useIncidents().data ?? [];
   const { templates, paths } = useDirectory();
+  const { locale, t, tp } = useI18n();
   const patch = (p: Partial<MessageTemplate>) => set({ ...draft, ...p });
 
-  const incident = incidents.find((i) => i.id === sampleId) ?? SAMPLE;
+  const sampleIncident = useMemo<Incident>(
+    () => ({
+      id: "inc_1700000000000_42",
+      source_type: "frigate",
+      source_id: "default",
+      correlation_key: "front-entrance",
+      title: t("simulator.scenarioDoorTitle"),
+      summary: t("simulator.scenarioDoorSummary"),
+      severity: "Critical",
+      status: "New",
+      activity_state: "Live",
+      requires_ack: true,
+      is_test: false,
+      dry_run: false,
+      time_scale: 1,
+      attributes: { camera: "front-entrance", zones: "front-entrance", label: "person" },
+      evidence_refs: [],
+      signal_count: 1,
+      created_at_ms: 0,
+      updated_at_ms: 0,
+      last_signal_at_ms: 0,
+    }),
+    [t],
+  );
+
+  const incident = incidents.find((i) => i.id === sampleId) ?? sampleIncident;
   const id = isNew ? slugify(draft.name) : draft.id;
   const sms = draft.channel === "HardwareSms";
   const full = fillTemplate(draft.body_template, incident).replace(/\s+/g, " ").trim();
@@ -90,19 +98,19 @@ function Editor({ saved, isNew }: { saved: MessageTemplate; isNew: boolean }) {
   const usedBy = paths.filter((p) => p.steps.some((s) => s.template_id === draft.id || s.cancel_template_id === draft.id)).map((p) => p.name);
 
   const errors = {
-    name: !id ? "Enter a name." : isNew && templates.some((t) => t.id === id) ? "Another template already uses this name." : undefined,
-    body: !draft.body_template.trim() ? "Write a message." : undefined,
+    name: !id ? t("common.enterName") : isNew && templates.some((tpl) => tpl.id === id) ? t("templates.nameTaken") : undefined,
+    body: !draft.body_template.trim() ? t("templates.bodyRequired") : undefined,
   };
-  const save = useCommand((c, t: MessageTemplate) => saveRecord(c, "/api/templates", t, isNew), {
-    success: "Template saved.",
+  const save = useCommand((c, tpl: MessageTemplate) => saveRecord(c, "/api/templates", tpl, isNew), {
+    success: () => t("templates.savedToast"),
     refresh: ["templates"],
-    onDone: (_, t) => {
+    onDone: (_, tpl) => {
       clear();
-      if (isNew) navigate(`/templates/${t.id}`);
+      if (isNew) navigate(`/templates/${tpl.id}`);
     },
   });
   const remove = useCommand((c) => c.command("DELETE", `/api/templates/${encodeURIComponent(draft.id)}`), {
-    success: "Template deleted.",
+    success: () => t("templates.deletedToast"),
     refresh: ["templates"],
     onDone: () => {
       clear();
@@ -133,15 +141,15 @@ function Editor({ saved, isNew }: { saved: MessageTemplate; isNew: boolean }) {
     >
       <FieldGroup>
         <div className="grid gap-5 sm:grid-cols-2">
-          <TextField id="template-name" label="Name" value={draft.name} onChange={(name) => patch({ name })} error={submitted ? errors.name : undefined} />
+          <TextField id="template-name" label={t("common.name")} value={draft.name} onChange={(name) => patch({ name })} error={submitted ? errors.name : undefined} />
           <Field>
-            <FieldLabel htmlFor="template-channel">Channel</FieldLabel>
-            <Picker id="template-channel" value={draft.channel} onChange={(channel) => patch({ channel })} options={CHANNELS.map((c) => ({ value: c, label: CHANNEL_LABEL[c] }))} />
+            <FieldLabel htmlFor="template-channel">{t("common.channel")}</FieldLabel>
+            <Picker id="template-channel" value={draft.channel} onChange={(channel) => patch({ channel })} options={CHANNELS.map((c) => ({ value: c, label: channelLabel(c, locale) }))} />
           </Field>
         </div>
-        {!sms && <TextField id="template-title" label="Title" value={draft.title_template} onChange={(title_template) => patch({ title_template })} placeholder="[{{severity}}] {{title}}" description="Cut at 120 bytes." />}
+        {!sms && <TextField id="template-title" label={t("common.title")} value={draft.title_template} onChange={(title_template) => patch({ title_template })} placeholder="[{{severity}}] {{title}}" description={t("templates.titleDesc")} />}
         <Field data-invalid={submitted && Boolean(errors.body)}>
-          <FieldLabel htmlFor="template-body">Message</FieldLabel>
+          <FieldLabel htmlFor="template-body">{t("common.message")}</FieldLabel>
           <Textarea ref={bodyRef} id="template-body" rows={5} className="bg-card" value={draft.body_template} aria-invalid={submitted && Boolean(errors.body)} onChange={(e) => patch({ body_template: e.target.value })} />
           <div className="flex flex-wrap gap-1.5">
             {[...TEMPLATE_VARIABLES, ...Object.keys(incident.attributes).map((k) => `attr.${k}`)].map((name) => (
@@ -150,20 +158,20 @@ function Editor({ saved, isNew }: { saved: MessageTemplate; isNew: boolean }) {
               </Button>
             ))}
           </div>
-          <FieldDescription>Pick a value to insert it at the cursor.</FieldDescription>
+          <FieldDescription>{t("templates.insertHint")}</FieldDescription>
         </Field>
         <Field>
-          <FieldLabel htmlFor="template-max">Longest message, in bytes</FieldLabel>
+          <FieldLabel htmlFor="template-max">{t("templates.maxBytesLabel")}</FieldLabel>
           <Input id="template-max" type="number" min={1} max={MAX_MESSAGE_BYTES} className="max-w-28 bg-card tabular-nums" value={draft.max_length} onChange={(e) => patch({ max_length: Math.min(MAX_MESSAGE_BYTES, Math.max(1, Math.round(Number(e.target.value) || 1))) })} />
-          <FieldDescription>Anything longer is cut off, at {MAX_MESSAGE_BYTES} at most. Accented letters take 2 bytes, emoji take 4.</FieldDescription>
+          <FieldDescription>{t("templates.maxBytesDesc", { max: MAX_MESSAGE_BYTES })}</FieldDescription>
         </Field>
         <div className="flex flex-wrap items-center gap-2 border-t pt-5">
           <CommandButton scope="config:write" type="submit" pending={save.isPending} disabled={!dirty && !isNew}>
-            Save template
+            {t("templates.saveTemplate")}
           </CommandButton>
           {dirty && (
             <Button type="button" variant="ghost" onClick={clear}>
-              Discard changes
+              {t("common.discardChanges")}
             </Button>
           )}
           {!isNew && (
@@ -173,10 +181,24 @@ function Editor({ saved, isNew }: { saved: MessageTemplate; isNew: boolean }) {
               variant="ghost"
               className="ml-auto text-destructive"
               icon={Trash2Icon}
-              label="Delete"
-              title={`Delete ${saved.name}?`}
-              description={<p>{usedBy.length ? `${listOf(usedBy)} will send a generic message instead.` : "No escalation path uses this template."}</p>}
-              confirm="Delete template"
+              label={t("common.delete")}
+              title={t("templates.deleteTitle", { name: saved.name })}
+              description={
+                <p>
+                  {usedBy.length
+                    ? tp(
+                        usedBy.length,
+                        {
+                          one: "templates.deleteUsedOne",
+                          few: "templates.deleteUsedFew",
+                          many: "templates.deleteUsedMany",
+                        },
+                        { paths: listOf(usedBy, locale) },
+                      )
+                    : t("templates.deleteUnusedDesc")}
+                </p>
+              }
+              confirm={t("templates.deleteConfirm")}
               pending={remove.isPending}
               onConfirm={() => remove.mutate()}
             />
@@ -189,35 +211,37 @@ function Editor({ saved, isNew }: { saved: MessageTemplate; isNew: boolean }) {
         <div className="flex flex-col gap-1.5">
           <div className="flex justify-between text-sm">
             <span className={cn("font-medium", over && "text-critical")}>
-              {used} of {limit} bytes
+              {t("templates.bytesUsed", { used, limit })}
             </span>
             {sms && (
               <span className="text-muted-foreground">
-                {plural(segments.segments, "text")}
-                {segments.unicode && ", special characters"}
+                {tp(segments.segments, { one: "templates.smsCountOne", few: "templates.smsCountFew", many: "templates.smsCountMany" })}
+                {segments.unicode && t("templates.specialChars")}
               </span>
             )}
           </div>
           <div className="h-1 overflow-hidden rounded-full bg-secondary">
             <div className={cn("h-full rounded-full", over ? "bg-critical" : "bg-foreground/70")} style={{ width: `${Math.min(100, (used / limit) * 100)}%` }} />
           </div>
-          {over && <p className="text-sm text-critical">With this incident the message is cut off.</p>}
+          {over && <p className="text-sm text-critical">{t("templates.cutOff")}</p>}
         </div>
         {unresolved.length > 0 && (
           <Alert>
-            <AlertTitle>Some values are missing</AlertTitle>
+            <AlertTitle>{t("templates.missingValuesTitle")}</AlertTitle>
             <AlertDescription>
-              This incident has no {listOf(unresolved)}. The message will show {unresolved.length === 1 ? "it" : "them"} as written.
+              {unresolved.length === 1
+                ? t("templates.missingValuesOne", { list: listOf(unresolved, locale) })
+                : t("templates.missingValuesMany", { list: listOf(unresolved, locale) })}
             </AlertDescription>
           </Alert>
         )}
         <Field>
-          <FieldLabel htmlFor="template-sample">Preview with</FieldLabel>
-          <Picker id="template-sample" value={sampleId} onChange={setSampleId} none="A sample incident" options={incidents.slice(0, 20).map((i) => ({ value: i.id, label: <span className="truncate">{i.title}</span> }))} />
+          <FieldLabel htmlFor="template-sample">{t("templates.previewWith")}</FieldLabel>
+          <Picker id="template-sample" value={sampleId} onChange={setSampleId} none={t("templates.sampleIncident")} options={incidents.slice(0, 20).map((i) => ({ value: i.id, label: <span className="truncate">{i.title}</span> }))} />
         </Field>
         <p className="flex gap-2 text-sm text-muted-foreground">
           <ImageOffIcon className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
-          Text only, by design. Images and clips never leave your network.
+          {t("templates.privacyNote")}
         </p>
       </div>
     </form>
@@ -226,30 +250,31 @@ function Editor({ saved, isNew }: { saved: MessageTemplate; isNew: boolean }) {
 
 export function TemplatesPage({ id }: { id?: string }) {
   const query = useTemplates();
+  const { locale, t } = useI18n();
   return (
     <Page>
-      <PageHeader title="Templates" description="The words people receive when they are paged.">
+      <PageHeader title={t("templates.title")} description={t("templates.description")}>
         <Button variant="outline" asChild>
           <Link href="/templates/new">
             <PlusIcon data-icon="inline-start" />
-            New template
+            {t("templates.newTemplate")}
           </Link>
         </Button>
       </PageHeader>
       <Loaded query={query}>
         {(templates) => {
           const isNew = id === "new";
-          const current = isNew ? BLANK : (templates.find((t) => t.id === id) ?? (id ? undefined : templates[0]));
+          const current = isNew ? BLANK : (templates.find((tpl) => tpl.id === id) ?? (id ? undefined : templates[0]));
           return (
             <div className="grid items-start gap-8 lg:grid-cols-[13.5rem_minmax(0,1fr)]">
-              <nav aria-label="Templates" className="flex flex-col gap-px">
-                {templates.map((t) => {
-                  const Icon = CHANNEL_ICON[t.channel];
-                  const active = t.id === current?.id;
+              <nav aria-label={t("templates.navAria")} className="flex flex-col gap-px">
+                {templates.map((tpl) => {
+                  const Icon = CHANNEL_ICON[tpl.channel];
+                  const active = tpl.id === current?.id;
                   return (
-                    <Link key={t.id} href={`/templates/${t.id}`} aria-current={active ? "page" : undefined} className={cn("flex items-center gap-2.5 rounded-md px-2.5 py-2 text-sm font-medium", active ? "bg-secondary" : "text-muted-foreground hover:bg-secondary/60 hover:text-foreground")}>
-                      <Icon className="size-4 shrink-0 text-muted-foreground" aria-label={CHANNEL_LABEL[t.channel]} />
-                      <span className="truncate">{t.name}</span>
+                    <Link key={tpl.id} href={`/templates/${tpl.id}`} aria-current={active ? "page" : undefined} className={cn("flex items-center gap-2.5 rounded-md px-2.5 py-2 text-sm font-medium", active ? "bg-secondary" : "text-muted-foreground hover:bg-secondary/60 hover:text-foreground")}>
+                      <Icon className="size-4 shrink-0 text-muted-foreground" aria-label={channelLabel(tpl.channel, locale)} />
+                      <span className="truncate">{tpl.name}</span>
                     </Link>
                   );
                 })}
@@ -258,7 +283,7 @@ export function TemplatesPage({ id }: { id?: string }) {
                 <Editor key={isNew ? "new" : current.id} saved={current} isNew={isNew} />
               ) : (
                 <Panel>
-                  <EmptyState title={id ? "This template does not exist" : "No templates yet"}>Without one, Triage sends a short generic message.</EmptyState>
+                  <EmptyState title={id ? t("templates.notFound") : t("templates.emptyTitle")}>{t("templates.emptyDesc")}</EmptyState>
                 </Panel>
               )}
             </div>
