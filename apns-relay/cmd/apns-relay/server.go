@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/jkaflik/triage/apns-relay/internal/apns"
 	"github.com/jkaflik/triage/apns-relay/internal/oidc"
@@ -25,6 +26,7 @@ type healthResponse struct {
 
 type serverConfig struct {
 	APNS         *apns.Client
+	APNSUpstream *upstreamAPNSForwarder
 	OIDC         *oidc.Verifier
 	OIDCExchange *oidc.Exchanger
 	AuthToken    string
@@ -68,7 +70,7 @@ func (s *apiServer) handleHealthz(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, healthResponse{
 		Status:                 "ok",
 		Service:                "apns-relay",
-		APNSConfigured:         s.cfg.APNS != nil,
+		APNSConfigured:         s.cfg.APNS != nil || s.cfg.APNSUpstream != nil,
 		OIDCConfigured:         s.cfg.OIDC != nil,
 		OIDCExchangeConfigured: s.cfg.OIDCExchange != nil,
 	})
@@ -94,7 +96,7 @@ func hasValidBearer(header, expected string) bool {
 }
 
 func (s *apiServer) handleAPNSSend(w http.ResponseWriter, r *http.Request) {
-	if s.cfg.APNS == nil {
+	if s.cfg.APNS == nil && s.cfg.APNSUpstream == nil {
 		writeJSON(w, http.StatusServiceUnavailable, apns.SendResult{
 			OK:           false,
 			StatusCode:   http.StatusServiceUnavailable,
@@ -118,6 +120,24 @@ func (s *apiServer) handleAPNSSend(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, http.StatusBadRequest, apns.BadRequestResult("failed to read request body"))
+		return
+	}
+
+	if s.cfg.APNS == nil && s.cfg.APNSUpstream != nil {
+		// Defense-in-depth: validate JSON, enforce the full local text-only
+		// privacy firewall, and forward only reconstructed validated fields.
+		req, err := apns.DecodeSendRequest(body)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, apns.BadRequestResult(err.Error()))
+			return
+		}
+		sanitizedBody, err := apns.SanitizeForForward(req, time.Now())
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, apns.BadRequestResult(err.Error()))
+			return
+		}
+		result, status := s.cfg.APNSUpstream.Send(r.Context(), sanitizedBody)
+		writeJSON(w, status, result)
 		return
 	}
 

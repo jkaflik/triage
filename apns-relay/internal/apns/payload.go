@@ -123,8 +123,8 @@ func validateNoMedia(value any) error {
 	switch v := value.(type) {
 	case map[string]any:
 		for key, nested := range v {
-			if isForbiddenMediaKey(key) {
-				return fmt.Errorf("forbidden media field %q in APNs request", key)
+			if isForbiddenMediaKey(key) || isForbiddenMediaValue(key) {
+				return fmt.Errorf("forbidden media field or URL key %q in APNs request", key)
 			}
 			if err := validateNoMedia(nested); err != nil {
 				return err
@@ -254,12 +254,16 @@ var forbiddenMediaExtensions = []string{
 }
 
 var (
-	embeddedURLPattern = regexp.MustCompile(`(?i)\b[a-z][a-z0-9-]*\.(?:com|net|org|io|app|dev|local|internal|example|info|biz|co|me|tv|xyz|top|site|online|tech|cloud|link|ly)\b(?:[/:?#][^\s]*)?`)
-	dataURIPattern     = regexp.MustCompile(`(?i)(^|[^a-z0-9])data:`)
+	embeddedURLPattern           = regexp.MustCompile(`(?i)\b[a-z][a-z0-9-]*\.(?:com|net|org|io|app|dev|local|internal|example|info|biz|co|me|tv|xyz|top|site|online|tech|cloud|link|ly)\b(?:[/:?#][^\s]*)?`)
+	schemeRelativeURLPattern     = regexp.MustCompile(`(?i)(?:^|[\s("'\[<{=,;])//[a-z0-9._\-\[\]:]+(?:/|$|\s)`)
+	bareIPv4EndpointPattern      = regexp.MustCompile(`(?i)(?:^|[^a-z0-9.])(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5}|/[^\s]*)`)
+	bareIPv6EndpointPattern      = regexp.MustCompile(`(?i)\[[0-9a-f:]+\](?::\d{1,5}|/[^\s]*)`)
+	genericDomainEndpointPattern = regexp.MustCompile(`(?i)\b(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}(?::\d{1,5}|/[^\s]*)`)
+	dataURIPattern               = regexp.MustCompile(`(?i)(^|[^a-z0-9])data:`)
 )
 
-// containsForbiddenContent rejects URL schemes, data URIs, and embedded
-// domain-like URLs anywhere in a text value.
+// containsForbiddenContent rejects URL schemes, scheme-relative URLs, bare IP
+// endpoints, data URIs, and embedded domain-like URLs anywhere in a text value.
 func containsForbiddenContent(value string) bool {
 	if value == "" {
 		return false
@@ -270,7 +274,11 @@ func containsForbiddenContent(value string) bool {
 		strings.Contains(lower, "https://") ||
 		strings.Contains(lower, "www.") ||
 		strings.Contains(lower, "blob:") ||
-		dataURIPattern.MatchString(value) {
+		dataURIPattern.MatchString(value) ||
+		schemeRelativeURLPattern.MatchString(lower) ||
+		bareIPv4EndpointPattern.MatchString(lower) ||
+		bareIPv6EndpointPattern.MatchString(lower) ||
+		genericDomainEndpointPattern.MatchString(lower) {
 		return true
 	}
 	return embeddedURLPattern.MatchString(lower)
@@ -584,37 +592,76 @@ var allowedLiveActivityContentKeys = map[string]struct{}{
 	"escalation_step":      {},
 	"next_escalation_unix": {},
 	"updated_at":           {},
+	"started_at":           {},
+	"acknowledged_at":      {},
+	"acknowledged_by":      {},
 	"is_test":              {},
 	"title":                {},
 	"subtitle":             {},
 	"summary":              {},
+	"source":               {},
+	"source_type":          {},
+	"alert_count":          {},
+	"resolved_at":          {},
 }
 
-func validateLiveActivityContentState(state map[string]any) error {
+var allowedLiveActivityAttributeKeys = map[string]struct{}{
+	"incident_id":          {},
+	"title":                {},
+	"subtitle":             {},
+	"source_type":          {},
+	"source":               {},
+	"severity":             {},
+	"status":               {},
+	"summary":              {},
+	"device_id":            {},
+	"is_test":              {},
+	"activity_state":       {},
+	"current_step":         {},
+	"escalation_step":      {},
+	"next_escalation_unix": {},
+	"updated_at":           {},
+	"started_at":           {},
+	"acknowledged_by":      {},
+	"alert_count":          {},
+}
+
+func validateLiveActivityScalarMap(state map[string]any, allowed map[string]struct{}, fieldName string) error {
 	for key, value := range state {
-		if _, ok := allowedLiveActivityContentKeys[key]; !ok {
-			return fmt.Errorf("unsupported liveactivity content_state key %q", key)
+		if isForbiddenMediaKey(key) || isForbiddenMediaValue(key) {
+			return fmt.Errorf("forbidden media field or URL key %q in liveactivity %s", key, fieldName)
+		}
+		if _, ok := allowed[key]; !ok {
+			return fmt.Errorf("unsupported liveactivity %s key %q", fieldName, key)
 		}
 		switch v := value.(type) {
 		case string:
 			if isForbiddenMediaValue(v) {
-				return fmt.Errorf("liveactivity content_state %q must not contain URLs or media data", key)
+				return fmt.Errorf("liveactivity %s %q must not contain URLs or media data", fieldName, key)
 			}
 		case bool:
 		case float64:
 			if math.IsNaN(v) || math.IsInf(v, 0) {
-				return fmt.Errorf("liveactivity content_state %q must be a finite number", key)
+				return fmt.Errorf("liveactivity %s %q must be a finite number", fieldName, key)
 			}
 		case float32:
 			if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
-				return fmt.Errorf("liveactivity content_state %q must be a finite number", key)
+				return fmt.Errorf("liveactivity %s %q must be a finite number", fieldName, key)
 			}
 		case int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, json.Number:
 		default:
-			return fmt.Errorf("liveactivity content_state %q must be a string, number, or boolean", key)
+			return fmt.Errorf("liveactivity %s %q must be a string, number, or boolean", fieldName, key)
 		}
 	}
 	return nil
+}
+
+func validateLiveActivityContentState(state map[string]any) error {
+	return validateLiveActivityScalarMap(state, allowedLiveActivityContentKeys, "content_state")
+}
+
+func validateLiveActivityAttributes(attrs map[string]any) error {
+	return validateLiveActivityScalarMap(attrs, allowedLiveActivityAttributeKeys, "attributes")
 }
 
 func resolveAttributesType(req SendRequest) string {
@@ -658,7 +705,7 @@ func buildLiveActivityPayload(req SendRequest, now time.Time) (map[string]any, e
 		if req.Attributes == nil {
 			return nil, errors.New("attributes is required for liveactivity start events")
 		}
-		if err := validateNoMedia(map[string]any(req.Attributes)); err != nil {
+		if err := validateLiveActivityAttributes(req.Attributes); err != nil {
 			return nil, err
 		}
 		aps["attributes-type"] = attributesType
@@ -674,6 +721,63 @@ func buildLiveActivityPayload(req SendRequest, now time.Time) (map[string]any, e
 	aps["timestamp"] = timestamp
 
 	return aps, nil
+}
+
+// SanitizeForForward validates req through the full local APNs privacy and
+// schema pipeline and re-encodes only canonical, validated fields so arbitrary
+// unmodeled JSON properties can never leave the local network.
+func SanitizeForForward(req SendRequest, now time.Time) ([]byte, error) {
+	prepared, err := buildPreparedRequest(req, "com.example.forward", EnvironmentProduction, "", now)
+	if err != nil {
+		return nil, err
+	}
+	pushType := strings.ToLower(strings.TrimSpace(req.PushType))
+	clean := SendRequest{
+		DeviceToken: prepared.DeviceToken,
+		PushType:    pushType,
+		DeviceID:    strings.TrimSpace(req.DeviceID),
+	}
+	if strings.TrimSpace(req.Environment) != "" {
+		clean.Environment = prepared.Environment
+	}
+	switch pushType {
+	case PushTypeAlert, PushTypeCritical:
+		clean.Title = req.Title
+		clean.Subtitle = req.Subtitle
+		clean.Body = req.Body
+		clean.IncidentID = req.IncidentID
+		clean.SourceType = strings.ToLower(strings.TrimSpace(req.SourceType))
+		clean.Severity = req.Severity
+		clean.IsTest = req.IsTest
+		if req.EscalationStep != nil {
+			step, err := normalizeEscalationStep(req.EscalationStep)
+			if err != nil {
+				return nil, err
+			}
+			clean.EscalationStep = step
+		}
+		if pushType == PushTypeAlert {
+			clean.InterruptionLevel = strings.ToLower(strings.TrimSpace(req.InterruptionLevel))
+		}
+	case PushTypeLiveActivity:
+		event := strings.ToLower(strings.TrimSpace(req.Event))
+		clean.Event = event
+		clean.IncidentID = req.IncidentID
+		clean.ContentState = req.ContentState
+		clean.Timestamp = req.Timestamp
+		if event == "start" {
+			clean.AttributesType = resolveAttributesType(req)
+			clean.Attributes = req.Attributes
+		}
+	}
+	encoded, err := json.Marshal(clean)
+	if err != nil {
+		return nil, fmt.Errorf("encode sanitized APNs request: %w", err)
+	}
+	if err := validateSerializedPayload(encoded); err != nil {
+		return nil, err
+	}
+	return encoded, nil
 }
 
 func baseURLForEnvironment(env, override string) string {

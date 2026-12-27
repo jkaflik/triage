@@ -184,6 +184,12 @@ func (c *Client) SendPrepared(ctx context.Context, prepared *PreparedRequest) Se
 	}
 }
 
+// IsInvalidTokenReason reports whether an Apple APNs error reason guarantees
+// that the registered device token is permanently invalid and safe to prune.
+func IsInvalidTokenReason(reason string) bool {
+	return isInvalidTokenReason(reason)
+}
+
 func isInvalidTokenReason(reason string) bool {
 	switch reason {
 	case "BadDeviceToken", "Unregistered", "DeviceTokenNotForTopic":

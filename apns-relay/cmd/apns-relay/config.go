@@ -19,14 +19,19 @@ type appConfig struct {
 }
 
 type apnsEnvConfig struct {
-	Enabled     bool
-	KeyPath     string
-	KeyPEM      string
-	KeyID       string
-	TeamID      string
-	BundleID    string
-	Environment string
-	BaseURL     string
+	Enabled       bool
+	KeyPath       string
+	KeyPEM        string
+	KeyID         string
+	TeamID        string
+	BundleID      string
+	Environment   string
+	BaseURL       string
+	UpstreamURL   string
+	UpstreamToken string
+	// AllowInsecureHTTPForTesting is never populated from environment variables;
+	// unit tests may set it explicitly to use HTTP loopback httptest servers.
+	AllowInsecureHTTPForTesting bool
 }
 
 type oidcEnvConfig struct {
@@ -58,8 +63,30 @@ func loadAppConfigFromEnv() (appConfig, error) {
 	environment := strings.TrimSpace(os.Getenv("APNS_ENVIRONMENT"))
 	baseURL := strings.TrimSpace(os.Getenv("APNS_BASE_URL"))
 
+	upstreamURL := strings.TrimSpace(os.Getenv("APNS_UPSTREAM_RELAY_URL"))
+	upstreamToken := strings.TrimSpace(os.Getenv("APNS_UPSTREAM_RELAY_TOKEN"))
+
 	apnsConfigured := keyPath != "" || keyPEM != "" || keyID != "" || teamID != "" || bundleID != ""
-	if apnsConfigured {
+	if upstreamToken != "" && upstreamURL == "" {
+		return appConfig{}, fmt.Errorf("APNS_UPSTREAM_RELAY_TOKEN requires APNS_UPSTREAM_RELAY_URL")
+	}
+	if apnsConfigured && upstreamURL != "" {
+		return appConfig{}, fmt.Errorf("cannot configure both direct APNs credentials and APNS_UPSTREAM_RELAY_URL")
+	}
+	if upstreamURL != "" {
+		if hasControlChars(upstreamToken) {
+			return appConfig{}, fmt.Errorf("APNS_UPSTREAM_RELAY_TOKEN contains invalid control characters")
+		}
+		normalizedUpstreamURL, err := validateAPNSUpstreamURL(upstreamURL, false)
+		if err != nil {
+			return appConfig{}, err
+		}
+		cfg.APNS = apnsEnvConfig{
+			Enabled:       true,
+			UpstreamURL:   normalizedUpstreamURL,
+			UpstreamToken: upstreamToken,
+		}
+	} else if apnsConfigured {
 		if (keyPath == "" && keyPEM == "") || keyID == "" || teamID == "" || bundleID == "" {
 			return appConfig{}, fmt.Errorf("incomplete APNs configuration: APNS_KEY_PATH or APNS_KEY_PEM, APNS_KEY_ID, APNS_TEAM_ID, and APNS_BUNDLE_ID are required")
 		}
@@ -178,8 +205,33 @@ func loadAPNSKeyBytes(cfg apnsEnvConfig) ([]byte, error) {
 }
 
 func buildHandler(cfg appConfig) (http.Handler, error) {
-	var apnsClient *apns.Client
-	if cfg.APNS.Enabled {
+	var (
+		apnsClient   *apns.Client
+		apnsUpstream *upstreamAPNSForwarder
+	)
+	upstreamURL := strings.TrimSpace(cfg.APNS.UpstreamURL)
+	upstreamToken := strings.TrimSpace(cfg.APNS.UpstreamToken)
+	directAPNSConfigured := strings.TrimSpace(cfg.APNS.KeyPath) != "" ||
+		strings.TrimSpace(cfg.APNS.KeyPEM) != "" ||
+		strings.TrimSpace(cfg.APNS.KeyID) != "" ||
+		strings.TrimSpace(cfg.APNS.TeamID) != "" ||
+		strings.TrimSpace(cfg.APNS.BundleID) != ""
+	if upstreamToken != "" && upstreamURL == "" {
+		return nil, fmt.Errorf("APNS_UPSTREAM_RELAY_TOKEN requires APNS_UPSTREAM_RELAY_URL")
+	}
+	if directAPNSConfigured && upstreamURL != "" {
+		return nil, fmt.Errorf("cannot configure both direct APNs credentials and APNS_UPSTREAM_RELAY_URL")
+	}
+	if upstreamURL != "" {
+		if hasControlChars(upstreamToken) {
+			return nil, fmt.Errorf("APNS_UPSTREAM_RELAY_TOKEN contains invalid control characters")
+		}
+		normalizedUpstreamURL, err := validateAPNSUpstreamURL(upstreamURL, cfg.APNS.AllowInsecureHTTPForTesting)
+		if err != nil {
+			return nil, err
+		}
+		apnsUpstream = newUpstreamAPNSForwarder(normalizedUpstreamURL, upstreamToken, cfg.APNS.AllowInsecureHTTPForTesting, nil)
+	} else if cfg.APNS.Enabled {
 		keyBytes, err := loadAPNSKeyBytes(cfg.APNS)
 		if err != nil {
 			return nil, err
@@ -247,6 +299,7 @@ func buildHandler(cfg appConfig) (http.Handler, error) {
 
 	return newHandler(serverConfig{
 		APNS:         apnsClient,
+		APNSUpstream: apnsUpstream,
 		OIDC:         oidcVerifier,
 		OIDCExchange: oidcExchanger,
 		AuthToken:    cfg.AuthToken,
