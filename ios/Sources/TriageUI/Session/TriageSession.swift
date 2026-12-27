@@ -1,0 +1,460 @@
+import Foundation
+import Observation
+import TriageKit
+
+/// A sign-in the server has accepted, held back because it would leave this phone registered for the account
+/// that was signed in before.
+public struct PendingSwitch: Identifiable, Sendable {
+    public let id = UUID()
+    public let previous: DeviceOwner
+    public let next: DeviceOwner
+    fileprivate let session: StoredSession
+    fileprivate let principal: Principal
+}
+
+public enum AccountSwitchError: Error, Hashable, Sendable {
+    /// See ``TriageSession/pendingSwitch``.
+    case needsConfirmation
+}
+
+/// Owns sign-in state and everything that depends on it.
+@MainActor @Observable
+public final class TriageSession {
+    /// The parts of the app that exist only while signed in.
+    @MainActor
+    public struct Connected {
+        public let api: TriageAPIClient
+        public let store: IncidentStore
+        public let push: PushRegistration
+        fileprivate let transport: SessionTransport
+
+        /// Cancels everything still running for this session and ignores what comes back anyway.
+        fileprivate func invalidate() {
+            store.invalidate()
+            push.invalidate()
+            transport.invalidate()
+        }
+    }
+
+    public private(set) var connected: Connected?
+    public private(set) var principal: Principal?
+    public private(set) var server: ServerConfiguration?
+    /// The server rejected our token. Incidents stay visible while the user signs in again.
+    public private(set) var needsSignIn = false
+    public private(set) var isSetUp: Bool
+    /// Waits for the user to choose ``confirm(_:)`` or ``cancelSwitch()``.
+    public private(set) var pendingSwitch: PendingSwitch?
+    public var isSigningOut: Bool { signingOut != nil }
+    private var signingOut: Task<Void, any Error>?
+    /// Incident ids on the navigation stack.
+    public var path: [String] = []
+
+    @ObservationIgnored public weak var activitySink: (any IncidentActivitySink)? {
+        didSet { connected?.store.activitySink = activitySink }
+    }
+
+    /// For reading at launch only. Every change goes through `vault`.
+    private let credentials: any CredentialStore
+    private let vault: CredentialVault
+    private let transport: any HTTPTransport
+    private let pushSystem: PushSystem
+    private let environment: APNsEnvironment
+    private let defaults: UserDefaults
+    private let device: DeviceState
+    private let allowInsecureLoopbackHTTP: Bool
+    /// The refresh that ``principal`` comes from, as numbered by the current `PushRegistration`.
+    @ObservationIgnored private var principalRefresh = 0
+    /// Changes whenever a sign-in starts or the user signs out, so an abandoned sign-in cannot take effect.
+    @ObservationIgnored private var signInAttempt = 0
+
+    private static let setUpKey = "triage.setup-complete"
+    private static let pagingRetryInterval: Duration = .seconds(30)
+
+    /// - Parameter allowInsecureLoopbackHTTP: For local development and tests. Lets servers and identity
+    ///   providers on this very machine use plain HTTP. The shipped app never sets it.
+    public init(
+        credentials: (any CredentialStore)? = nil,
+        transport: any HTTPTransport = URLSessionTransport(),
+        pushSystem: PushSystem = .live(),
+        environment: APNsEnvironment = .production,
+        defaults: UserDefaults = .standard,
+        allowInsecureLoopbackHTTP: Bool = false
+    ) {
+        let credentials = credentials ?? KeychainCredentialStore(allowInsecureLoopbackHTTP: allowInsecureLoopbackHTTP)
+        self.credentials = credentials
+        vault = CredentialVault(store: credentials)
+        self.transport = transport
+        self.pushSystem = pushSystem
+        self.environment = environment
+        self.defaults = defaults
+        device = DeviceState(defaults: defaults)
+        self.allowInsecureLoopbackHTTP = allowInsecureLoopbackHTTP
+        isSetUp = defaults.bool(forKey: Self.setUpKey)
+        restore()
+    }
+
+    public var api: TriageAPIClient? { connected?.api }
+
+    /// Picks up the stored session. The Keychain is unreadable between a reboot and the first unlock, so a
+    /// launch in that window has to try again later instead of looking signed out.
+    public func restore() {
+        guard connected == nil, let stored = try? credentials.load(),
+              stored.server.isPermitted(allowInsecureLoopbackHTTP: allowInsecureLoopbackHTTP)
+        else { return }
+        connect(stored)
+    }
+
+    /// Runs a notification or Live Activity button in the background and reports a failure, all within `budget`.
+    /// Returns as soon as both are done. Follow up with ``reconcile(after:)``.
+    ///
+    /// - Parameter report: Tells the user. Abandoned if it is still not done when the budget is used up.
+    public func runLockScreenAction(
+        _ identifier: String, payload: TriageNotificationPayload?, notificationID: String, budget: BackgroundBudget,
+        report: @escaping @Sendable (
+            TriageNotificationContract.Action, _ incidentID: String, NotificationActionDispatcher.Failure
+        ) async throws -> Void
+    ) async -> NotificationActionDispatcher.Outcome {
+        let outcome = await performLockScreenAction(
+            identifier, payload: payload, notificationID: notificationID, limit: budget.forAction
+        )
+        if case .failed(let action, let incidentID, let failure) = outcome {
+            try? await withDeadline(budget.remaining) { try await report(action, incidentID, failure) }
+        }
+        return outcome
+    }
+
+    func performLockScreenAction(
+        _ identifier: String, payload: TriageNotificationPayload?, notificationID: String,
+        limit: Duration = BackgroundBudget().forAction
+    ) async -> NotificationActionDispatcher.Outcome {
+        let deadline = ContinuousClock.now + limit
+        guard let action = TriageNotificationContract.Action(rawValue: identifier), let payload else { return .ignored }
+        restore()
+        guard let api else { return .failed(action, incidentID: payload.incidentID, .signedOut) }
+        guard isOurs(payload.origin) else { return .failed(action, incidentID: payload.incidentID, .otherAccount) }
+        return await NotificationActionDispatcher(api: api.with(retry: .background, timeout: 6))
+            .handle(actionIdentifier: identifier, payload: payload, notificationID: notificationID, limit: deadline - .now)
+    }
+
+    /// Who is signed in, as far as this phone has written it down. Known without asking the server.
+    private var account: LocalAccount? {
+        guard let server, let owner = device.owner, owner.server == server.baseURL.absoluteString else { return nil }
+        let earlier = device.leftovers.filter { $0.owner == owner }.map(\.deviceID)
+        return LocalAccount(serverURL: server.baseURL, actor: owner.account, deviceIDs: Set(earlier + [device.deviceID]))
+    }
+
+    /// Whether a button on the Lock Screen may act for the current account.
+    ///
+    /// One that does not say whose it is gets the benefit of the doubt only while no other account can still
+    /// ring this phone.
+    private func isOurs(_ origin: IncidentOrigin) -> Bool {
+        guard let account else { return origin == IncidentOrigin() && device.leftovers.isEmpty }
+        switch account.verdict(on: origin) {
+        case .same:
+            // A bare actor match without server or device binding is ambiguous when another server still has a
+            // leftover registration for an identically named actor.
+            if origin.deviceID == nil, origin.serverOrigin == nil, origin.accountID != account.fingerprint {
+                return !device.leftovers.contains {
+                    $0.owner.server != device.owner?.server && $0.owner.account == account.actor
+                }
+            }
+            return true
+        case .other: return false
+        case .unknown:
+            return !device.leftovers.contains { leftover in
+                guard leftover.owner != device.owner else { return false }
+                // Naming the server rules out accounts elsewhere, but not another one on the same server.
+                return origin.serverOrigin == nil || leftover.owner.server == device.owner?.server
+            }
+        }
+    }
+
+    /// Brings the Live Activity and the incident up to date after a lock-screen action.
+    public func reconcile(after outcome: NotificationActionDispatcher.Outcome) async {
+        switch outcome {
+        case .completed(.ack, let id), .completed(.falseAlarm, let id), .alreadyClosed(let id):
+            await activitySink?.end([id])
+            await connected?.store.loadContext(id)
+        case .failed(_, let id, .unconfirmed): await connected?.store.loadContext(id)
+        case .completed(.silence2h, _), .failed, .ignored: break
+        }
+    }
+
+    private func connect(_ session: StoredSession) {
+        connected?.invalidate()
+        server = session.server
+        let transport = SessionTransport(transport)
+        let oidc = OIDCClient(
+            identity: session.identity, transport: transport, allowInsecureLoopbackHTTP: allowInsecureLoopbackHTTP
+        )
+        let api = TriageAPIClient(
+            server: session.server, tokens: SessionTokenProvider(session: session, vault: vault, oidc: oidc), transport: transport
+        )
+        let store = IncidentStore(api: api)
+        store.activitySink = activitySink
+        store.account = account
+        store.onUnauthenticated = { [weak self] in self?.needsSignIn = true }
+        connected = Connected(
+            api: api, store: store,
+            push: PushRegistration(api: api, system: pushSystem, device: device, environment: environment),
+            transport: transport
+        )
+        principalRefresh = 0
+        needsSignIn = false
+    }
+
+    // MARK: Paging
+
+    /// Asks the server who this phone may ring for and brings the registration up to date.
+    public func refreshPaging() async {
+        guard let connected else { return }
+        let number = connected.push.beginRefresh()
+        let me = try? await connected.api.fetchMe()
+        guard connected.push === self.connected?.push, !Task.isCancelled else { return }
+        if let me, number > principalRefresh {
+            principalRefresh = number
+            principal = me
+            // Normally known since sign-in. Without it a registration left behind could not be told apart, so
+            // it must be there before a contact is chosen.
+            if device.owner == nil, let server { device.owner = DeviceOwner(server: server, account: me.actor) }
+            connected.store.account = account
+        }
+        await connected.push.refresh(principal: me, number: number)
+    }
+
+    /// Shows the system prompt if iOS still allows it.
+    public func requestNotifications() async {
+        await connected?.push.requestPermission()
+        await refreshPaging()
+    }
+
+    // MARK: Push tokens
+
+    /// Tokens may arrive before sign-in. They are kept and sent once there is a server to send them to.
+    public func didReceive(deviceToken: Data) async {
+        guard !deviceToken.isEmpty else { return }
+        device.apnsToken = DeviceRegistration.hexToken(deviceToken)
+        await connected?.push.register()
+    }
+
+    public func didReceive(pushToStartToken: Data) async {
+        guard !pushToStartToken.isEmpty else { return }
+        device.pushToStartToken = DeviceRegistration.hexToken(pushToStartToken)
+        await connected?.push.register()
+    }
+
+    public func didFailToRegister(_ error: any Error) { connected?.push.didFail(error) }
+
+    public func setLiveActivitiesEnabled(_ isEnabled: Bool) { device.liveActivitiesEnabled = isEnabled }
+
+    // MARK: Sign-in
+
+    /// Checks that a Triage server answers at this address and returns its sign-in options.
+    public func probe(_ server: ServerConfiguration) async throws -> OidcPublicConfig {
+        try await TriageAPIClient(server: server, tokens: StaticTokenProvider(nil), transport: transport).fetchAuthConfig()
+    }
+
+    public func signIn(server: ServerConfiguration, apiToken: String) async throws {
+        let token = apiToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !token.isEmpty else { throw TriageAPIError.unauthenticated }
+        let attempt = await beginSignIn()
+        try await establish(StoredSession(server: server, credential: .apiToken(token)), bearerToken: token, attempt: attempt)
+    }
+
+    /// Runs Authorization Code + PKCE. `authenticate` opens the system browser sheet and returns the callback.
+    public func signIn(
+        server: ServerConfiguration, oidc config: OidcPublicConfig,
+        authenticate: @MainActor (_ url: URL, _ callbackScheme: String) async throws -> URL
+    ) async throws {
+        let attempt = await beginSignIn()
+        let identity = SessionIdentity(server: server)
+        let client = OIDCClient(
+            identity: identity, transport: transport, allowInsecureLoopbackHTTP: allowInsecureLoopbackHTTP
+        )
+        let metadata = try await client.discover(config)
+        let request = try OIDCPKCEHelper.authorizationRequest(
+            metadata: metadata, config: config, allowInsecureLoopbackHTTP: allowInsecureLoopbackHTTP
+        )
+        let callback = try await authenticate(request.url, OIDCPKCEHelper.callbackScheme)
+        let code = try OIDCPKCEHelper.code(from: callback, for: request)
+        let tokens = try await client.exchange(
+            code: code, request: request, metadata: metadata, clientID: config.clientID, mode: config.tokenExchangeMode
+        )
+        try await establish(
+            StoredSession(server: server, sessionID: identity.sessionID, credential: .oidc(tokens)),
+            bearerToken: tokens.bearerToken, attempt: attempt
+        )
+    }
+
+    private func beginSignIn() async -> Int {
+        // A sign-out still under way would take the new session down with it.
+        _ = try? await signingOut?.value
+        signInAttempt += 1
+        pendingSwitch = nil
+        return signInAttempt
+    }
+
+    private func checkCurrent(_ attempt: Int) throws { if attempt != signInAttempt { throw CancellationError() } }
+
+    /// Takes the session on only after the server has accepted it, and once this phone no longer rings for
+    /// anyone else.
+    private func establish(_ session: StoredSession, bearerToken: String, attempt: Int) async throws {
+        let candidate = TriageAPIClient(
+            server: session.server, tokens: StaticTokenProvider(bearerToken), transport: transport
+        )
+        let me = try await candidate.fetchMe()
+        try checkCurrent(attempt)
+
+        // Signing in again keeps the paging setup. Anyone else, or another server, starts from scratch.
+        let next = DeviceOwner(server: session.server, account: me.actor)
+        let startsOver = device.owner != next && (device.owner != nil || device.contactID != nil)
+        if let previous = device.owner, previous != next {
+            do {
+                try await leavePreviousAccount(force: false, successor: previous.server == next.server ? candidate : nil)
+            } catch {
+                try checkCurrent(attempt)
+                pendingSwitch = PendingSwitch(previous: previous, next: next, session: session, principal: me)
+                throw AccountSwitchError.needsConfirmation
+            }
+        }
+        try await adopt(session, principal: me, owner: next, startsOver: startsOver, attempt: attempt)
+    }
+
+    /// Goes ahead with a ``pendingSwitch`` although the previous registration may still ring this phone. It is
+    /// remembered and shown until it is gone; see ``PushRegistration/leftovers``.
+    ///
+    /// Does nothing and returns false unless `pending` is still the question being asked. A sign-in the user
+    /// has cancelled, or replaced with another, cannot come back.
+    @discardableResult
+    public func confirm(_ pending: PendingSwitch) async throws -> Bool {
+        guard pendingSwitch?.id == pending.id else { return false }
+        let attempt = await beginSignIn()
+        try await leavePreviousAccount(force: true, successor: nil)
+        try await adopt(pending.session, principal: pending.principal, owner: pending.next, startsOver: true, attempt: attempt)
+        return true
+    }
+
+    /// Stays with the previous account.
+    public func cancelSwitch() { pendingSwitch = nil }
+
+    /// Takes this phone off the server it is registered with. Throws if that is impossible, unless `force` is
+    /// set; then the registration is remembered instead.
+    private func leavePreviousAccount(force: Bool, successor: TriageAPIClient?) async throws {
+        if let push = connected?.push { return try await push.signOut(force: force, successor: successor) }
+        guard device.mayBeRegistered else { return }
+        do {
+            try await PushRegistration.remove(device.deviceID, using: [successor].compactMap(\.self))
+        } catch {
+            guard force else { throw error }
+            device.leaveRegistrationBehind()
+        }
+    }
+
+    private func adopt(
+        _ session: StoredSession, principal me: Principal, owner: DeviceOwner, startsOver: Bool, attempt: Int
+    ) async throws {
+        do {
+            try checkCurrent(attempt)
+            if startsOver {
+                forgetDevice()
+                await activitySink?.endAll(except: [])
+                try checkCurrent(attempt)
+            }
+            try await vault.replace(with: session)
+        } catch {
+            // The previous session can no longer register this phone, so start over with whatever is stored.
+            connected?.invalidate()
+            connected = nil
+            restore()
+            throw error
+        }
+        guard attempt == signInAttempt else {
+            try await vault.clear(ifHolding: session.identity)
+            throw CancellationError()
+        }
+        device.owner = owner
+        principal = me
+        connect(session)
+    }
+
+    private func forgetDevice() {
+        device.reset()
+        pushSystem.stopNotifications()
+        path = []
+    }
+
+    public func completeSetup() {
+        isSetUp = true
+        defaults.set(true, forKey: Self.setUpKey)
+    }
+
+    /// Unregisters this phone first. If that fails the session is kept, because the server would go on
+    /// paging a phone that can no longer respond. `force` signs out regardless: iOS then drops the pushes until
+    /// someone signs in again, and the registration is remembered as a leftover.
+    ///
+    /// Concurrent calls share one attempt, and a forced one follows up if that fails.
+    public func signOut(force: Bool = false) async throws {
+        if let signingOut {
+            do { return try await signingOut.value } catch { if !force { throw error } }
+            return try await signOut(force: force)
+        }
+        signInAttempt += 1
+        pendingSwitch = nil
+        let task = Task {
+            defer { signingOut = nil }
+            try await leave(force: force)
+        }
+        signingOut = task
+        try await task.value
+    }
+
+    private func leave(force: Bool) async throws {
+        try await leavePreviousAccount(force: force, successor: nil)
+        try await vault.clear()
+        connected?.invalidate()
+        connected = nil
+        principal = nil
+        server = nil
+        needsSignIn = false
+        isSetUp = false
+        defaults.removeObject(forKey: Self.setUpKey)
+        forgetDevice()
+        await activitySink?.endAll(except: [])
+    }
+
+    // MARK: Lifecycle
+
+    /// Follows live updates while the scene is active.
+    public func runWhileActive() async {
+        guard let connected else { return }
+        async let updates: Void = connected.store.run()
+        await refreshPaging()
+        // Whatever kept this phone from being ready may pass, for example when the network comes back.
+        while connected.push.isWorthRetrying, connected.store.accessProblem == nil {
+            do { try await Task.sleep(for: Self.pagingRetryInterval) } catch { break }
+            await refreshPaging()
+        }
+        await updates
+    }
+
+    // MARK: Navigation
+
+    public func open(incidentID: String) {
+        if path.last != incidentID { path = [incidentID] }
+    }
+
+    /// Handles `triage://incidents/<id>`, used by Live Activities.
+    public func open(_ url: URL) {
+        guard url.scheme == OIDCPKCEHelper.callbackScheme, url.host() == "incidents" else { return }
+        let id = url.lastPathComponent
+        if !id.isEmpty, id != "/" { open(incidentID: id) }
+    }
+
+    public nonisolated static func deepLink(incidentID: String) -> URL {
+        var components = URLComponents()
+        components.scheme = OIDCPKCEHelper.callbackScheme
+        components.host = "incidents"
+        components.path = "/" + incidentID
+        return components.url!
+    }
+}

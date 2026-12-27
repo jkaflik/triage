@@ -1,0 +1,370 @@
+import Foundation
+
+/// Supplies the bearer token for each request and gets one chance to refresh it after a 401.
+public protocol AccessTokenProvider: Sendable {
+    func accessToken() async throws -> String?
+    /// Returns a replacement for `rejected`, or `nil` when the user has to sign in again. Throws when that
+    /// could not be found out, for example because the identity provider is unreachable.
+    func replacement(forRejected rejected: String) async throws -> String?
+}
+
+/// A fixed API token.
+public struct StaticTokenProvider: AccessTokenProvider {
+    private let token: String?
+    public init(_ token: String?) { self.token = token }
+    public func accessToken() async throws -> String? { token }
+    public func replacement(forRejected rejected: String) async throws -> String? { nil }
+}
+
+/// Open incidents the server knew about at one moment.
+public struct OpenIncidents: Hashable, Sendable {
+    public var incidents: [Incident]
+    /// False when there may be more than the server returned. Then an incident missing from ``incidents``
+    /// says nothing about whether it is closed.
+    public var isComplete: Bool
+
+    public init(incidents: [Incident], isComplete: Bool) {
+        self.incidents = incidents
+        self.isComplete = isComplete
+    }
+}
+
+/// Creates the value of the `Idempotency-Key` header.
+public struct IdempotencyKey: Hashable, Sendable, ExpressibleByStringLiteral {
+    public let rawValue: String
+    public init(_ rawValue: String) { self.rawValue = rawValue }
+    public init(stringLiteral value: String) { rawValue = value }
+    public static func random() -> IdempotencyKey { IdempotencyKey(UUID().uuidString.lowercased()) }
+}
+
+/// Typed client for the Triage HTTP API.
+///
+/// Every command carries an `Idempotency-Key`. Transient failures are retried with the *same* key, so a
+/// lost response can never acknowledge, escalate, or notify twice.
+public struct TriageAPIClient: Sendable {
+    public struct RetryPolicy: Sendable {
+        public var delays: [Duration]
+        public init(delays: [Duration]) { self.delays = delays }
+        public static let standard = RetryPolicy(delays: [.milliseconds(400), .milliseconds(1200)])
+        public static let none = RetryPolicy(delays: [])
+        /// For actions that iOS runs in the background: one quick second try.
+        public static let background = RetryPolicy(delays: [.milliseconds(300)])
+    }
+
+    public let server: ServerConfiguration
+    let tokens: any AccessTokenProvider
+    let transport: any HTTPTransport
+    private let retry: RetryPolicy
+    private let timeout: TimeInterval
+    private let makeKey: @Sendable () -> IdempotencyKey
+
+    public init(
+        server: ServerConfiguration,
+        tokens: any AccessTokenProvider,
+        transport: any HTTPTransport = URLSessionTransport(),
+        retry: RetryPolicy = .standard,
+        timeout: TimeInterval = 8,
+        makeKey: @escaping @Sendable () -> IdempotencyKey = IdempotencyKey.random
+    ) {
+        self.server = server
+        self.tokens = tokens
+        self.transport = transport
+        self.retry = retry
+        self.timeout = timeout
+        self.makeKey = makeKey
+    }
+
+    /// The same session with different patience.
+    public func with(retry: RetryPolicy, timeout: TimeInterval) -> TriageAPIClient {
+        TriageAPIClient(server: server, tokens: tokens, transport: transport, retry: retry, timeout: timeout, makeKey: makeKey)
+    }
+
+    // MARK: Account
+
+    /// Public sign-in settings. Works without a token.
+    public func fetchAuthConfig() async throws -> OidcPublicConfig {
+        try await get(["api", "auth", "config"], authenticated: false)
+    }
+
+    public func fetchMe() async throws -> Principal {
+        try await get(["api", "auth", "me"])
+    }
+
+    public func fetchContacts() async throws -> [Contact] {
+        try await get(["api", "contacts"])
+    }
+
+    // MARK: Incidents
+
+    /// The most the server returns for one list request.
+    public static let maximumPageSize = 500
+
+    /// - Parameter limit: Newest first. The server returns 100 when this is `nil`, and never more than
+    ///   ``maximumPageSize``.
+    public func fetchIncidents(
+        status: IncidentStatus? = nil, includeTest: Bool = true, limit: Int? = nil
+    ) async throws -> [Incident] {
+        var query = [URLQueryItem(name: "include_test", value: includeTest ? "true" : "false")]
+        if let status { query.append(URLQueryItem(name: "status", value: status.snakeCaseValue)) }
+        if let limit { query.append(URLQueryItem(name: "limit", value: String(limit))) }
+        return try await get(["api", "incidents"], query: query)
+    }
+
+    /// Real open incidents, asked for by status. Neither closed incidents nor drills have a part in this, so
+    /// they can neither push a real emergency out of view nor delay it.
+    public func fetchOpenIncidents() async throws -> OpenIncidents { try await fetchOpen(includeTest: false) }
+
+    /// Open test incidents. The server cannot list drills alone, so a flood of real incidents can crowd them
+    /// out, never the other way round.
+    public func fetchOpenDrills() async throws -> OpenIncidents {
+        var open = try await fetchOpen(includeTest: true)
+        open.incidents.removeAll { !$0.isTest }
+        return open
+    }
+
+    private func fetchOpen(includeTest: Bool) async throws -> OpenIncidents {
+        // One after the other: an incident acknowledged in between shows up twice instead of not at all.
+        let new = try await fetchIncidents(status: .new, includeTest: includeTest, limit: Self.maximumPageSize)
+        let acked = try await fetchIncidents(status: .acked, includeTest: includeTest, limit: Self.maximumPageSize)
+        return OpenIncidents(incidents: new + acked, isComplete: max(new.count, acked.count) < Self.maximumPageSize)
+    }
+
+    public func fetchIncident(id: String) async throws -> IncidentDetail {
+        try await get(["api", "incidents", id])
+    }
+
+    public func fetchTimeline(incidentID: String) async throws -> [IncidentEvent] {
+        try await get(["api", "incidents", incidentID, "timeline"])
+    }
+
+    @discardableResult
+    public func ack(incidentID: String, note: String = "", key: IdempotencyKey? = nil) async throws -> Incident {
+        try await command("POST", ["api", "incidents", incidentID, "ack"], body: NoteBody(note), key: key)
+    }
+
+    /// Closes the incident and tells everyone who was already paged to stand down.
+    @discardableResult
+    public func markFalseAlarm(
+        incidentID: String, note: String = "", key: IdempotencyKey? = nil
+    ) async throws -> FalseAlarmResult {
+        try await command("POST", ["api", "incidents", incidentID, "false-alarm"], body: NoteBody(note), key: key)
+    }
+
+    @discardableResult
+    public func resolve(incidentID: String, note: String = "", key: IdempotencyKey? = nil) async throws -> Incident {
+        try await command("POST", ["api", "incidents", incidentID, "resolve"], body: NoteBody(note), key: key)
+    }
+
+    /// Runs the next escalation step immediately.
+    @discardableResult
+    public func escalateNow(
+        incidentID: String, note: String = "", key: IdempotencyKey? = nil
+    ) async throws -> IncidentDetail {
+        try await command("POST", ["api", "incidents", incidentID, "escalate"], body: NoteBody(note), key: key)
+    }
+
+    @discardableResult
+    public func addNote(incidentID: String, note: String, key: IdempotencyKey? = nil) async throws -> IncidentEvent {
+        try await command("POST", ["api", "incidents", incidentID, "notes"], body: NoteBody(note), key: key)
+    }
+
+    /// Silences the alert behind an Alertmanager incident through the generic operation route.
+    ///
+    /// The server refuses other incidents with 400, and answers 502 or 503 when Alertmanager refused or is
+    /// not configured. Servers without the adapter answer `unknown_operation`; see
+    /// ``TriageAPIError/isUnsupportedOperation``.
+    public func createSilence(
+        incidentID: String, duration: SilenceDuration, note: String = "", key: IdempotencyKey? = nil
+    ) async throws {
+        let body = SilenceBody(incidentID: incidentID, durationSec: duration.seconds, comment: note.isEmpty ? nil : note)
+        let result: SilenceResult = try await command(
+            "POST", ["api", "ops", "alertmanager_create_silence"], body: body, key: key
+        )
+        // Older servers answered 200 without having reached Alertmanager.
+        guard result.dispatched else {
+            throw TriageAPIError.server(status: 200, code: "silence_not_dispatched", message: "")
+        }
+    }
+
+    // MARK: Devices
+
+    public func fetchDevices(contactID: String? = nil) async throws -> [DeviceRecord] {
+        let query = contactID.map { [URLQueryItem(name: "contact_id", value: $0)] } ?? []
+        return try await get(["api", "devices"], query: query)
+    }
+
+    @discardableResult
+    public func registerDevice(_ device: DeviceRegistration, key: IdempotencyKey? = nil) async throws -> DeviceRecord {
+        try await command("POST", ["api", "devices"], body: device, key: key)
+    }
+
+    @discardableResult
+    public func unregisterDevice(id: String, key: IdempotencyKey? = nil) async throws -> DeletionResult {
+        try await command("DELETE", ["api", "devices", id], body: NoBody?.none, key: key)
+    }
+
+    @discardableResult
+    public func testPush(deviceID: String, critical: Bool = false, key: IdempotencyKey? = nil) async throws -> TestPushResult {
+        try await command("POST", ["api", "devices", deviceID, "test-push"], body: TestPushBody(critical: critical), key: key)
+    }
+
+    // MARK: Authenticated requests for sibling clients
+
+    /// Opens a long-lived response body (`/events`, MJPEG) with the same credentials and 401 handling.
+    func openStream(
+        _ url: URL, accept: String, idleTimeout: TimeInterval, headers: [String: String] = [:],
+        redirects: RedirectPolicy = .sameOrigin
+    ) async throws -> HTTPStream {
+        var request = URLRequest(url: url, timeoutInterval: idleTimeout)
+        request.setValue(accept, forHTTPHeaderField: "Accept")
+        for (name, value) in headers { request.setValue(value, forHTTPHeaderField: name) }
+        return try await authorized(request, status: { $0.response.statusCode }) {
+            try await transport.stream(for: $0, redirects: redirects)
+        }
+    }
+
+    func rawData(
+        _ url: URL, accept: String, maximumBytes: Int, redirects: RedirectPolicy = .sameOrigin
+    ) async throws -> (Data, HTTPURLResponse) {
+        var request = URLRequest(url: url, timeoutInterval: timeout)
+        request.setValue(accept, forHTTPHeaderField: "Accept")
+        return try await authorized(request, status: { $0.1.statusCode }) {
+            try await transport.data(for: $0, maximumBytes: maximumBytes, redirects: redirects)
+        }
+    }
+
+    // MARK: Plumbing
+
+    private static let maximumJSONSize = 16 * 1024 * 1024
+
+    private struct NoBody: Encodable, Sendable {}
+    private struct NoteBody: Encodable, Sendable {
+        let note: String
+        init(_ note: String) { self.note = note }
+    }
+    private struct TestPushBody: Encodable, Sendable { let critical: Bool }
+    private struct SilenceBody: Encodable, Sendable {
+        let incidentID: String
+        let durationSec: Int
+        let comment: String?
+        enum CodingKeys: String, CodingKey {
+            case incidentID = "incident_id"
+            case durationSec = "duration_sec"
+            case comment
+        }
+    }
+    private struct SilenceResult: Decodable, Sendable { let dispatched: Bool }
+    private struct ErrorBody: Decodable { let error: String?; let message: String? }
+
+    private func get<T: Decodable>(
+        _ path: [String], query: [URLQueryItem] = [], authenticated: Bool = true
+    ) async throws -> T {
+        let request = URLRequest(url: server.url(path: path, query: query), timeoutInterval: timeout)
+        return try decode(await send(request, authenticated: authenticated))
+    }
+
+    private func command<T: Decodable>(
+        _ method: String, _ path: [String], body: (some Encodable & Sendable)?, key: IdempotencyKey?
+    ) async throws -> T {
+        try decode(await sendCommand(method, path, body: body, key: key))
+    }
+
+    private func sendCommand(
+        _ method: String, _ path: [String], body: (some Encodable & Sendable)?, key: IdempotencyKey?
+    ) async throws -> Data {
+        var request = URLRequest(url: server.url(path: path), timeoutInterval: timeout)
+        request.httpMethod = method
+        request.setValue((key ?? makeKey()).rawValue, forHTTPHeaderField: "Idempotency-Key")
+        if let body {
+            // The server fingerprints the raw body per key, so its bytes must be stable across retries.
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+            request.httpBody = try encoder.encode(body)
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        }
+        return try await send(request, authenticated: true)
+    }
+
+    private func send(_ original: URLRequest, authenticated: Bool) async throws -> Data {
+        var request = original
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+
+        var attempt = 0
+        while true {
+            do {
+                let (data, response) = authenticated
+                    ? try await authorized(request, status: { $0.1.statusCode }) {
+                        try await transport.data(for: $0, maximumBytes: Self.maximumJSONSize)
+                    }
+                    : try await transport.data(for: request, maximumBytes: Self.maximumJSONSize)
+                if (200..<300).contains(response.statusCode) { return data }
+                throw Self.error(status: response.statusCode, data: data)
+            } catch {
+                try Task.checkCancellation()
+                let mapped = Self.map(error)
+                guard attempt < retry.delays.count, Self.isTransient(mapped) else { throw mapped }
+                try await Task.sleep(for: retry.delays[attempt])
+                attempt += 1
+            }
+        }
+    }
+
+    /// Attaches the bearer token and, after a 401, retries once with a refreshed token.
+    private func authorized<Reply>(
+        _ request: URLRequest, status: (Reply) -> Int, perform: (URLRequest) async throws -> Reply
+    ) async throws -> Reply {
+        var request = request
+        let token = try await tokens.accessToken()
+        if let token { request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
+        do {
+            let reply = try await perform(request)
+            guard status(reply) == 401 else { return reply }
+        } catch let error as URLError {
+            throw Self.map(error)
+        }
+        guard let token, let fresh = try await tokens.replacement(forRejected: token) else {
+            throw TriageAPIError.unauthenticated
+        }
+        request.setValue("Bearer \(fresh)", forHTTPHeaderField: "Authorization")
+        do {
+            let reply = try await perform(request)
+            guard status(reply) != 401 else { throw TriageAPIError.unauthenticated }
+            return reply
+        } catch let error as URLError {
+            throw Self.map(error)
+        }
+    }
+
+    private func decode<T: Decodable>(_ data: Data) throws -> T {
+        do {
+            return try JSONDecoder().decode(T.self, from: data)
+        } catch {
+            throw TriageAPIError.invalidResponse(String(describing: error))
+        }
+    }
+
+    static func error(status: Int, data: Data) -> TriageAPIError {
+        if status == 401 { return .unauthenticated }
+        let body = try? JSONDecoder().decode(ErrorBody.self, from: data)
+        return .server(status: status, code: body?.error ?? "", message: body?.message ?? "")
+    }
+
+    private static func map(_ error: any Error) -> any Error {
+        if let error = error as? URLError {
+            return error.code == .cancelled ? CancellationError() : TriageAPIError.unreachable(error.code)
+        }
+        return error
+    }
+
+    private static func isTransient(_ error: any Error) -> Bool {
+        switch error as? TriageAPIError {
+        case .unreachable(let code):
+            [.timedOut, .networkConnectionLost, .cannotConnectToHost, .cannotFindHost, .dnsLookupFailed,
+             .notConnectedToInternet, .badServerResponse].contains(code)
+        case .server(let status, _, _):
+            status == 502 || status == 503 || status == 504 || status == 500
+        default:
+            false
+        }
+    }
+}

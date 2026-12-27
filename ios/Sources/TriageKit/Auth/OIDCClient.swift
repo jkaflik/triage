@@ -1,0 +1,230 @@
+import Foundation
+
+/// Signs one session in and keeps it signed in: discovery, code exchange, and token refresh.
+///
+/// Codes and refresh tokens go to the identity provider, or to the session's own Triage server when that holds
+/// the client secret (``TokenExchangeMode/server``). ID tokens are verified here either way.
+public struct OIDCClient: Sendable {
+    /// The only session this client exchanges or refreshes tokens for.
+    public let identity: SessionIdentity
+    private let transport: any HTTPTransport
+    private let allowInsecureLoopbackHTTP: Bool
+    private let now: @Sendable () -> Date
+    private let keys: JWKSCache
+
+    private static let maximumReplySize = 1024 * 1024
+
+    public init(
+        identity: SessionIdentity, transport: any HTTPTransport = URLSessionTransport(),
+        allowInsecureLoopbackHTTP: Bool = false, now: @escaping @Sendable () -> Date = Date.init
+    ) {
+        self.identity = identity
+        self.transport = transport
+        self.allowInsecureLoopbackHTTP = allowInsecureLoopbackHTTP
+        self.now = now
+        keys = JWKSCache()
+    }
+
+    public func discover(_ config: OidcPublicConfig) async throws -> OIDCProviderMetadata {
+        guard config.isUsable else { throw OIDCError.notConfigured }
+        let url = try OIDCPKCEHelper.discoveryURL(issuer: config.issuerURL, allowInsecureLoopbackHTTP: allowInsecureLoopbackHTTP)
+        let (data, response) = try await transport.data(
+            for: URLRequest(url: url, timeoutInterval: 10), maximumBytes: Self.maximumReplySize
+        )
+        guard response.statusCode == 200,
+              let metadata = try? JSONDecoder().decode(OIDCProviderMetadata.self, from: data)
+        else { throw OIDCError.discoveryFailed }
+        // Exactly, trailing slash included (OpenID Connect Discovery 4.3). ID tokens have to repeat it too.
+        guard metadata.issuer == config.issuerURL else { throw OIDCError.issuerMismatch }
+        for endpoint in [metadata.authorizationEndpoint, metadata.tokenEndpoint, metadata.jwksURI].compactMap({ $0 }) {
+            try requireSecure(endpoint)
+        }
+        return metadata
+    }
+
+    public func exchange(
+        code: String, request: OIDCAuthorizationRequest, metadata: OIDCProviderMetadata, clientID: String,
+        mode: TokenExchangeMode = .direct
+    ) async throws -> OIDCTokens {
+        let reply: TokenReply
+        switch mode {
+        case .direct:
+            reply = try await providerRequest([
+                ("grant_type", "authorization_code"),
+                ("code", code),
+                ("redirect_uri", request.redirectURI),
+                ("client_id", clientID),
+                ("code_verifier", request.pkce.verifier),
+            ], endpoint: metadata.tokenEndpoint, isRefresh: false)
+        case .server:
+            reply = try await serverRequest("exchange", [
+                "code": code, "code_verifier": request.pkce.verifier, "redirect_uri": request.redirectURI,
+                "nonce": request.nonce,
+            ], isRefresh: false)
+        }
+
+        var claims: OIDCIDTokenVerifier.Claims?
+        if let idToken = reply.idToken {
+            claims = try await verify(
+                idToken, issuer: metadata.issuer, clientID: clientID, jwksURI: metadata.jwksURI,
+                nonce: .required(request.nonce)
+            )
+        } else if request.requiresIDToken || mode == .server {
+            throw OIDCError.invalidIDToken(.missing)
+        }
+        return OIDCTokens(
+            bearerToken: try bearer(reply), refreshToken: reply.refreshToken, expiresAt: expiry(reply, claims),
+            tokenEndpoint: metadata.tokenEndpoint, exchangeMode: mode, clientID: clientID, issuer: metadata.issuer,
+            jwksURI: metadata.jwksURI, subject: claims?.subject, nonce: claims == nil ? nil : request.nonce
+        )
+    }
+
+    public func refresh(_ session: StoredSession) async throws -> OIDCTokens {
+        guard session.identity == identity, case .oidc(let tokens) = session.credential,
+              let refreshToken = tokens.refreshToken
+        else { throw TriageAPIError.unauthenticated }
+        let reply = switch tokens.exchangeMode {
+        case .direct:
+            try await providerRequest([
+                ("grant_type", "refresh_token"),
+                ("refresh_token", refreshToken),
+                ("client_id", tokens.clientID),
+            ], endpoint: tokens.tokenEndpoint, isRefresh: true)
+        case .server:
+            try await serverRequest("refresh", ["refresh_token": refreshToken], isRefresh: true)
+        }
+
+        // Optional in a refresh reply (OpenID Connect Core 12.2), but it must describe the same sign-in.
+        var claims: OIDCIDTokenVerifier.Claims?
+        if let idToken = reply.idToken {
+            claims = try await verify(
+                idToken, issuer: tokens.issuer, clientID: tokens.clientID, jwksURI: tokens.jwksURI,
+                nonce: .ifPresent(tokens.nonce)
+            )
+            if let subject = tokens.subject, subject != claims?.subject { throw OIDCError.invalidIDToken(.subject) }
+        }
+        var fresh = tokens
+        fresh.bearerToken = try bearer(reply)
+        fresh.refreshToken = reply.refreshToken ?? refreshToken
+        fresh.expiresAt = expiry(reply, claims)
+        return fresh
+    }
+
+    private func bearer(_ reply: TokenReply) throws -> String {
+        guard let token = reply.idToken ?? reply.accessToken else { throw OIDCError.tokenExchangeFailed("invalid_response") }
+        return token
+    }
+
+    /// `expires_in` describes the access token, so it counts only if that is the token in use.
+    private func expiry(_ reply: TokenReply, _ claims: OIDCIDTokenVerifier.Claims?) -> Date? {
+        if let claims { return Date(timeIntervalSince1970: claims.expiresAt) }
+        return reply.expiresIn.map { now().addingTimeInterval($0) }
+    }
+
+    private func requireSecure(_ url: URL) throws {
+        try OIDCPKCEHelper.requireSecure(url, allowInsecureLoopbackHTTP: allowInsecureLoopbackHTTP)
+    }
+
+    // MARK: ID token
+
+    private func verify(
+        _ idToken: String, issuer: String, clientID: String, jwksURI: URL?, nonce: OIDCIDTokenVerifier.NonceRule
+    ) async throws -> OIDCIDTokenVerifier.Claims {
+        guard let jwksURI else { throw OIDCError.invalidIDToken(.keysUnavailable) }
+        let token = try OIDCIDTokenVerifier.parse(idToken)
+        // If the known keys don't fit, the provider has probably rotated them, so look once more.
+        let cached = await keys.keys(from: jwksURI) ?? []
+        if (try? token.verifySignature(with: cached)) == nil {
+            try token.verifySignature(with: try await fetchKeys(jwksURI))
+        }
+        return try token.validateClaims(issuer: issuer, clientID: clientID, nonce: nonce, now: now())
+    }
+
+    private func fetchKeys(_ url: URL) async throws -> [JSONWebKey] {
+        try requireSecure(url)
+        let (data, response) = try await transport.data(
+            for: URLRequest(url: url, timeoutInterval: 10), maximumBytes: Self.maximumReplySize
+        )
+        guard response.statusCode == 200, let set = try? JSONDecoder().decode(JSONWebKeySet.self, from: data) else {
+            throw OIDCError.invalidIDToken(.keysUnavailable)
+        }
+        await keys.store(set.keys, from: url)
+        return set.keys
+    }
+
+    // MARK: Token requests
+
+    /// Empty strings count as absent, because not every server leaves unknown fields out.
+    private struct TokenReply: Decodable {
+        let accessToken: String?
+        let refreshToken: String?
+        let idToken: String?
+        let expiresIn: Double?
+
+        enum CodingKeys: String, CodingKey {
+            case accessToken = "access_token"
+            case refreshToken = "refresh_token"
+            case idToken = "id_token"
+            case expiresIn = "expires_in"
+        }
+
+        init(from decoder: any Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            func text(_ key: CodingKeys) throws -> String? {
+                try c.decodeIfPresent(String.self, forKey: key).flatMap { $0.isEmpty ? nil : $0 }
+            }
+            accessToken = try text(.accessToken)
+            refreshToken = try text(.refreshToken)
+            idToken = try text(.idToken)
+            expiresIn = try c.decodeIfPresent(Double.self, forKey: .expiresIn).flatMap { $0 > 0 ? $0 : nil }
+        }
+    }
+
+    private struct TokenFailure: Decodable { let error: String }
+
+    private func providerRequest(
+        _ parameters: [(String, String)], endpoint: URL, isRefresh: Bool
+    ) async throws -> TokenReply {
+        var request = URLRequest(url: endpoint, timeoutInterval: 10)
+        request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        request.httpBody = Data(OIDCPKCEHelper.formEncode(parameters).utf8)
+        return try await tokenRequest(request) { _, code in isRefresh && code == "invalid_grant" }
+    }
+
+    /// `POST /api/auth/oidc/<action>` on the server this session belongs to, and on no other.
+    private func serverRequest(_ action: String, _ body: [String: String], isRefresh: Bool) async throws -> TokenReply {
+        // The server waits for the provider in turn, so it gets more time.
+        var request = URLRequest(
+            url: identity.serverURL.appending(path: "api/auth/oidc/\(action)"), timeoutInterval: 20
+        )
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONEncoder().encode(body)
+        // It passes on every refusal by the provider as 400, whatever words the provider used.
+        return try await tokenRequest(request) { status, _ in isRefresh && [400, 401].contains(status) }
+    }
+
+    /// - Parameter needsSignIn: Whether a failure means that only a new sign-in helps.
+    private func tokenRequest(
+        _ original: URLRequest, needsSignIn: (_ status: Int, _ code: String?) -> Bool
+    ) async throws -> TokenReply {
+        var request = original
+        try requireSecure(request.url!)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        // The body holds a code or a refresh token. No redirect may carry it elsewhere.
+        let (data, response) = try await transport.data(
+            for: request, maximumBytes: Self.maximumReplySize, redirects: .refuse
+        )
+        if response.statusCode == 200, let reply = try? JSONDecoder().decode(TokenReply.self, from: data) { return reply }
+        let code = (try? JSONDecoder().decode(TokenFailure.self, from: data))?.error
+        if needsSignIn(response.statusCode, code) { throw TriageAPIError.unauthenticated }
+        throw OIDCError.tokenExchangeFailed(code ?? String(response.statusCode))
+    }
+}
+
+/// Signing keys by the URL they came from.
+private actor JWKSCache {
+    private var entries: [URL: [JSONWebKey]] = [:]
+    func keys(from url: URL) -> [JSONWebKey]? { entries[url] }
+    func store(_ keys: [JSONWebKey], from url: URL) { entries[url] = keys }
+}

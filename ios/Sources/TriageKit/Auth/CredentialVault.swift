@@ -1,0 +1,129 @@
+import Foundation
+
+/// The only writer of the credential store.
+///
+/// Loading, refreshing, replacing, and clearing are serialized here, so a refresh that finishes late can
+/// neither bring back a session the user signed out of nor overwrite the one that replaced it.
+public actor CredentialVault {
+    private struct Refresh {
+        let id = UUID()
+        let identity: SessionIdentity
+        let task: Task<String, any Error>
+    }
+
+    private let store: any CredentialStore
+    private let now: @Sendable () -> Date
+    private var refreshing: Refresh?
+
+    public init(store: any CredentialStore, now: @escaping @Sendable () -> Date = Date.init) {
+        self.store = store
+        self.now = now
+    }
+
+    public func replace(with session: StoredSession) throws {
+        cancelRefresh()
+        try store.save(session)
+    }
+
+    public func clear() throws {
+        cancelRefresh()
+        try store.clear()
+    }
+
+    /// Clears the store unless another session has taken it over.
+    public func clear(ifHolding identity: SessionIdentity) throws {
+        if try store.load()?.identity == identity { try clear() }
+    }
+
+    private func cancelRefresh() {
+        refreshing?.task.cancel()
+        refreshing = nil
+    }
+
+    /// The stored session, only if it is exactly the one the caller was created for.
+    private func session(for identity: SessionIdentity, issuer: String?) throws -> StoredSession {
+        guard let session = try store.load(), session.identity == identity, session.issuer == issuer else {
+            throw TriageAPIError.unauthenticated
+        }
+        return session
+    }
+
+    /// Returns the current access token and refreshes it ahead of expiry.
+    func accessToken(for identity: SessionIdentity, issuer: String?, oidc: OIDCClient) async throws -> String {
+        let session = try session(for: identity, issuer: issuer)
+        switch session.credential {
+        case .apiToken(let token): return token
+        case .oidc(let tokens):
+            guard let expiresAt = tokens.expiresAt, expiresAt.timeIntervalSince(now()) < 60,
+                  tokens.refreshToken != nil
+            else { return tokens.bearerToken }
+            // If the provider is briefly unreachable, a token that is still valid keeps working.
+            do { return try await refresh(session, oidc: oidc) } catch {
+                let current = try self.session(for: identity, issuer: issuer)
+                if expiresAt > now(), current.credential == session.credential { return tokens.bearerToken }
+                throw error
+            }
+        }
+    }
+
+    func replacement(
+        forRejected rejected: String, identity: SessionIdentity, issuer: String?, oidc: OIDCClient
+    ) async throws -> String? {
+        let session = try session(for: identity, issuer: issuer)
+        guard case .oidc(let tokens) = session.credential else { return nil }
+        // Someone else already refreshed while this request was in flight.
+        if tokens.bearerToken != rejected { return tokens.bearerToken }
+        do { return try await refresh(session, oidc: oidc) } catch TriageAPIError.unauthenticated { return nil }
+    }
+
+    /// Concurrent callers share a single refresh, because refresh tokens are often single-use.
+    private func refresh(_ session: StoredSession, oidc: OIDCClient) async throws -> String {
+        if let refreshing, refreshing.identity == session.identity { return try await refreshing.task.value }
+        let current = Refresh(identity: session.identity, task: Task {
+            let fresh: OIDCTokens
+            do { fresh = try await oidc.refresh(session) } catch OIDCError.invalidIDToken(let problem) where problem != .keysUnavailable {
+                throw TriageAPIError.unauthenticated // The reply described another sign-in.
+            }
+            try Task.checkCancellation()
+            return try self.commit(fresh, replacing: session)
+        })
+        refreshing = current
+        defer { if refreshing?.id == current.id { refreshing = nil } }
+        return try await current.task.value
+    }
+
+    private func commit(_ fresh: OIDCTokens, replacing old: StoredSession) throws -> String {
+        guard fresh.issuer == old.issuer, try store.load() == old else { throw TriageAPIError.unauthenticated }
+        var updated = old
+        updated.credential = .oidc(fresh)
+        try store.save(updated)
+        return fresh.bearerToken
+    }
+}
+
+/// Serves access tokens for one session on one server, and for nothing else.
+///
+/// Once that session has been replaced or cleared, every call reports `unauthenticated`: the new session's
+/// token is never handed to a client that still talks to the old server.
+public struct SessionTokenProvider: AccessTokenProvider {
+    public let identity: SessionIdentity
+    private let issuer: String?
+    private let vault: CredentialVault
+    private let oidc: OIDCClient
+
+    /// - Parameter oidc: Must be bound to the same identity as `session`, or refreshing fails.
+    public init(session: StoredSession, vault: CredentialVault, oidc: OIDCClient) {
+        identity = session.identity
+        issuer = session.issuer
+        self.vault = vault
+        self.oidc = oidc
+    }
+
+    public func accessToken() async throws -> String? {
+        try await vault.accessToken(for: identity, issuer: issuer, oidc: oidc)
+    }
+
+    public func replacement(forRejected rejected: String) async throws -> String? {
+        try await vault.replacement(forRejected: rejected, identity: identity, issuer: issuer, oidc: oidc)
+    }
+}
