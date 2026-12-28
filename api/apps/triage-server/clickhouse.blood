@@ -1,0 +1,3278 @@
+namespace triage.server
+
+// ClickHouse HTTP/HTTPS JSON query source adapter:
+// - Redacted source config validation/merge helpers
+// - Monitor spec DTO and JSON validation/normalization
+// - Bounded HTTP JSON client (FORMAT JSON, read-only, timeout + response cap)
+// - Pure adapter evaluator producing generic MonitorEvalOutcome (rows and threshold modes)
+// - Preview + poller job dispatch helpers
+// Hysteresis, templates, correlation keys, error sanitization, and scheduling live in monitors.blood.
+
+priv const CLICKHOUSE_MAX_COLUMNS: u64 = 32u64
+priv const CLICKHOUSE_MAX_CELL_BYTES: u64 = 512u64
+priv const CLICKHOUSE_MAX_ERROR_BYTES: u64 = 240u64
+// 2 MiB default cap for monitor polling, preview, and connection test queries.
+priv const CLICKHOUSE_MAX_RESPONSE_BYTES: u64 = 2_097_152u64
+// 4 MiB opt-in cap for bounded 4000-row schema introspection from system.tables/system.columns.
+priv const CLICKHOUSE_MAX_SCHEMA_RESPONSE_BYTES: u64 = 4_194_304u64
+priv const CLICKHOUSE_MAX_SNAPSHOT_ROWS: u64 = 25u64
+priv const CLICKHOUSE_MAX_SPEC_CORRELATION_COLUMNS: u64 = 32u64
+priv const CLICKHOUSE_MAX_IDENT_BYTES: u64 = 128u64
+
+// ---------------------------------------------------------------------------
+// Source configuration DTOs
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show, std.Json)
+pub struct ClickHouseSourceConfigStored {
+    pub base_url: str = "",
+    pub database: str = "default",
+    pub username: str = "",
+    pub password: str = "",
+    pub timeout_sec: u64 = 10u64,
+    pub max_result_rows: u64 = 100u64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ClickHouseSourceConfigView {
+    pub base_url: str = "",
+    pub database: str = "default",
+    pub username: str = "",
+    pub has_password: bool = false,
+    pub timeout_sec: u64 = 10u64,
+    pub max_result_rows: u64 = 100u64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ClickHouseSourceConfigInput {
+    pub base_url: str = "",
+    pub database: str = "default",
+    pub username: str = "",
+    pub password: str = "",
+    pub clear_password: bool = false,
+    pub timeout_sec: u64 = 10u64,
+    pub max_result_rows: u64 = 100u64,
+}
+
+priv fn clickhouse_clamp_u64(v: u64, lo: u64, hi: u64) -> u64 {
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+priv fn clickhouse_trim_trailing_slashes(raw: str) -> str {
+    let s = raw.clone()
+    while s.len() > 0u64 && s.ends_with("/") {
+        if s.ends_with("://") {
+            break
+        }
+        s = s[0u64..(s.len() - 1u64)].clone()
+    }
+    s
+}
+
+/// Validates a ClickHouse base URL. Allows both http:// and https:// with no host allowlist,
+/// rejects empty values, control characters/whitespace, query/fragment markers and embedded
+/// authority userinfo, then trims trailing slashes.
+pub fn validate_clickhouse_base_url(raw: str) -> Option<str> {
+    if raw.is_empty() || raw.len() > 512u64 {
+        return .None
+    }
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b <= 32u8 || b == 127u8 || b == 63u8 || b == 35u8 {
+            return .None
+        }
+    }
+    let scheme_len: u64 = if raw.starts_with("http://") {
+        7u64
+    } else if raw.starts_with("https://") {
+        8u64
+    } else {
+        return .None
+    }
+    let rest = raw[scheme_len..raw.len()].clone()
+    if rest.is_empty() {
+        return .None
+    }
+    let auth_end: u64 = for i in 0..rest.len() {
+        if rest.byte(i) == 47u8 {
+            break i
+        }
+    } else {
+        rest.len()
+    }
+    let authority = rest[0u64..auth_end].clone()
+    if authority.is_empty() || authority.contains("@") {
+        return .None
+    }
+    if extract_authority_host(authority) is .None {
+        return .None
+    }
+    let cleaned = clickhouse_trim_trailing_slashes(raw)
+    if cleaned.len() <= scheme_len {
+        return .None
+    }
+    .Some(cleaned)
+}
+
+/// Validates and merges ClickHouse source config input. Preserves the existing password unless
+/// a new non-empty password is supplied or `clear_password` is true. A saved password is bound
+/// to the normalized base_url endpoint and is never silently retained when the endpoint changes.
+/// Clamps timeout and row bounds.
+pub fn merge_clickhouse_source_config(
+    input: ClickHouseSourceConfigInput,
+    existing: Option<ClickHouseSourceConfigStored>,
+) -> Result<ClickHouseSourceConfigStored, str> {
+    if input.base_url.is_empty() {
+        return .Err("clickhouse.base_url is required")
+    }
+    let .Some(base_url) = validate_clickhouse_base_url(input.base_url) else {
+        return .Err("clickhouse.base_url must be a valid http:// or https:// URL without credentials, query, fragment, whitespace, or control characters")
+    }
+    let db_raw = input.database.trim()
+    let database = if db_raw.is_empty() { "default" } else { db_raw.clone() }
+    if has_control_chars(database) {
+        return .Err("clickhouse.database contains invalid control characters")
+    }
+    if has_control_chars(input.username) || has_control_chars(input.password) {
+        return .Err("clickhouse credentials contain invalid control characters")
+    }
+    let username = input.username.trim().clone()
+    let password = if input.clear_password {
+        ""
+    } else if !input.password.is_empty() {
+        input.password.clone()
+    } else {
+        match existing {
+            .Some(cfg) => {
+                let same_endpoint = match validate_clickhouse_base_url(cfg.base_url.clone()) {
+                    .Some(clean) => clean == base_url.clone(),
+                    .None => false,
+                }
+                if !cfg.password.is_empty() && !same_endpoint {
+                    return .Err("Changing ClickHouse base_url requires providing a new password or setting clear_password=true")
+                }
+                cfg.password.clone()
+            },
+            .None => "",
+        }
+    }
+    .Ok(ClickHouseSourceConfigStored {
+        base_url,
+        database,
+        username,
+        password,
+        timeout_sec: clickhouse_clamp_u64(input.timeout_sec, 1u64, 30u64),
+        max_result_rows: clickhouse_clamp_u64(input.max_result_rows, 1u64, 200u64),
+    })
+}
+
+/// Decodes a stored ClickHouse source config and re-encodes it as a redacted view (never includes password).
+pub fn redact_clickhouse_config_json(config_json: str) -> str {
+    let stored: ClickHouseSourceConfigStored = try {
+        std.json.decode<ClickHouseSourceConfigStored>(config_json)?
+    } catch {
+        std.json.Bad { .. } => ClickHouseSourceConfigStored {},
+    }
+    let view = ClickHouseSourceConfigView {
+        base_url: stored.base_url.clone(),
+        database: stored.database.clone(),
+        username: stored.username.clone(),
+        has_password: !stored.password.is_empty(),
+        timeout_sec: stored.timeout_sec,
+        max_result_rows: stored.max_result_rows,
+    }
+    std.json.encode(view)
+}
+
+// ---------------------------------------------------------------------------
+// ClickHouse monitor spec DTO & validation
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show, std.Json)
+pub struct ClickHouseMonitorSpec {
+    pub sql: str = "",
+    pub database_override: str = "",
+    pub eval_mode: str = "rows",
+    pub threshold_op: str = ">",
+    pub threshold_value: f64 = 0.0,
+    pub value_column: str = "",
+    pub severity_column: str = "",
+    pub correlation_columns: Vec<str> = [],
+}
+
+/// Validates and normalizes a ClickHouse monitor spec JSON payload.
+/// Returns the normalized spec and its canonical serialized JSON.
+pub fn validate_clickhouse_monitor_spec_json(raw: str) -> Result<(ClickHouseMonitorSpec, str), str> {
+    let decoded: ClickHouseMonitorSpec = try {
+        std.json.decode<ClickHouseMonitorSpec>(raw)?
+    } catch {
+        std.json.Bad { .. } => return .Err("monitor.spec_json must be valid JSON for a ClickHouse monitor spec"),
+    }
+    let sql = decoded.sql.trim().clone()
+    if sql.is_empty() || sql.len() > 16_384u64 {
+        return .Err("monitor.spec.sql is required (max 16384 characters)")
+    }
+    let database_override = decoded.database_override.trim().clone()
+    if database_override.len() > CLICKHOUSE_MAX_IDENT_BYTES {
+        return .Err("monitor.spec.database_override must be at most 128 characters")
+    }
+    if has_control_chars(database_override.clone()) {
+        return .Err("monitor.spec.database_override contains invalid control characters")
+    }
+    let eval_mode = decoded.eval_mode.trim().clone()
+    if eval_mode != "rows" && eval_mode != "threshold" {
+        return .Err("monitor.spec.eval_mode must be 'rows' or 'threshold'")
+    }
+    let threshold_op = decoded.threshold_op.trim().clone()
+    if threshold_op != ">" && threshold_op != ">=" && threshold_op != "<" && threshold_op != "<=" && threshold_op != "==" && threshold_op != "!=" {
+        return .Err("monitor.spec.threshold_op must be one of >, >=, <, <=, ==, !=")
+    }
+    if !clickhouse_is_finite(decoded.threshold_value) {
+        return .Err("monitor.spec.threshold_value must be a finite number")
+    }
+    let value_column = decoded.value_column.trim().clone()
+    if value_column.len() > CLICKHOUSE_MAX_IDENT_BYTES {
+        return .Err("monitor.spec.value_column must be at most 128 characters")
+    }
+    if has_control_chars(value_column.clone()) {
+        return .Err("monitor.spec.value_column contains invalid control characters")
+    }
+    let severity_column = decoded.severity_column.trim().clone()
+    if severity_column.len() > CLICKHOUSE_MAX_IDENT_BYTES {
+        return .Err("monitor.spec.severity_column must be at most 128 characters")
+    }
+    if has_control_chars(severity_column.clone()) {
+        return .Err("monitor.spec.severity_column contains invalid control characters")
+    }
+    let correlation_columns: Vec<str> = []
+    for i in 0..decoded.correlation_columns.len() {
+        let raw_col = decoded.correlation_columns[i].clone()
+        let col = raw_col.trim().clone()
+        if col.is_empty() {
+            continue
+        }
+        if col.len() > CLICKHOUSE_MAX_IDENT_BYTES {
+            return .Err("monitor.spec.correlation_columns entries must be at most 128 characters")
+        }
+        if has_control_chars(col.clone()) {
+            return .Err("monitor.spec.correlation_columns entries contain invalid control characters")
+        }
+        if !correlation_columns.contains(col.clone()) {
+            correlation_columns.push(col)
+        }
+        if correlation_columns.len() > CLICKHOUSE_MAX_SPEC_CORRELATION_COLUMNS {
+            return .Err("monitor.spec.correlation_columns supports at most 32 entries")
+        }
+    }
+    let spec = ClickHouseMonitorSpec {
+        sql,
+        database_override,
+        eval_mode,
+        threshold_op,
+        threshold_value: decoded.threshold_value,
+        value_column,
+        severity_column,
+        correlation_columns,
+    }
+    .Ok((spec.clone(), std.json.encode(spec)))
+}
+
+// ---------------------------------------------------------------------------
+// Response / context / preview DTOs
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show, std.Json)
+pub struct ClickHouseColumn {
+    pub name: str,
+    pub r#type: str = "",
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ClickHouseQueryExecResult {
+    pub ok: bool = false,
+    pub columns: Vec<ClickHouseColumn> = [],
+    pub rows: Vec<Vec<str>> = [],
+    pub row_count: u64 = 0u64,
+    pub total_rows: u64 = 0u64,
+    pub truncated: bool = false,
+    pub duration_ms: i64 = 0,
+    pub error: str = "",
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ClickHouseTestInput {
+    pub source_id: str = "",
+    pub base_url: str = "",
+    pub database: str = "default",
+    pub username: str = "",
+    pub password: str = "",
+    pub use_saved_password: bool = false,
+    pub timeout_sec: u64 = 10u64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ClickHouseTestResult {
+    pub ok: bool = false,
+    pub base_url: str = "",
+    pub version: str = "",
+    pub database: str = "",
+    pub databases: Vec<str> = [],
+    pub duration_ms: i64 = 0,
+    pub error: str = "",
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ClickHouseSchemaColumn {
+    pub name: str = "",
+    pub r#type: str = "",
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ClickHouseSchemaTable {
+    pub name: str = "",
+    pub engine: str = "",
+    pub columns: Vec<ClickHouseSchemaColumn> = [],
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ClickHouseSchemaResult {
+    pub ok: bool = false,
+    pub source_id: str = "",
+    pub database: str = "",
+    pub databases: Vec<str> = [],
+    pub tables: Vec<ClickHouseSchemaTable> = [],
+    pub functions: Vec<str> = [],
+    pub truncated: bool = false,
+    pub duration_ms: i64 = 0,
+    pub error: str = "",
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ClickHouseIncidentContextResponse {
+    pub incident_id: str,
+    pub source_id: str = "",
+    pub query_id: str = "",
+    pub query_name: str = "",
+    pub database: str = "",
+    pub sql: str = "",
+    pub eval_mode: str = "rows",
+    pub threshold_op: str = ">",
+    pub threshold_value: f64 = 0.0,
+    pub value_column: str = "",
+    pub mode: str = "snapshot",
+    pub fetched_at_ms: i64 = 0,
+    pub duration_ms: i64 = 0,
+    pub row_count: u64 = 0u64,
+    pub truncated: bool = false,
+    pub columns: Vec<ClickHouseColumn> = [],
+    pub rows: Vec<Vec<str>> = [],
+    pub error: str = "",
+}
+
+/// Compatibility DTO name with the exact same JSON shape as `ClickHouseIncidentContextResponse`.
+@derive(Eq, Show, std.Json)
+pub struct ClickHouseIncidentContext {
+    pub incident_id: str,
+    pub source_id: str = "",
+    pub query_id: str = "",
+    pub query_name: str = "",
+    pub database: str = "",
+    pub sql: str = "",
+    pub eval_mode: str = "rows",
+    pub threshold_op: str = ">",
+    pub threshold_value: f64 = 0.0,
+    pub value_column: str = "",
+    pub mode: str = "snapshot",
+    pub fetched_at_ms: i64 = 0,
+    pub duration_ms: i64 = 0,
+    pub row_count: u64 = 0u64,
+    pub truncated: bool = false,
+    pub columns: Vec<ClickHouseColumn> = [],
+    pub rows: Vec<Vec<str>> = [],
+    pub error: str = "",
+}
+
+/// Bounded snapshot persisted inside `MonitorRuntimeState.last_context_json` for ClickHouse monitors.
+@derive(Eq, Show, std.Json)
+pub struct ClickHouseSnapshotContext {
+    pub source_id: str = "",
+    pub query_id: str = "",
+    pub query_name: str = "",
+    pub database: str = "",
+    pub sql: str = "",
+    pub eval_mode: str = "rows",
+    pub threshold_op: str = ">",
+    pub threshold_value: f64 = 0.0,
+    pub value_column: str = "",
+    pub fetched_at_ms: i64 = 0,
+    pub duration_ms: i64 = 0,
+    pub row_count: u64 = 0u64,
+    pub total_rows: u64 = 0u64,
+    pub truncated: bool = false,
+    pub columns: Vec<ClickHouseColumn> = [],
+    pub rows: Vec<Vec<str>> = [],
+    pub error: str = "",
+}
+
+pub fn decode_clickhouse_snapshot_context(raw: str) -> Option<ClickHouseSnapshotContext> {
+    if raw.trim().is_empty() {
+        return .None
+    }
+    let decoded: ClickHouseSnapshotContext = try {
+        std.json.decode<ClickHouseSnapshotContext>(raw)?
+    } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    .Some(decoded)
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ClickHousePreviewPayload {
+    pub database: str = "",
+    pub row_count: u64 = 0u64,
+    pub total_rows: Option<u64> = .None,
+    pub columns: Vec<ClickHouseColumn> = [],
+    pub rows: Vec<Vec<str>> = [],
+}
+
+// ---------------------------------------------------------------------------
+// ClickHouse HTTP JSON client
+// ---------------------------------------------------------------------------
+
+priv fn truncate_ch_text(s: str, max_bytes: u64) -> str {
+    if max_bytes == 0u64 || s.len() <= max_bytes {
+        return s.clone()
+    }
+    let cut = s.floor_char_boundary(max_bytes)
+    s[0u64..cut].clone()
+}
+
+/// Sanitizes an upstream error body: redacts any known secret, then delegates to the shared
+/// sanitizer (control chars, sensitive auth header markers, 240-byte cap).
+fn sanitize_clickhouse_error_text(raw: str, secret: str) -> str {
+    let redacted = if !secret.is_empty() && raw.contains(secret) {
+        raw.replace(secret, "[redacted]")
+    } else {
+        raw.clone()
+    }
+    sanitize_upstream_error(redacted)
+}
+
+priv fn ch_json_obj_get(keys: buf<str>, values: buf<std.json.Value>, target: str) -> Option<std.json.Value> {
+    for i in 0..keys.len() {
+        if keys[i] == target {
+            return .Some(values[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn ch_json_cell_to_str(v: std.json.Value) -> str {
+    let json_fallback = std.text.show(v.clone())
+    let s: str = match v {
+        .Null => "",
+        .Bool { value } => if value { "true" } else { "false" },
+        .Number { value } => value.text.clone(),
+        .Str { value } => value,
+        .List { .. } => json_fallback,
+        .Object { .. } => json_fallback,
+    }
+    truncate_ch_text(s, CLICKHOUSE_MAX_CELL_BYTES)
+}
+
+/// Parses ClickHouse `FORMAT JSON` output (`meta`, `data`, `rows*`) into a bounded exec result.
+pub fn parse_clickhouse_json_response(raw_json: str, max_rows: u64, secret: str = "") -> ClickHouseQueryExecResult {
+    let parsed = try { std.json.decode<std.json.Value>(raw_json)? } catch {
+        std.json.Bad { .. } => return ClickHouseQueryExecResult {
+            ok: false,
+            error: "ClickHouse returned invalid JSON",
+        },
+    }
+    let .Object { keys: rkeys, values: rvals } = parsed else {
+        return ClickHouseQueryExecResult {
+            ok: false,
+            error: "ClickHouse returned unexpected JSON payload",
+        }
+    }
+    if ch_json_obj_get(rkeys, rvals, "exception") is .Some(.Str { value: exc }) {
+        if !exc.trim().is_empty() {
+            let safe_exc = sanitize_clickhouse_error_text(exc.trim().clone(), secret)
+            return ClickHouseQueryExecResult {
+                ok: false,
+                error: truncate_ch_text("ClickHouse error: ${safe_exc}", CLICKHOUSE_MAX_ERROR_BYTES),
+            }
+        }
+    }
+
+    let columns: Vec<ClickHouseColumn> = []
+    let columns_truncated = false
+    if ch_json_obj_get(rkeys, rvals, "meta") is .Some(.List { items: meta_items }) {
+        let meta_len = meta_items.len()
+        let meta_cap = if meta_len > CLICKHOUSE_MAX_COLUMNS { CLICKHOUSE_MAX_COLUMNS } else { meta_len }
+        if meta_len > CLICKHOUSE_MAX_COLUMNS {
+            columns_truncated = true
+        }
+        for i in 0..meta_cap {
+            let .Object { keys: mkeys, values: mvals } = meta_items[i].clone() else {
+                continue
+            }
+            let cname = match ch_json_obj_get(mkeys, mvals, "name") {
+                .Some(.Str { value }) => value.trim().clone(),
+                _ => "",
+            }
+            let ctype = match ch_json_obj_get(mkeys, mvals, "type") {
+                .Some(.Str { value }) => value,
+                _ => "",
+            }
+            if !cname.is_empty() {
+                columns.push(ClickHouseColumn { name: cname, r#type: ctype })
+            }
+        }
+    }
+
+    let data_len: u64 = 0u64
+    let rows: Vec<Vec<str>> = []
+    let rows_truncated = false
+    if ch_json_obj_get(rkeys, rvals, "data") is .Some(.List { items: data_items }) {
+        data_len = data_items.len()
+        if columns.is_empty() && data_len > 0u64 {
+            let inferred = false
+            for di in 0..data_len {
+                if inferred {
+                    break
+                }
+                let .Object { keys: dkeys, values: _ } = data_items[di].clone() else {
+                    continue
+                }
+                let dk_len = dkeys.len()
+                let dk_cap = if dk_len > CLICKHOUSE_MAX_COLUMNS { CLICKHOUSE_MAX_COLUMNS } else { dk_len }
+                if dk_len > CLICKHOUSE_MAX_COLUMNS {
+                    columns_truncated = true
+                }
+                for k in 0..dk_cap {
+                    let kname = dkeys[k].trim().clone()
+                    if !kname.is_empty() {
+                        columns.push(ClickHouseColumn { name: kname, r#type: "" })
+                    }
+                }
+                inferred = true
+            }
+        }
+        let row_cap = if data_len > max_rows { max_rows } else { data_len }
+        if data_len > max_rows {
+            rows_truncated = true
+        }
+        for ri in 0..row_cap {
+            let row_val = data_items[ri].clone()
+            let cells: Vec<str> = []
+            let row_is_valid = false
+            match row_val {
+                .Object { keys: dkeys, values: dvals } => {
+                    for ci in 0..columns.len() {
+                        let cname = columns[ci].name.clone()
+                        let cell_str = if ch_json_obj_get(dkeys, dvals, cname) is .Some(cv) {
+                            ch_json_cell_to_str(cv)
+                        } else {
+                            ""
+                        }
+                        cells.push(cell_str)
+                    }
+                    row_is_valid = true
+                },
+                .List { items: cell_vals } => {
+                    for ci in 0..columns.len() {
+                        if ci < cell_vals.len() {
+                            cells.push(ch_json_cell_to_str(cell_vals[ci].clone()))
+                        } else {
+                            cells.push("")
+                        }
+                    }
+                    row_is_valid = true
+                },
+                _ => {},
+            }
+            if row_is_valid {
+                rows.push(cells)
+            }
+        }
+    } else {
+        return ClickHouseQueryExecResult {
+            ok: false,
+            error: "ClickHouse response missing data array",
+        }
+    }
+
+    let rows_before_limit: u64 = match ch_json_obj_get(rkeys, rvals, "rows_before_limit_at_least") {
+        .Some(.Number { value }) => try {
+            std.num.parse_u64(value.text)?
+        } catch {
+            std.Malformed { .. } | std.Overflow { .. } => 0u64,
+        },
+        _ => 0u64,
+    }
+    let reported_rows: u64 = match ch_json_obj_get(rkeys, rvals, "rows") {
+        .Some(.Number { value }) => try {
+            std.num.parse_u64(value.text)?
+        } catch {
+            std.Malformed { .. } | std.Overflow { .. } => 0u64,
+        },
+        _ => 0u64,
+    }
+    let total_rows: u64 = if rows_before_limit > data_len {
+        rows_before_limit
+    } else {
+        match ch_json_obj_get(rkeys, rvals, "rows") {
+            .Some(.Number { .. }) => reported_rows,
+            _ => data_len,
+        }
+    }
+    let truncated = columns_truncated
+        || rows_truncated
+        || rows_before_limit > data_len
+        || reported_rows > data_len
+    let row_count = rows.len()
+    ClickHouseQueryExecResult {
+        ok: true,
+        columns,
+        rows,
+        row_count,
+        total_rows,
+        truncated,
+        duration_ms: 0,
+        error: "",
+    }
+}
+
+priv fn clean_clickhouse_sql(sql: str) -> str {
+    let cleaned = sql.trim().clone()
+    while cleaned.ends_with(";") {
+        cleaned = cleaned[0u64..(cleaned.len() - 1u64)].clone()
+        cleaned = cleaned.trim().clone()
+    }
+    cleaned
+}
+
+priv fn clickhouse_apply_headers(
+    move req: http.ClientRequest,
+    username: str,
+    password: str,
+) -> Option<http.ClientRequest> {
+    let r = try {
+        req.with_header("Content-Type", "text/plain; charset=utf-8")?
+    } catch {
+        http.InvalidHeader.EmptyName
+        | http.InvalidHeader.BadNameByte { .. }
+        | http.InvalidHeader.BadValueByte { .. }
+        | http.InvalidHeader.EmptyBearerToken => return .None,
+    }
+    let r = if !username.is_empty() {
+        try {
+            r.with_header("X-ClickHouse-User", username)?
+        } catch {
+            http.InvalidHeader.EmptyName
+            | http.InvalidHeader.BadNameByte { .. }
+            | http.InvalidHeader.BadValueByte { .. }
+            | http.InvalidHeader.EmptyBearerToken => return .None,
+        }
+    } else {
+        r
+    }
+    let r = if !password.is_empty() {
+        try {
+            r.with_header("X-ClickHouse-Key", password)?
+        } catch {
+            http.InvalidHeader.EmptyName
+            | http.InvalidHeader.BadNameByte { .. }
+            | http.InvalidHeader.BadValueByte { .. }
+            | http.InvalidHeader.EmptyBearerToken => return .None,
+        }
+    } else {
+        r
+    }
+    .Some(r)
+}
+
+priv fn clickhouse_mono_ms() -> i64 needs { std.sys.Clock } {
+    (std.sys.Clock.now() / 1_000_000u64).to_i64()
+}
+
+/// Executes a read-only ClickHouse SQL query over HTTP(S) with an explicit response-body cap
+/// and parses its `FORMAT JSON` result.
+pub fn execute_clickhouse_sql_bounded(
+    cfg: ClickHouseSourceConfigStored,
+    sql: str,
+    database_override: str,
+    max_rows_override: Option<u64>,
+    max_response_bytes: u64,
+) -> ClickHouseQueryExecResult needs { http.Client, std.sys.Clock } {
+    let .Some(base_url) = validate_clickhouse_base_url(cfg.base_url) else {
+        return ClickHouseQueryExecResult {
+            ok: false,
+            error: "Invalid ClickHouse base URL",
+        }
+    }
+    let cleaned_sql = clean_clickhouse_sql(sql)
+    if cleaned_sql.is_empty() {
+        return ClickHouseQueryExecResult {
+            ok: false,
+            error: "ClickHouse SQL query is empty",
+        }
+    }
+    let db_override = database_override.trim()
+    let effective_db = if !db_override.is_empty() {
+        db_override.clone()
+    } else if !cfg.database.trim().is_empty() {
+        cfg.database.trim().clone()
+    } else {
+        "default"
+    }
+    let timeout_sec = clickhouse_clamp_u64(cfg.timeout_sec, 1u64, 30u64)
+    let configured_max = if cfg.max_result_rows == 0u64 {
+        1u64
+    } else {
+        clickhouse_clamp_u64(cfg.max_result_rows, 1u64, 200u64)
+    }
+    let max_rows = match max_rows_override {
+        .Some(v) => if v == 0u64 { 1u64 } else { v },
+        .None => configured_max,
+    }
+    let fetch_max_rows = if max_rows >= 1_000_000u64 { max_rows } else { max_rows + 1u64 }
+    let encoded_db = url_encode_param(effective_db)
+    let url = "${base_url}/?default_format=JSON&readonly=1&max_execution_time=${timeout_sec}&max_result_rows=${fetch_max_rows}&result_overflow_mode=break&database=${encoded_db}"
+    let timeout_ms = timeout_sec * 1_000u64
+    let secret = cfg.password.clone()
+    let base_req = http.ClientRequest.post(url)
+        .with_text_body(cleaned_sql)
+        .with_timeout(http.ClientTimeout {
+            connect_ms: timeout_ms,
+            headers_ms: timeout_ms,
+            idle_ms: timeout_ms,
+            total_ms: timeout_ms,
+        })
+        .with_max_response_bytes(max_response_bytes)
+    let .Some(req) = clickhouse_apply_headers(move base_req, cfg.username.trim(), cfg.password) else {
+        return ClickHouseQueryExecResult {
+            ok: false,
+            error: "ClickHouse request headers contain invalid characters",
+        }
+    }
+    let started_ms = clickhouse_mono_ms()
+    let resp = try {
+        http.Client.execute(req)?
+    } catch {
+        err => {
+            let elapsed_ms = clickhouse_mono_ms() - started_ms
+            let detail = sanitize_clickhouse_error_text(err.describe(), secret.clone())
+            let msg = if detail.is_empty() {
+                "ClickHouse request failed"
+            } else {
+                "ClickHouse request failed: ${detail}"
+            }
+            return ClickHouseQueryExecResult {
+                ok: false,
+                duration_ms: elapsed_ms,
+                error: truncate_ch_text(msg, CLICKHOUSE_MAX_ERROR_BYTES),
+            }
+        },
+    }
+    let elapsed_ms = clickhouse_mono_ms() - started_ms
+    if resp.status != 200u16 {
+        let body_text = std.text.from_utf8_lossy(resp.body)
+        let safe_body = sanitize_clickhouse_error_text(body_text, secret)
+        let error_msg = if safe_body.is_empty() {
+            "ClickHouse HTTP status ${resp.status}"
+        } else {
+            "ClickHouse HTTP ${resp.status}: ${safe_body}"
+        }
+        return ClickHouseQueryExecResult {
+            ok: false,
+            duration_ms: elapsed_ms,
+            error: truncate_ch_text(error_msg, CLICKHOUSE_MAX_ERROR_BYTES),
+        }
+    }
+    let body_text = std.text.from_utf8_lossy(resp.body)
+    let parsed = parse_clickhouse_json_response(body_text, max_rows, secret)
+    ClickHouseQueryExecResult {
+        duration_ms: elapsed_ms,
+        ..parsed
+    }
+}
+
+/// Executes a read-only ClickHouse SQL query using the default 2 MiB response cap.
+pub fn execute_clickhouse_sql(
+    cfg: ClickHouseSourceConfigStored,
+    sql: str,
+    database_override: str,
+    max_rows_override: Option<u64>,
+) -> ClickHouseQueryExecResult needs { http.Client, std.sys.Clock } {
+    execute_clickhouse_sql_bounded(
+        cfg,
+        sql,
+        database_override,
+        max_rows_override,
+        CLICKHOUSE_MAX_RESPONSE_BYTES,
+    )
+}
+
+priv fn clickhouse_column_index(columns: [ClickHouseColumn], name: str) -> Option<u64> {
+    let target = name.trim()
+    if target.is_empty() {
+        return .None
+    }
+    for i in 0..columns.len() {
+        if columns[i].name.trim() == target {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Tests connectivity to a ClickHouse server by querying `version()` and `currentDatabase()`.
+pub fn test_clickhouse_connection(cfg: ClickHouseSourceConfigStored) -> ClickHouseTestResult needs { http.Client, std.sys.Clock } {
+    let .Some(base_url) = validate_clickhouse_base_url(cfg.base_url) else {
+        return ClickHouseTestResult {
+            ok: false,
+            base_url: "",
+            version: "",
+            database: cfg.database.trim().clone(),
+            duration_ms: 0,
+            error: "Invalid ClickHouse base URL",
+        }
+    }
+    let db_fallback = if cfg.database.trim().is_empty() {
+        "default"
+    } else {
+        cfg.database.trim().clone()
+    }
+    let exec = execute_clickhouse_sql(
+        cfg,
+        "SELECT version() AS version, currentDatabase() AS database",
+        "",
+        .None,
+    )
+    if !exec.ok {
+        return ClickHouseTestResult {
+            ok: false,
+            base_url,
+            version: "",
+            database: db_fallback,
+            databases: [],
+            duration_ms: exec.duration_ms,
+            error: exec.error.clone(),
+        }
+    }
+    let db_exec = execute_clickhouse_sql(
+        cfg,
+        "SELECT name FROM system.databases ORDER BY name ASC LIMIT 500",
+        "system",
+        .Some(500u64),
+    )
+    let databases: Vec<str> = if db_exec.ok {
+        clickhouse_extract_single_column_list(db_exec, "name")
+    } else {
+        []
+    }
+    let version: str = if exec.rows.is_empty() {
+        ""
+    } else {
+        let v_idx = clickhouse_column_index(exec.columns, "version")
+        match v_idx {
+            .Some(idx) => if idx < exec.rows[0u64].len() {
+                exec.rows[0u64][idx].clone()
+            } else {
+                ""
+            },
+            .None => "",
+        }
+    }
+    let database: str = if exec.rows.is_empty() {
+        db_fallback
+    } else {
+        let d_idx = clickhouse_column_index(exec.columns, "database")
+        match d_idx {
+            .Some(idx) => if idx < exec.rows[0u64].len() {
+                exec.rows[0u64][idx].clone()
+            } else {
+                db_fallback
+            },
+            .None => db_fallback,
+        }
+    }
+    ClickHouseTestResult {
+        ok: true,
+        base_url,
+        version,
+        database,
+        databases,
+        duration_ms: exec.duration_ms,
+        error: "",
+    }
+}
+
+priv fn clickhouse_trimmed_cell_at(exec: ClickHouseQueryExecResult, row_idx: u64, col_idx: u64) -> str {
+    if row_idx < exec.rows.len() && col_idx < exec.rows[row_idx].len() {
+        exec.rows[row_idx][col_idx].trim().clone()
+    } else {
+        ""
+    }
+}
+
+priv fn clickhouse_optional_cell_at(
+    exec: ClickHouseQueryExecResult,
+    row_idx: u64,
+    col_idx_opt: Option<u64>,
+) -> str {
+    match col_idx_opt {
+        .Some(col_idx) => clickhouse_trimmed_cell_at(exec, row_idx, col_idx),
+        .None => "",
+    }
+}
+
+/// Extracts trimmed, non-empty, de-duplicated string values from a single named query column,
+/// preserving row order.
+pub fn clickhouse_extract_single_column_list(exec: ClickHouseQueryExecResult, col_name: str) -> Vec<str> {
+    let values: Vec<str> = []
+    let .Some(idx) = clickhouse_column_index(exec.columns, col_name) else {
+        return values
+    }
+    for ri in 0..exec.rows.len() {
+        if idx >= exec.rows[ri].len() {
+            continue
+        }
+        let value = exec.rows[ri][idx].trim().clone()
+        if value.is_empty() {
+            continue
+        }
+        if values.contains(value) {
+            continue
+        }
+        values.push(value)
+    }
+    values
+}
+
+/// Groups `table_name` / `table_engine` / `col_name` / `col_type` rows into tables in first-appearance
+/// order, preserving column order and de-duplicating columns per table. A LEFT JOIN row with an empty
+/// `col_name` still creates the table with no columns.
+pub fn clickhouse_group_schema_tables(exec: ClickHouseQueryExecResult) -> Vec<ClickHouseSchemaTable> {
+    let tables: Vec<ClickHouseSchemaTable> = []
+    let .Some(table_name_idx) = clickhouse_column_index(exec.columns, "table_name") else {
+        return tables
+    }
+    let table_engine_idx = clickhouse_column_index(exec.columns, "table_engine")
+    let col_name_idx = clickhouse_column_index(exec.columns, "col_name")
+    let col_type_idx = clickhouse_column_index(exec.columns, "col_type")
+    for ri in 0..exec.rows.len() {
+        let table_name = clickhouse_trimmed_cell_at(exec, ri, table_name_idx)
+        if table_name.is_empty() {
+            continue
+        }
+        let table_engine = clickhouse_optional_cell_at(exec, ri, table_engine_idx)
+        let col_name = clickhouse_optional_cell_at(exec, ri, col_name_idx)
+        let col_type = clickhouse_optional_cell_at(exec, ri, col_type_idx)
+        let existing_idx: Option<u64> = for ti in 0..tables.len() {
+            if tables[ti].name == table_name {
+                break .Some(ti)
+            }
+        } else {
+            .None
+        }
+        match existing_idx {
+            .Some(ti) => {
+                if col_name.is_empty() {
+                    continue
+                }
+                let duplicate = for ci in 0..tables[ti].columns.len() {
+                    if tables[ti].columns[ci].name == col_name {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !duplicate {
+                    tables[ti].columns.push(ClickHouseSchemaColumn {
+                        name: col_name,
+                        r#type: col_type,
+                    })
+                }
+            },
+            .None => {
+                let columns: Vec<ClickHouseSchemaColumn> = []
+                if !col_name.is_empty() {
+                    columns.push(ClickHouseSchemaColumn {
+                        name: col_name,
+                        r#type: col_type,
+                    })
+                }
+                tables.push(ClickHouseSchemaTable {
+                    name: table_name,
+                    engine: table_engine,
+                    columns,
+                })
+            },
+        }
+    }
+    tables
+}
+
+/// Fetches databases, tables/columns for the effective database, and query functions for a saved
+/// ClickHouse source using read-only system queries. Never interpolates the database name into SQL.
+pub fn fetch_clickhouse_schema(
+    cfg: ClickHouseSourceConfigStored,
+    source_id: str,
+    database_override: str,
+) -> ClickHouseSchemaResult needs { http.Client, std.sys.Clock } {
+    let override_trim = database_override.trim()
+    let effective_db = if !override_trim.is_empty() {
+        override_trim.clone()
+    } else if !cfg.database.trim().is_empty() {
+        cfg.database.trim().clone()
+    } else {
+        "default"
+    }
+    if validate_clickhouse_base_url(cfg.base_url) is .None {
+        return ClickHouseSchemaResult {
+            ok: false,
+            source_id: source_id.clone(),
+            database: effective_db,
+            duration_ms: 0,
+            error: "Invalid ClickHouse base URL",
+        }
+    }
+    let started_ms = clickhouse_mono_ms()
+    let db_exec = execute_clickhouse_sql(
+        cfg,
+        "SELECT name FROM system.databases ORDER BY name ASC LIMIT 500",
+        "system",
+        .Some(500u64),
+    )
+    if !db_exec.ok {
+        return ClickHouseSchemaResult {
+            ok: false,
+            source_id: source_id.clone(),
+            database: effective_db,
+            duration_ms: clickhouse_mono_ms() - started_ms,
+            error: db_exec.error.clone(),
+        }
+    }
+    let databases = clickhouse_extract_single_column_list(db_exec, "name")
+    let tbl_exec = execute_clickhouse_sql_bounded(
+        cfg,
+        "SELECT t.name AS table_name, t.engine AS table_engine, c.name AS col_name, c.type AS col_type FROM system.tables AS t LEFT JOIN system.columns AS c ON c.database = t.database AND c.table = t.name WHERE t.database = currentDatabase() ORDER BY t.name ASC, c.position ASC LIMIT 4000",
+        effective_db,
+        .Some(4000u64),
+        CLICKHOUSE_MAX_SCHEMA_RESPONSE_BYTES,
+    )
+    if !tbl_exec.ok {
+        return ClickHouseSchemaResult {
+            ok: false,
+            source_id: source_id.clone(),
+            database: effective_db,
+            databases,
+            duration_ms: clickhouse_mono_ms() - started_ms,
+            error: tbl_exec.error.clone(),
+        }
+    }
+    let truncated = tbl_exec.truncated
+    let tables = clickhouse_group_schema_tables(tbl_exec)
+    let fn_exec = execute_clickhouse_sql(
+        cfg,
+        "SELECT name FROM system.functions WHERE alias_to = '' ORDER BY name ASC LIMIT 1500",
+        "system",
+        .Some(1500u64),
+    )
+    let functions: Vec<str> = if fn_exec.ok {
+        clickhouse_extract_single_column_list(fn_exec, "name")
+    } else {
+        []
+    }
+    ClickHouseSchemaResult {
+        ok: true,
+        source_id: source_id.clone(),
+        database: effective_db,
+        databases,
+        tables,
+        functions,
+        truncated,
+        duration_ms: clickhouse_mono_ms() - started_ms,
+        error: "",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ClickHouse monitor evaluator
+// ---------------------------------------------------------------------------
+
+pub fn compare_threshold(val: f64, op: str, threshold: f64) -> bool {
+    match op.trim() {
+        ">" => val > threshold,
+        ">=" => val >= threshold,
+        "<" => val < threshold,
+        "<=" => val <= threshold,
+        "==" => val == threshold,
+        "!=" => val != threshold,
+        _ => false,
+    }
+}
+
+fn clickhouse_is_finite(v: f64) -> bool {
+    v == v && v < 1.0e308 && v > -1.0e308
+}
+
+priv fn clickhouse_parse_f64(raw: str) -> Option<f64> {
+    let t = raw.trim()
+    if t.is_empty() {
+        return .None
+    }
+    let v = try {
+        std.num.parse_f64(t)?
+    } catch {
+        std.Malformed { .. } => return .None,
+    }
+    if clickhouse_is_finite(v) {
+        .Some(v)
+    } else {
+        .None
+    }
+}
+
+priv fn clickhouse_format_f64(v: f64) -> str {
+    let out = ""
+    std.text.push_f64_shortest_compact(mut out, v)
+    out
+}
+
+priv fn clickhouse_parse_severity(raw: str) -> Option<triage.core.Severity> {
+    let lower = std.text.ascii_lower_str(raw.trim())
+    triage.core.severity_from_str(lower)
+}
+
+fn clickhouse_effective_db(spec: ClickHouseMonitorSpec, effective_db: str) -> str {
+    if !effective_db.trim().is_empty() {
+        effective_db.trim().clone()
+    } else if !spec.database_override.trim().is_empty() {
+        spec.database_override.trim().clone()
+    } else {
+        "default"
+    }
+}
+
+priv fn clickhouse_severity_override(
+    spec: ClickHouseMonitorSpec,
+    columns: [ClickHouseColumn],
+    row: [str],
+) -> Option<triage.core.Severity> {
+    let sev_col = spec.severity_column.trim()
+    if sev_col.is_empty() {
+        return .None
+    }
+    let .Some(idx) = clickhouse_column_index(columns, sev_col) else {
+        return .None
+    }
+    if idx >= row.len() {
+        return .None
+    }
+    clickhouse_parse_severity(row[idx].clone())
+}
+
+fn clickhouse_match_group_key(
+    spec: ClickHouseMonitorSpec,
+    row: [str],
+    columns: [ClickHouseColumn],
+) -> str {
+    if spec.correlation_columns.is_empty() {
+        return ""
+    }
+    let key = ""
+    for ci in 0..spec.correlation_columns.len() {
+        if ci > 0u64 {
+            key.push("|")
+        }
+        let col_name = spec.correlation_columns[ci].trim()
+        key.push(monitor_escape_key_part(col_name.clone()))
+        key.push("=")
+        if clickhouse_column_index(columns, col_name) is .Some(idx) {
+            if idx < row.len() {
+                key.push(monitor_escape_key_part(row[idx].clone()))
+            }
+        }
+    }
+    key
+}
+
+fn clickhouse_build_variables(
+    monitor: MonitorUpsertInput,
+    spec: ClickHouseMonitorSpec,
+    source_id: str,
+    columns: [ClickHouseColumn],
+    row: [str],
+    effective_db: str,
+    row_count: u64,
+) -> Map<str, str> {
+    let attrs: Map<str, str> = Map.new()
+    for ci in 0..columns.len() {
+        let cname = columns[ci].name.trim()
+        if cname.is_empty() {
+            continue
+        }
+        let val = if ci < row.len() {
+            row[ci].clone()
+        } else {
+            ""
+        }
+        attrs.insert(cname.clone(), val)
+    }
+    attrs.insert("clickhouse_source_id", source_id.clone())
+    attrs.insert("clickhouse_query_id", monitor.id.clone())
+    attrs.insert("clickhouse_query_name", monitor.name.clone())
+    attrs.insert("clickhouse_database", effective_db.clone())
+    attrs.insert("clickhouse_eval_mode", spec.eval_mode.clone())
+    attrs.insert("clickhouse_sql", spec.sql.clone())
+    attrs.insert("row_count", "${row_count}")
+    attrs
+}
+
+priv fn clickhouse_merge_extra(mut attrs: Map<str, str>, extra: Map<str, str>) {
+    let keys = extra.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i].clone()
+        if extra.lookup(k.clone()) is .Some(v) {
+            attrs.insert(k, v)
+        }
+    }
+}
+
+priv fn clickhouse_metric_extra_attrs(metric: f64, op: str, threshold: f64) -> Map<str, str> {
+    let extra: Map<str, str> = Map.new()
+    extra.insert("metric_value", clickhouse_format_f64(metric))
+    extra.insert("threshold_op", op.trim().clone())
+    extra.insert("threshold_value", clickhouse_format_f64(threshold))
+    extra
+}
+
+priv fn clickhouse_make_match(
+    monitor: MonitorUpsertInput,
+    spec: ClickHouseMonitorSpec,
+    source_id: str,
+    columns: [ClickHouseColumn],
+    row: [str],
+    effective_db: str,
+    row_count: u64,
+    group_key: str,
+    extra: Option<Map<str, str>>,
+) -> MonitorMatch {
+    let variables = clickhouse_build_variables(
+        monitor.clone(),
+        spec.clone(),
+        source_id,
+        columns,
+        row.clone(),
+        effective_db,
+        row_count,
+    )
+    match extra {
+        .Some(extra_attrs) => clickhouse_merge_extra(mut variables, extra_attrs),
+        .None => {},
+    }
+    let name = monitor.name.trim()
+    let default_title = if !name.is_empty() {
+        monitor.name.clone()
+    } else {
+        monitor.id.clone()
+    }
+    let default_summary = "ClickHouse query ${monitor.name} matched (${row_count} rows)"
+    MonitorMatch {
+        group_key: group_key.clone(),
+        severity_override: clickhouse_severity_override(spec, columns, row),
+        variables,
+        default_title,
+        default_summary,
+    }
+}
+
+/// Strict threshold validation: every returned row must carry a finite numeric cell in
+/// `value_column`. A single missing or non-numeric cell fails the whole evaluation so mixed
+/// pages can never mark valid keys as complete or falsely clear active alerts.
+priv fn clickhouse_threshold_value_column_error(
+    spec: ClickHouseMonitorSpec,
+    exec: ClickHouseQueryExecResult,
+) -> Option<str> {
+    if spec.eval_mode.trim() != "threshold" {
+        return .None
+    }
+    let value_col = spec.value_column.trim()
+    if value_col.is_empty() || exec.rows.is_empty() {
+        return .None
+    }
+    let .Some(val_idx) = clickhouse_column_index(exec.columns, value_col.clone()) else {
+        return .Some("Threshold value_column '${value_col}' missing or non-numeric")
+    }
+    for ri in 0..exec.rows.len() {
+        let row = exec.rows[ri].clone()
+        if val_idx >= row.len() || clickhouse_parse_f64(row[val_idx].clone()) is .None {
+            return .Some("Threshold value_column '${value_col}' has non-numeric values")
+        }
+    }
+    .None
+}
+
+priv fn clickhouse_snapshot_context_json(
+    source_id: str,
+    monitor: MonitorUpsertInput,
+    spec: ClickHouseMonitorSpec,
+    exec: ClickHouseQueryExecResult,
+    effective_db: str,
+    now_ms: i64,
+) -> str {
+    let snapshot_rows: Vec<Vec<str>> = []
+    let snap_row_cap = if exec.rows.len() > CLICKHOUSE_MAX_SNAPSHOT_ROWS {
+        CLICKHOUSE_MAX_SNAPSHOT_ROWS
+    } else {
+        exec.rows.len()
+    }
+    for i in 0..snap_row_cap {
+        snapshot_rows.push(exec.rows[i].clone())
+    }
+    let snapshot_cols: Vec<ClickHouseColumn> = []
+    let snap_col_cap = if exec.columns.len() > CLICKHOUSE_MAX_COLUMNS {
+        CLICKHOUSE_MAX_COLUMNS
+    } else {
+        exec.columns.len()
+    }
+    for i in 0..snap_col_cap {
+        snapshot_cols.push(exec.columns[i].clone())
+    }
+    let context = ClickHouseSnapshotContext {
+        source_id: source_id.clone(),
+        query_id: monitor.id.clone(),
+        query_name: monitor.name.clone(),
+        database: effective_db.clone(),
+        sql: spec.sql.clone(),
+        eval_mode: spec.eval_mode.clone(),
+        threshold_op: spec.threshold_op.clone(),
+        threshold_value: spec.threshold_value,
+        value_column: spec.value_column.clone(),
+        fetched_at_ms: now_ms,
+        duration_ms: exec.duration_ms,
+        row_count: exec.row_count,
+        total_rows: exec.total_rows,
+        truncated: exec.truncated,
+        columns: snapshot_cols,
+        rows: snapshot_rows,
+        error: "",
+    }
+    std.json.encode(context)
+}
+
+/// Evaluates a ClickHouse exec result into a generic monitor outcome (rows or threshold mode).
+/// Fail-safe: transport errors and missing/non-numeric threshold value columns return Failed;
+/// truncated pages return Partial so unseen active keys are never cleared.
+pub fn evaluate_clickhouse_exec(
+    source_id: str,
+    monitor: MonitorUpsertInput,
+    spec: ClickHouseMonitorSpec,
+    exec: ClickHouseQueryExecResult,
+    effective_db: str,
+    now_ms: i64,
+) -> MonitorEvalOutcome {
+    if !exec.ok {
+        let error = if exec.error.trim().is_empty() {
+            "ClickHouse query failed"
+        } else {
+            exec.error.trim().clone()
+        }
+        return .Failed {
+            error,
+            context_json: "",
+        }
+    }
+    if clickhouse_threshold_value_column_error(spec.clone(), exec.clone()) is .Some(threshold_err) {
+        return .Failed {
+            error: threshold_err,
+            context_json: "",
+        }
+    }
+    if !spec.correlation_columns.is_empty() && !exec.rows.is_empty() {
+        for ci in 0..spec.correlation_columns.len() {
+            let col = spec.correlation_columns[ci].trim().clone()
+            if clickhouse_column_index(exec.columns, col.clone()) is .None {
+                return .Failed {
+                    error: "Correlation column '${col}' not found in query result",
+                    context_json: "",
+                }
+            }
+        }
+    }
+    let db = clickhouse_effective_db(spec.clone(), effective_db)
+    let matches: Vec<MonitorMatch> = []
+    let mode = spec.eval_mode.trim()
+    if mode == "rows" {
+        if !exec.rows.is_empty() {
+            if spec.correlation_columns.is_empty() {
+                let row = exec.rows[0u64].clone()
+                let group_key = ""
+                matches.push(clickhouse_make_match(
+                    monitor.clone(),
+                    spec.clone(),
+                    source_id.clone(),
+                    exec.columns,
+                    row,
+                    db.clone(),
+                    exec.row_count,
+                    group_key,
+                    .None,
+                ))
+            } else {
+                let seen: Set<str> = Set.new()
+                for ri in 0..exec.rows.len() {
+                    let row = exec.rows[ri].clone()
+                    let group_key = clickhouse_match_group_key(spec, row, exec.columns)
+                    if seen.contains(group_key.clone()) {
+                        continue
+                    }
+                    seen.insert(group_key.clone())
+                    matches.push(clickhouse_make_match(
+                        monitor,
+                        spec,
+                        source_id,
+                        exec.columns,
+                        row,
+                        db,
+                        exec.row_count,
+                        group_key,
+                        .None,
+                    ))
+                }
+            }
+        }
+    } else {
+        let op = spec.threshold_op.trim().clone()
+        let threshold = spec.threshold_value
+        let value_col = spec.value_column.trim()
+        if value_col.is_empty() {
+            let metric = exec.total_rows.to_f64()
+            if compare_threshold(metric, op.clone(), threshold) {
+                let row: Vec<str> = if exec.rows.is_empty() {
+                    []
+                } else {
+                    exec.rows[0u64].clone()
+                }
+                let extra = clickhouse_metric_extra_attrs(metric, op.clone(), threshold)
+                matches.push(clickhouse_make_match(
+                    monitor.clone(),
+                    spec.clone(),
+                    source_id.clone(),
+                    exec.columns,
+                    row,
+                    db.clone(),
+                    exec.total_rows,
+                    "",
+                    .Some(extra),
+                ))
+            }
+        } else if !exec.rows.is_empty() {
+            let .Some(val_idx) = clickhouse_column_index(exec.columns, value_col) else {
+                let vc = value_col.clone()
+                return .Failed {
+                    error: "Threshold value_column '${vc}' missing or non-numeric",
+                    context_json: "",
+                }
+            }
+            if spec.correlation_columns.is_empty() {
+                let row = exec.rows[0u64].clone()
+                if val_idx < row.len() {
+                    if clickhouse_parse_f64(row[val_idx].clone()) is .Some(metric) {
+                        if compare_threshold(metric, op.clone(), threshold) {
+                            let extra = clickhouse_metric_extra_attrs(metric, op.clone(), threshold)
+                            matches.push(clickhouse_make_match(
+                                monitor.clone(),
+                                spec.clone(),
+                                source_id.clone(),
+                                exec.columns,
+                                row,
+                                db.clone(),
+                                exec.row_count,
+                                "",
+                                .Some(extra),
+                            ))
+                        }
+                    }
+                }
+            } else {
+                let seen: Set<str> = Set.new()
+                for ri in 0..exec.rows.len() {
+                    let row = exec.rows[ri].clone()
+                    if val_idx >= row.len() {
+                        continue
+                    }
+                    let .Some(metric) = clickhouse_parse_f64(row[val_idx].clone()) else {
+                        continue
+                    }
+                    if !compare_threshold(metric, op, threshold) {
+                        continue
+                    }
+                    let group_key = clickhouse_match_group_key(spec, row, exec.columns)
+                    if seen.contains(group_key.clone()) {
+                        continue
+                    }
+                    seen.insert(group_key.clone())
+                    let extra = clickhouse_metric_extra_attrs(metric, op, threshold)
+                    matches.push(clickhouse_make_match(
+                        monitor,
+                        spec,
+                        source_id,
+                        exec.columns,
+                        row,
+                        db,
+                        exec.row_count,
+                        group_key,
+                        .Some(extra),
+                    ))
+                }
+            }
+        }
+    }
+    let context_json = clickhouse_snapshot_context_json(
+        source_id,
+        monitor.clone(),
+        spec,
+        exec.clone(),
+        db,
+        now_ms,
+    )
+    let summary_count = matches.len()
+    if exec.truncated {
+        .Partial {
+            matches,
+            summary_count,
+            context_json,
+        }
+    } else {
+        .Complete {
+            matches,
+            summary_count,
+            context_json,
+        }
+    }
+}
+
+/// Executes a generic monitor poll job against the ClickHouse adapter and returns outcome + duration.
+pub fn execute_and_evaluate_clickhouse_job(
+    job: MonitorPollJob,
+    now_ms: i64,
+) -> (MonitorEvalOutcome, i64) needs { http.Client, std.sys.Clock } {
+    let cfg: ClickHouseSourceConfigStored = try {
+        std.json.decode<ClickHouseSourceConfigStored>(job.source_config_json.clone())?
+    } catch {
+        std.json.Bad { .. } => return (
+            .Failed {
+                error: "Invalid ClickHouse source configuration",
+                context_json: "",
+            },
+            0,
+        ),
+    }
+    if validate_clickhouse_base_url(cfg.base_url.clone()) is .None {
+        return (
+            .Failed {
+                error: "Invalid ClickHouse base URL",
+                context_json: "",
+            },
+            0,
+        )
+    }
+    let (spec, _) = match validate_clickhouse_monitor_spec_json(job.monitor.spec_json.clone()) {
+        .Ok(v) => v,
+        .Err(msg) => return (
+            .Failed {
+                error: msg.clone(),
+                context_json: "",
+            },
+            0,
+        ),
+    }
+    let exec = execute_clickhouse_sql(
+        cfg.clone(),
+        spec.sql.clone(),
+        spec.database_override.clone(),
+        .None,
+    )
+    let effective_db = if !spec.database_override.trim().is_empty() {
+        spec.database_override.trim().clone()
+    } else if !cfg.database.trim().is_empty() {
+        cfg.database.trim().clone()
+    } else {
+        "default"
+    }
+    let outcome = evaluate_clickhouse_exec(
+        job.source_id.clone(),
+        job.monitor.clone(),
+        spec,
+        exec.clone(),
+        effective_db,
+        now_ms,
+    )
+    (outcome, exec.duration_ms)
+}
+
+/// Runs a dry-run preview of a ClickHouse monitor using the stored source config. Execution uses
+/// the source's configured `max_result_rows` so evaluation matches the poller; display rows are
+/// sliced to `input.max_rows` afterward.
+pub fn preview_clickhouse_monitor(
+    cfg: ClickHouseSourceConfigStored,
+    input: MonitorPreviewInput,
+    now_ms: i64,
+) -> MonitorPreviewResult needs { http.Client, std.sys.Clock } {
+    let source_type = if input.source_type.trim().is_empty() {
+        "clickhouse"
+    } else {
+        std.text.ascii_lower_str(input.source_type.trim())
+    }
+    if source_type != "clickhouse" {
+        return MonitorPreviewResult {
+            ok: false,
+            source_type,
+            error: "Unsupported monitor source_type",
+            ..MonitorPreviewResult {}
+        }
+    }
+    let preview_id = if input.id.trim().is_empty() {
+        "preview-draft"
+    } else {
+        input.id.trim().clone()
+    }
+    let preview_name = if input.name.trim().is_empty() {
+        "Preview"
+    } else {
+        input.name.trim().clone()
+    }
+    let candidate = MonitorUpsertInput {
+        id: preview_id,
+        source_type: "clickhouse",
+        source_id: input.source_id.trim().clone(),
+        name: preview_name,
+        enabled: true,
+        interval_sec: 60,
+        for_consecutive: 1,
+        clear_after_misses: 1,
+        severity: input.severity.trim().clone(),
+        title_template: input.title_template.clone(),
+        summary_template: input.summary_template.clone(),
+        static_attributes: input.static_attributes.clone(),
+        spec_json: input.spec_json.clone(),
+    }
+    let monitor = match validate_monitor_input(candidate) {
+        .Ok(m) => m,
+        .Err(msg) => return MonitorPreviewResult {
+            ok: false,
+            source_type: "clickhouse",
+            error: msg.clone(),
+            ..MonitorPreviewResult {}
+        },
+    }
+    if validate_clickhouse_base_url(cfg.base_url.clone()) is .None {
+        return MonitorPreviewResult {
+            ok: false,
+            source_type: "clickhouse",
+            error: "Invalid ClickHouse base URL",
+            ..MonitorPreviewResult {}
+        }
+    }
+    let spec: ClickHouseMonitorSpec = try {
+        std.json.decode<ClickHouseMonitorSpec>(monitor.spec_json.clone())?
+    } catch {
+        std.json.Bad { .. } => return MonitorPreviewResult {
+            ok: false,
+            source_type: "clickhouse",
+            error: "Invalid ClickHouse monitor spec",
+            ..MonitorPreviewResult {}
+        },
+    }
+    let max_rows_raw = input.max_rows
+    let display_limit = if max_rows_raw == 0u64 {
+        1u64
+    } else if max_rows_raw > 1_000u64 {
+        1_000u64
+    } else {
+        max_rows_raw
+    }
+    let exec = execute_clickhouse_sql(
+        cfg.clone(),
+        spec.sql.clone(),
+        spec.database_override.clone(),
+        .None,
+    )
+    let effective_db = if !spec.database_override.trim().is_empty() {
+        spec.database_override.trim().clone()
+    } else if !cfg.database.trim().is_empty() {
+        cfg.database.trim().clone()
+    } else {
+        "default"
+    }
+    let display_rows: Vec<Vec<str>> = []
+    let shown = if exec.rows.len() > display_limit {
+        display_limit
+    } else {
+        exec.rows.len()
+    }
+    for ri in 0..shown {
+        display_rows.push(exec.rows[ri].clone())
+    }
+    let display_truncated = exec.truncated || exec.rows.len() > display_limit
+    let payload = ClickHousePreviewPayload {
+        database: effective_db.clone(),
+        row_count: exec.row_count,
+        total_rows: .Some(exec.total_rows),
+        columns: exec.columns.clone(),
+        rows: display_rows,
+    }
+    let result_json = std.json.encode(payload)
+    if !exec.ok {
+        return MonitorPreviewResult {
+            ok: false,
+            source_type: "clickhouse",
+            duration_ms: exec.duration_ms,
+            would_fire: false,
+            match_count: 0u64,
+            truncated: display_truncated,
+            sample_signals: [],
+            result_json,
+            error: exec.error.trim().clone(),
+        }
+    }
+    let outcome = evaluate_clickhouse_exec(
+        monitor.source_id.clone(),
+        monitor.clone(),
+        spec,
+        exec.clone(),
+        effective_db,
+        now_ms,
+    )
+    match outcome {
+        .Failed { error, context_json: _ } => MonitorPreviewResult {
+            ok: false,
+            source_type: "clickhouse",
+            duration_ms: exec.duration_ms,
+            would_fire: false,
+            match_count: 0u64,
+            truncated: display_truncated,
+            sample_signals: [],
+            result_json,
+            error: sanitize_upstream_error(error.trim().clone()),
+        },
+        .Complete { matches, summary_count, context_json: _ } => {
+            let samples = build_monitor_preview_signals(monitor.clone(), matches.clone())
+            MonitorPreviewResult {
+                ok: true,
+                source_type: "clickhouse",
+                duration_ms: exec.duration_ms,
+                would_fire: summary_count > 0u64,
+                match_count: summary_count,
+                truncated: display_truncated,
+                sample_signals: samples,
+                result_json,
+                error: "",
+            }
+        },
+        .Partial { matches, summary_count, context_json: _ } => {
+            let samples = build_monitor_preview_signals(monitor.clone(), matches.clone())
+            MonitorPreviewResult {
+                ok: true,
+                source_type: "clickhouse",
+                duration_ms: exec.duration_ms,
+                would_fire: summary_count > 0u64,
+                match_count: summary_count,
+                truncated: display_truncated,
+                sample_signals: samples,
+                result_json,
+                error: "",
+            }
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests
+// ---------------------------------------------------------------------------
+
+test "clickhouse validates base URL schemes, authority, and trailing slash" {
+    assert validate_clickhouse_base_url("http://clickhouse.example.local:8123") == .Some("http://clickhouse.example.local:8123")
+    assert validate_clickhouse_base_url("http://clickhouse.example.local:8123/") == .Some("http://clickhouse.example.local:8123")
+    assert validate_clickhouse_base_url("https://ch.example.com:8443///") == .Some("https://ch.example.com:8443")
+    assert validate_clickhouse_base_url("http://127.0.0.1:8123/prefix/") == .Some("http://127.0.0.1:8123/prefix")
+    assert validate_clickhouse_base_url("https://[::1]:8443") == .Some("https://[::1]:8443")
+
+    assert validate_clickhouse_base_url("") is .None
+    assert validate_clickhouse_base_url("   ") is .None
+    assert validate_clickhouse_base_url("clickhouse.example.local:8123") is .None
+    assert validate_clickhouse_base_url("ftp://clickhouse.example.local") is .None
+    assert validate_clickhouse_base_url("http://user:pass@clickhouse.example.local:8123") is .None
+    assert validate_clickhouse_base_url("http://clickhouse.example.local:8123?max_threads=1") is .None
+    assert validate_clickhouse_base_url("http://clickhouse.example.local:8123#frag") is .None
+    assert validate_clickhouse_base_url("http://clickhouse.example.local: 8123") is .None
+    assert validate_clickhouse_base_url("http://clickhouse.example.local\n") is .None
+    assert validate_clickhouse_base_url("http://clickhouse.example.local:99999") is .None
+}
+
+test "clickhouse merges source config, preserves secret, and redacts JSON" {
+    let existing = ClickHouseSourceConfigStored {
+        base_url: "http://ch.example.local:8123",
+        database: "metrics",
+        username: "reader",
+        password: "super-secret",
+        timeout_sec: 10u64,
+        max_result_rows: 100u64,
+    }
+    // Same normalized endpoint (trailing slash only) retains the saved password.
+    let merged = match merge_clickhouse_source_config(ClickHouseSourceConfigInput {
+        base_url: "http://ch.example.local:8123/",
+        database: "",
+        username: " reader ",
+        timeout_sec: 0u64,
+        max_result_rows: 999u64,
+        ..ClickHouseSourceConfigInput {}
+    }, .Some(existing.clone())) {
+        .Ok(c) => c,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    assert merged.base_url == "http://ch.example.local:8123"
+    assert merged.database == "default"
+    assert merged.username == "reader"
+    assert merged.password == "super-secret"
+    assert merged.timeout_sec == 1u64
+    assert merged.max_result_rows == 200u64
+
+    // Changing the endpoint without supplying a new password or clearing it is rejected.
+    let changed_no_password = merge_clickhouse_source_config(ClickHouseSourceConfigInput {
+        base_url: "https://ch.example.local:8443/",
+        username: "reader",
+        ..ClickHouseSourceConfigInput {}
+    }, .Some(existing.clone()))
+    assert changed_no_password is .Err(_)
+    match changed_no_password {
+        .Err(msg) => assert msg == "Changing ClickHouse base_url requires providing a new password or setting clear_password=true",
+        .Ok(_) => assert false,
+    }
+
+    // Changing endpoint with an explicit clear_password succeeds.
+    let changed_cleared = match merge_clickhouse_source_config(ClickHouseSourceConfigInput {
+        base_url: "https://ch.example.local:8443/",
+        clear_password: true,
+        ..ClickHouseSourceConfigInput {}
+    }, .Some(existing.clone())) {
+        .Ok(c) => c,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    assert changed_cleared.password == ""
+    assert changed_cleared.base_url == "https://ch.example.local:8443"
+
+    // Changing endpoint with a new password succeeds and stores the new secret.
+    let changed_new_password = match merge_clickhouse_source_config(ClickHouseSourceConfigInput {
+        base_url: "https://ch.example.local:8443/",
+        password: "endpoint-bound-secret",
+        ..ClickHouseSourceConfigInput {}
+    }, .Some(existing.clone())) {
+        .Ok(c) => c,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    assert changed_new_password.password == "endpoint-bound-secret"
+
+    let merged_new = match merge_clickhouse_source_config(ClickHouseSourceConfigInput {
+        base_url: "http://ch.example.local:8123",
+        username: "writer",
+        password: "new-secret",
+        timeout_sec: 99u64,
+        ..ClickHouseSourceConfigInput {}
+    }, .Some(existing.clone())) {
+        .Ok(c) => c,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    assert merged_new.password == "new-secret"
+    assert merged_new.timeout_sec == 30u64
+
+    let merged_clear = match merge_clickhouse_source_config(ClickHouseSourceConfigInput {
+        base_url: "http://ch.example.local:8123",
+        clear_password: true,
+        password: "ignored",
+        ..ClickHouseSourceConfigInput {}
+    }, .Some(existing.clone())) {
+        .Ok(c) => c,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    assert merged_clear.password == ""
+
+    let merged_bad = merge_clickhouse_source_config(ClickHouseSourceConfigInput {
+        base_url: "http://user:pass@ch.example.local:8123",
+        ..ClickHouseSourceConfigInput {}
+    }, .None)
+    assert merged_bad is .Err(_)
+
+    let raw_json = std.json.encode(existing.clone())
+    let redacted_json = redact_clickhouse_config_json(raw_json)
+    assert !redacted_json.contains("super-secret")
+    assert !redacted_json.contains("\"password\"")
+    let view = try {
+        std.json.decode<ClickHouseSourceConfigView>(redacted_json)?
+    } catch {
+        std.json.Bad { .. } => {
+            assert false
+            return
+        },
+    }
+    assert view.base_url == "http://ch.example.local:8123"
+    assert view.database == "metrics"
+    assert view.username == "reader"
+    assert view.has_password
+    assert view.timeout_sec == 10u64
+    assert view.max_result_rows == 100u64
+
+    let empty_redacted = redact_clickhouse_config_json("not-json")
+    assert !empty_redacted.contains("\"password\"")
+    let empty_view = try {
+        std.json.decode<ClickHouseSourceConfigView>(empty_redacted)?
+    } catch {
+        std.json.Bad { .. } => {
+            assert false
+            return
+        },
+    }
+    assert !empty_view.has_password
+}
+
+test "clickhouse parses JSON response columns, cells, and truncation" {
+    let raw = "{\"meta\":[{\"name\":\"service\",\"type\":\"String\"},{\"name\":\"err_rate\",\"type\":\"Float64\"},{\"name\":\"count\",\"type\":\"UInt64\"},{\"name\":\"firing\",\"type\":\"UInt8\"},{\"name\":\"note\",\"type\":\"Nullable(String)\"},{\"name\":\"tags\",\"type\":\"Array(String)\"}],\"data\":[{\"service\":\"api\",\"err_rate\":0.25,\"count\":7,\"firing\":1,\"note\":null,\"tags\":[\"a\",\"b\"]},{\"service\":\"worker\",\"err_rate\":1.5,\"count\":2,\"firing\":0,\"note\":\"ok\",\"tags\":[]}],\"rows\":2}"
+    let res = parse_clickhouse_json_response(raw, 10u64)
+    assert res.ok
+    assert res.error == ""
+    assert !res.truncated
+    assert res.columns.len() == 6u64
+    assert res.columns[0u64].name == "service"
+    assert res.columns[0u64].r#type == "String"
+    assert res.columns[1u64].r#type == "Float64"
+    assert res.rows.len() == 2u64
+    assert res.row_count == 2u64
+    assert res.rows[0u64][0u64] == "api"
+    assert res.rows[0u64][1u64] == "0.25"
+    assert res.rows[0u64][2u64] == "7"
+    assert res.rows[0u64][3u64] == "1"
+    assert res.rows[0u64][4u64] == ""
+    assert res.rows[0u64][5u64] == "[\"a\",\"b\"]"
+    assert res.rows[1u64][4u64] == "ok"
+    assert res.rows[1u64][5u64] == "[]"
+
+    let truncated = parse_clickhouse_json_response(raw, 1u64)
+    assert truncated.ok
+    assert truncated.truncated
+    assert truncated.rows.len() == 1u64
+    assert truncated.row_count == 1u64
+    assert truncated.total_rows == 2u64
+
+    let before_limit = parse_clickhouse_json_response("{\"meta\":[{\"name\":\"x\",\"type\":\"String\"}],\"data\":[{\"x\":\"a\"}],\"rows_before_limit_at_least\":100}", 10u64)
+    assert before_limit.ok
+    assert before_limit.truncated
+    assert before_limit.rows.len() == 1u64
+    assert before_limit.total_rows == 100u64
+
+    let compact = parse_clickhouse_json_response("{\"meta\":[{\"name\":\"x\",\"type\":\"String\"},{\"name\":\"y\",\"type\":\"Int64\"}],\"data\":[[\"a\",3],[\"b\",4]]}", 10u64)
+    assert compact.ok
+    assert compact.rows.len() == 2u64
+    assert compact.rows[1u64][0u64] == "b"
+    assert compact.rows[1u64][1u64] == "4"
+
+    let inferred = parse_clickhouse_json_response("{\"data\":[{\"a\":\"1\",\"b\":\"2\"}]}", 10u64)
+    assert inferred.ok
+    assert inferred.columns.len() == 2u64
+    assert inferred.columns[1u64].name == "b"
+    assert inferred.rows[0u64][1u64] == "2"
+
+    let invalid = parse_clickhouse_json_response("not json", 10u64)
+    assert !invalid.ok
+    assert !invalid.error.is_empty()
+
+    let bool_raw = "{\"meta\":[{\"name\":\"b\",\"type\":\"Bool\"}],\"data\":[{\"b\":true},{\"b\":false}]}"
+    let bool_res = parse_clickhouse_json_response(bool_raw, 10u64)
+    assert bool_res.rows[0u64][0u64] == "true"
+    assert bool_res.rows[1u64][0u64] == "false"
+
+    let long_cell = "{\"meta\":[{\"name\":\"s\",\"type\":\"String\"}],\"data\":[{\"s\":\"abcdefghijklmnopqrstuvwxyz\"}]}"
+    let long_res = parse_clickhouse_json_response(long_cell, 10u64)
+    assert long_res.rows[0u64][0u64].len() == 26u64
+}
+
+test "clickhouse schema helpers extract single columns and group tables with columns" {
+    let db_exec = ClickHouseQueryExecResult {
+        ok: true,
+        columns: [ClickHouseColumn { name: "name", r#type: "String" }],
+        rows: [[" analytics "], ["default"], [""], ["   "], ["analytics"], ["system"], ["default"]],
+        row_count: 7u64,
+        total_rows: 7u64,
+    }
+    let databases = clickhouse_extract_single_column_list(db_exec, "name")
+    assert databases == ["analytics", "default", "system"]
+
+    let missing_exec = ClickHouseQueryExecResult {
+        ok: true,
+        columns: [ClickHouseColumn { name: "other", r#type: "String" }],
+        rows: [["ignored"]],
+        row_count: 1u64,
+        total_rows: 1u64,
+    }
+    assert clickhouse_extract_single_column_list(missing_exec, "name").is_empty()
+
+    let schema_exec = ClickHouseQueryExecResult {
+        ok: true,
+        columns: [
+            ClickHouseColumn { name: "table_name", r#type: "String" },
+            ClickHouseColumn { name: "table_engine", r#type: "String" },
+            ClickHouseColumn { name: "col_name", r#type: "String" },
+            ClickHouseColumn { name: "col_type", r#type: "String" },
+        ],
+        rows: [
+            ["events", "MergeTree", "id", "UInt64"],
+            ["events", "MergeTree", "ts", "DateTime"],
+            ["events", "MergeTree", "id", "UInt64"],
+            ["logs", "Log", "", ""],
+            ["metrics", "MergeTree", "value", "Float64"],
+            ["events", "MergeTree", "service", "LowCardinality(String)"],
+        ],
+        row_count: 6u64,
+        total_rows: 6u64,
+    }
+    let tables = clickhouse_group_schema_tables(schema_exec)
+    assert tables.len() == 3u64
+    assert tables[0u64].name == "events"
+    assert tables[0u64].engine == "MergeTree"
+    assert tables[0u64].columns.len() == 3u64
+    assert tables[0u64].columns[0u64].name == "id"
+    assert tables[0u64].columns[0u64].r#type == "UInt64"
+    assert tables[0u64].columns[1u64].name == "ts"
+    assert tables[0u64].columns[1u64].r#type == "DateTime"
+    assert tables[0u64].columns[2u64].name == "service"
+    assert tables[0u64].columns[2u64].r#type == "LowCardinality(String)"
+    assert tables[1u64].name == "logs"
+    assert tables[1u64].engine == "Log"
+    assert tables[1u64].columns.is_empty()
+    assert tables[2u64].name == "metrics"
+    assert tables[2u64].columns.len() == 1u64
+    assert tables[2u64].columns[0u64].name == "value"
+}
+
+test "clickhouse validates and normalizes monitor spec JSON" {
+    let (valid, normalized) = match validate_clickhouse_monitor_spec_json("{\"sql\":\"  SELECT service, err_rate FROM rates  \",\"database_override\":\" analytics \",\"eval_mode\":\" threshold \",\"threshold_op\":\" >= \",\"threshold_value\":0.5,\"value_column\":\" err_rate \",\"severity_column\":\" sev \",\"correlation_columns\":[\" service \",\"service\",\"\"]}") {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    assert valid.sql == "SELECT service, err_rate FROM rates"
+    assert valid.database_override == "analytics"
+    assert valid.eval_mode == "threshold"
+    assert valid.threshold_op == ">="
+    assert valid.threshold_value == 0.5
+    assert valid.value_column == "err_rate"
+    assert valid.severity_column == "sev"
+    assert valid.correlation_columns.len() == 1u64
+    assert valid.correlation_columns[0] == "service"
+    assert normalized == std.json.encode(valid.clone())
+
+    // Missing fields fall back to defaults.
+    let (minimal, _) = match validate_clickhouse_monitor_spec_json("{\"sql\":\"SELECT 1\"}") {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    assert minimal.eval_mode == "rows"
+    assert minimal.threshold_op == ">"
+    assert minimal.correlation_columns.is_empty()
+
+    assert validate_clickhouse_monitor_spec_json("not-json") is .Err(_)
+    assert validate_clickhouse_monitor_spec_json("{}") is .Err(_)
+    assert validate_clickhouse_monitor_spec_json("{\"sql\":\"  \"}") is .Err(_)
+    assert validate_clickhouse_monitor_spec_json("{\"sql\":\"SELECT 1\",\"eval_mode\":\"scalar\"}") is .Err(_)
+    assert validate_clickhouse_monitor_spec_json("{\"sql\":\"SELECT 1\",\"threshold_op\":\"=\"}") is .Err(_)
+    assert validate_clickhouse_monitor_spec_json("{\"sql\":\"SELECT 1\",\"database_override\":\"bad\\nname\"}") is .Err(_)
+}
+
+test "clickhouse rows mode hysteresis triggers, updates, and clears" {
+    let monitor = MonitorUpsertInput {
+        id: "errs",
+        source_type: "clickhouse",
+        source_id: "prod",
+        name: "Service errors",
+        for_consecutive: 2,
+        clear_after_misses: 2,
+        severity: "Warning",
+        title_template: "Errors in {{service}}",
+        summary_template: "{{service}} has {{row_count}} rows (team {{team}})",
+        static_attributes: {
+            let m: Map<str, str> = Map.new()
+            m.insert("team", "core")
+            m
+        },
+        ..MonitorUpsertInput {}
+    }
+    let spec = ClickHouseMonitorSpec {
+        sql: "SELECT service, err_rate FROM errors",
+        eval_mode: "rows",
+        correlation_columns: ["service"],
+        ..ClickHouseMonitorSpec {}
+    }
+    let exec_ok = ClickHouseQueryExecResult {
+        ok: true,
+        columns: [ClickHouseColumn { name: "service", r#type: "String" }, ClickHouseColumn { name: "err_rate", r#type: "Float64" }],
+        rows: [["api", "0.25"], ["worker", "0.01"]],
+        row_count: 2u64,
+        total_rows: 2u64,
+        duration_ms: 12,
+    }
+    let exec_empty = ClickHouseQueryExecResult {
+        ok: true,
+        columns: [ClickHouseColumn { name: "service", r#type: "String" }, ClickHouseColumn { name: "err_rate", r#type: "Float64" }],
+        rows: [],
+        row_count: 0u64,
+        total_rows: 0u64,
+        duration_ms: 5,
+    }
+    let key_api = "mon:clickhouse:prod:errs:service=api"
+    let key_worker = "mon:clickhouse:prod:errs:service=worker"
+
+    let state0 = MonitorRuntimeState {}
+    let outcome_ok = evaluate_clickhouse_exec("prod", monitor.clone(), spec.clone(), exec_ok.clone(), "analytics", 1000)
+    assert outcome_ok is .Complete { .. }
+    let (state1, sigs1) = apply_monitor_evaluation(monitor.clone(), state0, outcome_ok, 12, 1000)
+    assert sigs1.is_empty()
+    assert state1.active_keys.is_empty()
+    assert state1.pending_keys.lookup(key_api) == .Some(1)
+    assert state1.pending_keys.lookup(key_worker) == .Some(1)
+    assert state1.last_run_at_ms == 1000
+    assert state1.last_ok_at_ms == 1000
+    assert state1.last_duration_ms == 12
+    assert state1.last_match_count == 2u64
+    assert state1.last_error == ""
+    assert decode_clickhouse_snapshot_context(state1.last_context_json.clone()) is .Some(ClickHouseSnapshotContext { row_count: 2u64, total_rows: 2u64, .. })
+
+    let outcome_ok2 = evaluate_clickhouse_exec("prod", monitor.clone(), spec.clone(), exec_ok.clone(), "analytics", 2000)
+    let (state2, sigs2) = apply_monitor_evaluation(monitor.clone(), state1, outcome_ok2, 12, 2000)
+    assert sigs2.len() == 2u64
+    assert sigs2[0u64].kind == .Trigger
+    assert sigs2[0u64].correlation_key == key_api
+    assert sigs2[0u64].source_type == "clickhouse"
+    assert sigs2[0u64].source_id == "prod"
+    assert sigs2[0u64].title == "Errors in api"
+    assert sigs2[0u64].summary == "api has 2 rows (team core)"
+    assert sigs2[0u64].severity == .Warning
+    assert sigs2[0u64].occurred_at_ms == 2000
+    assert sigs2[0u64].attributes.lookup("service") == .Some("api")
+    assert sigs2[0u64].attributes.lookup("team") == .Some("core")
+    assert sigs2[0u64].attributes.lookup("clickhouse_source_id") == .Some("prod")
+    assert sigs2[0u64].attributes.lookup("clickhouse_query_id") == .Some("errs")
+    assert sigs2[0u64].attributes.lookup("clickhouse_query_name") == .Some("Service errors")
+    assert sigs2[0u64].attributes.lookup("clickhouse_database") == .Some("analytics")
+    assert sigs2[0u64].attributes.lookup("clickhouse_eval_mode") == .Some("rows")
+    assert sigs2[0u64].attributes.lookup("clickhouse_sql") == .Some("SELECT service, err_rate FROM errors")
+    assert sigs2[0u64].attributes.lookup("row_count") == .Some("2")
+    assert sigs2[0u64].attributes.lookup("monitor_id") == .Some("errs")
+    assert sigs2[1u64].correlation_key == key_worker
+    assert state2.active_keys.contains(key_api)
+    assert state2.active_keys.contains(key_worker)
+    assert state2.pending_keys.is_empty()
+
+    let outcome_ok3 = evaluate_clickhouse_exec("prod", monitor.clone(), spec.clone(), exec_ok, "analytics", 3000)
+    let (state3, sigs3) = apply_monitor_evaluation(monitor.clone(), state2, outcome_ok3, 12, 3000)
+    assert sigs3.len() == 2u64
+    assert sigs3[0u64].kind == .Update
+    assert sigs3[0u64].correlation_key == key_api
+    assert state3.active_keys.contains(key_api)
+
+    // One miss keeps the active key with miss_count 1 and emits no Clear.
+    let outcome_empty = evaluate_clickhouse_exec("prod", monitor.clone(), spec.clone(), exec_empty.clone(), "analytics", 4000)
+    let (state4, sigs4) = apply_monitor_evaluation(monitor.clone(), state3, outcome_empty, 5, 4000)
+    assert sigs4.is_empty()
+    assert state4.active_keys.contains(key_api)
+    assert state4.miss_counts.lookup(key_api) == .Some(1)
+
+    // Second consecutive miss clears the incident.
+    let outcome_empty2 = evaluate_clickhouse_exec("prod", monitor.clone(), spec.clone(), exec_empty, "analytics", 5000)
+    let (state5, sigs5) = apply_monitor_evaluation(monitor.clone(), state4, outcome_empty2, 5, 5000)
+    assert sigs5.len() == 2u64
+    assert sigs5[0u64].kind == .Clear
+    assert sigs5[0u64].source_type == "clickhouse"
+    assert sigs5[0u64].source_id == "prod"
+    assert sigs5[0u64].correlation_key == key_api
+    assert sigs5[0u64].title == "Service errors"
+    assert sigs5[0u64].summary == "Monitor Service errors cleared"
+    assert sigs5[0u64].occurred_at_ms == 5000
+    assert sigs5[1u64].kind == .Clear
+    assert sigs5[1u64].correlation_key == key_worker
+    assert !state5.active_keys.contains(key_api)
+    assert state5.active_keys.is_empty()
+    assert state5.last_run_at_ms == 5000
+    assert state5.last_ok_at_ms == 5000
+    assert state5.last_match_count == 0u64
+}
+
+test "clickhouse pending streak resets on a missed tick" {
+    let monitor = MonitorUpsertInput {
+        id: "gap",
+        source_type: "clickhouse",
+        source_id: "src",
+        name: "Gap check",
+        for_consecutive: 2,
+        ..MonitorUpsertInput {}
+    }
+    let spec = ClickHouseMonitorSpec {
+        sql: "SELECT 1",
+        ..ClickHouseMonitorSpec {}
+    }
+    let exec_ok = ClickHouseQueryExecResult {
+        ok: true,
+        columns: [ClickHouseColumn { name: "v", r#type: "UInt8" }],
+        rows: [["1"]],
+        row_count: 1u64,
+        total_rows: 1u64,
+    }
+    let exec_empty = ClickHouseQueryExecResult {
+        ok: true,
+        columns: [ClickHouseColumn { name: "v", r#type: "UInt8" }],
+        rows: [],
+        row_count: 0u64,
+        total_rows: 0u64,
+    }
+    let outcome_ok = evaluate_clickhouse_exec("src", monitor.clone(), spec.clone(), exec_ok.clone(), "default", 1000)
+    let (s1, sig1) = apply_monitor_evaluation(monitor.clone(), MonitorRuntimeState {}, outcome_ok, 0, 1000)
+    assert sig1.is_empty()
+    assert s1.pending_keys.lookup("mon:clickhouse:src:gap") == .Some(1)
+    let outcome_empty = evaluate_clickhouse_exec("src", monitor.clone(), spec.clone(), exec_empty, "default", 2000)
+    let (s2, sig2) = apply_monitor_evaluation(monitor.clone(), s1, outcome_empty, 0, 2000)
+    assert sig2.is_empty()
+    assert s2.pending_keys.is_empty()
+    let outcome_ok2 = evaluate_clickhouse_exec("src", monitor.clone(), spec.clone(), exec_ok.clone(), "default", 3000)
+    let (s3, sig3) = apply_monitor_evaluation(monitor.clone(), s2, outcome_ok2, 0, 3000)
+    assert sig3.is_empty()
+    assert s3.pending_keys.lookup("mon:clickhouse:src:gap") == .Some(1)
+    let outcome_ok3 = evaluate_clickhouse_exec("src", monitor.clone(), spec, exec_ok, "default", 4000)
+    let (s4, sig4) = apply_monitor_evaluation(monitor, s3, outcome_ok3, 0, 4000)
+    assert sig4.len() == 1u64
+    assert sig4[0u64].kind == .Trigger
+    assert sig4[0u64].correlation_key == "mon:clickhouse:src:gap"
+}
+
+test "clickhouse threshold mode supports row count and numeric column" {
+    let count_monitor = MonitorUpsertInput {
+        id: "countq",
+        source_type: "clickhouse",
+        source_id: "src",
+        name: "Too many rows",
+        severity: "High",
+        ..MonitorUpsertInput {}
+    }
+    let count_spec = ClickHouseMonitorSpec {
+        sql: "SELECT 1",
+        eval_mode: "threshold",
+        threshold_op: ">=",
+        threshold_value: 5.0,
+        ..ClickHouseMonitorSpec {}
+    }
+    let exec5 = ClickHouseQueryExecResult {
+        ok: true,
+        row_count: 5u64,
+        total_rows: 5u64,
+        rows: [],
+        columns: [],
+    }
+    let outcome5 = evaluate_clickhouse_exec("src", count_monitor.clone(), count_spec.clone(), exec5.clone(), "default", 100)
+    let matches5: Vec<MonitorMatch> = match outcome5 {
+        .Complete { matches: m, .. } => m.clone(),
+        .Partial { matches: m, .. } => m.clone(),
+        .Failed { .. } => {
+            assert false
+            []
+        },
+    }
+    assert matches5.len() == 1u64
+    assert matches5[0u64].group_key == ""
+    assert matches5[0u64].variables.lookup("metric_value") == .Some("5")
+    assert matches5[0u64].variables.lookup("threshold_op") == .Some(">=")
+    assert matches5[0u64].variables.lookup("threshold_value") == .Some("5")
+    assert matches5[0u64].variables.lookup("row_count") == .Some("5")
+    let samples5 = build_monitor_preview_signals(count_monitor.clone(), matches5)
+    assert samples5.len() == 1u64
+    assert samples5[0u64].correlation_key == "mon:clickhouse:src:countq"
+
+    // Threshold row count uses total_rows (rows_before_limit_at_least), not the truncated page.
+    let exec_truncated_count = ClickHouseQueryExecResult {
+        ok: true,
+        row_count: 1u64,
+        total_rows: 100u64,
+        truncated: true,
+        rows: [["1"]],
+        columns: [ClickHouseColumn { name: "x", r#type: "UInt8" }],
+    }
+    let outcome_truncated = evaluate_clickhouse_exec("src", count_monitor.clone(), count_spec.clone(), exec_truncated_count, "default", 150)
+    assert outcome_truncated is .Partial { .. }
+    let matches_truncated: Vec<MonitorMatch> = match outcome_truncated {
+        .Partial { matches: m, .. } => m.clone(),
+        _ => [],
+    }
+    assert matches_truncated.len() == 1u64
+    assert matches_truncated[0u64].variables.lookup("metric_value") == .Some("100")
+    assert matches_truncated[0u64].variables.lookup("row_count") == .Some("100")
+
+    let exec4 = ClickHouseQueryExecResult {
+        ok: true,
+        row_count: 4u64,
+        total_rows: 4u64,
+        rows: [],
+        columns: [],
+    }
+    let outcome4 = evaluate_clickhouse_exec("src", count_monitor.clone(), count_spec.clone(), exec4, "default", 200)
+    let matches4: Vec<MonitorMatch> = match outcome4 {
+        .Complete { matches: m, .. } => m.clone(),
+        .Partial { matches: m, .. } => m.clone(),
+        .Failed { .. } => {
+            assert false
+            []
+        },
+    }
+    assert matches4.is_empty()
+
+    let (th_state1, th_sigs1) = apply_monitor_evaluation(
+        count_monitor.clone(),
+        MonitorRuntimeState {},
+        evaluate_clickhouse_exec("src", count_monitor.clone(), count_spec.clone(), exec5, "default", 100),
+        0,
+        100,
+    )
+    assert th_sigs1.len() == 1u64
+    assert th_sigs1[0u64].kind == .Trigger
+    let empty_exec = ClickHouseQueryExecResult {
+        ok: true,
+        row_count: 4u64,
+        total_rows: 4u64,
+        rows: [],
+        columns: [],
+    }
+    let outcome_clear = evaluate_clickhouse_exec("src", count_monitor.clone(), count_spec, empty_exec, "default", 200)
+    let (th_state2, th_sigs2) = apply_monitor_evaluation(count_monitor, th_state1, outcome_clear, 0, 200)
+    assert th_sigs2.len() == 1u64
+    assert th_sigs2[0u64].kind == .Clear
+    assert th_state2.active_keys.is_empty()
+
+    let col_monitor = MonitorUpsertInput {
+        id: "rateq",
+        source_type: "clickhouse",
+        source_id: "src",
+        name: "Error rate",
+        severity: "High",
+        title_template: "{{service}} rate {{err_rate}}",
+        summary_template: "{{service}} at {{metric_value}}",
+        ..MonitorUpsertInput {}
+    }
+    let col_spec = ClickHouseMonitorSpec {
+        sql: "SELECT service, err_rate FROM rates",
+        eval_mode: "threshold",
+        threshold_op: ">",
+        threshold_value: 0.5,
+        value_column: "err_rate",
+        severity_column: "sev",
+        correlation_columns: ["service"],
+        ..ClickHouseMonitorSpec {}
+    }
+    let exec_rate = ClickHouseQueryExecResult {
+        ok: true,
+        columns: [
+            ClickHouseColumn { name: "service", r#type: "String" },
+            ClickHouseColumn { name: "err_rate", r#type: "Float64" },
+            ClickHouseColumn { name: "sev", r#type: "String" },
+        ],
+        rows: [
+            ["api", "0.75", "critical"],
+            ["worker", "0.1", "info"],
+            ["billing", "0.9", "warning"],
+        ],
+        row_count: 3u64,
+        total_rows: 3u64,
+    }
+    let outcome_rate = evaluate_clickhouse_exec("src", col_monitor.clone(), col_spec.clone(), exec_rate.clone(), "prod", 300)
+    let rate_matches: Vec<MonitorMatch> = match outcome_rate {
+        .Complete { matches: m, .. } => m.clone(),
+        .Partial { matches: m, .. } => m.clone(),
+        .Failed { .. } => {
+            assert false
+            []
+        },
+    }
+    assert rate_matches.len() == 2u64
+    let rate_samples = build_monitor_preview_signals(col_monitor.clone(), rate_matches)
+    assert rate_samples.len() == 2u64
+    assert rate_samples[0u64].correlation_key == "mon:clickhouse:src:rateq:service=api"
+    assert rate_samples[0u64].severity == "Critical"
+    assert rate_samples[0u64].title == "api rate 0.75"
+    assert rate_samples[0u64].summary == "api at 0.75"
+    assert rate_samples[0u64].attributes.lookup("metric_value") == .Some("0.75")
+    assert rate_samples[0u64].attributes.lookup("threshold_value") == .Some("0.5")
+    assert rate_samples[0u64].attributes.lookup("clickhouse_database") == .Some("prod")
+    assert rate_samples[1u64].correlation_key == "mon:clickhouse:src:rateq:service=billing"
+    assert rate_samples[1u64].severity == "Warning"
+    assert rate_samples[1u64].title == "billing rate 0.9"
+
+    // Without correlation_columns only row 0 is evaluated.
+    let single_spec = ClickHouseMonitorSpec {
+        correlation_columns: [],
+        ..col_spec.clone()
+    }
+    let outcome_single = evaluate_clickhouse_exec("src", col_monitor, single_spec, exec_rate, "prod", 300)
+    let single_matches: Vec<MonitorMatch> = match outcome_single {
+        .Complete { matches: m, .. } => m.clone(),
+        .Partial { matches: m, .. } => m.clone(),
+        .Failed { .. } => {
+            assert false
+            []
+        },
+    }
+    assert single_matches.len() == 1u64
+    assert single_matches[0u64].group_key == ""
+    assert monitor_correlation_key("clickhouse", "src", "rateq", single_matches[0u64].group_key.clone()) == "mon:clickhouse:src:rateq"
+}
+
+test "clickhouse query error preserves active keys and emits no Clear" {
+    let monitor = MonitorUpsertInput {
+        id: "q1",
+        source_type: "clickhouse",
+        source_id: "src",
+        name: "Errors",
+        for_consecutive: 1,
+        clear_after_misses: 1,
+        ..MonitorUpsertInput {}
+    }
+    let spec = ClickHouseMonitorSpec {
+        sql: "SELECT 1",
+        ..ClickHouseMonitorSpec {}
+    }
+    let exec_ok = ClickHouseQueryExecResult {
+        ok: true,
+        columns: [ClickHouseColumn { name: "service", r#type: "String" }],
+        rows: [["api"]],
+        row_count: 1u64,
+        total_rows: 1u64,
+    }
+    let outcome1 = evaluate_clickhouse_exec("src", monitor.clone(), spec.clone(), exec_ok, "default", 1000)
+    let (state1, sigs1) = apply_monitor_evaluation(monitor.clone(), MonitorRuntimeState {}, outcome1, 0, 1000)
+    assert sigs1.len() == 1u64
+    assert sigs1[0u64].kind == .Trigger
+    let key = sigs1[0u64].correlation_key.clone()
+    assert state1.active_keys.contains(key.clone())
+
+    let exec_err = ClickHouseQueryExecResult {
+        ok: false,
+        duration_ms: 33,
+        error: "timeout",
+    }
+    let outcome_err = evaluate_clickhouse_exec("src", monitor.clone(), spec.clone(), exec_err, "default", 2000)
+    let (state2, sigs2) = apply_monitor_evaluation(monitor.clone(), state1, outcome_err, 33, 2000)
+    assert sigs2.is_empty()
+    assert state2.active_keys.contains(key.clone())
+    assert state2.last_run_at_ms == 2000
+    assert state2.last_ok_at_ms == 1000
+    assert state2.last_duration_ms == 33
+    assert state2.last_error == "timeout"
+    assert state2.miss_counts.lookup(key.clone()) == .None
+    assert state2.last_context_json == std.json.encode(ClickHouseSnapshotContext {
+        source_id: "src",
+        query_id: "q1",
+        query_name: "Errors",
+        database: "default",
+        sql: "SELECT 1",
+        eval_mode: "rows",
+        threshold_op: ">",
+        threshold_value: 0.0,
+        value_column: "",
+        fetched_at_ms: 1000,
+        duration_ms: 0,
+        row_count: 1u64,
+        total_rows: 1u64,
+        truncated: false,
+        columns: [ClickHouseColumn { name: "service", r#type: "String" }],
+        rows: [["api"]],
+        error: "",
+    })
+
+    let exec_clear = ClickHouseQueryExecResult {
+        ok: true,
+        columns: [ClickHouseColumn { name: "service", r#type: "String" }],
+        rows: [],
+        row_count: 0u64,
+        total_rows: 0u64,
+    }
+    let outcome_clear = evaluate_clickhouse_exec("src", monitor.clone(), spec, exec_clear, "default", 3000)
+    let (state3, sigs3) = apply_monitor_evaluation(monitor, state2, outcome_clear, 0, 3000)
+    assert sigs3.len() == 1u64
+    assert sigs3[0u64].kind == .Clear
+    assert state3.active_keys.is_empty()
+}
+
+test "clickhouse executes SQL and tests connection via HTTP stub" {
+    let ok_stub = http.ClientStubConfig {
+        routes: [
+            http.StubRoute {
+                method: .Some(.Post),
+                matcher: .Any,
+                reply: .Ok {
+                    status: 200u16,
+                    headers: http.ClientHeaders.new(),
+                    body: std.bytes.of_str("{\"meta\":[{\"name\":\"version\",\"type\":\"String\"},{\"name\":\"database\",\"type\":\"String\"}],\"data\":[{\"version\":\"24.8.1.1\",\"database\":\"analytics\"}],\"rows\":1}"),
+                },
+            },
+        ],
+    }
+    provide { std.sys.Clock.Fixed, http.Client.Stub(move ok_stub) } {
+        let cfg = ClickHouseSourceConfigStored {
+            base_url: "http://ch.example.local:8123/",
+            database: "analytics",
+            username: "reader",
+            password: "secret",
+        }
+        let res = test_clickhouse_connection(cfg)
+        assert res.ok
+        assert res.base_url == "http://ch.example.local:8123"
+        assert res.version == "24.8.1.1"
+        assert res.database == "analytics"
+        assert res.error == ""
+        assert res.duration_ms >= 0
+
+        let exec = execute_clickhouse_sql(cfg, "  SELECT 1;  ", "", .None)
+        assert exec.ok
+        assert exec.row_count == 1u64
+        assert exec.columns.len() == 2u64
+        assert exec.rows[0u64][1u64] == "analytics"
+
+        let bounded = execute_clickhouse_sql_bounded(cfg, "SELECT 1", "", .None, 4_194_304u64)
+        assert bounded.ok
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 4u64
+        assert reqs[0u64].max_response_bytes == 2_097_152u64
+        assert reqs[1u64].max_response_bytes == 2_097_152u64
+        assert reqs[2u64].max_response_bytes == 2_097_152u64
+        assert reqs[3u64].max_response_bytes == 4_194_304u64
+    }
+
+    let err_stub = http.ClientStubConfig {
+        routes: [
+            http.StubRoute {
+                method: .Some(.Post),
+                matcher: .Any,
+                reply: .Ok {
+                    status: 401u16,
+                    headers: http.ClientHeaders.new(),
+                    body: std.bytes.of_str("Code: 516. DB::Exception: Authentication failed: password is incorrect"),
+                },
+            },
+        ],
+    }
+    provide { std.sys.Clock.Fixed, http.Client.Stub(move err_stub) } {
+        let res = test_clickhouse_connection(ClickHouseSourceConfigStored {
+            base_url: "http://ch.example.local:8123",
+            database: "default",
+        })
+        assert !res.ok
+        assert res.error.contains("401")
+        assert res.error.contains("Authentication failed")
+        assert res.error.len() <= 240u64
+    }
+}
+
+test "clickhouse truncated result preserves unseen active keys and emits no Clear" {
+    let monitor = MonitorUpsertInput {
+        id: "trunc",
+        source_type: "clickhouse",
+        source_id: "src",
+        name: "Truncated check",
+        for_consecutive: 1,
+        clear_after_misses: 1,
+        ..MonitorUpsertInput {}
+    }
+    let spec = ClickHouseMonitorSpec {
+        sql: "SELECT service FROM services",
+        eval_mode: "rows",
+        correlation_columns: ["service"],
+        ..ClickHouseMonitorSpec {}
+    }
+    let exec_full = ClickHouseQueryExecResult {
+        ok: true,
+        columns: [ClickHouseColumn { name: "service", r#type: "String" }],
+        rows: [["api"], ["worker"]],
+        row_count: 2u64,
+        total_rows: 2u64,
+    }
+    let outcome1 = evaluate_clickhouse_exec("src", monitor.clone(), spec.clone(), exec_full, "default", 1000)
+    let (state1, sigs1) = apply_monitor_evaluation(monitor.clone(), MonitorRuntimeState {}, outcome1, 0, 1000)
+    assert sigs1.len() == 2u64
+    assert state1.active_keys.len() == 2u64
+    let key_api = "mon:clickhouse:src:trunc:service=api"
+    let key_worker = "mon:clickhouse:src:trunc:service=worker"
+
+    let exec_truncated = ClickHouseQueryExecResult {
+        ok: true,
+        columns: [ClickHouseColumn { name: "service", r#type: "String" }],
+        rows: [["api"]],
+        row_count: 1u64,
+        total_rows: 100u64,
+        truncated: true,
+    }
+    let outcome2 = evaluate_clickhouse_exec("src", monitor.clone(), spec.clone(), exec_truncated, "default", 2000)
+    assert outcome2 is .Partial { .. }
+    let (state2, sigs2) = apply_monitor_evaluation(monitor.clone(), state1, outcome2, 0, 2000)
+    assert sigs2.len() == 1u64
+    assert sigs2[0u64].kind == .Update
+    assert sigs2[0u64].correlation_key == key_api
+    assert state2.active_keys.contains(key_worker)
+    assert state2.miss_counts.lookup(key_worker) == .None
+    assert decode_clickhouse_snapshot_context(state2.last_context_json.clone()) is .Some(ClickHouseSnapshotContext { truncated: true, total_rows: 100u64, fetched_at_ms: 2000, .. })
+
+    // Once a complete page arrives and the key is truly absent, Clear is emitted as usual.
+    let exec_complete = ClickHouseQueryExecResult {
+        ok: true,
+        columns: [ClickHouseColumn { name: "service", r#type: "String" }],
+        rows: [["api"]],
+        row_count: 1u64,
+        total_rows: 1u64,
+        truncated: false,
+    }
+    let outcome3 = evaluate_clickhouse_exec("src", monitor.clone(), spec, exec_complete, "default", 3000)
+    assert outcome3 is .Complete { .. }
+    let (state3, sigs3) = apply_monitor_evaluation(monitor, state2, outcome3, 0, 3000)
+    assert sigs3.len() == 2u64
+    assert sigs3[0u64].kind == .Update
+    assert sigs3[0u64].correlation_key == key_api
+    assert sigs3[1u64].kind == .Clear
+    assert sigs3[1u64].correlation_key == key_worker
+    assert !state3.active_keys.contains(key_worker)
+}
+
+test "clickhouse missing or non-numeric threshold value_column is fail-safe" {
+    let monitor = MonitorUpsertInput {
+        id: "thr",
+        source_type: "clickhouse",
+        source_id: "src",
+        name: "Threshold check",
+        for_consecutive: 1,
+        clear_after_misses: 1,
+        ..MonitorUpsertInput {}
+    }
+    let spec = ClickHouseMonitorSpec {
+        sql: "SELECT service, err_rate FROM rates",
+        eval_mode: "threshold",
+        threshold_op: ">",
+        threshold_value: 1.0,
+        value_column: "err_rate",
+        correlation_columns: ["service"],
+        ..ClickHouseMonitorSpec {}
+    }
+    let key_api = "mon:clickhouse:src:thr:service=api"
+    let key_worker = "mon:clickhouse:src:thr:service=worker"
+    let active: Map<str, i64> = Map.new()
+    active.insert(key_api.clone(), 100)
+    let pending: Map<str, i64> = Map.new()
+    pending.insert(key_worker.clone(), 1)
+    let prev = MonitorRuntimeState {
+        active_keys: active,
+        pending_keys: pending,
+        last_run_at_ms: 100,
+        last_ok_at_ms: 100,
+        last_context_json: "{\"previous\":true}",
+    }
+
+    let missing_col = ClickHouseQueryExecResult {
+        ok: true,
+        columns: [ClickHouseColumn { name: "service", r#type: "String" }],
+        rows: [["api"]],
+        row_count: 1u64,
+        total_rows: 1u64,
+        duration_ms: 2,
+    }
+    let outcome1 = evaluate_clickhouse_exec("src", monitor.clone(), spec.clone(), missing_col, "default", 2000)
+    assert outcome1 is .Failed { .. }
+    let (state1, sigs1) = apply_monitor_evaluation(monitor.clone(), prev.clone(), outcome1, 2, 2000)
+    assert sigs1.is_empty()
+    assert state1.active_keys.contains(key_api.clone())
+    assert state1.pending_keys.lookup(key_worker.clone()) == .Some(1)
+    assert state1.last_ok_at_ms == 100
+    assert state1.last_error == "Threshold value_column 'err_rate' missing or non-numeric"
+    assert state1.last_context_json == "{\"previous\":true}"
+
+    let non_numeric = ClickHouseQueryExecResult {
+        ok: true,
+        columns: [
+            ClickHouseColumn { name: "service", r#type: "String" },
+            ClickHouseColumn { name: "err_rate", r#type: "Float64" },
+        ],
+        rows: [["api", "not-a-number"]],
+        row_count: 1u64,
+        total_rows: 1u64,
+        duration_ms: 3,
+    }
+    let outcome2 = evaluate_clickhouse_exec("src", monitor.clone(), spec.clone(), non_numeric, "default", 3000)
+    assert outcome2 is .Failed { .. }
+    let (state2, sigs2) = apply_monitor_evaluation(monitor.clone(), prev, outcome2, 3, 3000)
+    assert sigs2.is_empty()
+    assert state2.active_keys.contains(key_api)
+    assert state2.pending_keys.lookup(key_worker) == .Some(1)
+    assert state2.last_ok_at_ms == 100
+    assert state2.last_error == "Threshold value_column 'err_rate' has non-numeric values"
+
+    // Empty result page with a value_column is a valid complete evaluation (not a failure).
+    let empty_page = ClickHouseQueryExecResult {
+        ok: true,
+        columns: [ClickHouseColumn { name: "service", r#type: "String" }],
+        rows: [],
+        row_count: 0u64,
+        total_rows: 0u64,
+    }
+    let outcome3 = evaluate_clickhouse_exec("src", monitor, spec, empty_page, "default", 4000)
+    assert outcome3 is .Complete { .. }
+    match outcome3 {
+        .Complete { matches, summary_count, .. } => {
+            assert matches.is_empty()
+            assert summary_count == 0u64
+        },
+        _ => assert false,
+    }
+}
+
+test "clickhouse template expansion is single-pass and bounded" {
+    let attrs: Map<str, str> = Map.new()
+    attrs.insert("a", "{{b}}")
+    attrs.insert("b", "X")
+    let rendered = render_monitor_template("{{a}}-{{b}}", attrs.clone())
+    assert rendered == "{{b}}-X"
+    assert rendered != "X-X"
+
+    let monitor = MonitorUpsertInput {
+        id: "tpl",
+        source_type: "clickhouse",
+        source_id: "src",
+        name: "Template check",
+        severity: "High",
+        title_template: "{{a}}-{{b}}",
+        summary_template: "{{a}}",
+        ..MonitorUpsertInput {}
+    }
+    let spec = ClickHouseMonitorSpec {
+        sql: "SELECT a, b FROM t",
+        eval_mode: "rows",
+        correlation_columns: ["a"],
+        ..ClickHouseMonitorSpec {}
+    }
+    let exec = ClickHouseQueryExecResult {
+        ok: true,
+        columns: [
+            ClickHouseColumn { name: "a", r#type: "String" },
+            ClickHouseColumn { name: "b", r#type: "String" },
+        ],
+        rows: [["{{b}}", "X"]],
+        row_count: 1u64,
+        total_rows: 1u64,
+    }
+    let outcome = evaluate_clickhouse_exec("src", monitor.clone(), spec, exec, "default", 0)
+    let matches: Vec<MonitorMatch> = match outcome {
+        .Complete { matches: m, .. } => m.clone(),
+        .Partial { matches: m, .. } => m.clone(),
+        .Failed { .. } => {
+            assert false
+            []
+        },
+    }
+    assert matches.len() == 1u64
+    let samples = build_monitor_preview_signals(monitor, matches)
+    assert samples.len() == 1u64
+    assert samples[0u64].title == "{{b}}-X"
+    assert samples[0u64].summary == "{{b}}"
+}
+
+test "clickhouse correlation keys escape reserved separators" {
+    let monitor = MonitorUpsertInput {
+        id: "esc",
+        source_type: "clickhouse",
+        source_id: "src",
+        name: "Escape check",
+        severity: "High",
+        ..MonitorUpsertInput {}
+    }
+    let spec = ClickHouseMonitorSpec {
+        sql: "SELECT svc, env FROM t",
+        eval_mode: "rows",
+        correlation_columns: ["svc", "env"],
+        ..ClickHouseMonitorSpec {}
+    }
+    let exec = ClickHouseQueryExecResult {
+        ok: true,
+        columns: [
+            ClickHouseColumn { name: "svc", r#type: "String" },
+            ClickHouseColumn { name: "env", r#type: "String" },
+        ],
+        rows: [["a=b|c%", "prod|x=y"]],
+        row_count: 1u64,
+        total_rows: 1u64,
+    }
+    let outcome = evaluate_clickhouse_exec("src", monitor.clone(), spec, exec, "default", 0)
+    let matches: Vec<MonitorMatch> = match outcome {
+        .Complete { matches: m, .. } => m.clone(),
+        .Partial { matches: m, .. } => m.clone(),
+        .Failed { .. } => {
+            assert false
+            []
+        },
+    }
+    assert matches.len() == 1u64
+    assert matches[0u64].group_key == "svc=a%3Db%7Cc%25|env=prod%7Cx%3Dy"
+    let samples = build_monitor_preview_signals(monitor.clone(), matches)
+    assert samples[0u64].correlation_key == "mon:clickhouse:src:esc:svc=a%3Db%7Cc%25|env=prod%7Cx%3Dy"
+
+    let col_spec = ClickHouseMonitorSpec {
+        sql: "SELECT v FROM t",
+        eval_mode: "rows",
+        correlation_columns: ["sv|c=1"],
+        ..ClickHouseMonitorSpec {}
+    }
+    let col_exec = ClickHouseQueryExecResult {
+        ok: true,
+        columns: [ClickHouseColumn { name: "sv|c=1", r#type: "String" }],
+        rows: [["v"]],
+        row_count: 1u64,
+        total_rows: 1u64,
+    }
+    let col_monitor = MonitorUpsertInput {
+        id: "esc2",
+        ..monitor
+    }
+    let col_outcome = evaluate_clickhouse_exec("src", col_monitor.clone(), col_spec, col_exec, "default", 0)
+    let col_matches: Vec<MonitorMatch> = match col_outcome {
+        .Complete { matches: m, .. } => m.clone(),
+        .Partial { matches: m, .. } => m.clone(),
+        .Failed { .. } => {
+            assert false
+            []
+        },
+    }
+    assert col_matches.len() == 1u64
+    assert col_matches[0u64].group_key == "sv%7Cc%3D1=v"
+    let col_samples = build_monitor_preview_signals(col_monitor, col_matches)
+    assert col_samples[0u64].correlation_key == "mon:clickhouse:src:esc2:sv%7Cc%3D1=v"
+}
+
+test "clickhouse sanitizes upstream error bodies and redacts secrets" {
+    let long_suffix = ""
+    while long_suffix.len() < 400u64 {
+        long_suffix.push("y")
+    }
+    let body = "Code: 500\nDB::Exception: Bad request\tAuthorization: Bearer topsecret\nX-ClickHouse-Key: topsecret ${long_suffix}"
+    let err_stub = http.ClientStubConfig {
+        routes: [
+            http.StubRoute {
+                method: .Some(.Post),
+                matcher: .Any,
+                reply: .Ok {
+                    status: 500u16,
+                    headers: http.ClientHeaders.new(),
+                    body: std.bytes.of_str(body),
+                },
+            },
+        ],
+    }
+    provide { std.sys.Clock.Fixed, http.Client.Stub(move err_stub) } {
+        let res = execute_clickhouse_sql(ClickHouseSourceConfigStored {
+            base_url: "http://ch.example.local:8123",
+            database: "default",
+            username: "reader",
+            password: "topsecret",
+        }, "SELECT 1", "", .None)
+        assert !res.ok
+        assert res.error.len() <= 240u64
+        assert !res.error.contains("topsecret")
+        assert !res.error.contains("Authorization")
+        assert !res.error.contains("X-ClickHouse-Key")
+        assert res.error.contains("500")
+    }
+}
+
+test "clickhouse poll job execution and preview use configured row limits" {
+    let rows_json = "{\"meta\":[{\"name\":\"service\",\"type\":\"String\"},{\"name\":\"err_rate\",\"type\":\"Float64\"}],\"data\":[{\"service\":\"api\",\"err_rate\":0.9},{\"service\":\"worker\",\"err_rate\":0.1},{\"service\":\"billing\",\"err_rate\":0.8}],\"rows\":3}"
+    let stub = http.ClientStubConfig {
+        routes: [
+            http.StubRoute {
+                method: .Some(.Post),
+                matcher: .Any,
+                reply: .Ok {
+                    status: 200u16,
+                    headers: http.ClientHeaders.new(),
+                    body: std.bytes.of_str(rows_json),
+                },
+            },
+        ],
+    }
+    provide { std.sys.Clock.Fixed, http.Client.Stub(move stub) } {
+        let cfg = ClickHouseSourceConfigStored {
+            base_url: "http://ch.example.local:8123",
+            database: "analytics",
+            max_result_rows: 100u64,
+        }
+        let monitor = MonitorUpsertInput {
+            id: "err-rate",
+            source_type: "clickhouse",
+            source_id: "default",
+            name: "Error rate",
+            severity: "High",
+            title_template: "{{service}} errors",
+            summary_template: "{{service}} at {{err_rate}}",
+            spec_json: "{\"sql\":\"SELECT service, err_rate FROM rates\",\"eval_mode\":\"rows\",\"correlation_columns\":[\"service\"]}",
+            ..MonitorUpsertInput {}
+        }
+        let job = MonitorPollJob {
+            source_type: "clickhouse",
+            source_id: "default",
+            source_config_json: std.json.encode(cfg.clone()),
+            monitor: monitor.clone(),
+        }
+        let (outcome, duration_ms) = execute_and_evaluate_clickhouse_job(job, 5_000)
+        assert duration_ms >= 0
+        let matches: Vec<MonitorMatch> = match outcome {
+            .Complete { matches: m, .. } => m.clone(),
+            .Partial { matches: m, .. } => m.clone(),
+            .Failed { .. } => {
+                assert false
+                []
+            },
+        }
+        assert matches.len() == 3u64
+
+        // Preview executes with cfg.max_result_rows (3 rows seen by evaluation), then slices display rows to max_rows=1.
+        let preview_input = MonitorPreviewInput {
+            source_type: "clickhouse",
+            source_id: "default",
+            id: "err-rate",
+            name: "Error rate",
+            severity: "High",
+            title_template: "{{service}} errors",
+            summary_template: "{{service}} at {{err_rate}}",
+            spec_json: "{\"sql\":\"SELECT service, err_rate FROM rates\",\"eval_mode\":\"rows\",\"correlation_columns\":[\"service\"]}",
+            max_rows: 1u64,
+            ..MonitorPreviewInput {}
+        }
+        let preview = preview_clickhouse_monitor(cfg.clone(), preview_input, 5_000)
+        assert preview.ok
+        assert preview.source_type == "clickhouse"
+        assert preview.would_fire
+        assert preview.match_count == 3u64
+        assert preview.truncated
+        assert preview.error == ""
+        assert preview.sample_signals.len() == 3u64
+        assert preview.sample_signals[0u64].correlation_key == "mon:clickhouse:default:err-rate:service=api"
+        assert preview.sample_signals[0u64].title == "api errors"
+        let payload = try { std.json.decode<ClickHousePreviewPayload>(preview.result_json)? } catch {
+            std.json.Bad { .. } => {
+                assert false
+                return
+            },
+        }
+        assert payload.database == "analytics"
+        assert payload.row_count == 3u64
+        assert payload.total_rows == .Some(3u64)
+        assert payload.columns.len() == 2u64
+        assert payload.rows.len() == 1u64
+        assert payload.rows[0u64][0u64] == "api"
+
+        // Unsupported source type and invalid spec fail cleanly without executing.
+        let bad_type = preview_clickhouse_monitor(cfg.clone(), MonitorPreviewInput {
+            source_type: "postgres",
+            source_id: "default",
+            spec_json: "{\"sql\":\"SELECT 1\"}",
+            ..MonitorPreviewInput {}
+        }, 5_000)
+        assert !bad_type.ok
+        assert !bad_type.error.is_empty()
+        let bad_spec = preview_clickhouse_monitor(cfg.clone(), MonitorPreviewInput {
+            source_type: "clickhouse",
+            source_id: "default",
+            spec_json: "{\"sql\":\"  \"}",
+            ..MonitorPreviewInput {}
+        }, 5_000)
+        assert !bad_spec.ok
+        assert !bad_spec.error.is_empty()
+
+        // Invalid stored config/spec in a poll job fail safe.
+        let (outcome_bad_cfg, dur_bad_cfg) = execute_and_evaluate_clickhouse_job(MonitorPollJob {
+            source_type: "clickhouse",
+            source_id: "default",
+            source_config_json: "not-json",
+            monitor: monitor.clone(),
+        }, 5_000)
+        assert dur_bad_cfg == 0
+        assert outcome_bad_cfg is .Failed { .. }
+        let (outcome_bad_spec, dur_bad_spec) = execute_and_evaluate_clickhouse_job(MonitorPollJob {
+            source_type: "clickhouse",
+            source_id: "default",
+            source_config_json: std.json.encode(cfg),
+            monitor: MonitorUpsertInput {
+                spec_json: "{}",
+                ..monitor
+            },
+        }, 5_000)
+        assert dur_bad_spec == 0
+        assert outcome_bad_spec is .Failed { .. }
+    }
+}
+
+test "clickhouse snapshot context caps rows and columns" {
+    let monitor = MonitorUpsertInput {
+        id: "cap",
+        source_type: "clickhouse",
+        source_id: "src",
+        name: "Cap check",
+        ..MonitorUpsertInput {}
+    }
+    let spec = ClickHouseMonitorSpec {
+        sql: "SELECT service FROM services",
+        eval_mode: "rows",
+        ..ClickHouseMonitorSpec {}
+    }
+    let rows: Vec<Vec<str>> = []
+    for i in 0..40u64 {
+        rows.push(["svc${i}".clone()])
+    }
+    let exec = ClickHouseQueryExecResult {
+        ok: true,
+        columns: [ClickHouseColumn { name: "service", r#type: "String" }],
+        rows,
+        row_count: 40u64,
+        total_rows: 40u64,
+        duration_ms: 9,
+    }
+    let outcome = evaluate_clickhouse_exec("src", monitor.clone(), spec, exec, "analytics", 7000)
+    assert outcome is .Complete { .. }
+    let context_json = match outcome {
+        .Complete { context_json: cj, .. } => cj.clone(),
+        _ => "",
+    }
+    let ctx = match decode_clickhouse_snapshot_context(context_json) {
+        .Some(c) => c,
+        .None => {
+            assert false
+            return
+        },
+    }
+    assert ctx.source_id == "src"
+    assert ctx.query_id == "cap"
+    assert ctx.query_name == "Cap check"
+    assert ctx.database == "analytics"
+    assert ctx.sql == "SELECT service FROM services"
+    assert ctx.fetched_at_ms == 7000
+    assert ctx.duration_ms == 9
+    assert ctx.row_count == 40u64
+    assert ctx.total_rows == 40u64
+    assert !ctx.truncated
+    assert ctx.rows.len() == 25u64
+    assert ctx.columns.len() == 1u64
+    assert ctx.rows[0u64][0u64] == "svc0"
+    assert ctx.rows[24u64][0u64] == "svc24"
+}
+
+test "clickhouse mixed valid and invalid threshold values never clear active keys" {
+    let monitor = MonitorUpsertInput {
+        id: "mixed",
+        source_type: "clickhouse",
+        source_id: "src",
+        name: "Mixed threshold",
+        for_consecutive: 1,
+        clear_after_misses: 1,
+        ..MonitorUpsertInput {}
+    }
+    let spec = ClickHouseMonitorSpec {
+        sql: "SELECT service, err_rate FROM rates",
+        eval_mode: "threshold",
+        threshold_op: ">",
+        threshold_value: 0.5,
+        value_column: "err_rate",
+        correlation_columns: ["service"],
+        ..ClickHouseMonitorSpec {}
+    }
+    let key_api = "mon:clickhouse:src:mixed:service=api"
+    let key_worker = "mon:clickhouse:src:mixed:service=worker"
+    let active: Map<str, i64> = Map.new()
+    active.insert(key_api.clone(), 1000)
+    active.insert(key_worker.clone(), 1000)
+    let prev = MonitorRuntimeState {
+        active_keys: active,
+        last_run_at_ms: 1000,
+        last_ok_at_ms: 1000,
+        last_context_json: "{\"previous\":true}",
+    }
+    let mixed = ClickHouseQueryExecResult {
+        ok: true,
+        columns: [
+            ClickHouseColumn { name: "service", r#type: "String" },
+            ClickHouseColumn { name: "err_rate", r#type: "Float64" },
+        ],
+        rows: [["api", "0.9"], ["worker", "not-a-number"]],
+        row_count: 2u64,
+        total_rows: 2u64,
+    }
+    let outcome = evaluate_clickhouse_exec("src", monitor.clone(), spec.clone(), mixed.clone(), "default", 2000)
+    assert outcome is .Failed { .. }
+    match outcome.clone() {
+        .Failed { error, context_json } => {
+            assert error == "Threshold value_column 'err_rate' has non-numeric values"
+            assert context_json == ""
+        },
+        _ => assert false,
+    }
+    let (next, sigs) = apply_monitor_evaluation(monitor.clone(), prev.clone(), outcome, 5, 2000)
+    assert sigs.is_empty()
+    assert next.active_keys.contains(key_api.clone())
+    assert next.active_keys.contains(key_worker.clone())
+    assert next.miss_counts.is_empty()
+    assert next.last_ok_at_ms == 1000
+    assert next.last_error == "Threshold value_column 'err_rate' has non-numeric values"
+    assert next.last_context_json == "{\"previous\":true}"
+
+    // Even when the first row is invalid and the second is valid, the page still fails safely.
+    let mixed_first_bad = ClickHouseQueryExecResult {
+        rows: [["worker", "bad"], ["api", "0.9"]],
+        ..mixed
+    }
+    let outcome2 = evaluate_clickhouse_exec("src", monitor, spec, mixed_first_bad, "default", 3000)
+    assert outcome2 is .Failed { .. }
+}
+
+test "clickhouse missing correlation column fails without clearing active keys" {
+    let monitor = MonitorUpsertInput {
+        id: "corrmiss",
+        source_type: "clickhouse",
+        source_id: "src",
+        name: "Correlation check",
+        for_consecutive: 1,
+        clear_after_misses: 1,
+        ..MonitorUpsertInput {}
+    }
+    let spec = ClickHouseMonitorSpec {
+        sql: "SELECT service, region FROM errors",
+        eval_mode: "rows",
+        correlation_columns: ["service", "region"],
+        ..ClickHouseMonitorSpec {}
+    }
+    let exec = ClickHouseQueryExecResult {
+        ok: true,
+        columns: [ClickHouseColumn { name: "service", r#type: "String" }],
+        rows: [["api"]],
+        row_count: 1u64,
+        total_rows: 1u64,
+    }
+    let key_api = "mon:clickhouse:src:corrmiss:service=api|region=us"
+    let active: Map<str, i64> = Map.new()
+    active.insert(key_api.clone(), 1000)
+    let prev = MonitorRuntimeState {
+        active_keys: active,
+        last_run_at_ms: 1000,
+        last_ok_at_ms: 1000,
+        last_context_json: "{\"previous\":true}",
+    }
+    let outcome = evaluate_clickhouse_exec("src", monitor.clone(), spec.clone(), exec, "default", 2000)
+    assert outcome is .Failed { .. }
+    match outcome.clone() {
+        .Failed { error, context_json } => {
+            assert error == "Correlation column 'region' not found in query result"
+            assert context_json == ""
+        },
+        _ => assert false,
+    }
+    let (next, sigs) = apply_monitor_evaluation(monitor.clone(), prev, outcome, 4, 2000)
+    assert sigs.is_empty()
+    assert next.active_keys.contains(key_api)
+    assert next.miss_counts.is_empty()
+    assert next.last_ok_at_ms == 1000
+    assert next.last_error == "Correlation column 'region' not found in query result"
+    assert next.last_context_json == "{\"previous\":true}"
+
+    // Threshold mode also rejects a missing correlation column.
+    let threshold_spec = ClickHouseMonitorSpec {
+        eval_mode: "threshold",
+        threshold_op: ">",
+        threshold_value: 0.5,
+        value_column: "err_rate",
+        correlation_columns: ["service", "region"],
+        ..ClickHouseMonitorSpec {}
+    }
+    let threshold_exec = ClickHouseQueryExecResult {
+        ok: true,
+        columns: [
+            ClickHouseColumn { name: "service", r#type: "String" },
+            ClickHouseColumn { name: "err_rate", r#type: "Float64" },
+        ],
+        rows: [["api", "0.9"]],
+        row_count: 1u64,
+        total_rows: 1u64,
+    }
+    let outcome_threshold = evaluate_clickhouse_exec("src", monitor, threshold_spec, threshold_exec, "default", 3000)
+    match outcome_threshold {
+        .Failed { error, .. } => assert error == "Correlation column 'region' not found in query result",
+        _ => assert false,
+    }
+}
+
+test "clickhouse HTTP 200 JSON exception redacts configured password" {
+    let stub = http.ClientStubConfig {
+        routes: [
+            http.StubRoute {
+                method: .Some(.Post),
+                matcher: .Any,
+                reply: .Ok {
+                    status: 200u16,
+                    headers: http.ClientHeaders.new(),
+                    body: std.bytes.of_str("{\"exception\":\"Code: 241. DB::Exception: Authentication failed for user reader with password super-secret Authorization: Bearer top-secret-2\"}"),
+                },
+            },
+        ],
+    }
+    provide { std.sys.Clock.Fixed, http.Client.Stub(move stub) } {
+        let res = execute_clickhouse_sql(ClickHouseSourceConfigStored {
+            base_url: "http://ch.example.local:8123",
+            database: "default",
+            username: "reader",
+            password: "super-secret",
+        }, "SELECT 1", "", .None)
+        assert !res.ok
+        assert res.error.contains("ClickHouse error")
+        assert res.error.contains("[redacted]")
+        assert !res.error.contains("super-secret")
+        assert !res.error.contains("Authorization")
+        assert res.error.len() <= 240u64
+
+        let direct = parse_clickhouse_json_response("{\"exception\":\"DB::Exception: bad secret-leak\"}", 10u64, "secret-leak")
+        assert !direct.ok
+        assert !direct.error.contains("secret-leak")
+        assert direct.error.contains("[redacted]")
+    }
+}

@@ -183,13 +183,7 @@ extension DeliveryStatus {
 }
 
 extension Incident {
-    var sourceLabel: String { sourceType.prefix(1).uppercased() + sourceType.dropFirst() }
+    var sourceLabel: String { DisplayText.sourceLabel(for: sourceType) }
 
-    var sourceSymbol: String {
-        switch sourceType {
-        case "frigate": "video.fill"
-        case "alertmanager": "server.rack"
-        default: "dot.radiowaves.left.and.right"
-        }
-    }
+    var sourceSymbol: String { DisplayText.sourceSymbol(for: sourceType) }
 }

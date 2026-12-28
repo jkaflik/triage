@@ -85,6 +85,8 @@ pub linear struct Runtime {
     pub mqtt_session_id: u64,
     pub mqtt_config_gen: u64,
     pub mqtt_config_dirty: bool,
+    pub monitors_config_dirty: bool = false,
+    pub monitors_config_ver: u64 = 1u64,
     pub active_mqtt_broker: str,
     pub active_mqtt_topic_prefix: str,
     pub discover_in_flight: bool,
@@ -111,6 +113,8 @@ pub fn Runtime.open(config: RuntimeConfig) -> Runtime needs { std.sys.Fs } fails
         mqtt_session_id: 0u64,
         mqtt_config_gen: 0u64,
         mqtt_config_dirty: true,
+        monitors_config_dirty: false,
+        monitors_config_ver: 1u64,
         active_mqtt_broker: "",
         active_mqtt_topic_prefix: "",
         discover_in_flight: false,
@@ -127,7 +131,7 @@ pub fn Runtime.open(config: RuntimeConfig) -> Runtime needs { std.sys.Fs } fails
 }
 
 pub fn Runtime.close(move rt: Runtime) needs { std.sys.Fs } {
-    let Runtime { store, config: _, metrics: m, seq: _, last_heartbeat_ms: _, last_sse_keepalive_ms: _, mqtt_connected: _, mqtt_session_id: _, mqtt_config_gen: _, mqtt_config_dirty: _, active_mqtt_broker: _, active_mqtt_topic_prefix: _, discover_in_flight: _, frigate_available: _, frigate_session_profile: _, pending_mqtt_acks: _, piped_conns: _, blocked_pipe_conns: _, pending_sse: _, recent_dispatches: _, callback_log: _ } = rt
+    let Runtime { store, config: _, metrics: m, seq: _, last_heartbeat_ms: _, last_sse_keepalive_ms: _, mqtt_connected: _, mqtt_session_id: _, mqtt_config_gen: _, mqtt_config_dirty: _, monitors_config_dirty: _, monitors_config_ver: _, active_mqtt_broker: _, active_mqtt_topic_prefix: _, discover_in_flight: _, frigate_available: _, frigate_session_profile: _, pending_mqtt_acks: _, piped_conns: _, blocked_pipe_conns: _, pending_sse: _, recent_dispatches: _, callback_log: _ } = rt
     triage.store.Store.close(move store)
     ServerMetrics.close(move m)
 }
@@ -182,9 +186,12 @@ pub fn Runtime.ingest_signal(
     let min_of_day = minute_of_day_utc(now_ms)
     let decision = triage.core.evaluate_routing(rules, sig.source_type, sig.severity, sig.attributes, min_of_day)
 
-    // Stateful fingerprint sources (e.g. Alertmanager) correlate open alerts for their entire lifetime
-    // (including repeat_interval resend cycles and resolved notifications).
-    let effective_window_ms = if sig.source_type == "alertmanager" {
+    // Stateful sources and scheduled source monitors correlate their alerts for their entire
+    // lifetime (including repeat/re-poll cycles and resolved/cleared notifications).
+    let lifetime_correlated = sig.attributes.lookup("monitor_id") is .Some(_)
+        || sig.source_type == "alertmanager"
+        || sig.source_type == "clickhouse"
+    let effective_window_ms = if lifetime_correlated {
         0
     } else {
         rt.config.default_correlation_window_ms
@@ -914,4 +921,191 @@ pub fn Runtime.dispatch_false_alarm_cancels(
     }
 
     sent_count
+}
+
+/// Marks the monitor poller configuration as dirty and immediately bumps its version so any
+/// in-flight poll results are rejected even if the subsequent snapshot rebuild fails.
+pub fn Runtime.mark_monitors_dirty(mut rt: Runtime) {
+    rt.monitors_config_dirty = true
+    rt.monitors_config_ver = rt.monitors_config_ver + 1u64
+}
+
+/// Builds a fresh generic source monitor poller snapshot from enabled persisted sources and
+/// monitors, propagating store errors to the caller so failed rebuilds can be retried.
+/// The snapshot carries the current `monitors_config_ver` unchanged so failed rebuilds never
+/// allow results built against an older configuration to be applied.
+pub fn Runtime.try_build_monitor_poller_snapshot(mut rt: Runtime) -> MonitorPollerSnapshot needs { std.sys.Fs } fails { triage.store.Error } {
+    let configs = rt.store.list_source_configs()?
+    let enabled_sources: Vec<(str, str, str)> = []
+    for cfg_rec in configs {
+        if !cfg_rec.enabled || !source_supports_monitors(cfg_rec.source_type.clone()) {
+            continue
+        }
+        let normalized_type = std.text.ascii_lower_str(cfg_rec.source_type.trim().clone())
+        if normalized_type == "clickhouse" {
+            let .Some(stored) = clickhouse_decode_stored_config(cfg_rec.config_json.clone()) else {
+                continue
+            }
+            if validate_clickhouse_base_url(stored.base_url.clone()) is .None {
+                continue
+            }
+        }
+        enabled_sources.push((
+            cfg_rec.source_type.clone(),
+            cfg_rec.source_id.clone(),
+            cfg_rec.config_json.clone(),
+        ))
+    }
+
+    let jobs: Vec<MonitorPollJob> = []
+    if !enabled_sources.is_empty() {
+        let records = rt.store.list_source_monitors(.None, .None)?
+        for rec in records {
+            if !rec.enabled {
+                continue
+            }
+            let source_config_json_opt: Option<str> = for i in 0..enabled_sources.len() {
+                if enabled_sources[i].0 == rec.source_type && enabled_sources[i].1 == rec.source_id {
+                    break .Some(enabled_sources[i].2.clone())
+                }
+            } else {
+                .None
+            }
+            let .Some(source_config_json) = source_config_json_opt else {
+                continue
+            }
+            jobs.push(MonitorPollJob {
+                source_type: rec.source_type.clone(),
+                source_id: rec.source_id.clone(),
+                source_config_json,
+                monitor: monitor_upsert_input_from_record(rec.clone()),
+            })
+        }
+    }
+
+    let config_ver = rt.monitors_config_ver
+    MonitorPollerSnapshot { config_ver, jobs }
+}
+
+/// Applies a background source monitor poll result via per-monitor hysteresis state and ingests
+/// any emitted signals through the normal runtime correlation/routing pipeline.
+/// Returns the number of signals ingested (0 when discarded or when persistence must be retried).
+pub fn Runtime.apply_monitor_poll_result(mut rt: Runtime, res: MonitorPollResult) -> u64 needs { std.sys.Fs, std.sys.Clock } {
+    let MonitorPollResult {
+        config_ver,
+        source_type,
+        source_id,
+        monitor_id,
+        duration_ms,
+        polled_at_ms,
+        outcome,
+    } = res
+    if rt.monitors_config_dirty || config_ver != rt.monitors_config_ver {
+        return 0u64
+    }
+    let source_rec_opt = try {
+        rt.store.get_source_config(source_type.clone(), source_id.clone())?
+    } catch {
+        triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => return 0u64,
+    }
+    let .Some(source_rec) = source_rec_opt else {
+        return 0u64
+    }
+    if !source_rec.enabled {
+        return 0u64
+    }
+    let monitor_rec_opt = try {
+        rt.store.get_source_monitor(source_type.clone(), source_id.clone(), monitor_id.clone())?
+    } catch {
+        triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => return 0u64,
+    }
+    let .Some(monitor_rec) = monitor_rec_opt else {
+        return 0u64
+    }
+    if !monitor_rec.enabled {
+        return 0u64
+    }
+    let state_key = monitor_state_key(monitor_id.clone())
+    let state_rec_opt = try {
+        rt.store.get_source_state(source_type.clone(), source_id.clone(), state_key.clone())?
+    } catch {
+        // Storage read error must abort instead of falling back to an empty state.
+        triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => return 0u64,
+    }
+    let prev_state: MonitorRuntimeState = match state_rec_opt {
+        .Some(stored_state) => match monitor_decode_runtime_state(stored_state.state_json.clone()) {
+            .Some(decoded) => decoded,
+            .None => return 0u64,
+        },
+        .None => MonitorRuntimeState {},
+    }
+    let monitor_input = monitor_upsert_input_from_record(monitor_rec)
+    let outcome_context_json: str = match outcome.clone() {
+        .Complete { context_json, .. } => context_json,
+        .Partial { context_json, .. } => context_json,
+        .Failed { context_json, .. } => context_json,
+    }
+    let (next_state, signals) = apply_monitor_evaluation(
+        monitor_input,
+        prev_state,
+        outcome,
+        duration_ms,
+        polled_at_ms,
+    )
+    // Retry-safe persistence: ingest every emitted signal first, persist per-incident snapshots,
+    // then persist the next state. If ingestion fails, leave the previous state intact so retry.
+    let persisted_at_ms = if polled_at_ms > 0 { polled_at_ms } else { current_wall_ms() }
+    let ingested_signals: u64 = 0u64
+    let emitted_incident_ids: Vec<str> = []
+    for sig in signals {
+        let ingest_outcome: Option<IngestOutcome> = try {
+            .Some(rt.ingest_signal(sig, polled_at_ms, false, 1u32)?)
+        } catch {
+            triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => Option.None,
+        }
+        let .Some(out) = ingest_outcome else {
+            return 0u64
+        }
+        match out {
+            .Created(inc) => emitted_incident_ids.push(inc.id.clone()),
+            .Updated(inc) => emitted_incident_ids.push(inc.id.clone()),
+            .IgnoredUnmatchedClear => {},
+        }
+        ingested_signals = ingested_signals + 1u64
+    }
+    // Persist the historical snapshot keyed by incident id so it survives monitor/source deletion.
+    if !outcome_context_json.trim().is_empty() {
+        for incident_id in emitted_incident_ids {
+            let ctx_key = "incident_ctx:${incident_id}"
+            let ctx_saved = try {
+                rt.store.upsert_source_state(triage.store.SourceStateRecord {
+                    source_type: source_type.clone(),
+                    source_id: source_id.clone(),
+                    state_key: ctx_key,
+                    state_json: outcome_context_json.clone(),
+                    updated_at_ms: persisted_at_ms,
+                })?
+                true
+            } catch {
+                triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => false,
+            }
+            if !ctx_saved {
+                return 0u64
+            }
+        }
+    }
+    let state_json = std.json.encode(next_state)
+    let _ = try {
+        rt.store.upsert_source_state(triage.store.SourceStateRecord {
+            source_type: source_type.clone(),
+            source_id: source_id.clone(),
+            state_key,
+            state_json,
+            updated_at_ms: persisted_at_ms,
+        })?
+        true
+    } catch {
+        triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => false,
+    }
+    ingested_signals
 }

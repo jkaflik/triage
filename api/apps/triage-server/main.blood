@@ -150,6 +150,22 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net,
         config: f_cfg.clone(),
         allowed_hosts: discover_frigate_allowed_hosts.clone(),
     }
+    let initial_mon_built: Option<MonitorPollerSnapshot> = try {
+        Option.Some(rt.try_build_monitor_poller_snapshot()?)
+    } catch {
+        triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => Option.None,
+    }
+    let initial_mon_snapshot = match initial_mon_built {
+        .Some(snap) => {
+            rt.monitors_config_dirty = false
+            snap
+        },
+        .None => {
+            rt.monitors_config_dirty = true
+            MonitorPollerSnapshot {}
+        },
+    }
+    let ch_db_path = rt.config.db_path.clone()
     let runtime = std.sync.Mutex.new(move rt)
     defer {
         let inner = std.sync.Mutex.into_inner(move runtime)
@@ -159,6 +175,10 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net,
     defer {
         let _ = std.sync.Mutex.into_inner(move mqtt_cfg_box)
     }
+    let mon_cfg_box = std.sync.Mutex.new(initial_mon_snapshot)
+    defer {
+        let _ = std.sync.Mutex.into_inner(move mon_cfg_box)
+    }
 
     let mqtt_ch = std.sync.Channel.new<MqttWorkerMsg>(256u64)
     defer {
@@ -167,6 +187,10 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net,
     let mqtt_ack_ch = std.sync.Channel.new<MqttAck>(256u64)
     defer {
         std.sync.Channel.release(move mqtt_ack_ch)
+    }
+    let mon_ch = std.sync.Channel.new<MonitorPollResult>(128u64)
+    defer {
+        std.sync.Channel.release(move mon_ch)
     }
 
     let _ = try { std.sys.Stdio.write_out(banner())?; true } catch { std.sys.IoError { .. } => false }
@@ -199,9 +223,9 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net,
             FrigateMediaState.Memory(initial_media_snap),
             PrometheusQueryState.Memory,
             http.PipeLane.Live(pipe_cfg),
-            TriageDiscoveryWorker(discover_cors, discover_allowed_hosts, discover_frigate_allowed_hosts, discover_prometheus_allowed_hosts),
+            TriageDiscoveryWorker(ch_db_path, discover_cors, discover_allowed_hosts, discover_frigate_allowed_hosts, discover_prometheus_allowed_hosts),
             TriageExchange(runtime),
-            TriageTicker(runtime, mqtt_ch, mqtt_ack_ch, mqtt_cfg_box),
+            TriageTicker(runtime, mqtt_ch, mqtt_ack_ch, mqtt_cfg_box, mon_ch, mon_cfg_box),
         } {
             let discover_pool = try {
                 http.WorkerPool.new(http.WorkerConfig {
@@ -246,6 +270,13 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net,
                             run_mqtt_subscriber_loop(mqtt_cfg_box, move mqtt_sink, mqtt_ack_ch, mqtt_tok)
                         }
                     }
+                    let mon_task = fork {
+                        scope {
+                            let mon_tok = std.tasks.scope_token()
+                            let mon_sink = std.sync.Channel.sink(mon_ch)
+                            run_monitor_poller_loop(mon_cfg_box, move mon_sink, mon_tok)
+                        }
+                    }
                     exit_code = try {
                         http.serve_exchange(port, opts)?
                         0u8
@@ -260,6 +291,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net,
                         },
                     }
                     http.WorkerPool.close(discover_pool)
+                    std.tasks.Task.cancel(move mon_task)
                     std.tasks.Task.cancel(move mqtt_task)
                     std.tasks.Task.cancel(move discover_task)
                 }
@@ -275,5 +307,5 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net,
 }
 
 test "banner formats core and schema versions" {
-    assert banner() == "triage-server v0.1.0 (schema v4)\n"
+    assert banner() == "triage-server v0.1.0 (schema v5)\n"
 }

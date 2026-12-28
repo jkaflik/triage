@@ -3631,7 +3631,7 @@ test "Live PipeLane MJPEG streaming scrubs upstream headers/statuses (H4) and Wo
             FrigateMediaState.Memory(initial_media),
             PrometheusQueryState.Memory,
             http.PipeLane.Live(pipe_cfg),
-            TriageDiscoveryWorker("https://console.example.com", [], ["127.0.0.1"], ["127.0.0.1"]),
+            TriageDiscoveryWorker(db_path.clone(), "https://console.example.com", [], ["127.0.0.1"], ["127.0.0.1"]),
             TriageExchange(runtime),
             TestStopTicker(stop_flag),
         } {
@@ -4215,7 +4215,7 @@ test "live WorkerPool PromQL executes query_range and instant query concurrently
             FrigateMediaState.Empty,
             PrometheusQueryState.Memory,
             http.PipeLane.Live(pipe_cfg),
-            TriageDiscoveryWorker("https://console.example.com", [], [], ["127.0.0.1"]),
+            TriageDiscoveryWorker(db_path.clone(), "https://console.example.com", [], [], ["127.0.0.1"]),
             TriageExchange(runtime),
             TestStopTicker(stop_flag),
         } {
@@ -4315,6 +4315,2323 @@ test "live WorkerPool PromQL executes query_range and instant query concurrently
                     assert passed
                 }
             }
+        }
+    }
+}
+
+test "clickhouse source config redaction, password handling, monitor CRUD, and source cascade delete" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}) } {
+        let dir = std.r#test.TempDir.with_prefix("triage-ch-crud-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+        let rt = Runtime.open(test_config(db_path))?
+        defer { Runtime.close(move rt) }
+        let t0: i64 = 1_700_000_000_000
+        let admin = Principal { actor: "owner", scopes: [.Admin], auth_method: "bearer" }
+
+        let raw_cfg = "{\"base_url\":\"http://ch.example.local:8123\",\"database\":\"observability\",\"username\":\"reader\",\"password\":\"super-secret\",\"timeout_sec\":10,\"max_result_rows\":100}"
+        let upd = execute_operation(
+            mut rt,
+            admin.clone(),
+            "sources_config_update",
+            std.json.encode(SourceConfigUpdateInput {
+                source_type: "clickhouse",
+                source_id: "default",
+                enabled: true,
+                config_json: raw_cfg,
+            }),
+            .Some("idem-ch-cfg-1"),
+            t0,
+        )
+        assert upd.status == 200u16
+        assert !upd.body_json.contains("super-secret")
+        let upd_rec = std.json.decode<triage.store.SourceConfigRecord>(upd.body_json)?
+        assert !upd_rec.config_json.contains("super-secret")
+        assert !upd_rec.config_json.contains("\"password\"")
+        let upd_view = std.json.decode<ClickHouseSourceConfigView>(upd_rec.config_json)?
+        assert upd_view.base_url == "http://ch.example.local:8123"
+        assert upd_view.database == "observability"
+        assert upd_view.username == "reader"
+        assert upd_view.has_password
+        assert upd_view.timeout_sec == 10u64
+        assert upd_view.max_result_rows == 100u64
+        assert rt.monitors_config_dirty
+
+        let list = execute_operation(mut rt, admin.clone(), "sources_list", "{}", .None, t0)
+        assert list.status == 200u16
+        let list_recs = std.json.decode<Vec<triage.store.SourceConfigRecord>>(list.body_json)?
+        let list_found = false
+        for rec in list_recs {
+            if rec.source_type == "clickhouse" {
+                list_found = true
+                assert !rec.config_json.contains("super-secret")
+                assert !rec.config_json.contains("\"password\"")
+                let v = std.json.decode<ClickHouseSourceConfigView>(rec.config_json)?
+                assert v.has_password
+            }
+        }
+        assert list_found
+
+        let get = execute_operation(
+            mut rt,
+            admin.clone(),
+            "sources_config_get",
+            "{\"source_type\":\"clickhouse\",\"source_id\":\"default\"}",
+            .None,
+            t0,
+        )
+        assert get.status == 200u16
+        assert !get.body_json.contains("super-secret")
+        let get_rec = std.json.decode<triage.store.SourceConfigRecord>(get.body_json)?
+        let get_view = std.json.decode<ClickHouseSourceConfigView>(get_rec.config_json)?
+        assert get_view.has_password
+        assert get_view.username == "reader"
+
+        let bad_url = execute_operation(
+            mut rt,
+            admin.clone(),
+            "sources_config_update",
+            std.json.encode(SourceConfigUpdateInput {
+                source_type: "clickhouse",
+                source_id: "default",
+                enabled: true,
+                config_json: "{\"base_url\":\"http://user:pass@ch.example.local:8123\"}",
+            }),
+            .Some("idem-ch-cfg-bad"),
+            t0 + 1,
+        )
+        assert bad_url.status == 400u16
+
+        // A saved password cannot be silently retained when base_url changes endpoint.
+        let changed_endpoint_no_password = execute_operation(
+            mut rt,
+            admin.clone(),
+            "sources_config_update",
+            std.json.encode(SourceConfigUpdateInput {
+                source_type: "clickhouse",
+                source_id: "default",
+                enabled: true,
+                config_json: "{\"base_url\":\"http://other.example.local:8123\",\"database\":\"observability\",\"username\":\"reader\"}",
+            }),
+            .Some("idem-ch-cfg-changed-endpoint"),
+            t0 + 1,
+        )
+        assert changed_endpoint_no_password.status == 400u16
+        assert changed_endpoint_no_password.body_json.contains("Changing ClickHouse base_url requires providing a new password or setting clear_password=true")
+
+        // Empty password preserves the previously saved secret.
+        let keep = execute_operation(
+            mut rt,
+            admin.clone(),
+            "sources_config_update",
+            std.json.encode(SourceConfigUpdateInput {
+                source_type: "clickhouse",
+                source_id: "default",
+                enabled: true,
+                config_json: "{\"base_url\":\"http://ch.example.local:8123\",\"database\":\"observability\",\"username\":\"writer\",\"timeout_sec\":20,\"max_result_rows\":50}",
+            }),
+            .Some("idem-ch-cfg-keep"),
+            t0 + 2,
+        )
+        assert keep.status == 200u16
+        assert !keep.body_json.contains("super-secret")
+        let keep_rec = std.json.decode<triage.store.SourceConfigRecord>(keep.body_json)?
+        let keep_view = std.json.decode<ClickHouseSourceConfigView>(keep_rec.config_json)?
+        assert keep_view.has_password
+        assert keep_view.username == "writer"
+        assert keep_view.timeout_sec == 20u64
+        let stored_rec = rt.store.get_source_config("clickhouse", "default")?
+        let .Some(stored_before) = stored_rec else {
+            assert false
+            return
+        }
+        let stored_cfg = clickhouse_decode_stored_config(stored_before.config_json)
+        let .Some(stored_cfg_val) = stored_cfg else {
+            assert false
+            return
+        }
+        assert stored_cfg_val.password == "super-secret"
+        assert stored_cfg_val.username == "writer"
+
+        // clear_password removes the stored secret.
+        let cleared = execute_operation(
+            mut rt,
+            admin.clone(),
+            "sources_config_update",
+            std.json.encode(SourceConfigUpdateInput {
+                source_type: "clickhouse",
+                source_id: "default",
+                enabled: true,
+                config_json: "{\"base_url\":\"http://ch.example.local:8123\",\"database\":\"observability\",\"username\":\"writer\",\"clear_password\":true}",
+            }),
+            .Some("idem-ch-cfg-clear"),
+            t0 + 3,
+        )
+        assert cleared.status == 200u16
+        let cleared_rec = std.json.decode<triage.store.SourceConfigRecord>(cleared.body_json)?
+        let cleared_view = std.json.decode<ClickHouseSourceConfigView>(cleared_rec.config_json)?
+        assert !cleared_view.has_password
+        let stored_rec2 = rt.store.get_source_config("clickhouse", "default")?
+        let .Some(stored_after) = stored_rec2 else {
+            assert false
+            return
+        }
+        let stored_cfg2 = clickhouse_decode_stored_config(stored_after.config_json)
+        let .Some(stored_cfg2_val) = stored_cfg2 else {
+            assert false
+            return
+        }
+        assert stored_cfg2_val.password == ""
+
+        // Monitor CRUD + validation errors
+        let attrs: Map<str, str> = Map.new()
+        attrs.insert("team", "platform")
+        let m_in = MonitorUpsertInput {
+            id: "err-rate",
+            source_type: "clickhouse",
+            source_id: "default",
+            name: "Error rate",
+            enabled: true,
+            interval_sec: 60,
+            for_consecutive: 2,
+            clear_after_misses: 2,
+            severity: "High",
+            title_template: "{{service}} errors",
+            summary_template: "{{service}} at {{error_rate}}",
+            static_attributes: attrs,
+            spec_json: "{\"sql\":\"SELECT service, error_rate FROM rates\",\"eval_mode\":\"threshold\",\"threshold_op\":\">\",\"threshold_value\":5.0,\"value_column\":\"error_rate\",\"correlation_columns\":[\"service\"]}",
+        }
+        rt.monitors_config_dirty = false
+        let created = execute_operation(
+            mut rt,
+            admin.clone(),
+            "source_monitors_create",
+            std.json.encode(m_in.clone()),
+            .Some("idem-ch-mon-create"),
+            t0 + 10,
+        )
+        assert created.status == 201u16
+        let created_view = std.json.decode<MonitorView>(created.body_json)?
+        assert created_view.id == "err-rate"
+        assert created_view.source_type == "clickhouse"
+        assert created_view.source_id == "default"
+        assert created_view.name == "Error rate"
+        assert created_view.severity == "High"
+        assert created_view.static_attributes.lookup("team") == .Some("platform")
+        assert created_view.spec_json.contains("\"value_column\":\"error_rate\"")
+        assert created_view.active_alerts == 0u64
+        assert created_view.last_run_at_ms == 0
+        assert created_view.last_ok_at_ms == 0
+        assert created_view.last_match_count == 0u64
+        assert created_view.last_error == ""
+        assert rt.monitors_config_dirty
+
+        let dup = execute_operation(
+            mut rt,
+            admin.clone(),
+            "source_monitors_create",
+            std.json.encode(m_in.clone()),
+            .Some("idem-ch-mon-dup"),
+            t0 + 11,
+        )
+        assert dup.status == 409u16
+
+        let bad_monitor = execute_operation(
+            mut rt,
+            admin.clone(),
+            "source_monitors_create",
+            std.json.encode(MonitorUpsertInput {
+                id: "bad id",
+                ..m_in.clone()
+            }),
+            .Some("idem-ch-mon-bad"),
+            t0 + 12,
+        )
+        assert bad_monitor.status == 400u16
+
+        let unsupported_source = execute_operation(
+            mut rt,
+            admin.clone(),
+            "source_monitors_create",
+            std.json.encode(MonitorUpsertInput {
+                source_type: "postgres",
+                ..m_in.clone()
+            }),
+            .Some("idem-ch-mon-unsupported"),
+            t0 + 12,
+        )
+        assert unsupported_source.status == 400u16
+
+        let missing_source = execute_operation(
+            mut rt,
+            admin.clone(),
+            "source_monitors_create",
+            std.json.encode(MonitorUpsertInput {
+                id: "missing-source",
+                source_id: "missing",
+                ..m_in.clone()
+            }),
+            .Some("idem-ch-mon-missing"),
+            t0 + 13,
+        )
+        assert missing_source.status == 404u16
+
+        let mlist = execute_operation(
+            mut rt,
+            admin.clone(),
+            "source_monitors_list",
+            "{\"source_type\":\"clickhouse\",\"source_id\":\"default\"}",
+            .None,
+            t0 + 14,
+        )
+        assert mlist.status == 200u16
+        let mviews = std.json.decode<Vec<MonitorView>>(mlist.body_json)?
+        assert mviews.len() == 1u64
+        assert mviews[0u64].id == "err-rate"
+
+        let mlist_other = execute_operation(
+            mut rt,
+            admin.clone(),
+            "source_monitors_list",
+            "{\"source_type\":\"clickhouse\",\"source_id\":\"other\"}",
+            .None,
+            t0 + 15,
+        )
+        assert mlist_other.status == 200u16
+        assert std.json.decode<Vec<MonitorView>>(mlist_other.body_json)?.is_empty()
+
+        let mget = execute_operation(
+            mut rt,
+            admin.clone(),
+            "source_monitors_get",
+            "{\"source_type\":\"clickhouse\",\"source_id\":\"default\",\"id\":\"err-rate\"}",
+            .None,
+            t0 + 16,
+        )
+        assert mget.status == 200u16
+        assert std.json.decode<MonitorView>(mget.body_json)?.name == "Error rate"
+
+        let mget_missing = execute_operation(
+            mut rt,
+            admin.clone(),
+            "source_monitors_get",
+            "{\"source_type\":\"clickhouse\",\"source_id\":\"default\",\"id\":\"missing-monitor\"}",
+            .None,
+            t0 + 17,
+        )
+        assert mget_missing.status == 404u16
+
+        rt.monitors_config_dirty = false
+        let m_upd_input = MonitorUpsertInput {
+            name: "Error rate updated",
+            enabled: false,
+            ..m_in.clone()
+        }
+        let mupdated = execute_operation(
+            mut rt,
+            admin.clone(),
+            "source_monitors_update",
+            std.json.encode(m_upd_input),
+            .Some("idem-ch-mon-update"),
+            t0 + 18,
+        )
+        assert mupdated.status == 200u16
+        let mupdated_view = std.json.decode<MonitorView>(mupdated.body_json)?
+        assert mupdated_view.name == "Error rate updated"
+        assert !mupdated_view.enabled
+        assert rt.monitors_config_dirty
+
+        let mupdate_missing = execute_operation(
+            mut rt,
+            admin.clone(),
+            "source_monitors_update",
+            std.json.encode(MonitorUpsertInput {
+                id: "missing-monitor",
+                ..m_in.clone()
+            }),
+            .Some("idem-ch-mon-update-missing"),
+            t0 + 19,
+        )
+        assert mupdate_missing.status == 404u16
+
+        rt.store.upsert_source_state(triage.store.SourceStateRecord {
+            source_type: "clickhouse",
+            source_id: "default",
+            state_key: monitor_state_key("err-rate"),
+            state_json: std.json.encode(MonitorRuntimeState {}),
+            updated_at_ms: t0 + 19,
+        })?
+        let mdeleted = execute_operation(
+            mut rt,
+            admin.clone(),
+            "source_monitors_delete",
+            "{\"source_type\":\"clickhouse\",\"source_id\":\"default\",\"id\":\"err-rate\"}",
+            .Some("idem-ch-mon-delete"),
+            t0 + 20,
+        )
+        assert mdeleted.status == 200u16
+        let deleted_out = std.json.decode<OkDeletedOutput>(mdeleted.body_json)?
+        assert deleted_out.deleted
+        assert deleted_out.id == "err-rate"
+        assert rt.store.get_source_monitor("clickhouse", "default", "err-rate")? is .None
+        assert rt.store.get_source_state("clickhouse", "default", "monitor:err-rate")? is .None
+
+        let mdeleted_again = execute_operation(
+            mut rt,
+            admin.clone(),
+            "source_monitors_delete",
+            "{\"source_type\":\"clickhouse\",\"source_id\":\"default\",\"id\":\"err-rate\"}",
+            .Some("idem-ch-mon-delete-again"),
+            t0 + 21,
+        )
+        assert mdeleted_again.status == 200u16
+        assert !std.json.decode<OkDeletedOutput>(mdeleted_again.body_json)?.deleted
+
+        // Deleting the ClickHouse source cascades to its monitors and states.
+        let cascade_create = execute_operation(
+            mut rt,
+            admin.clone(),
+            "source_monitors_create",
+            std.json.encode(MonitorUpsertInput {
+                id: "cascade-me",
+                ..m_in.clone()
+            }),
+            .Some("idem-ch-mon-cascade"),
+            t0 + 22,
+        )
+        assert cascade_create.status == 201u16
+        rt.store.upsert_source_state(triage.store.SourceStateRecord {
+            source_type: "clickhouse",
+            source_id: "default",
+            state_key: monitor_state_key("cascade-me"),
+            state_json: std.json.encode(MonitorRuntimeState {}),
+            updated_at_ms: t0 + 22,
+        })?
+        rt.monitors_config_dirty = false
+        let source_deleted = execute_operation(
+            mut rt,
+            admin.clone(),
+            "sources_config_delete",
+            "{\"source_type\":\"clickhouse\",\"source_id\":\"default\"}",
+            .Some("idem-ch-src-delete"),
+            t0 + 23,
+        )
+        assert source_deleted.status == 200u16
+        let default_source: Option<str> = .Some("default")
+        assert rt.store.list_source_monitors(.Some("clickhouse"), default_source)?.is_empty()
+        assert rt.store.get_source_state("clickhouse", "default", "monitor:cascade-me")? is .None
+        assert rt.monitors_config_dirty
+    }
+}
+
+test "source monitors are isolated per ClickHouse source and source delete cascades only its own" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}) } {
+        let dir = std.r#test.TempDir.with_prefix("triage-mon-iso-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+        let rt = Runtime.open(test_config(db_path))?
+        defer { Runtime.close(move rt) }
+        let t0: i64 = 1_700_050_000_000
+        let admin = Principal { actor: "owner", scopes: [.Admin], auth_method: "bearer" }
+        let cfg_default = ClickHouseSourceConfigStored {
+            base_url: "http://ch-default.example.local:8123",
+            database: "observability",
+            username: "reader",
+        }
+        let cfg_analytics = ClickHouseSourceConfigStored {
+            base_url: "http://ch-analytics.example.local:8123",
+            database: "analytics",
+            username: "reader",
+        }
+        rt.store.upsert_source_config(triage.store.SourceConfigRecord {
+            source_type: "clickhouse",
+            source_id: "default",
+            enabled: true,
+            config_json: std.json.encode(cfg_default),
+            updated_at_ms: t0,
+        })?
+        rt.store.upsert_source_config(triage.store.SourceConfigRecord {
+            source_type: "clickhouse",
+            source_id: "analytics",
+            enabled: true,
+            config_json: std.json.encode(cfg_analytics),
+            updated_at_ms: t0,
+        })?
+
+        let base_monitor = MonitorUpsertInput {
+            id: "http_5xx_spike",
+            source_type: "clickhouse",
+            source_id: "default",
+            name: "HTTP 5xx spike",
+            interval_sec: 60,
+            severity: "High",
+            title_template: "{{service}} 5xx",
+            summary_template: "{{service}} elevated 5xx",
+            spec_json: "{\"sql\":\"SELECT service FROM rates\",\"eval_mode\":\"rows\",\"correlation_columns\":[\"service\"]}",
+            ..MonitorUpsertInput {}
+        }
+        let create_default = execute_operation(
+            mut rt,
+            admin.clone(),
+            "source_monitors_create",
+            std.json.encode(base_monitor.clone()),
+            .Some("idem-iso-create-default"),
+            t0 + 1,
+        )
+        assert create_default.status == 201u16
+        let create_analytics = execute_operation(
+            mut rt,
+            admin.clone(),
+            "source_monitors_create",
+            std.json.encode(MonitorUpsertInput {
+                source_id: "analytics",
+                ..base_monitor.clone()
+            }),
+            .Some("idem-iso-create-analytics"),
+            t0 + 2,
+        )
+        assert create_analytics.status == 201u16
+
+        let key_default = "mon:clickhouse:default:http_5xx_spike:service=api"
+        let key_analytics_api = "mon:clickhouse:analytics:http_5xx_spike:service=api"
+        let key_analytics_worker = "mon:clickhouse:analytics:http_5xx_spike:service=worker"
+        let default_state = MonitorRuntimeState {
+            active_keys: {
+                let m: Map<str, i64> = Map.new()
+                m.insert(key_default, t0)
+                m
+            },
+            last_run_at_ms: t0,
+            last_ok_at_ms: t0,
+            last_match_count: 1u64,
+        }
+        let analytics_state = MonitorRuntimeState {
+            active_keys: {
+                let m: Map<str, i64> = Map.new()
+                m.insert(key_analytics_api, t0)
+                m.insert(key_analytics_worker, t0)
+                m
+            },
+            last_run_at_ms: t0 + 5,
+            last_ok_at_ms: t0 + 5,
+            last_match_count: 2u64,
+        }
+        rt.store.upsert_source_state(triage.store.SourceStateRecord {
+            source_type: "clickhouse",
+            source_id: "default",
+            state_key: monitor_state_key("http_5xx_spike"),
+            state_json: std.json.encode(default_state),
+            updated_at_ms: t0,
+        })?
+        rt.store.upsert_source_state(triage.store.SourceStateRecord {
+            source_type: "clickhouse",
+            source_id: "analytics",
+            state_key: monitor_state_key("http_5xx_spike"),
+            state_json: std.json.encode(analytics_state),
+            updated_at_ms: t0 + 5,
+        })?
+
+        let default_view = execute_operation(
+            mut rt,
+            admin.clone(),
+            "source_monitors_get",
+            "{\"source_type\":\"clickhouse\",\"source_id\":\"default\",\"id\":\"http_5xx_spike\"}",
+            .None,
+            t0 + 6,
+        )
+        assert default_view.status == 200u16
+        assert std.json.decode<MonitorView>(default_view.body_json)?.active_alerts == 1u64
+        let analytics_view = execute_operation(
+            mut rt,
+            admin.clone(),
+            "source_monitors_get",
+            "{\"source_type\":\"clickhouse\",\"source_id\":\"analytics\",\"id\":\"http_5xx_spike\"}",
+            .None,
+            t0 + 6,
+        )
+        assert analytics_view.status == 200u16
+        let analytics_decoded = std.json.decode<MonitorView>(analytics_view.body_json)?
+        assert analytics_decoded.active_alerts == 2u64
+        assert analytics_decoded.last_match_count == 2u64
+
+        let snap = rt.try_build_monitor_poller_snapshot()?
+        assert snap.jobs.len() == 2u64
+        let saw_default = false
+        let saw_analytics = false
+        for job in snap.jobs {
+            assert job.monitor.id == "http_5xx_spike"
+            if job.source_id == "default" {
+                saw_default = true
+            }
+            if job.source_id == "analytics" {
+                saw_analytics = true
+            }
+        }
+        assert saw_default && saw_analytics
+
+        // Deleting one source's monitor must not touch the other source's monitor or state.
+        let del_monitor = execute_operation(
+            mut rt,
+            admin.clone(),
+            "source_monitors_delete",
+            "{\"source_type\":\"clickhouse\",\"source_id\":\"default\",\"id\":\"http_5xx_spike\"}",
+            .Some("idem-iso-del-monitor"),
+            t0 + 7,
+        )
+        assert del_monitor.status == 200u16
+        assert rt.store.get_source_monitor("clickhouse", "default", "http_5xx_spike")? is .None
+        assert rt.store.get_source_state("clickhouse", "default", "monitor:http_5xx_spike")? is .None
+        assert rt.store.get_source_monitor("clickhouse", "analytics", "http_5xx_spike")? is .Some(_)
+        assert rt.store.get_source_state("clickhouse", "analytics", "monitor:http_5xx_spike")? is .Some(_)
+
+        // Recreate the default monitor/state, then delete only the default source.
+        let recreate = execute_operation(
+            mut rt,
+            admin.clone(),
+            "source_monitors_create",
+            std.json.encode(base_monitor.clone()),
+            .Some("idem-iso-recreate-default"),
+            t0 + 8,
+        )
+        assert recreate.status == 201u16
+        rt.store.upsert_source_state(triage.store.SourceStateRecord {
+            source_type: "clickhouse",
+            source_id: "default",
+            state_key: monitor_state_key("http_5xx_spike"),
+            state_json: std.json.encode(MonitorRuntimeState {}),
+            updated_at_ms: t0 + 8,
+        })?
+        rt.monitors_config_dirty = false
+        let del_source = execute_operation(
+            mut rt,
+            admin.clone(),
+            "sources_config_delete",
+            "{\"source_type\":\"clickhouse\",\"source_id\":\"default\"}",
+            .Some("idem-iso-del-source"),
+            t0 + 9,
+        )
+        assert del_source.status == 200u16
+        let default_id: Option<str> = .Some("default")
+        let analytics_id: Option<str> = .Some("analytics")
+        assert rt.store.list_source_monitors(.Some("clickhouse"), default_id)?.is_empty()
+        assert rt.store.get_source_state("clickhouse", "default", "monitor:http_5xx_spike")? is .None
+        assert rt.store.list_source_monitors(.Some("clickhouse"), analytics_id)?.len() == 1u64
+        assert rt.store.get_source_state("clickhouse", "analytics", "monitor:http_5xx_spike")? is .Some(_)
+        let analytics_after = execute_operation(
+            mut rt,
+            admin.clone(),
+            "source_monitors_get",
+            "{\"source_type\":\"clickhouse\",\"source_id\":\"analytics\",\"id\":\"http_5xx_spike\"}",
+            .None,
+            t0 + 10,
+        )
+        assert analytics_after.status == 200u16
+        assert std.json.decode<MonitorView>(analytics_after.body_json)?.active_alerts == 2u64
+        assert rt.monitors_config_dirty
+    }
+}
+
+test "monitor poll results drive incidents, runtime stats, and persisted context snapshots" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-ch-poll-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+        let rt = Runtime.open(test_config(db_path))?
+        let shared = std.sync.Mutex.new(move rt)
+        defer {
+            let inner = std.sync.Mutex.into_inner(move shared)
+            Runtime.close(move inner)
+        }
+        let t0: i64 = 1_700_100_000_000
+        let cfg = ClickHouseSourceConfigStored {
+            base_url: "http://ch.example.local:8123",
+            database: "observability",
+            username: "reader",
+            password: "secret",
+        }
+        let monitor_input = MonitorUpsertInput {
+            id: "err-rate",
+            source_type: "clickhouse",
+            source_id: "default",
+            name: "Error rate",
+            enabled: true,
+            interval_sec: 60,
+            for_consecutive: 1,
+            clear_after_misses: 1,
+            severity: "Warning",
+            title_template: "{{service}} errors",
+            summary_template: "{{service}} error rate {{error_rate}}",
+            spec_json: "{\"sql\":\"SELECT service, error_rate FROM rates\",\"eval_mode\":\"rows\",\"correlation_columns\":[\"service\"]}",
+            ..MonitorUpsertInput {}
+        }
+        let spec = match validate_clickhouse_monitor_spec_json(monitor_input.spec_json.clone()) {
+            .Ok((s, _)) => s,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        let seeded = shared.with { mut rt =>
+            try {
+                rt.store.upsert_source_config(triage.store.SourceConfigRecord {
+                    source_type: "clickhouse",
+                    source_id: "default",
+                    enabled: true,
+                    config_json: std.json.encode(cfg),
+                    updated_at_ms: t0,
+                })?
+                rt.store.upsert_source_monitor(monitor_record_from_input(monitor_input.clone(), t0), t0)?
+                true
+            } catch {
+                triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => false,
+            }
+        }
+        assert seeded
+
+        let exec_ok = ClickHouseQueryExecResult {
+            ok: true,
+            columns: [
+                ClickHouseColumn { name: "service", r#type: "String" },
+                ClickHouseColumn { name: "error_rate", r#type: "Float64" },
+            ],
+            rows: [["api", "7.5"]],
+            row_count: 1u64,
+            total_rows: 1u64,
+            duration_ms: 12,
+        }
+        let outcome1 = evaluate_clickhouse_exec("default", monitor_input.clone(), spec.clone(), exec_ok.clone(), "observability", t0)
+        let applied1 = shared.with { mut rt =>
+            let cv = rt.monitors_config_ver
+            rt.apply_monitor_poll_result(MonitorPollResult {
+                config_ver: cv,
+                source_type: "clickhouse",
+                source_id: "default",
+                monitor_id: "err-rate",
+                duration_ms: 12,
+                polled_at_ms: t0,
+                outcome: outcome1,
+            })
+        }
+        assert applied1 == 1u64
+
+        let trigger_ok = shared.with { mut rt =>
+            try {
+                let incs = rt.store.list_incidents(.None, true, 10u64)?
+                let state_opt = monitor_load_runtime_state(mut rt.store, "clickhouse", "default", "err-rate")
+                let .Some(state) = state_opt else { return false }
+                let rec_opt = rt.store.get_source_monitor("clickhouse", "default", "err-rate")?
+                let .Some(rec) = rec_opt else { return false }
+                let view = monitor_view_from_record(rec, .Some(state.clone()))
+                let inc = incs[0u64].clone()
+                let snapshot_ok = match decode_clickhouse_snapshot_context(state.last_context_json.clone()) {
+                    .Some(ctx) => ctx.rows.len() == 1u64 && ctx.columns.len() == 2u64,
+                    .None => false,
+                }
+                incs.len() == 1u64
+                    && inc.source_type == "clickhouse"
+                    && inc.source_id == "default"
+                    && inc.title == "api errors"
+                    && inc.severity == .Warning
+                    && inc.status == .New
+                    && inc.activity_state == .Live
+                    && inc.attributes.lookup("monitor_id") == .Some("err-rate")
+                    && inc.attributes.lookup("monitor_source_type") == .Some("clickhouse")
+                    && inc.attributes.lookup("monitor_source_id") == .Some("default")
+                    && inc.attributes.lookup("clickhouse_query_id") == .Some("err-rate")
+                    && inc.attributes.lookup("clickhouse_source_id") == .Some("default")
+                    && inc.attributes.lookup("clickhouse_database") == .Some("observability")
+                    && state.active_keys.contains("mon:clickhouse:default:err-rate:service=api")
+                    && state.last_ok_at_ms == t0
+                    && state.last_match_count == 1u64
+                    && state.last_error == ""
+                    && snapshot_ok
+                    && view.active_alerts == 1u64
+                    && view.last_run_at_ms == t0
+                    && view.last_ok_at_ms == t0
+                    && view.last_duration_ms == 12
+                    && view.last_match_count == 1u64
+                    && view.last_error == ""
+            } catch {
+                triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => false,
+            }
+        }
+        assert trigger_ok
+        let inc_id = shared.with { mut rt =>
+            let incs = try { rt.store.list_incidents(.None, true, 10u64)? } catch {
+                triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => [],
+            }
+            if incs.len() == 1u64 { incs[0u64].id.clone() } else { "" }
+        }
+        assert !inc_id.is_empty()
+
+        let outcome2 = evaluate_clickhouse_exec("default", monitor_input.clone(), spec.clone(), exec_ok.clone(), "observability", t0 + 1_000)
+        let applied2 = shared.with { mut rt =>
+            let cv = rt.monitors_config_ver
+            rt.apply_monitor_poll_result(MonitorPollResult {
+                config_ver: cv,
+                source_type: "clickhouse",
+                source_id: "default",
+                monitor_id: "err-rate",
+                duration_ms: 12,
+                polled_at_ms: t0 + 1_000,
+                outcome: outcome2,
+            })
+        }
+        assert applied2 == 1u64
+        let update_ok = shared.with { mut rt =>
+            try {
+                let incs = rt.store.list_incidents(.None, true, 10u64)?
+                incs.len() == 1u64
+                    && incs[0u64].id == inc_id
+                    && incs[0u64].signal_count == 2u64
+                    && incs[0u64].last_signal_at_ms == t0 + 1_000
+                    && incs[0u64].activity_state == .Live
+            } catch {
+                triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => false,
+            }
+        }
+        assert update_ok
+
+        provide {
+            http.Client.Stub(http.ClientStubConfig {}),
+            http.SseHub.None,
+            std.tasks.PoolTasks,
+            PrometheusQueryState.Empty,
+            TriageExchange(shared),
+        } {
+            let srv = http.TestServer.new()?
+            let r_snap = srv.call(
+                http.TestReq.get("/api/incidents/${inc_id}/clickhouse")
+                    .bearer("tok-viewer")
+            )
+            assert r_snap.status == 200u16
+            let ctx = std.json.decode<ClickHouseIncidentContextResponse>(body_str(r_snap))?
+            assert ctx.incident_id == inc_id
+            assert ctx.mode == "snapshot"
+            assert ctx.source_id == "default"
+            assert ctx.query_id == "err-rate"
+            assert ctx.query_name == "Error rate"
+            assert ctx.database == "observability"
+            assert ctx.sql == "SELECT service, error_rate FROM rates"
+            assert ctx.eval_mode == "rows"
+            assert ctx.columns.len() == 2u64
+            assert ctx.columns[0u64].name == "service"
+            assert ctx.columns[1u64].name == "error_rate"
+            assert ctx.rows.len() == 1u64
+            assert ctx.rows[0u64][0u64] == "api"
+            assert ctx.rows[0u64][1u64] == "7.5"
+            assert ctx.row_count == 1u64
+            assert ctx.duration_ms == 12
+            assert ctx.fetched_at_ms == t0 + 1_000
+            assert ctx.error == ""
+        }
+
+        let exec_clear = ClickHouseQueryExecResult {
+            ok: true,
+            columns: [
+                ClickHouseColumn { name: "service", r#type: "String" },
+                ClickHouseColumn { name: "error_rate", r#type: "Float64" },
+            ],
+            rows: [],
+            row_count: 0u64,
+            total_rows: 0u64,
+            duration_ms: 5,
+        }
+        let outcome_clear = evaluate_clickhouse_exec("default", monitor_input.clone(), spec, exec_clear, "observability", t0 + 2_000)
+        let applied_clear = shared.with { mut rt =>
+            let cv = rt.monitors_config_ver
+            rt.apply_monitor_poll_result(MonitorPollResult {
+                config_ver: cv,
+                source_type: "clickhouse",
+                source_id: "default",
+                monitor_id: "err-rate",
+                duration_ms: 5,
+                polled_at_ms: t0 + 2_000,
+                outcome: outcome_clear,
+            })
+        }
+        assert applied_clear == 1u64
+        let clear_ok = shared.with { mut rt =>
+            try {
+                let incs = rt.store.list_incidents(.None, true, 10u64)?
+                let state_opt = monitor_load_runtime_state(mut rt.store, "clickhouse", "default", "err-rate")
+                let .Some(state) = state_opt else { return false }
+                let rec_opt = rt.store.get_source_monitor("clickhouse", "default", "err-rate")?
+                let .Some(rec) = rec_opt else { return false }
+                let view = monitor_view_from_record(rec, .Some(state.clone()))
+                incs.len() == 1u64
+                    && incs[0u64].id == inc_id
+                    && incs[0u64].activity_state == .Quiet
+                    && state.active_keys.is_empty()
+                    && state.last_match_count == 0u64
+                    && state.last_ok_at_ms == t0 + 2_000
+                    && view.active_alerts == 0u64
+            } catch {
+                triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => false,
+            }
+        }
+        assert clear_ok
+    }
+}
+
+test "clickhouse HTTP test, monitor preview, and live incident context endpoints use saved credentials and stub SQL" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-ch-http-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+        let rt = Runtime.open(test_config(db_path))?
+        let shared = std.sync.Mutex.new(move rt)
+        defer {
+            let inner = std.sync.Mutex.into_inner(move shared)
+            Runtime.close(move inner)
+        }
+        let t0: i64 = 1_700_200_000_000
+        let cfg = ClickHouseSourceConfigStored {
+            base_url: "http://ch.example.local:8123",
+            database: "observability",
+            username: "reader",
+            password: "super-secret",
+        }
+        let spec_json = "{\"sql\":\"SELECT service, error_rate FROM rates\",\"eval_mode\":\"threshold\",\"threshold_op\":\">\",\"threshold_value\":5.0,\"value_column\":\"error_rate\",\"correlation_columns\":[\"service\"]}"
+        let monitor_input = MonitorUpsertInput {
+            id: "err-rate",
+            source_type: "clickhouse",
+            source_id: "default",
+            name: "Error rate",
+            enabled: true,
+            interval_sec: 60,
+            for_consecutive: 1,
+            clear_after_misses: 1,
+            severity: "Warning",
+            title_template: "{{service}} errors",
+            summary_template: "{{service}} at {{error_rate}}",
+            spec_json: spec_json.clone(),
+            ..MonitorUpsertInput {}
+        }
+        let spec = match validate_clickhouse_monitor_spec_json(spec_json) {
+            .Ok((s, _)) => s,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        let inc_id: str = shared.with { mut rt =>
+            let seed_ok = try {
+                rt.store.upsert_source_config(triage.store.SourceConfigRecord {
+                    source_type: "clickhouse",
+                    source_id: "default",
+                    enabled: true,
+                    config_json: std.json.encode(cfg),
+                    updated_at_ms: t0,
+                })?
+                rt.store.upsert_source_monitor(monitor_record_from_input(monitor_input.clone(), t0), t0)?
+                true
+            } catch {
+                triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => false,
+            }
+            if !seed_ok { return "" }
+            let exec_ok = ClickHouseQueryExecResult {
+                ok: true,
+                columns: [
+                    ClickHouseColumn { name: "service", r#type: "String" },
+                    ClickHouseColumn { name: "error_rate", r#type: "Float64" },
+                ],
+                rows: [["api", "7.5"]],
+                row_count: 1u64,
+                total_rows: 1u64,
+                duration_ms: 12,
+            }
+            let outcome = evaluate_clickhouse_exec("default", monitor_input.clone(), spec.clone(), exec_ok, "observability", t0)
+            let cv = rt.monitors_config_ver
+            let _ = rt.apply_monitor_poll_result(MonitorPollResult {
+                config_ver: cv,
+                source_type: "clickhouse",
+                source_id: "default",
+                monitor_id: "err-rate",
+                duration_ms: 12,
+                polled_at_ms: t0,
+                outcome,
+            })
+            let incs = try { rt.store.list_incidents(.None, true, 10u64)? } catch {
+                triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => [],
+            }
+            if incs.len() == 1u64 { incs[0u64].id.clone() } else { "" }
+        }
+        assert !inc_id.is_empty()
+
+        let stub_body = "{\"meta\":[{\"name\":\"version\",\"type\":\"String\"},{\"name\":\"database\",\"type\":\"String\"},{\"name\":\"service\",\"type\":\"String\"},{\"name\":\"error_rate\",\"type\":\"Float64\"}],\"data\":[{\"version\":\"24.8.1.1\",\"database\":\"observability\",\"service\":\"api\",\"error_rate\":8.4},{\"version\":\"\",\"database\":\"\",\"service\":\"worker\",\"error_rate\":1.2}],\"rows\":2}"
+        let stub_cfg = http.ClientStubConfig {
+            routes: [
+                http.StubRoute {
+                    method: .Some(.Post),
+                    matcher: .Any,
+                    reply: .Ok {
+                        status: 200u16,
+                        headers: http.ClientHeaders.new(),
+                        body: std.bytes.of_str(stub_body),
+                    },
+                },
+            ],
+            chunk_size: 0u64,
+            default_reply: .None,
+        }
+        provide {
+            http.Client.Stub(move stub_cfg),
+            http.SseHub.None,
+            std.tasks.PoolTasks,
+            PrometheusQueryState.Empty,
+            TriageExchange(shared),
+        } {
+            let srv = http.TestServer.new()?
+
+            let r_forbid_test = srv.call(
+                http.TestReq.post("/api/ops/sources_clickhouse_test")
+                    .bearer("tok-viewer")
+                    .body_json("{\"source_id\":\"default\",\"base_url\":\"http://ch.example.local:8123\"}")
+            )
+            assert r_forbid_test.status == 403u16
+
+            let r_test = srv.call(
+                http.TestReq.post("/api/ops/sources_clickhouse_test")
+                    .bearer("tok-admin")
+                    .body_json("{\"source_id\":\"default\",\"base_url\":\"http://ch.example.local:8123\",\"database\":\"observability\",\"username\":\"reader\",\"use_saved_password\":true,\"timeout_sec\":10}")
+            )
+            assert r_test.status == 200u16
+            let test_res = std.json.decode<ClickHouseTestResult>(body_str(r_test))?
+            assert test_res.ok
+            assert test_res.version == "24.8.1.1"
+            assert test_res.database == "observability"
+            let reqs = http.ClientStubCtrl.requests()
+            assert reqs.len() == 2u64
+            assert reqs[0u64].headers.get("X-ClickHouse-User") == .Some("reader")
+            assert reqs[0u64].headers.get("X-ClickHouse-Key") == .Some("super-secret")
+            assert reqs[1u64].url.contains("database=system")
+
+            // Saved password cannot be sent to a different normalized endpoint.
+            let r_test_other_endpoint = srv.call(
+                http.TestReq.post("/api/ops/sources_clickhouse_test")
+                    .bearer("tok-admin")
+                    .body_json("{\"source_id\":\"default\",\"base_url\":\"http://other.example.local:8123\",\"database\":\"observability\",\"username\":\"reader\",\"use_saved_password\":true}")
+            )
+            assert r_test_other_endpoint.status == 400u16
+            assert body_str(r_test_other_endpoint).contains("Saved password cannot be sent to a different ClickHouse endpoint")
+            assert http.ClientStubCtrl.requests().len() == 2u64
+
+            let r_forbid_preview = srv.call(
+                http.TestReq.post("/api/sources/clickhouse/default/monitors/preview")
+                    .bearer("tok-viewer")
+                    .body_json("{\"spec_json\":\"{\\\"sql\\\":\\\"SELECT 1\\\"}\"}")
+            )
+            assert r_forbid_preview.status == 403u16
+
+            let preview_body = std.json.encode(MonitorPreviewInput {
+                source_type: "clickhouse",
+                source_id: "default",
+                id: "err-rate",
+                name: "Error rate",
+                severity: "Warning",
+                title_template: "{{service}} errors",
+                summary_template: "{{service}} at {{error_rate}}",
+                spec_json: spec_json.clone(),
+                max_rows: 50u64,
+                ..MonitorPreviewInput {}
+            })
+            let r_preview = srv.call(
+                http.TestReq.post("/api/sources/clickhouse/default/monitors/preview")
+                    .bearer("tok-admin")
+                    .body_json(preview_body)
+            )
+            assert r_preview.status == 200u16
+            let preview_res = std.json.decode<MonitorPreviewResult>(body_str(r_preview))?
+            assert preview_res.ok
+            assert preview_res.source_type == "clickhouse"
+            assert preview_res.would_fire
+            assert preview_res.match_count == 1u64
+            assert preview_res.truncated == false
+            assert preview_res.sample_signals.len() == 1u64
+            assert preview_res.sample_signals[0u64].correlation_key == "mon:clickhouse:default:err-rate:service=api"
+            assert preview_res.sample_signals[0u64].severity == "Warning"
+            assert preview_res.sample_signals[0u64].title == "api errors"
+            assert preview_res.sample_signals[0u64].summary == "api at 8.4"
+            let preview_payload = try { std.json.decode<ClickHousePreviewPayload>(preview_res.result_json)? } catch {
+                std.json.Bad { .. } => {
+                    assert false
+                    return
+                },
+            }
+            assert preview_payload.database == "observability"
+            assert preview_payload.row_count == 2u64
+            assert preview_payload.total_rows == .Some(2u64)
+            assert preview_payload.columns.len() == 4u64
+            assert preview_payload.rows.len() == 2u64
+            assert preview_payload.rows[0u64][2u64] == "api"
+            assert preview_payload.rows[0u64][3u64] == "8.4"
+
+            let r_live = srv.call(
+                http.TestReq.get("/api/incidents/${inc_id}/clickhouse?refresh=1")
+                    .bearer("tok-viewer")
+            )
+            assert r_live.status == 200u16
+            let live_ctx = std.json.decode<ClickHouseIncidentContextResponse>(body_str(r_live))?
+            assert live_ctx.mode == "live"
+            assert live_ctx.incident_id == inc_id
+            assert live_ctx.query_id == "err-rate"
+            assert live_ctx.query_name == "Error rate"
+            assert live_ctx.sql == "SELECT service, error_rate FROM rates"
+            assert live_ctx.database == "observability"
+            assert live_ctx.eval_mode == "threshold"
+            assert live_ctx.threshold_op == ">"
+            assert live_ctx.threshold_value == 5.0
+            assert live_ctx.value_column == "error_rate"
+            assert live_ctx.error == ""
+            assert live_ctx.row_count == 2u64
+            assert live_ctx.columns.len() == 4u64
+            assert live_ctx.rows.len() == 2u64
+            assert live_ctx.rows[0u64][2u64] == "api"
+            assert live_ctx.rows[0u64][3u64] == "8.4"
+            assert live_ctx.fetched_at_ms > 0
+        }
+    }
+}
+
+test "monitor poll results ignore stale config_ver and disabled or mismatched source/monitor records" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-ch-ver-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+        let rt = Runtime.open(test_config(db_path))?
+        defer { Runtime.close(move rt) }
+        let t0: i64 = 1_700_300_000_000
+        let cfg = ClickHouseSourceConfigStored {
+            base_url: "http://ch.example.local:8123",
+            database: "observability",
+            username: "reader",
+            password: "secret",
+        }
+        let monitor_input = MonitorUpsertInput {
+            id: "q1",
+            source_type: "clickhouse",
+            source_id: "default",
+            name: "Version check",
+            enabled: true,
+            interval_sec: 60,
+            for_consecutive: 1,
+            clear_after_misses: 1,
+            severity: "Warning",
+            spec_json: "{\"sql\":\"SELECT service FROM t\",\"eval_mode\":\"rows\",\"correlation_columns\":[\"service\"]}",
+            ..MonitorUpsertInput {}
+        }
+        let spec = match validate_clickhouse_monitor_spec_json(monitor_input.spec_json.clone()) {
+            .Ok((s, _)) => s,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        let seeded = try {
+            rt.store.upsert_source_config(triage.store.SourceConfigRecord {
+                source_type: "clickhouse",
+                source_id: "default",
+                enabled: true,
+                config_json: std.json.encode(cfg.clone()),
+                updated_at_ms: t0,
+            })?
+            rt.store.upsert_source_monitor(monitor_record_from_input(monitor_input.clone(), t0), t0)?
+            true
+        } catch {
+            triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => false,
+        }
+        assert seeded
+        let exec = ClickHouseQueryExecResult {
+            ok: true,
+            columns: [ClickHouseColumn { name: "service", r#type: "String" }],
+            rows: [["api"]],
+            row_count: 1u64,
+            total_rows: 1u64,
+        }
+        let outcome = evaluate_clickhouse_exec("default", monitor_input.clone(), spec.clone(), exec.clone(), "observability", t0)
+        let base_res = MonitorPollResult {
+            config_ver: rt.monitors_config_ver,
+            source_type: "clickhouse",
+            source_id: "default",
+            monitor_id: "q1",
+            duration_ms: 0,
+            polled_at_ms: t0,
+            outcome: outcome.clone(),
+        }
+
+        // Stale config_ver is discarded before touching state.
+        let stale_applied = rt.apply_monitor_poll_result(MonitorPollResult {
+            config_ver: base_res.config_ver + 7u64,
+            ..base_res.clone()
+        })
+        assert stale_applied == 0u64
+        assert rt.store.list_incidents(.None, true, 10u64)?.is_empty()
+        assert rt.store.get_source_state("clickhouse", "default", "monitor:q1")? is .None
+
+        // Mismatched source is discarded.
+        let mismatch_applied = rt.apply_monitor_poll_result(MonitorPollResult {
+            source_id: "other",
+            ..base_res.clone()
+        })
+        assert mismatch_applied == 0u64
+        assert rt.store.list_incidents(.None, true, 10u64)?.is_empty()
+        assert rt.store.get_source_state("clickhouse", "default", "monitor:q1")? is .None
+
+        // Disabled source is discarded.
+        rt.store.upsert_source_config(triage.store.SourceConfigRecord {
+            source_type: "clickhouse",
+            source_id: "default",
+            enabled: false,
+            config_json: std.json.encode(cfg.clone()),
+            updated_at_ms: t0 + 1,
+        })?
+        let disabled_source_applied = rt.apply_monitor_poll_result(base_res.clone())
+        assert disabled_source_applied == 0u64
+        assert rt.store.list_incidents(.None, true, 10u64)?.is_empty()
+        assert rt.store.get_source_state("clickhouse", "default", "monitor:q1")? is .None
+
+        // Re-enabled source with disabled monitor is discarded.
+        rt.store.upsert_source_config(triage.store.SourceConfigRecord {
+            source_type: "clickhouse",
+            source_id: "default",
+            enabled: true,
+            config_json: std.json.encode(cfg.clone()),
+            updated_at_ms: t0 + 2,
+        })?
+        rt.store.upsert_source_monitor(monitor_record_from_input(MonitorUpsertInput {
+            enabled: false,
+            ..monitor_input.clone()
+        }, t0 + 2), t0 + 2)?
+        let disabled_monitor_applied = rt.apply_monitor_poll_result(base_res.clone())
+        assert disabled_monitor_applied == 0u64
+        assert rt.store.list_incidents(.None, true, 10u64)?.is_empty()
+        assert rt.store.get_source_state("clickhouse", "default", "monitor:q1")? is .None
+
+        // Re-enabled monitor accepts a matching poll result.
+        rt.store.upsert_source_monitor(monitor_record_from_input(monitor_input.clone(), t0 + 3), t0 + 3)?
+        let accepted = rt.apply_monitor_poll_result(base_res.clone())
+        assert accepted == 1u64
+        assert rt.store.list_incidents(.None, true, 10u64)?.len() == 1u64
+        assert rt.store.get_source_state("clickhouse", "default", "monitor:q1")? is .Some(_)
+
+        // Corrupt persisted runtime state aborts instead of silently falling back to empty state.
+        let q2_input = MonitorUpsertInput {
+            id: "q2",
+            ..monitor_input.clone()
+        }
+        rt.store.upsert_source_monitor(monitor_record_from_input(q2_input.clone(), t0 + 4), t0 + 4)?
+        rt.store.upsert_source_state(triage.store.SourceStateRecord {
+            source_type: "clickhouse",
+            source_id: "default",
+            state_key: monitor_state_key("q2"),
+            state_json: "not-json",
+            updated_at_ms: t0 + 4,
+        })?
+        let q2_outcome = evaluate_clickhouse_exec("default", q2_input, spec, exec, "observability", t0)
+        let corrupt_applied = rt.apply_monitor_poll_result(MonitorPollResult {
+            config_ver: rt.monitors_config_ver,
+            source_type: "clickhouse",
+            source_id: "default",
+            monitor_id: "q2",
+            duration_ms: 0,
+            polled_at_ms: t0,
+            outcome: q2_outcome,
+        })
+        assert corrupt_applied == 0u64
+        assert rt.store.list_incidents(.None, true, 10u64)?.len() == 1u64
+        let .Some(corrupt_state) = rt.store.get_source_state("clickhouse", "default", "monitor:q2")? else {
+            assert false
+            return
+        }
+        assert corrupt_state.state_json == "not-json"
+    }
+}
+
+test "monitor incidents correlate across intervals longer than the default window" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-ch-corr-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+        let rt = Runtime.open(test_config(db_path))?
+        defer { Runtime.close(move rt) }
+        let t0: i64 = 1_700_400_000_000
+        let cfg = ClickHouseSourceConfigStored {
+            base_url: "http://ch.example.local:8123",
+            database: "observability",
+            username: "reader",
+            password: "secret",
+        }
+        let monitor_input = MonitorUpsertInput {
+            id: "long-lived",
+            source_type: "clickhouse",
+            source_id: "default",
+            name: "Long lived",
+            enabled: true,
+            interval_sec: 60,
+            for_consecutive: 1,
+            clear_after_misses: 1,
+            severity: "Warning",
+            spec_json: "{\"sql\":\"SELECT service, err_rate FROM rates\",\"eval_mode\":\"rows\",\"correlation_columns\":[\"service\"]}",
+            ..MonitorUpsertInput {}
+        }
+        let spec = match validate_clickhouse_monitor_spec_json(monitor_input.spec_json.clone()) {
+            .Ok((s, _)) => s,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        let seeded = try {
+            rt.store.upsert_source_config(triage.store.SourceConfigRecord {
+                source_type: "clickhouse",
+                source_id: "default",
+                enabled: true,
+                config_json: std.json.encode(cfg),
+                updated_at_ms: t0,
+            })?
+            rt.store.upsert_source_monitor(monitor_record_from_input(monitor_input.clone(), t0), t0)?
+            true
+        } catch {
+            triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => false,
+        }
+        assert seeded
+        let exec = ClickHouseQueryExecResult {
+            ok: true,
+            columns: [
+                ClickHouseColumn { name: "service", r#type: "String" },
+                ClickHouseColumn { name: "err_rate", r#type: "Float64" },
+            ],
+            rows: [["api", "7.5"]],
+            row_count: 1u64,
+            total_rows: 1u64,
+        }
+        let outcome1 = evaluate_clickhouse_exec("default", monitor_input.clone(), spec.clone(), exec.clone(), "observability", t0)
+        let cv = rt.monitors_config_ver
+        let applied1 = rt.apply_monitor_poll_result(MonitorPollResult {
+            config_ver: cv,
+            source_type: "clickhouse",
+            source_id: "default",
+            monitor_id: "long-lived",
+            duration_ms: 0,
+            polled_at_ms: t0,
+            outcome: outcome1,
+        })
+        assert applied1 == 1u64
+        let incs1 = rt.store.list_incidents(.None, true, 10u64)?
+        assert incs1.len() == 1u64
+        let inc_id = incs1[0u64].id.clone()
+
+        // Two hours later (> 15 minute default window) the same signal updates the same incident.
+        let t_plus_2h = t0 + 7_200_000
+        let outcome2 = evaluate_clickhouse_exec("default", monitor_input, spec, exec, "observability", t_plus_2h)
+        let applied2 = rt.apply_monitor_poll_result(MonitorPollResult {
+            config_ver: cv,
+            source_type: "clickhouse",
+            source_id: "default",
+            monitor_id: "long-lived",
+            duration_ms: 0,
+            polled_at_ms: t_plus_2h,
+            outcome: outcome2,
+        })
+        assert applied2 == 1u64
+        let incs2 = rt.store.list_incidents(.None, true, 10u64)?
+        assert incs2.len() == 1u64
+        assert incs2[0u64].id == inc_id
+        assert incs2[0u64].signal_count == 2u64
+        assert incs2[0u64].last_signal_at_ms == t_plus_2h
+        assert incs2[0u64].activity_state == .Live
+
+        // Any source emitting a signal with monitor_id correlates for its lifetime too.
+        let mon_attrs: Map<str, str> = Map.new()
+        mon_attrs.insert("monitor_id", "cam-1")
+        let generic_trigger = triage.core.Signal {
+            source_type: "frigate",
+            source_id: "default",
+            correlation_key: "mon:frigate:default:cam-1",
+            kind: .Trigger,
+            severity: .High,
+            title: "Generic monitor alert",
+            attributes: mon_attrs.clone(),
+            occurred_at_ms: t0,
+            is_test: false,
+        }
+        let .Created(generic_inc1) = rt.ingest_signal(generic_trigger, t0, false, 1u32)? else {
+            assert false
+            return
+        }
+        let generic_update = triage.core.Signal {
+            source_type: "frigate",
+            source_id: "default",
+            correlation_key: "mon:frigate:default:cam-1",
+            kind: .Update,
+            severity: .High,
+            title: "Generic monitor alert",
+            attributes: mon_attrs,
+            occurred_at_ms: t_plus_2h,
+            is_test: false,
+        }
+        let .Updated(generic_inc2) = rt.ingest_signal(generic_update, t_plus_2h, false, 1u32)? else {
+            assert false
+            return
+        }
+        assert generic_inc2.id == generic_inc1.id
+        assert generic_inc2.signal_count == 2u64
+        assert generic_inc2.last_signal_at_ms == t_plus_2h
+    }
+}
+
+test "clickhouse live refresh rejects disabled or deleted monitors while snapshot remains readable" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-ch-context-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+        let rt = Runtime.open(test_config(db_path))?
+        let shared = std.sync.Mutex.new(move rt)
+        defer {
+            let inner = std.sync.Mutex.into_inner(move shared)
+            Runtime.close(move inner)
+        }
+        let t0: i64 = 1_700_500_000_000
+        let cfg = ClickHouseSourceConfigStored {
+            base_url: "http://ch.example.local:8123",
+            database: "observability",
+            username: "reader",
+            password: "secret",
+        }
+        let monitor_input = MonitorUpsertInput {
+            id: "bound-rule",
+            source_type: "clickhouse",
+            source_id: "default",
+            name: "Bound rule",
+            enabled: true,
+            interval_sec: 60,
+            for_consecutive: 1,
+            clear_after_misses: 1,
+            severity: "Warning",
+            spec_json: "{\"sql\":\"SELECT service, error_rate FROM rates\",\"eval_mode\":\"rows\",\"correlation_columns\":[\"service\"]}",
+            ..MonitorUpsertInput {}
+        }
+        let spec = match validate_clickhouse_monitor_spec_json(monitor_input.spec_json.clone()) {
+            .Ok((s, _)) => s,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        let inc_id: str = shared.with { mut rt =>
+            let seed_ok = try {
+                rt.store.upsert_source_config(triage.store.SourceConfigRecord {
+                    source_type: "clickhouse",
+                    source_id: "default",
+                    enabled: true,
+                    config_json: std.json.encode(cfg.clone()),
+                    updated_at_ms: t0,
+                })?
+                rt.store.upsert_source_monitor(monitor_record_from_input(monitor_input.clone(), t0), t0)?
+                true
+            } catch {
+                triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => false,
+            }
+            if !seed_ok { return "" }
+            let outcome = evaluate_clickhouse_exec("default", monitor_input.clone(), spec, ClickHouseQueryExecResult {
+                ok: true,
+                columns: [
+                    ClickHouseColumn { name: "service", r#type: "String" },
+                    ClickHouseColumn { name: "error_rate", r#type: "Float64" },
+                ],
+                rows: [["api", "8.4"]],
+                row_count: 1u64,
+                total_rows: 1u64,
+                duration_ms: 12,
+            }, "observability", t0)
+            let cv = rt.monitors_config_ver
+            let _ = rt.apply_monitor_poll_result(MonitorPollResult {
+                config_ver: cv,
+                source_type: "clickhouse",
+                source_id: "default",
+                monitor_id: "bound-rule",
+                duration_ms: 12,
+                polled_at_ms: t0,
+                outcome,
+            })
+            let incs = try { rt.store.list_incidents(.None, true, 10u64)? } catch {
+                triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => [],
+            }
+            if incs.len() == 1u64 { incs[0u64].id.clone() } else { "" }
+        }
+        assert !inc_id.is_empty()
+
+        let stub_body = "{\"meta\":[{\"name\":\"service\",\"type\":\"String\"},{\"name\":\"error_rate\",\"type\":\"Float64\"}],\"data\":[{\"service\":\"api\",\"error_rate\":9.1}],\"rows\":1}"
+        let stub_cfg = http.ClientStubConfig {
+            routes: [
+                http.StubRoute {
+                    method: .Some(.Post),
+                    matcher: .Any,
+                    reply: .Ok {
+                        status: 200u16,
+                        headers: http.ClientHeaders.new(),
+                        body: std.bytes.of_str(stub_body),
+                    },
+                },
+            ],
+            chunk_size: 0u64,
+            default_reply: .None,
+        }
+        provide {
+            http.Client.Stub(move stub_cfg),
+            http.SseHub.None,
+            std.tasks.PoolTasks,
+            PrometheusQueryState.Empty,
+            TriageExchange(shared),
+        } {
+            let srv = http.TestServer.new()?
+            let refusal = "ClickHouse rule is disabled, deleted, or reassigned; live refresh unavailable"
+
+            // Snapshot readable initially.
+            let r_snap0 = srv.call(http.TestReq.get("/api/incidents/${inc_id}/clickhouse").bearer("tok-viewer"))
+            assert r_snap0.status == 200u16
+            let snap0 = std.json.decode<ClickHouseIncidentContextResponse>(body_str(r_snap0))?
+            assert snap0.mode == "snapshot"
+            assert snap0.rows.len() == 1u64
+
+            // Disabled monitor: live refresh rejected, snapshot remains readable.
+            let disabled_ok = shared.with { mut rt =>
+                let rec = monitor_record_from_input(MonitorUpsertInput {
+                    enabled: false,
+                    ..monitor_input.clone()
+                }, t0 + 1)
+                try { rt.store.upsert_source_monitor(rec, t0 + 1)?; true } catch {
+                    triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => false,
+                }
+            }
+            assert disabled_ok
+            let r_disabled = srv.call(http.TestReq.get("/api/incidents/${inc_id}/clickhouse?refresh=1").bearer("tok-viewer"))
+            assert r_disabled.status == 409u16
+            assert body_str(r_disabled).contains(refusal)
+            let r_snap_disabled = srv.call(http.TestReq.get("/api/incidents/${inc_id}/clickhouse").bearer("tok-viewer"))
+            assert r_snap_disabled.status == 200u16
+            assert std.json.decode<ClickHouseIncidentContextResponse>(body_str(r_snap_disabled))?.rows.len() == 1u64
+
+            // Deleted monitor: live refresh rejected, snapshot remains readable.
+            let deleted_ok = shared.with { mut rt =>
+                try { rt.store.delete_source_monitor("clickhouse", "default", "bound-rule")?; true } catch {
+                    triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => false,
+                }
+            }
+            assert deleted_ok
+            let r_deleted = srv.call(http.TestReq.get("/api/incidents/${inc_id}/clickhouse?refresh=1").bearer("tok-viewer"))
+            assert r_deleted.status == 409u16
+            assert body_str(r_deleted).contains(refusal)
+            let r_snap_deleted = srv.call(http.TestReq.get("/api/incidents/${inc_id}/clickhouse").bearer("tok-viewer"))
+            assert r_snap_deleted.status == 200u16
+            assert std.json.decode<ClickHouseIncidentContextResponse>(body_str(r_snap_deleted))?.rows.len() == 1u64
+
+            // Restore monitor with changed SQL/database, disable source: still rejected.
+            let restore_ok = shared.with { mut rt =>
+                let changed_spec = ClickHouseMonitorSpec {
+                    sql: "SELECT service, error_rate FROM changed_rates",
+                    database_override: "analytics",
+                    eval_mode: "rows",
+                    correlation_columns: ["service"],
+                    ..ClickHouseMonitorSpec {}
+                }
+                let rec = monitor_record_from_input(MonitorUpsertInput {
+                    spec_json: std.json.encode(changed_spec),
+                    ..monitor_input.clone()
+                }, t0 + 3)
+                let srec = triage.store.SourceConfigRecord {
+                    source_type: "clickhouse",
+                    source_id: "default",
+                    enabled: false,
+                    config_json: std.json.encode(cfg.clone()),
+                    updated_at_ms: t0 + 3,
+                }
+                try {
+                    rt.store.upsert_source_monitor(rec, t0 + 3)?
+                    rt.store.upsert_source_config(srec)?
+                    true
+                } catch {
+                    triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => false,
+                }
+            }
+            assert restore_ok
+            let r_source_disabled = srv.call(http.TestReq.get("/api/incidents/${inc_id}/clickhouse?refresh=1").bearer("tok-viewer"))
+            assert r_source_disabled.status == 409u16
+            assert body_str(r_source_disabled).contains(refusal)
+            let r_snap_source_disabled = srv.call(http.TestReq.get("/api/incidents/${inc_id}/clickhouse").bearer("tok-viewer"))
+            assert r_snap_source_disabled.status == 200u16
+            assert std.json.decode<ClickHouseIncidentContextResponse>(body_str(r_snap_source_disabled))?.rows.len() == 1u64
+
+            // Re-enable source: live refresh executes current persisted monitor definition and reports actual SQL/database.
+            let enable_ok = shared.with { mut rt =>
+                let srec = triage.store.SourceConfigRecord {
+                    source_type: "clickhouse",
+                    source_id: "default",
+                    enabled: true,
+                    config_json: std.json.encode(cfg),
+                    updated_at_ms: t0 + 4,
+                }
+                try { rt.store.upsert_source_config(srec)?; true } catch {
+                    triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => false,
+                }
+            }
+            assert enable_ok
+            let r_live_ok = srv.call(http.TestReq.get("/api/incidents/${inc_id}/clickhouse?refresh=1").bearer("tok-viewer"))
+            assert r_live_ok.status == 200u16
+            let live_ctx = std.json.decode<ClickHouseIncidentContextResponse>(body_str(r_live_ok))?
+            assert live_ctx.mode == "live"
+            assert live_ctx.sql == "SELECT service, error_rate FROM changed_rates"
+            assert live_ctx.database == "analytics"
+            assert live_ctx.error == ""
+            assert live_ctx.rows.len() == 1u64
+        }
+    }
+}
+
+test "monitor preview evaluates against source max_result_rows before display slicing" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-ch-preview-max-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+        let rt = Runtime.open(test_config(db_path))?
+        let shared = std.sync.Mutex.new(move rt)
+        defer {
+            let inner = std.sync.Mutex.into_inner(move shared)
+            Runtime.close(move inner)
+        }
+        let t0: i64 = 1_700_600_000_000
+        let cfg = ClickHouseSourceConfigStored {
+            base_url: "http://ch.example.local:8123",
+            database: "observability",
+            username: "reader",
+            password: "secret",
+            timeout_sec: 10u64,
+            max_result_rows: 100u64,
+        }
+        let seeded = shared.with { mut rt =>
+            try {
+                rt.store.upsert_source_config(triage.store.SourceConfigRecord {
+                    source_type: "clickhouse",
+                    source_id: "default",
+                    enabled: true,
+                    config_json: std.json.encode(cfg),
+                    updated_at_ms: t0,
+                })?
+                true
+            } catch {
+                triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => false,
+            }
+        }
+        assert seeded
+        let stub_body = "{\"meta\":[{\"name\":\"service\",\"type\":\"String\"},{\"name\":\"error_rate\",\"type\":\"Float64\"}],\"data\":[{\"service\":\"api\",\"error_rate\":8.4},{\"service\":\"worker\",\"error_rate\":7.2},{\"service\":\"billing\",\"error_rate\":6.1}],\"rows\":3}"
+        let stub_cfg = http.ClientStubConfig {
+            routes: [
+                http.StubRoute {
+                    method: .Some(.Post),
+                    matcher: .Any,
+                    reply: .Ok {
+                        status: 200u16,
+                        headers: http.ClientHeaders.new(),
+                        body: std.bytes.of_str(stub_body),
+                    },
+                },
+            ],
+            chunk_size: 0u64,
+            default_reply: .None,
+        }
+        provide {
+            http.Client.Stub(move stub_cfg),
+            http.SseHub.None,
+            std.tasks.PoolTasks,
+            PrometheusQueryState.Empty,
+            TriageExchange(shared),
+        } {
+            let srv = http.TestServer.new()?
+            let preview_body = std.json.encode(MonitorPreviewInput {
+                source_type: "clickhouse",
+                source_id: "default",
+                id: "preview-sample",
+                name: "Preview",
+                severity: "Warning",
+                title_template: "{{service}} errors",
+                summary_template: "{{service}} at {{error_rate}}",
+                spec_json: "{\"sql\":\"SELECT service, error_rate FROM rates\",\"eval_mode\":\"rows\",\"correlation_columns\":[\"service\"]}",
+                max_rows: 1u64,
+                ..MonitorPreviewInput {}
+            })
+            let r_preview = srv.call(
+                http.TestReq.post("/api/sources/clickhouse/default/monitors/preview")
+                    .bearer("tok-admin")
+                    .body_json(preview_body)
+            )
+            assert r_preview.status == 200u16
+            let preview_res = std.json.decode<MonitorPreviewResult>(body_str(r_preview))?
+            assert preview_res.ok
+            assert preview_res.match_count == 3u64
+            assert preview_res.truncated
+            assert preview_res.would_fire
+            assert preview_res.sample_signals.len() == 3u64
+            let payload = try { std.json.decode<ClickHousePreviewPayload>(preview_res.result_json)? } catch {
+                std.json.Bad { .. } => {
+                    assert false
+                    return
+                },
+            }
+            assert payload.row_count == 3u64
+            assert payload.total_rows == .Some(3u64)
+            assert payload.columns.len() == 2u64
+            assert payload.rows.len() == 1u64
+            assert payload.rows[0u64][0u64] == "api"
+
+            let r_unsupported = srv.call(
+                http.TestReq.post("/api/sources/postgres/default/monitors/preview")
+                    .bearer("tok-admin")
+                    .body_json(preview_body)
+            )
+            assert r_unsupported.status == 200u16
+            let unsupported_res = std.json.decode<MonitorPreviewResult>(body_str(r_unsupported))?
+            assert !unsupported_res.ok
+            assert unsupported_res.source_type == "postgres"
+            assert !unsupported_res.error.is_empty()
+        }
+    }
+}
+
+test "deleting a monitor or source preserves historical incident clickhouse snapshots" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}) } {
+        let dir = std.r#test.TempDir.with_prefix("triage-ch-hist-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+        let rt = Runtime.open(test_config(db_path))?
+        let shared = std.sync.Mutex.new(move rt)
+        defer {
+            let inner = std.sync.Mutex.into_inner(move shared)
+            Runtime.close(move inner)
+        }
+        let t0: i64 = 1_700_700_000_000
+        let cfg = ClickHouseSourceConfigStored {
+            base_url: "http://ch.example.local:8123",
+            database: "observability",
+            username: "reader",
+            password: "secret",
+        }
+        let monitor_input = MonitorUpsertInput {
+            id: "hist-rule",
+            source_type: "clickhouse",
+            source_id: "default",
+            name: "Historical rule",
+            enabled: true,
+            interval_sec: 60,
+            for_consecutive: 1,
+            clear_after_misses: 1,
+            severity: "Warning",
+            title_template: "{{service}} errors",
+            summary_template: "{{service}} rate {{error_rate}}",
+            spec_json: "{\"sql\":\"SELECT service, error_rate FROM rates\",\"eval_mode\":\"rows\",\"correlation_columns\":[\"service\"]}",
+            ..MonitorUpsertInput {}
+        }
+        let spec = match validate_clickhouse_monitor_spec_json(monitor_input.spec_json.clone()) {
+            .Ok((s, _)) => s,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        let seeded = shared.with { mut rt =>
+            try {
+                rt.store.upsert_source_config(triage.store.SourceConfigRecord {
+                    source_type: "clickhouse",
+                    source_id: "default",
+                    enabled: true,
+                    config_json: std.json.encode(cfg),
+                    updated_at_ms: t0,
+                })?
+                rt.store.upsert_source_monitor(monitor_record_from_input(monitor_input.clone(), t0), t0)?
+                true
+            } catch {
+                triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => false,
+            }
+        }
+        assert seeded
+        let outcome = evaluate_clickhouse_exec("default", monitor_input.clone(), spec, ClickHouseQueryExecResult {
+            ok: true,
+            columns: [
+                ClickHouseColumn { name: "service", r#type: "String" },
+                ClickHouseColumn { name: "error_rate", r#type: "Float64" },
+            ],
+            rows: [["api", "7.5"]],
+            row_count: 1u64,
+            total_rows: 1u64,
+            duration_ms: 12,
+        }, "observability", t0)
+        let applied = shared.with { mut rt =>
+            let cv = rt.monitors_config_ver
+            rt.apply_monitor_poll_result(MonitorPollResult {
+                config_ver: cv,
+                source_type: "clickhouse",
+                source_id: "default",
+                monitor_id: "hist-rule",
+                duration_ms: 12,
+                polled_at_ms: t0,
+                outcome,
+            })
+        }
+        assert applied == 1u64
+        let inc_ids: Vec<str> = shared.with { mut rt =>
+            let found: Vec<str> = []
+            let listed = try {
+                let incs = rt.store.list_incidents(.None, true, 10u64)?
+                if incs.len() == 1u64 {
+                    let candidate = incs[0u64].id.clone()
+                    let ctx_key = "incident_ctx:${candidate}"
+                    if rt.store.get_source_state("clickhouse", "default", ctx_key)? is .Some(_) {
+                        found.push(candidate)
+                    }
+                }
+                true
+            } catch {
+                triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => false,
+            }
+            if !listed {
+                found.push("read-failed")
+            }
+            found
+        }
+        assert inc_ids.len() == 1u64
+        assert inc_ids[0u64] != "read-failed"
+        let inc_id = inc_ids[0u64].clone()
+        let ctx_key = "incident_ctx:${inc_id}"
+
+        // Deleting the monitor through the operation removes monitor:<id> state only.
+        let admin = Principal { actor: "owner", scopes: [.Admin], auth_method: "bearer" }
+        let del_mon = shared.with { mut rt =>
+            execute_operation(
+                mut rt,
+                admin.clone(),
+                "source_monitors_delete",
+                "{\"source_type\":\"clickhouse\",\"source_id\":\"default\",\"id\":\"hist-rule\"}",
+                .Some("idem-hist-mon-del"),
+                t0 + 1,
+            )
+        }
+        assert del_mon.status == 200u16
+        assert std.json.decode<OkDeletedOutput>(del_mon.body_json)?.deleted
+        let mon_deleted_ok = shared.with { mut rt =>
+            try {
+                rt.store.get_source_monitor("clickhouse", "default", "hist-rule")? is .None
+                    && rt.store.get_source_state("clickhouse", "default", "monitor:hist-rule")? is .None
+                    && rt.store.get_source_state("clickhouse", "default", ctx_key.clone())? is .Some(_)
+            } catch {
+                triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => false,
+            }
+        }
+        assert mon_deleted_ok
+
+        provide { http.SseHub.None, std.tasks.PoolTasks, PrometheusQueryState.Empty, TriageExchange(shared) } {
+            let srv = http.TestServer.new()?
+            let r_snap = srv.call(http.TestReq.get("/api/incidents/${inc_id}/clickhouse").bearer("tok-viewer"))
+            assert r_snap.status == 200u16
+            let snap = std.json.decode<ClickHouseIncidentContextResponse>(body_str(r_snap))?
+            assert snap.mode == "snapshot"
+            assert snap.incident_id == inc_id
+            assert snap.source_id == "default"
+            assert snap.query_id == "hist-rule"
+            assert snap.rows.len() == 1u64
+            assert snap.rows[0u64][0u64] == "api"
+            assert snap.rows[0u64][1u64] == "7.5"
+            let r_live = srv.call(http.TestReq.get("/api/incidents/${inc_id}/clickhouse?refresh=1").bearer("tok-viewer"))
+            assert r_live.status == 409u16
+        }
+
+        // Source cascade delete also preserves historical incident snapshots.
+        let del_source = shared.with { mut rt =>
+            execute_operation(
+                mut rt,
+                admin.clone(),
+                "sources_config_delete",
+                "{\"source_type\":\"clickhouse\",\"source_id\":\"default\"}",
+                .Some("idem-hist-src-del"),
+                t0 + 2,
+            )
+        }
+        assert del_source.status == 200u16
+        let ctx_still = shared.with { mut rt =>
+            try {
+                rt.store.get_source_state("clickhouse", "default", ctx_key.clone())? is .Some(_)
+            } catch {
+                triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => false,
+            }
+        }
+        assert ctx_still
+        provide { http.SseHub.None, std.tasks.PoolTasks, PrometheusQueryState.Empty, TriageExchange(shared) } {
+            let srv = http.TestServer.new()?
+            let r_snap_after_source = srv.call(http.TestReq.get("/api/incidents/${inc_id}/clickhouse").bearer("tok-viewer"))
+            assert r_snap_after_source.status == 200u16
+            assert std.json.decode<ClickHouseIncidentContextResponse>(body_str(r_snap_after_source))?.rows.len() == 1u64
+        }
+    }
+}
+
+test "monitor poll result is rejected while monitors_config_dirty is true" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-ch-dirty-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+        let rt = Runtime.open(test_config(db_path))?
+        defer { Runtime.close(move rt) }
+        let t0: i64 = 1_700_800_000_000
+        let cfg = ClickHouseSourceConfigStored {
+            base_url: "http://ch.example.local:8123",
+            database: "observability",
+            username: "reader",
+            password: "secret",
+        }
+        let monitor_input = MonitorUpsertInput {
+            id: "dirty-rule",
+            source_type: "clickhouse",
+            source_id: "default",
+            name: "Dirty check",
+            enabled: true,
+            interval_sec: 60,
+            for_consecutive: 1,
+            clear_after_misses: 1,
+            severity: "Warning",
+            spec_json: "{\"sql\":\"SELECT service FROM t\",\"eval_mode\":\"rows\",\"correlation_columns\":[\"service\"]}",
+            ..MonitorUpsertInput {}
+        }
+        let spec = match validate_clickhouse_monitor_spec_json(monitor_input.spec_json.clone()) {
+            .Ok((s, _)) => s,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        let seeded = try {
+            rt.store.upsert_source_config(triage.store.SourceConfigRecord {
+                source_type: "clickhouse",
+                source_id: "default",
+                enabled: true,
+                config_json: std.json.encode(cfg),
+                updated_at_ms: t0,
+            })?
+            rt.store.upsert_source_monitor(monitor_record_from_input(monitor_input.clone(), t0), t0)?
+            true
+        } catch {
+            triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => false,
+        }
+        assert seeded
+        let outcome = evaluate_clickhouse_exec("default", monitor_input.clone(), spec, ClickHouseQueryExecResult {
+            ok: true,
+            columns: [ClickHouseColumn { name: "service", r#type: "String" }],
+            rows: [["api"]],
+            row_count: 1u64,
+            total_rows: 1u64,
+        }, "observability", t0)
+        let cv = rt.monitors_config_ver
+        rt.monitors_config_dirty = true
+        let rejected = rt.apply_monitor_poll_result(MonitorPollResult {
+            config_ver: cv,
+            source_type: "clickhouse",
+            source_id: "default",
+            monitor_id: "dirty-rule",
+            duration_ms: 0,
+            polled_at_ms: t0,
+            outcome: outcome.clone(),
+        })
+        assert rejected == 0u64
+        assert rt.store.list_incidents(.None, true, 10u64)?.is_empty()
+        assert rt.store.get_source_state("clickhouse", "default", "monitor:dirty-rule")? is .None
+
+        rt.monitors_config_dirty = false
+        let accepted = rt.apply_monitor_poll_result(MonitorPollResult {
+            config_ver: cv,
+            source_type: "clickhouse",
+            source_id: "default",
+            monitor_id: "dirty-rule",
+            duration_ms: 0,
+            polled_at_ms: t0,
+            outcome,
+        })
+        assert accepted == 1u64
+        assert rt.store.list_incidents(.None, true, 10u64)?.len() == 1u64
+    }
+}
+
+test "clickhouse incident context rejects mismatched incident source attributes" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}) } {
+        let dir = std.r#test.TempDir.with_prefix("triage-ch-mismatch-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+        let rt = Runtime.open(test_config(db_path))?
+        let shared = std.sync.Mutex.new(move rt)
+        defer {
+            let inner = std.sync.Mutex.into_inner(move shared)
+            Runtime.close(move inner)
+        }
+        let t0: i64 = 1_700_900_000_000
+        let attrs1: Map<str, str> = Map.new()
+        attrs1.insert("clickhouse_source_id", "other")
+        attrs1.insert("monitor_id", "m1")
+        attrs1.insert("clickhouse_query_id", "m1")
+        let sig1 = triage.core.Signal {
+            source_type: "clickhouse",
+            source_id: "real",
+            correlation_key: "mon:clickhouse:real:m1",
+            kind: .Trigger,
+            severity: .High,
+            title: "Mismatch one",
+            attributes: attrs1,
+            occurred_at_ms: t0,
+            is_test: false,
+        }
+        let inc1_ids: Vec<str> = shared.with { mut rt =>
+            let ids: Vec<str> = []
+            let attempted = try {
+                match rt.ingest_signal(sig1, t0, false, 1u32)? {
+                    .Created(inc) => ids.push(inc.id.clone()),
+                    .Updated(inc) => ids.push(inc.id.clone()),
+                    .IgnoredUnmatchedClear => {},
+                }
+                true
+            } catch {
+                triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => false,
+            }
+            if !attempted {
+                ids.push("ingest-failed")
+            }
+            ids
+        }
+        assert inc1_ids.len() == 1u64
+        assert inc1_ids[0u64] != "ingest-failed"
+        let inc1_id = inc1_ids[0u64].clone()
+        let attrs2: Map<str, str> = Map.new()
+        attrs2.insert("clickhouse_source_id", "real")
+        attrs2.insert("monitor_source_id", "other")
+        attrs2.insert("monitor_id", "m2")
+        attrs2.insert("clickhouse_query_id", "m2")
+        let sig2 = triage.core.Signal {
+            source_type: "clickhouse",
+            source_id: "real",
+            correlation_key: "mon:clickhouse:real:m2",
+            kind: .Trigger,
+            severity: .High,
+            title: "Mismatch two",
+            attributes: attrs2,
+            occurred_at_ms: t0,
+            is_test: false,
+        }
+        let inc2_ids: Vec<str> = shared.with { mut rt =>
+            let ids: Vec<str> = []
+            let attempted = try {
+                match rt.ingest_signal(sig2, t0, false, 1u32)? {
+                    .Created(inc) => ids.push(inc.id.clone()),
+                    .Updated(inc) => ids.push(inc.id.clone()),
+                    .IgnoredUnmatchedClear => {},
+                }
+                true
+            } catch {
+                triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => false,
+            }
+            if !attempted {
+                ids.push("ingest-failed")
+            }
+            ids
+        }
+        assert inc2_ids.len() == 1u64
+        assert inc2_ids[0u64] != "ingest-failed"
+        let inc2_id = inc2_ids[0u64].clone()
+        provide { http.SseHub.None, std.tasks.PoolTasks, PrometheusQueryState.Empty, TriageExchange(shared) } {
+            let srv = http.TestServer.new()?
+            let r1_snap = srv.call(http.TestReq.get("/api/incidents/${inc1_id}/clickhouse").bearer("tok-viewer"))
+            assert r1_snap.status == 409u16
+            assert body_str(r1_snap).contains("Incident source_id mismatch")
+            let r1_live = srv.call(http.TestReq.get("/api/incidents/${inc1_id}/clickhouse?refresh=1").bearer("tok-viewer"))
+            assert r1_live.status == 409u16
+            assert body_str(r1_live).contains("Incident source_id mismatch")
+            let r2_snap = srv.call(http.TestReq.get("/api/incidents/${inc2_id}/clickhouse").bearer("tok-viewer"))
+            assert r2_snap.status == 409u16
+            assert body_str(r2_snap).contains("Incident source_id mismatch")
+            let r2_live = srv.call(http.TestReq.get("/api/incidents/${inc2_id}/clickhouse?refresh=1").bearer("tok-viewer"))
+            assert r2_live.status == 409u16
+            assert body_str(r2_live).contains("Incident source_id mismatch")
+        }
+    }
+}
+
+test "clickhouse schema operation registration, route compilation, and test result databases JSON roundtrip" {
+    let .Some(spec) = find_operation("sources_clickhouse_schema") else {
+        assert false
+        return
+    }
+    assert spec.operation_id == "sources_clickhouse_schema"
+    assert spec.description == "Fetch databases, tables, columns, and functions for a configured ClickHouse source for autocomplete."
+    assert spec.http_method == "GET"
+    assert spec.http_path == "/api/sources/clickhouse/:source_id/schema"
+    assert spec.required_scope == .ConfigRead
+    assert !spec.is_command
+    assert spec.worker_only
+    let listed = for op in list_operations() {
+        if op.operation_id == "sources_clickhouse_schema" {
+            break true
+        }
+    } else {
+        false
+    }
+    assert listed
+
+    // Route table compiles with zero conflicts and captures source_id.
+    let builder = http.RouterBuilder.new()
+    register_triage_routes(mut builder)?
+    let router = builder.compile()?
+    let spans: [http.ParamSpan; 16] = [http.ParamSpan { off: 0u32, len: 0u32 }; 16]
+    let path = std.bytes.of_str("/api/sources/clickhouse/default/schema")
+    let matched = router.match_bytes(.Get, path, mut spans)
+    assert matched is .Found { index: _, param_count: 1u8 }
+    assert std.text.from_utf8_lossy(std.bytes.of_str("/api/sources/clickhouse/default/schema")[spans[0].off.to_u64()..(spans[0].off + spans[0].len).to_u64()]) == "default"
+
+    let original = ClickHouseTestResult {
+        ok: true,
+        base_url: "http://ch.example.local:8123",
+        version: "24.8.1.1",
+        database: "observability",
+        databases: ["default", "observability", "system"],
+        duration_ms: 12,
+        error: "",
+    }
+    let encoded = std.json.encode(original.clone())
+    assert encoded.contains("\"databases\":[\"default\",\"observability\",\"system\"]")
+    let decoded = try {
+        std.json.decode<ClickHouseTestResult>(encoded)?
+    } catch {
+        std.json.Bad { .. } => {
+            assert false
+            return
+        },
+    }
+    assert decoded == original
+}
+
+test "clickhouse schema endpoint 404s for missing source and fetches schema for saved source" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-ch-schema-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+        let rt = Runtime.open(test_config(db_path))?
+        let shared = std.sync.Mutex.new(move rt)
+        defer {
+            let inner = std.sync.Mutex.into_inner(move shared)
+            Runtime.close(move inner)
+        }
+        let t0: i64 = 1_700_300_000_000
+        let cfg = ClickHouseSourceConfigStored {
+            base_url: "http://ch.example.local:8123",
+            database: "default",
+            username: "reader",
+            password: "super-secret",
+        }
+        let seeded = shared.with { mut rt =>
+            let ok = try {
+                rt.store.upsert_source_config(triage.store.SourceConfigRecord {
+                    source_type: "clickhouse",
+                    source_id: "default",
+                    enabled: true,
+                    config_json: std.json.encode(cfg),
+                    updated_at_ms: t0,
+                })?
+                true
+            } catch {
+                triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => false,
+            }
+            ok
+        }
+        assert seeded
+
+        let databases_body = "{\"meta\":[{\"name\":\"name\",\"type\":\"String\"}],\"data\":[{\"name\":\"default\"},{\"name\":\"observability\"},{\"name\":\"my analytics+1\"}],\"rows\":3}"
+        let tables_body = "{\"meta\":[{\"name\":\"table_name\",\"type\":\"String\"},{\"name\":\"table_engine\",\"type\":\"String\"},{\"name\":\"col_name\",\"type\":\"String\"},{\"name\":\"col_type\",\"type\":\"String\"}],\"data\":[{\"table_name\":\"events\",\"table_engine\":\"MergeTree\",\"col_name\":\"id\",\"col_type\":\"UInt64\"},{\"table_name\":\"events\",\"table_engine\":\"MergeTree\",\"col_name\":\"ts\",\"col_type\":\"DateTime\"},{\"table_name\":\"logs\",\"table_engine\":\"Log\",\"col_name\":\"\",\"col_type\":\"\"}],\"rows\":3}"
+        let functions_body = "{\"meta\":[{\"name\":\"name\",\"type\":\"String\"}],\"data\":[{\"name\":\"count\"},{\"name\":\"sum\"}],\"rows\":2}"
+        let failure_body = "Code: 500. DB::Exception: tables query failed for super-secret"
+
+        // Percent decoder handles spaces, plus, percent, and UTF-8 sequences cleanly.
+        assert percent_decode_form("my%20analytics%2B1") == "my analytics+1"
+        assert percent_decode_form("a+b%25c%20d") == "a b%c d"
+        assert percent_decode_form("caf%C3%A9") == "café"
+
+        let stub_cfg = http.ClientStubConfig {
+            routes: [
+                http.StubRoute {
+                    method: .Some(.Post),
+                    matcher: .Target { target: "/?default_format=JSON&readonly=1&max_execution_time=10&max_result_rows=501&result_overflow_mode=break&database=system" },
+                    reply: .Ok {
+                        status: 200u16,
+                        headers: http.ClientHeaders.new(),
+                        body: std.bytes.of_str(databases_body),
+                    },
+                },
+                http.StubRoute {
+                    method: .Some(.Post),
+                    matcher: .Target { target: "/?default_format=JSON&readonly=1&max_execution_time=10&max_result_rows=4001&result_overflow_mode=break&database=observability" },
+                    reply: .Ok {
+                        status: 200u16,
+                        headers: http.ClientHeaders.new(),
+                        body: std.bytes.of_str(tables_body),
+                    },
+                },
+                http.StubRoute {
+                    method: .Some(.Post),
+                    matcher: .Target { target: "/?default_format=JSON&readonly=1&max_execution_time=10&max_result_rows=4001&result_overflow_mode=break&database=my%20analytics%2B1" },
+                    reply: .Ok {
+                        status: 200u16,
+                        headers: http.ClientHeaders.new(),
+                        body: std.bytes.of_str(tables_body),
+                    },
+                },
+                http.StubRoute {
+                    method: .Some(.Post),
+                    matcher: .Target { target: "/?default_format=JSON&readonly=1&max_execution_time=10&max_result_rows=4001&result_overflow_mode=break&database=broken" },
+                    reply: .Ok {
+                        status: 500u16,
+                        headers: http.ClientHeaders.new(),
+                        body: std.bytes.of_str(failure_body),
+                    },
+                },
+                http.StubRoute {
+                    method: .Some(.Post),
+                    matcher: .Target { target: "/?default_format=JSON&readonly=1&max_execution_time=10&max_result_rows=1501&result_overflow_mode=break&database=system" },
+                    reply: .Ok {
+                        status: 200u16,
+                        headers: http.ClientHeaders.new(),
+                        body: std.bytes.of_str(functions_body),
+                    },
+                },
+            ],
+            chunk_size: 0u64,
+            default_reply: .None,
+        }
+        provide {
+            http.Client.Stub(move stub_cfg),
+            http.SseHub.None,
+            std.tasks.PoolTasks,
+            PrometheusQueryState.Empty,
+            TriageExchange(shared),
+        } {
+            let missing_outcome = execute_clickhouse_schema(shared, "missing", "", "https://console.example.com")
+            let .Reply(missing_resp) = missing_outcome else {
+                assert false
+                return
+            }
+            assert missing_resp.status == 404u16
+            let missing_body = std.text.from_utf8_lossy(missing_resp.body.as_bytes())
+            assert missing_body.contains("\"error\":\"not_found\"")
+            assert missing_body.contains("ClickHouse source not found")
+            assert http.ClientStubCtrl.requests().is_empty()
+
+            let srv = http.TestServer.new()?
+            let r_forbid = srv.call(
+                http.TestReq.get("/api/sources/clickhouse/default/schema")
+                    .bearer("tok-responder")
+            )
+            assert r_forbid.status == 403u16
+
+            let r_missing = srv.call(
+                http.TestReq.get("/api/sources/clickhouse/missing/schema")
+                    .bearer("tok-viewer")
+            )
+            assert r_missing.status == 404u16
+            assert header_val(r_missing, "Cache-Control") == .Some("no-store")
+            assert body_str(r_missing).contains("ClickHouse source not found")
+            assert http.ClientStubCtrl.requests().is_empty()
+
+            let r_schema = srv.call(
+                http.TestReq.get("/api/sources/clickhouse/default/schema?database=observability")
+                    .bearer("tok-viewer")
+            )
+            assert r_schema.status == 200u16
+            assert header_val(r_schema, "Cache-Control") == .Some("no-store")
+            let schema_json = body_str(r_schema)
+            assert schema_json.contains("\"type\":\"UInt64\"")
+            assert schema_json.contains("\"engine\":\"MergeTree\"")
+            let schema = std.json.decode<ClickHouseSchemaResult>(schema_json)?
+            assert schema.ok
+            assert schema.source_id == "default"
+            assert schema.database == "observability"
+            assert schema.databases == ["default", "observability", "my analytics+1"]
+            assert schema.tables.len() == 2u64
+            assert schema.tables[0u64].name == "events"
+            assert schema.tables[0u64].engine == "MergeTree"
+            assert schema.tables[0u64].columns.len() == 2u64
+            assert schema.tables[0u64].columns[0u64].name == "id"
+            assert schema.tables[0u64].columns[0u64].r#type == "UInt64"
+            assert schema.tables[0u64].columns[1u64].name == "ts"
+            assert schema.tables[0u64].columns[1u64].r#type == "DateTime"
+            assert schema.tables[1u64].name == "logs"
+            assert schema.tables[1u64].engine == "Log"
+            assert schema.tables[1u64].columns.is_empty()
+            assert schema.functions == ["count", "sum"]
+            assert !schema.truncated
+            assert schema.error == ""
+            assert schema.duration_ms >= 0
+
+            let reqs = http.ClientStubCtrl.requests()
+            assert reqs.len() == 3u64
+            assert reqs[0u64].url.contains("database=system")
+            assert reqs[1u64].url.contains("database=observability")
+            assert reqs[2u64].url.contains("database=system")
+            assert reqs[0u64].max_response_bytes == 2_097_152u64
+            assert reqs[1u64].max_response_bytes == 4_194_304u64
+            assert reqs[2u64].max_response_bytes == 2_097_152u64
+            assert reqs[1u64].headers.get("X-ClickHouse-User") == .Some("reader")
+            assert reqs[1u64].headers.get("X-ClickHouse-Key") == .Some("super-secret")
+            let tables_req_body = match reqs[1u64].body {
+                .Json { data } | .Text { data } => data,
+                .Bytes { data } => std.text.from_utf8_lossy(data),
+                .Empty => "",
+            }
+            assert tables_req_body.contains("system.tables")
+
+            // Percent-encoded database override is decoded once and re-encoded once upstream.
+            let r_encoded = srv.call(
+                http.TestReq.get("/api/sources/clickhouse/default/schema?database=my%20analytics%2B1")
+                    .bearer("tok-viewer")
+            )
+            assert r_encoded.status == 200u16
+            assert header_val(r_encoded, "Cache-Control") == .Some("no-store")
+            let encoded_schema = std.json.decode<ClickHouseSchemaResult>(body_str(r_encoded))?
+            assert encoded_schema.ok
+            assert encoded_schema.source_id == "default"
+            assert encoded_schema.database == "my analytics+1"
+            assert encoded_schema.databases == ["default", "observability", "my analytics+1"]
+            assert encoded_schema.tables.len() == 2u64
+            assert encoded_schema.functions == ["count", "sum"]
+            assert encoded_schema.error == ""
+            let reqs_encoded = http.ClientStubCtrl.requests()
+            assert reqs_encoded.len() == 6u64
+            assert reqs_encoded[4u64].url.contains("&database=my%20analytics%2B1")
+            assert !reqs_encoded[4u64].url.contains("%2520")
+            assert !reqs_encoded[4u64].url.contains("%252B")
+            assert reqs_encoded[4u64].max_response_bytes == 4_194_304u64
+
+            // Tables query failure preserves databases and redacts the saved password.
+            let r_broken = srv.call(
+                http.TestReq.get("/api/sources/clickhouse/default/schema?database=broken")
+                    .bearer("tok-viewer")
+            )
+            assert r_broken.status == 200u16
+            assert header_val(r_broken, "Cache-Control") == .Some("no-store")
+            let broken_schema = std.json.decode<ClickHouseSchemaResult>(body_str(r_broken))?
+            assert !broken_schema.ok
+            assert broken_schema.source_id == "default"
+            assert broken_schema.database == "broken"
+            assert broken_schema.databases == ["default", "observability", "my analytics+1"]
+            assert broken_schema.tables.is_empty()
+            assert broken_schema.functions.is_empty()
+            assert broken_schema.error.contains("500")
+            assert broken_schema.error.contains("[redacted]")
+            assert !broken_schema.error.contains("super-secret")
+            let reqs_broken = http.ClientStubCtrl.requests()
+            assert reqs_broken.len() == 8u64
+            assert reqs_broken[7u64].url.contains("&database=broken")
+            assert reqs_broken[7u64].max_response_bytes == 4_194_304u64
         }
     }
 }

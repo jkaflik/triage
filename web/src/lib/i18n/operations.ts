@@ -146,6 +146,42 @@ const OPERATIONS_EN = {
     label: "Delete source configuration",
     description: "Delete configuration for an alert source.",
   },
+  sources_clickhouse_test: {
+    label: "Test ClickHouse connection",
+    description: "Probe a ClickHouse endpoint with the supplied connection settings without saving them.",
+  },
+  sources_clickhouse_schema: {
+    label: "Inspect ClickHouse schema",
+    description: "List databases, tables, columns, and SQL functions for a configured ClickHouse source.",
+  },
+  source_monitors_list: {
+    label: "List source monitors",
+    description: "List scheduled monitors configured for a specific alert source.",
+  },
+  source_monitors_get: {
+    label: "Get source monitor",
+    description: "Get a scheduled source monitor by id.",
+  },
+  source_monitors_create: {
+    label: "Create source monitor",
+    description: "Create a scheduled monitor for an alert source.",
+  },
+  source_monitors_update: {
+    label: "Update source monitor",
+    description: "Update a scheduled source monitor.",
+  },
+  source_monitors_delete: {
+    label: "Delete source monitor",
+    description: "Delete a scheduled source monitor.",
+  },
+  source_monitors_preview: {
+    label: "Preview source monitor",
+    description: "Run a source monitor once and evaluate which signals it would produce.",
+  },
+  incidents_clickhouse_context: {
+    label: "Get incident ClickHouse context",
+    description: "Fetch the ClickHouse query result linked to an incident, optionally rerunning it live.",
+  },
   profile_get: {
     label: "Get profile",
     description: "Get the signed-in user's display name and avatar.",
@@ -350,6 +386,42 @@ const OPERATIONS_PL: Record<KnownOperationId, OperationCopy> = {
   sources_config_delete: {
     label: "Usunięcie konfiguracji źródła",
     description: "Usuwa konfigurację wskazanego źródła alertów.",
+  },
+  sources_clickhouse_test: {
+    label: "Test połączenia z ClickHouse",
+    description: "Sprawdza punkt końcowy ClickHouse z podanymi ustawieniami połączenia bez ich zapisywania.",
+  },
+  sources_clickhouse_schema: {
+    label: "Pobierz schemat ClickHouse",
+    description: "Zwraca listę baz danych, tabel, kolumn i funkcji SQL dla skonfigurowanego źródła ClickHouse.",
+  },
+  source_monitors_list: {
+    label: "Lista monitorów źródła",
+    description: "Zwraca listę zaplanowanych monitorów skonfigurowanych dla wskazanego źródła alertów.",
+  },
+  source_monitors_get: {
+    label: "Pobranie monitora źródła",
+    description: "Zwraca zaplanowany monitor źródła według identyfikatora.",
+  },
+  source_monitors_create: {
+    label: "Utworzenie monitora źródła",
+    description: "Tworzy zaplanowany monitor dla źródła alertów.",
+  },
+  source_monitors_update: {
+    label: "Aktualizacja monitora źródła",
+    description: "Aktualizuje zaplanowany monitor źródła.",
+  },
+  source_monitors_delete: {
+    label: "Usunięcie monitora źródła",
+    description: "Usuwa zaplanowany monitor źródła.",
+  },
+  source_monitors_preview: {
+    label: "Podgląd monitora źródła",
+    description: "Uruchamia monitor źródła raz i ocenia, jakie sygnały by wygenerował.",
+  },
+  incidents_clickhouse_context: {
+    label: "Kontekst ClickHouse incydentu",
+    description: "Pobiera wynik zapytania ClickHouse powiązany z incydentem, opcjonalnie uruchamiając je ponownie na żywo.",
   },
   profile_get: {
     label: "Pobranie profilu",

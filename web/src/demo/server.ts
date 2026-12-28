@@ -12,6 +12,14 @@ import { extractIncidentPromql } from "@/lib/promql";
 import type {
   AuditEntry,
   ChannelKind,
+  ClickHouseEvalMode,
+  ClickHouseIncidentContextResponse,
+  ClickHouseMonitorSpec,
+  ClickHousePreviewPayload,
+  ClickHouseSchemaResult,
+  ClickHouseSchemaTable,
+  ClickHouseTestResult,
+  ClickHouseThresholdOp,
   Contact,
   ContactGroup,
   DeliveryAttempt,
@@ -25,6 +33,9 @@ import type {
   Incident,
   IncidentEvent,
   MessageTemplate,
+  MonitorPreviewInput,
+  MonitorPreviewResult,
+  MonitorPreviewSampleSignal,
   MqttDiscoverResult,
   OperationSpec,
   PrometheusTestResult,
@@ -41,10 +52,13 @@ import type {
   SmsDispatchPlan,
   SmsGatewayMode,
   SourceConfig,
+  SourceMonitor,
+  SourceMonitorInput,
   UserProfile,
 } from "@/lib/types";
 import * as fixtures from "./fixtures";
 import catalog from "./operations.json";
+import * as seed from "./seed";
 
 const ACTOR = "demo-operator";
 const REDIRECT_PHONE = "+15550199";
@@ -58,6 +72,121 @@ const DEMO_FRIGATE_DISCOVERY = {
   profiles: ["away", "disarmed", "home", "night"],
   mqtt_topic_prefix: "frigate",
 } as const;
+
+const DEMO_CLICKHOUSE_DATABASES = ["default", "observability", "analytics", "system"] as const;
+const DEMO_CLICKHOUSE_FUNCTIONS = [
+  "count",
+  "countIf",
+  "sum",
+  "sumIf",
+  "avg",
+  "quantile",
+  "uniqExact",
+  "now",
+  "toStartOfMinute",
+  "toStartOfHour",
+  "dateDiff",
+  "multiIf",
+  "round",
+] as const;
+
+const DEMO_CLICKHOUSE_DEFAULT_TABLES: readonly ClickHouseSchemaTable[] = [
+  {
+    name: "http_requests",
+    engine: "MergeTree",
+    columns: [
+      { name: "timestamp", type: "DateTime" },
+      { name: "service", type: "LowCardinality(String)" },
+      { name: "status", type: "UInt16" },
+      { name: "latency_ms", type: "Float64" },
+      { name: "region", type: "LowCardinality(String)" },
+    ],
+  },
+  {
+    name: "service_errors",
+    engine: "MergeTree",
+    columns: [
+      { name: "timestamp", type: "DateTime" },
+      { name: "service", type: "LowCardinality(String)" },
+      { name: "error_code", type: "String" },
+      { name: "message", type: "String" },
+    ],
+  },
+  {
+    name: "queue_backlog",
+    engine: "MergeTree",
+    columns: [
+      { name: "timestamp", type: "DateTime" },
+      { name: "queue", type: "LowCardinality(String)" },
+      { name: "depth", type: "UInt64" },
+      { name: "oldest_age_sec", type: "Float64" },
+    ],
+  },
+];
+
+const DEMO_CLICKHOUSE_TABLES: Record<string, readonly ClickHouseSchemaTable[]> = {
+  default: DEMO_CLICKHOUSE_DEFAULT_TABLES,
+  observability: DEMO_CLICKHOUSE_DEFAULT_TABLES,
+  analytics: [
+    {
+      name: "page_views",
+      engine: "MergeTree",
+      columns: [
+        { name: "timestamp", type: "DateTime" },
+        { name: "path", type: "String" },
+        { name: "country", type: "LowCardinality(String)" },
+        { name: "device_type", type: "LowCardinality(String)" },
+        { name: "duration_ms", type: "UInt32" },
+      ],
+    },
+    {
+      name: "checkout_events",
+      engine: "MergeTree",
+      columns: [
+        { name: "timestamp", type: "DateTime" },
+        { name: "order_id", type: "String" },
+        { name: "step", type: "LowCardinality(String)" },
+        { name: "status", type: "LowCardinality(String)" },
+        { name: "amount_usd", type: "Float64" },
+      ],
+    },
+  ],
+  system: [
+    {
+      name: "query_log",
+      engine: "MergeTree",
+      columns: [
+        { name: "event_time", type: "DateTime" },
+        { name: "type", type: "Enum8" },
+        { name: "query_duration_ms", type: "UInt64" },
+        { name: "read_rows", type: "UInt64" },
+        { name: "memory_usage", type: "UInt64" },
+        { name: "query", type: "String" },
+      ],
+    },
+    {
+      name: "metrics",
+      engine: "SystemMetrics",
+      columns: [
+        { name: "metric", type: "String" },
+        { name: "value", type: "Int64" },
+        { name: "description", type: "String" },
+      ],
+    },
+    {
+      name: "parts",
+      engine: "SystemParts",
+      columns: [
+        { name: "database", type: "String" },
+        { name: "table", type: "String" },
+        { name: "name", type: "String" },
+        { name: "rows", type: "UInt64" },
+        { name: "bytes_on_disk", type: "UInt64" },
+        { name: "active", type: "UInt8" },
+      ],
+    },
+  ],
+};
 
 function escapeXml(value: string): string {
   return value.replace(/[<>&'"]/g, (char) => ({ "<": "&lt;", ">": "&gt;", "&": "&amp;", "'": "&apos;", '"': "&quot;" })[char] ?? char);
@@ -74,6 +203,104 @@ function normalizePrometheusUrl(raw: string): string | null {
   } catch {
     return null;
   }
+}
+
+function normalizeClickHouseUrl(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed || /[\s\x00-\x1f\x7f]/.test(trimmed)) return null;
+  if (trimmed.includes("?") || trimmed.includes("#") || trimmed.includes("@")) return null;
+  try {
+    const url = new URL(trimmed);
+    if (url.protocol !== "http:" && url.protocol !== "https:") return null;
+    if (!url.hostname || url.username || url.password || url.search || url.hash) return null;
+    return trimmed.replace(/\/+$/, "");
+  } catch {
+    return null;
+  }
+}
+
+const CLICKHOUSE_THRESHOLD_OPS: readonly ClickHouseThresholdOp[] = [">", ">=", "<", "<=", "==", "!="];
+const SEVERITY_VALUES: readonly Severity[] = ["Info", "Warning", "High", "Critical"];
+
+function normalizeClickHouseThresholdOp(value: unknown, fallback: ClickHouseThresholdOp = ">"): ClickHouseThresholdOp {
+  return typeof value === "string" && (CLICKHOUSE_THRESHOLD_OPS as readonly string[]).includes(value)
+    ? (value as ClickHouseThresholdOp)
+    : fallback;
+}
+
+function normalizeClickHouseEvalMode(value: unknown): ClickHouseEvalMode {
+  return value === "threshold" ? "threshold" : "rows";
+}
+
+function normalizeClickHouseSeverity(value: unknown, fallback: Severity = "High"): Severity {
+  if (typeof value !== "string") return fallback;
+  const match = SEVERITY_VALUES.find((severity) => severity.toLowerCase() === value.trim().toLowerCase());
+  return match ?? fallback;
+}
+
+function compareClickHouseThreshold(actual: number, op: ClickHouseThresholdOp, expected: number): boolean {
+  switch (op) {
+    case ">":
+      return actual > expected;
+    case ">=":
+      return actual >= expected;
+    case "<":
+      return actual < expected;
+    case "<=":
+      return actual <= expected;
+    case "==":
+      return actual === expected;
+    case "!=":
+      return actual !== expected;
+  }
+}
+
+function renderClickHouseTemplate(template: string, values: Record<string, string>): string {
+  if (!template) return "";
+  return template.replace(/\{\{\s*(?:\.|attr\.)?([A-Za-z_][A-Za-z0-9_]*)\s*\}\}/g, (match, name: string) => values[name] ?? match);
+}
+
+function monitorKey(sourceType: string, sourceId: string, id: string): string {
+  return `${sourceType}:${sourceId}:${id}`;
+}
+
+function parseClickHouseSpec(specJson: string): ClickHouseMonitorSpec {
+  let raw: Record<string, unknown> = {};
+  try {
+    const parsed = JSON.parse(specJson) as unknown;
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) raw = parsed as Record<string, unknown>;
+  } catch {
+    raw = {};
+  }
+  const correlationColumns = Array.isArray(raw.correlation_columns)
+    ? [
+        ...new Set(
+          raw.correlation_columns
+            .filter((column): column is string => typeof column === "string")
+            .map((column) => column.trim())
+            .filter(Boolean),
+        ),
+      ]
+    : [];
+  return {
+    sql: typeof raw.sql === "string" ? raw.sql.trim() : "",
+    database_override: typeof raw.database_override === "string" ? raw.database_override.trim() : "",
+    eval_mode: normalizeClickHouseEvalMode(raw.eval_mode),
+    threshold_op: normalizeClickHouseThresholdOp(raw.threshold_op),
+    threshold_value: typeof raw.threshold_value === "number" && Number.isFinite(raw.threshold_value) ? raw.threshold_value : 0,
+    value_column: typeof raw.value_column === "string" ? raw.value_column.trim() : "",
+    severity_column: typeof raw.severity_column === "string" ? raw.severity_column.trim() : "",
+    correlation_columns: correlationColumns,
+  };
+}
+
+function clickHouseRowValues(columns: { name: string }[], row: string[]): Record<string, string> {
+  const values: Record<string, string> = {};
+  for (let i = 0; i < columns.length; i++) {
+    const name = columns[i]?.name;
+    if (name) values[name] = row[i] ?? "";
+  }
+  return values;
 }
 
 function stableHash(input: string): number {
@@ -384,6 +611,7 @@ export class DemoServer {
   private attempts: DeliveryAttempt[] = [];
   private audit: AuditEntry[] = [];
   private activeFrigateEvents = new Map<string, Map<string, string>>();
+  private sourceMonitors = new Map<string, SourceMonitor>();
   private replies = new Map<string, { fingerprint: string; answer: Answer }>();
   private dispatches: DispatchedNotification[] = [];
   private contacts = new Map(fixtures.contacts.map((c) => [c.id, c]));
@@ -399,6 +627,10 @@ export class DemoServer {
 
   constructor() {
     const now = Date.now();
+    this.rules.set(seed.clickHouseRoutingRule.id, seed.clickHouseRoutingRule);
+    this.sourceMonitors = new Map(
+      seed.sourceMonitors(now).map((monitor) => [monitorKey(monitor.source_type, monitor.source_id, monitor.id), monitor]),
+    );
     this.sources = [
       {
         source_type: "alertmanager",
@@ -449,6 +681,7 @@ export class DemoServer {
         }),
         updated_at_ms: now - 2 * 86_400_000,
       },
+      seed.clickHouseSource(now),
     ];
     this.seed(now);
     setInterval(() => this.runDue(Date.now()), 500);
@@ -1041,6 +1274,15 @@ export class DemoServer {
     });
     signal("cooling", 5 * min, "Clear", "Temperature back under 28 °C");
 
+    open("clickhouse-http-errors", 18 * min, {
+      source_type: "clickhouse",
+      source_id: seed.DEMO_CLICKHOUSE_SOURCE_ID,
+      severity: seed.demoClickHouseIncident.severity,
+      title: seed.demoClickHouseIncident.title,
+      summary: seed.demoClickHouseIncident.summary,
+      attributes: { ...seed.demoClickHouseIncident.attributes },
+    });
+
     open("front-person", 2.1 * min, {
       source_type: "frigate",
       severity: "Critical",
@@ -1207,6 +1449,457 @@ export class DemoServer {
     return ok({ ...base, ...demo } satisfies PromqlIncidentResponse);
   }
 
+  private clickHouseConfig(sourceId: string): {
+    base_url: string;
+    database: string;
+    username: string;
+    has_password: boolean;
+    timeout_sec: number;
+    max_result_rows: number;
+  } | null {
+    const source = this.sources.find((item) => item.source_type === "clickhouse" && item.source_id === sourceId);
+    if (!source) return null;
+    let parsed: Record<string, unknown> = {};
+    try {
+      const value = JSON.parse(source.config_json) as unknown;
+      if (value && typeof value === "object" && !Array.isArray(value)) parsed = value as Record<string, unknown>;
+    } catch {
+      parsed = {};
+    }
+    return {
+      base_url: typeof parsed.base_url === "string" ? parsed.base_url : "",
+      database: typeof parsed.database === "string" && parsed.database ? parsed.database : "default",
+      username: typeof parsed.username === "string" && parsed.username ? parsed.username : "default",
+      has_password: parsed.has_password === true,
+      timeout_sec: typeof parsed.timeout_sec === "number" && Number.isFinite(parsed.timeout_sec) ? parsed.timeout_sec : 10,
+      max_result_rows:
+        typeof parsed.max_result_rows === "number" && Number.isFinite(parsed.max_result_rows) ? parsed.max_result_rows : 100,
+    };
+  }
+
+  /** Mirrors the server's redacted ClickHouse config view: passwords are never returned. */
+  private redactClickHouseSourceConfig(rawJson: string, previousJson?: string): string {
+    const parse = (json: string | undefined): Record<string, unknown> => {
+      if (!json) return {};
+      try {
+        const value = JSON.parse(json) as unknown;
+        return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
+      } catch {
+        return {};
+      }
+    };
+    const previous = parse(previousJson);
+    const incoming = parse(rawJson);
+    let hasPassword = previous.has_password === true;
+    if (incoming.clear_password === true) hasPassword = false;
+    else if (typeof incoming.password === "string" && incoming.password.length > 0) hasPassword = true;
+    const merged: Record<string, unknown> = { ...previous, ...incoming };
+    const rawBaseUrl = typeof merged.base_url === "string" ? merged.base_url.trim() : "";
+    let baseUrl = rawBaseUrl;
+    const schemeLength = baseUrl.startsWith("https://") ? 8 : baseUrl.startsWith("http://") ? 7 : 0;
+    while (baseUrl.length > schemeLength && baseUrl.endsWith("/")) baseUrl = baseUrl.slice(0, -1);
+    const database = typeof merged.database === "string" && merged.database.trim() ? merged.database.trim() : "default";
+    const username = typeof merged.username === "string" ? merged.username.trim() : "";
+    const timeoutRaw = typeof merged.timeout_sec === "number" && Number.isFinite(merged.timeout_sec) ? Math.trunc(merged.timeout_sec) : 10;
+    const maxRowsRaw =
+      typeof merged.max_result_rows === "number" && Number.isFinite(merged.max_result_rows) ? Math.trunc(merged.max_result_rows) : 100;
+    return JSON.stringify({
+      base_url: baseUrl,
+      database,
+      username,
+      has_password: hasPassword,
+      timeout_sec: Math.min(30, Math.max(1, timeoutRaw)),
+      max_result_rows: Math.min(200, Math.max(1, maxRowsRaw)),
+    });
+  }
+
+  private clickHouseTest(raw: Body): Answer {
+    const sourceId =
+      typeof raw.source_id === "string" && raw.source_id.trim() ? raw.source_id.trim() : seed.DEMO_CLICKHOUSE_SOURCE_ID;
+    const saved = this.clickHouseConfig(sourceId);
+    const explicitUrl = typeof raw.base_url === "string" ? raw.base_url.trim() : "";
+    const rawUrl = raw.base_url === undefined ? (saved?.base_url ?? "") : explicitUrl;
+    const database =
+      typeof raw.database === "string" && raw.database.trim()
+        ? raw.database.trim()
+        : saved?.database ?? "default";
+    const failure = (error: string, baseUrl = ""): Answer =>
+      ok({
+        ok: false,
+        base_url: baseUrl,
+        version: "",
+        database: "",
+        databases: [],
+        duration_ms: 0,
+        error,
+      } satisfies ClickHouseTestResult);
+    if (!rawUrl) return failure("ClickHouse URL is required.");
+    const normalized = normalizeClickHouseUrl(rawUrl);
+    if (!normalized) {
+      return failure("Invalid ClickHouse URL: expected http:// or https:// without credentials, query parameters or a fragment");
+    }
+    return ok({
+      ok: true,
+      base_url: normalized,
+      version: "24.8.1.2684",
+      database,
+      databases: [...DEMO_CLICKHOUSE_DATABASES],
+      duration_ms: 18,
+      error: "",
+    } satisfies ClickHouseTestResult);
+  }
+
+  private clickHouseSchema(sourceId: string, requestedDatabase: string): Answer {
+    const config = this.clickHouseConfig(sourceId);
+    if (!config) return fail(404, "not_found", `ClickHouse source "${sourceId}" not found.`);
+    const database = requestedDatabase.trim() || config.database || "default";
+    const tables = Object.hasOwn(DEMO_CLICKHOUSE_TABLES, database) ? DEMO_CLICKHOUSE_TABLES[database]! : [];
+    return ok({
+      ok: true,
+      source_id: sourceId,
+      database,
+      databases: [...DEMO_CLICKHOUSE_DATABASES],
+      tables: tables.map((table) => ({
+        name: table.name,
+        engine: table.engine,
+        columns: table.columns.map((column) => ({ ...column })),
+      })),
+      functions: [...DEMO_CLICKHOUSE_FUNCTIONS],
+      truncated: false,
+      duration_ms: 14,
+      error: "",
+    } satisfies ClickHouseSchemaResult);
+  }
+
+  private previewSourceMonitor(sourceType: string, sourceId: string, raw: Body): Answer {
+    const input = raw as Partial<MonitorPreviewInput>;
+    const failure = (error: string): Answer =>
+      ok({
+        ok: false,
+        source_type: sourceType,
+        duration_ms: 0,
+        would_fire: false,
+        match_count: 0,
+        truncated: false,
+        sample_signals: [],
+        result_json: "{}",
+        error,
+      } satisfies MonitorPreviewResult);
+    if (sourceType !== "clickhouse") {
+      return failure(`Preview is not supported for source type "${sourceType}".`);
+    }
+    const config = this.clickHouseConfig(sourceId);
+    if (!config) return failure(`ClickHouse source "${sourceId}" is not configured.`);
+
+    const specJson = typeof input.spec_json === "string" ? input.spec_json : "{}";
+    let parsedSpec: Record<string, unknown> | null = null;
+    try {
+      const value = JSON.parse(specJson) as unknown;
+      if (value && typeof value === "object" && !Array.isArray(value)) parsedSpec = value as Record<string, unknown>;
+    } catch {
+      parsedSpec = null;
+    }
+    if (!parsedSpec) return failure("spec_json must be a valid JSON object.");
+
+    const spec = parseClickHouseSpec(specJson);
+    if (!spec.sql) return failure("SQL query is required.");
+    const stripped = spec.sql.replace(/^(\s*--[^\n]*\n|\s*\/\*[\s\S]*?\*\/\s*)*/i, "").trim();
+    if (!/^(select|with)\b/i.test(stripped)) return failure("Only read-only SELECT queries are allowed.");
+
+    const dataset = seed.demoClickHouseDataset(spec.sql, false);
+    const maxRowsRaw =
+      typeof input.max_rows === "number" && Number.isFinite(input.max_rows) ? Math.trunc(input.max_rows) : 50;
+    const maxRows = Math.min(10_000, Math.max(1, maxRowsRaw));
+    const rows = dataset.rows.slice(0, maxRows);
+    const truncated = dataset.rows.length > rows.length;
+    const severity = normalizeClickHouseSeverity(input.severity, "High");
+    const titleTemplate = typeof input.title_template === "string" ? input.title_template : "";
+    const summaryTemplate = typeof input.summary_template === "string" ? input.summary_template : "";
+    const staticAttributes: Record<string, string> = {};
+    if (input.static_attributes && typeof input.static_attributes === "object" && !Array.isArray(input.static_attributes)) {
+      for (const [key, value] of Object.entries(input.static_attributes)) {
+        if (typeof value === "string") staticAttributes[key] = value;
+      }
+    }
+    const columnIndex = (name: string) =>
+      dataset.columns.findIndex((column) => column.name.toLowerCase() === name.toLowerCase());
+    const valueIndex = spec.value_column ? columnIndex(spec.value_column) : -1;
+    const severityIndex = spec.severity_column ? columnIndex(spec.severity_column) : -1;
+    const monitorId = typeof input.id === "string" && input.id.trim() ? input.id.trim() : "preview";
+    const baseKey = `mon:clickhouse:${sourceId}:${monitorId}`;
+    const correlationKeyFor = (row: string[]): string => {
+      if (!spec.correlation_columns.length) return baseKey;
+      return `${baseKey}:${spec.correlation_columns
+        .map((column) => {
+          const idx = columnIndex(column);
+          return `${column}=${idx >= 0 ? (row[idx] ?? "") : ""}`;
+        })
+        .join("|")}`;
+    };
+    const signalFor = (row: string[], extra: Record<string, string> = {}): MonitorPreviewSampleSignal => {
+      const rowSeverity = severityIndex >= 0 ? normalizeClickHouseSeverity(row[severityIndex], severity) : severity;
+      const values = { ...staticAttributes, ...clickHouseRowValues(dataset.columns, row), ...extra };
+      const title = renderClickHouseTemplate(titleTemplate, values).trim();
+      const summary = renderClickHouseTemplate(summaryTemplate, values).trim();
+      const correlationKey = correlationKeyFor(row);
+      return {
+        correlation_key: correlationKey,
+        severity: rowSeverity,
+        title: title || `ClickHouse alert ${correlationKey}`,
+        summary: summary || Object.entries(values).map(([key, value]) => `${key}=${value}`).join(", "),
+        attributes: values,
+      };
+    };
+
+    const matches: MonitorPreviewSampleSignal[] = [];
+    const seenKeys = new Set<string>();
+    const pushMatch = (signal: MonitorPreviewSampleSignal) => {
+      if (seenKeys.has(signal.correlation_key)) return;
+      seenKeys.add(signal.correlation_key);
+      matches.push(signal);
+    };
+
+    if (spec.eval_mode === "rows") {
+      if (spec.correlation_columns.length === 0) {
+        if (rows.length > 0) pushMatch(signalFor(rows[0] ?? []));
+      } else {
+        for (const row of rows) pushMatch(signalFor(row));
+      }
+    } else if (!spec.value_column) {
+      const metric = rows.length;
+      if (compareClickHouseThreshold(metric, spec.threshold_op, spec.threshold_value)) {
+        pushMatch(
+          signalFor(rows[0] ?? [], {
+            metric_value: String(metric),
+            threshold_op: spec.threshold_op,
+            threshold_value: String(spec.threshold_value),
+          }),
+        );
+      }
+    } else if (valueIndex >= 0) {
+      if (spec.correlation_columns.length === 0) {
+        const row = rows[0];
+        if (row) {
+          const actual = Number(row[valueIndex]);
+          if (Number.isFinite(actual) && compareClickHouseThreshold(actual, spec.threshold_op, spec.threshold_value)) {
+            pushMatch(
+              signalFor(row, {
+                metric_value: String(actual),
+                threshold_op: spec.threshold_op,
+                threshold_value: String(spec.threshold_value),
+              }),
+            );
+          }
+        }
+      } else {
+        for (const row of rows) {
+          const actual = Number(row[valueIndex]);
+          if (Number.isFinite(actual) && compareClickHouseThreshold(actual, spec.threshold_op, spec.threshold_value)) {
+            pushMatch(
+              signalFor(row, {
+                metric_value: String(actual),
+                threshold_op: spec.threshold_op,
+                threshold_value: String(spec.threshold_value),
+              }),
+            );
+          }
+        }
+      }
+    }
+
+    const payload: ClickHousePreviewPayload = {
+      database: spec.database_override || config.database || "default",
+      row_count: rows.length,
+      total_rows: dataset.rows.length,
+      columns: dataset.columns,
+      rows,
+    };
+    const matchCount = matches.length;
+    return ok({
+      ok: true,
+      source_type: sourceType,
+      duration_ms: 36,
+      would_fire: matchCount > 0,
+      match_count: matchCount,
+      truncated,
+      sample_signals: matches.slice(0, 5),
+      result_json: JSON.stringify(payload),
+      error: "",
+    } satisfies MonitorPreviewResult);
+  }
+
+  private listSourceMonitors(sourceType: string, sourceId: string): Answer {
+    const monitors = [...this.sourceMonitors.values()]
+      .filter((item) => (!sourceType || item.source_type === sourceType) && (!sourceId || item.source_id === sourceId))
+      .sort((a, b) => a.source_type.localeCompare(b.source_type) || a.source_id.localeCompare(b.source_id) || a.id.localeCompare(b.id));
+    return ok(monitors);
+  }
+
+  private saveSourceMonitor(
+    sourceType: string,
+    sourceId: string,
+    idRaw: string,
+    raw: unknown,
+    existing: SourceMonitor | undefined,
+    now: number,
+  ): Answer {
+    const body =
+      raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Partial<SourceMonitorInput>) : {};
+    const id = existing ? existing.id : (idRaw || String(body.id ?? "")).trim();
+    if (!/^[A-Za-z0-9_-]{1,64}$/.test(id)) {
+      return fail(400, "invalid_input", "monitor.id is required and must be 1-64 characters of [a-zA-Z0-9_-]");
+    }
+    if (!existing && (id.toLowerCase() === "new" || id.toLowerCase() === "preview")) {
+      return fail(400, "invalid_input", 'monitor.id cannot be reserved ("new" or "preview").');
+    }
+    const key = monitorKey(sourceType, sourceId, id);
+    if (!existing && this.sourceMonitors.has(key)) {
+      return fail(409, "already_exists", "A monitor with that id already exists for this source.");
+    }
+    if (existing && !this.sourceMonitors.has(key)) {
+      return fail(404, "not_found", "Source monitor not found.");
+    }
+    if (!/^[A-Za-z0-9_-]{1,64}$/.test(sourceId)) {
+      return fail(400, "invalid_input", "source_id is required and must be 1-64 characters of [a-zA-Z0-9_-]");
+    }
+    if (sourceType === "clickhouse" && !this.clickHouseConfig(sourceId)) {
+      return fail(400, "invalid_input", `ClickHouse source "${sourceId}" is not configured.`);
+    }
+    const name = typeof body.name === "string" ? body.name.trim() : (existing?.name ?? "");
+    if (!name || name.length > 120) return fail(400, "invalid_input", "Monitor name is required (max 120 characters).");
+    const intervalSec =
+      typeof body.interval_sec === "number" && Number.isFinite(body.interval_sec)
+        ? Math.trunc(body.interval_sec)
+        : (existing?.interval_sec ?? 60);
+    if (intervalSec < 10 || intervalSec > 86_400) {
+      return fail(400, "invalid_input", "interval_sec must be between 10 and 86400.");
+    }
+    const forConsecutive =
+      typeof body.for_consecutive === "number" && Number.isFinite(body.for_consecutive)
+        ? Math.trunc(body.for_consecutive)
+        : (existing?.for_consecutive ?? 1);
+    if (forConsecutive < 1 || forConsecutive > 100) {
+      return fail(400, "invalid_input", "for_consecutive must be between 1 and 100.");
+    }
+    const clearAfterMisses =
+      typeof body.clear_after_misses === "number" && Number.isFinite(body.clear_after_misses)
+        ? Math.trunc(body.clear_after_misses)
+        : (existing?.clear_after_misses ?? 1);
+    if (clearAfterMisses < 1 || clearAfterMisses > 100) {
+      return fail(400, "invalid_input", "clear_after_misses must be between 1 and 100.");
+    }
+    const severity =
+      body.severity !== undefined
+        ? normalizeClickHouseSeverity(body.severity, existing?.severity ?? "High")
+        : (existing?.severity ?? "High");
+    const staticAttributes: Record<string, string> = {};
+    if (body.static_attributes && typeof body.static_attributes === "object" && !Array.isArray(body.static_attributes)) {
+      for (const [attrKey, value] of Object.entries(body.static_attributes)) {
+        if (typeof value === "string") staticAttributes[attrKey] = value;
+      }
+    } else if (existing) {
+      Object.assign(staticAttributes, existing.static_attributes);
+    }
+    const incomingSpecJson = typeof body.spec_json === "string" ? body.spec_json : (existing?.spec_json ?? "{}");
+    let normalizedSpecJson = incomingSpecJson;
+    if (sourceType === "clickhouse") {
+      let rawSpec: Record<string, unknown> | null = null;
+      try {
+        const parsed = JSON.parse(incomingSpecJson) as unknown;
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) rawSpec = parsed as Record<string, unknown>;
+      } catch {
+        rawSpec = null;
+      }
+      if (!rawSpec) return fail(400, "invalid_input", "spec_json must be a valid JSON object.");
+      const spec = parseClickHouseSpec(incomingSpecJson);
+      if (!spec.sql || spec.sql.length > 16_384) {
+        return fail(400, "invalid_input", "SQL query is required (max 16384 characters).");
+      }
+      if (rawSpec.eval_mode !== undefined && rawSpec.eval_mode !== "rows" && rawSpec.eval_mode !== "threshold") {
+        return fail(400, "invalid_input", "eval_mode must be 'rows' or 'threshold'.");
+      }
+      if (rawSpec.threshold_op !== undefined && !(CLICKHOUSE_THRESHOLD_OPS as readonly string[]).includes(String(rawSpec.threshold_op))) {
+        return fail(400, "invalid_input", "threshold_op must be one of >, >=, <, <=, ==, !=");
+      }
+      normalizedSpecJson = JSON.stringify(spec);
+    }
+    const record: SourceMonitor = {
+      id,
+      source_type: sourceType,
+      source_id: sourceId,
+      name,
+      enabled: typeof body.enabled === "boolean" ? body.enabled : (existing?.enabled ?? true),
+      interval_sec: intervalSec,
+      for_consecutive: forConsecutive,
+      clear_after_misses: clearAfterMisses,
+      severity,
+      title_template:
+        typeof body.title_template === "string" ? body.title_template : (existing?.title_template ?? ""),
+      summary_template:
+        typeof body.summary_template === "string" ? body.summary_template : (existing?.summary_template ?? ""),
+      static_attributes: staticAttributes,
+      spec_json: normalizedSpecJson,
+      updated_at_ms: now,
+      active_alerts: existing?.active_alerts ?? 0,
+      last_run_at_ms: existing?.last_run_at_ms ?? 0,
+      last_ok_at_ms: existing?.last_ok_at_ms ?? 0,
+      last_duration_ms: existing?.last_duration_ms ?? 0,
+      last_match_count: existing?.last_match_count ?? 0,
+      last_error: existing?.last_error ?? "",
+    };
+    this.sourceMonitors.set(key, record);
+    return ok(record, existing ? 200 : 201);
+  }
+
+  private clickHouseIncidentContext(id: string, refresh: boolean, now: number): Answer {
+    const incident = this.incidents.get(id);
+    if (!incident) return fail(404, "not_found", tStatic("demo.errIncidentNotFound"));
+    if (incident.source_type !== "clickhouse") {
+      return fail(400, "invalid_source", "ClickHouse context is only available for ClickHouse incidents.");
+    }
+    const sourceId = incident.source_id || seed.DEMO_CLICKHOUSE_SOURCE_ID;
+    const source = this.sources.find((item) => item.source_type === "clickhouse" && item.source_id === sourceId);
+    if (source && !source.enabled) return fail(403, "source_disabled", "ClickHouse source is disabled");
+    const linkedId =
+      incident.attributes.monitor_id?.trim() ||
+      incident.attributes.query_id?.trim() ||
+      incident.attributes.clickhouse_query_id?.trim() ||
+      "";
+    const allCh = [...this.sourceMonitors.values()].filter((item) => item.source_type === "clickhouse");
+    const monitor =
+      (linkedId ? this.sourceMonitors.get(monitorKey("clickhouse", sourceId, linkedId)) : undefined) ??
+      allCh.find((item) => item.source_id === sourceId) ??
+      allCh[0];
+    if (!monitor) return fail(404, "not_found", "ClickHouse monitor not found.");
+    const spec = parseClickHouseSpec(monitor.spec_json);
+    const config = this.clickHouseConfig(monitor.source_id);
+    const database = spec.database_override || config?.database || "default";
+    const dataset = seed.demoClickHouseIncidentDataset(monitor.id, spec.sql, refresh);
+    const maxRows = Math.max(1, Math.trunc(config?.max_result_rows ?? 100));
+    const rows = dataset.rows.slice(0, maxRows);
+    const response: ClickHouseIncidentContextResponse = {
+      incident_id: incident.id,
+      source_id: monitor.source_id,
+      query_id: monitor.id,
+      query_name: monitor.name,
+      database,
+      sql: spec.sql,
+      eval_mode: spec.eval_mode,
+      threshold_op: spec.threshold_op,
+      threshold_value: spec.threshold_value,
+      value_column: spec.value_column,
+      mode: refresh ? "live" : "snapshot",
+      fetched_at_ms: refresh ? now : incident.created_at_ms || now,
+      duration_ms: monitor.last_duration_ms || 42,
+      row_count: rows.length,
+      truncated: dataset.rows.length > rows.length,
+      columns: dataset.columns,
+      rows,
+      error: "",
+    };
+    return ok(response);
+  }
+
   private log(operation: string, actor: string, target: string, outcome: string, now: number, key?: string) {
     const spec = operations.find((o) => o.operation_id === operation);
     this.audit.unshift({
@@ -1225,6 +1918,87 @@ export class DemoServer {
   handle(req: ApiRequest): Answer {
     const now = Date.now();
     const url = new URL(req.path, "http://demo.invalid");
+    if (url.pathname === "/api/ops/sources_clickhouse_test") {
+      if (req.method !== "POST") return fail(404, "not_found", tStatic("demo.errRouteNotFound"));
+      return this.clickHouseTest((req.body ?? {}) as Body);
+    }
+    const clickHouseSchemaPath = /^\/api\/sources\/clickhouse\/([^/]+)\/schema$/.exec(url.pathname);
+    if (clickHouseSchemaPath) {
+      if (req.method !== "GET") return fail(404, "not_found", tStatic("demo.errRouteNotFound"));
+      let sourceId = clickHouseSchemaPath[1]!;
+      try {
+        sourceId = decodeURIComponent(sourceId);
+      } catch {
+        return fail(404, "not_found", tStatic("demo.errRouteNotFound"));
+      }
+      return this.clickHouseSchema(sourceId, url.searchParams.get("database") ?? "");
+    }
+    const sourceMonitorPreviewPath = /^\/api\/sources\/([^/]+)\/([^/]+)\/monitors\/preview$/.exec(url.pathname);
+    if (sourceMonitorPreviewPath) {
+      if (req.method !== "POST") return fail(404, "not_found", tStatic("demo.errRouteNotFound"));
+      let sourceType = sourceMonitorPreviewPath[1]!;
+      let sourceId = sourceMonitorPreviewPath[2]!;
+      try {
+        sourceType = decodeURIComponent(sourceType);
+        sourceId = decodeURIComponent(sourceId);
+      } catch {
+        return fail(404, "not_found", tStatic("demo.errRouteNotFound"));
+      }
+      return this.previewSourceMonitor(sourceType, sourceId, (req.body ?? {}) as Body);
+    }
+    const sourceMonitorsListPath = /^\/api\/sources\/([^/]+)\/([^/]+)\/monitors$/.exec(url.pathname);
+    if (sourceMonitorsListPath) {
+      let sourceType = sourceMonitorsListPath[1]!;
+      let sourceId = sourceMonitorsListPath[2]!;
+      try {
+        sourceType = decodeURIComponent(sourceType);
+        sourceId = decodeURIComponent(sourceId);
+      } catch {
+        return fail(404, "not_found", tStatic("demo.errRouteNotFound"));
+      }
+      if (req.method === "GET") return this.listSourceMonitors(sourceType, sourceId);
+      if (req.method === "POST") return this.saveSourceMonitor(sourceType, sourceId, "", req.body, undefined, now);
+      return fail(404, "not_found", tStatic("demo.errRouteNotFound"));
+    }
+    const sourceMonitorItemPath = /^\/api\/sources\/([^/]+)\/([^/]+)\/monitors\/([^/]+)$/.exec(url.pathname);
+    if (sourceMonitorItemPath) {
+      let sourceType = sourceMonitorItemPath[1]!;
+      let sourceId = sourceMonitorItemPath[2]!;
+      let monitorId = sourceMonitorItemPath[3]!;
+      try {
+        sourceType = decodeURIComponent(sourceType);
+        sourceId = decodeURIComponent(sourceId);
+        monitorId = decodeURIComponent(monitorId);
+      } catch {
+        return fail(404, "not_found", tStatic("demo.errRouteNotFound"));
+      }
+      const key = monitorKey(sourceType, sourceId, monitorId);
+      if (req.method === "GET") {
+        const monitor = this.sourceMonitors.get(key);
+        return monitor ? ok(monitor) : fail(404, "not_found", "Source monitor not found.");
+      }
+      if (req.method === "PUT") {
+        const existing = this.sourceMonitors.get(key);
+        if (!existing) return fail(404, "not_found", "Source monitor not found.");
+        return this.saveSourceMonitor(sourceType, sourceId, monitorId, req.body, existing, now);
+      }
+      if (req.method === "DELETE") {
+        return ok({ deleted: this.sourceMonitors.delete(key), id: monitorId });
+      }
+      return fail(404, "not_found", tStatic("demo.errRouteNotFound"));
+    }
+    const clickHouseIncidentPath = /^\/api\/incidents\/([^/]+)\/clickhouse$/.exec(url.pathname);
+    if (clickHouseIncidentPath) {
+      if (req.method !== "GET") return fail(404, "not_found", tStatic("demo.errRouteNotFound"));
+      let incidentId = clickHouseIncidentPath[1]!;
+      try {
+        incidentId = decodeURIComponent(incidentId);
+      } catch {
+        return fail(404, "not_found", tStatic("demo.errRouteNotFound"));
+      }
+      const refresh = url.searchParams.get("refresh") === "1" || url.searchParams.get("refresh") === "true";
+      return this.clickHouseIncidentContext(incidentId, refresh, now);
+    }
     if (url.pathname === "/api/operations") return ok(operations);
     if (url.pathname === "/api/audit") return ok(this.audit.slice(0, 100));
     if (url.pathname === "/api/sources/alertmanager/prometheus/test") {
@@ -1399,7 +2173,7 @@ export class DemoServer {
     const byName = <T extends { name: string }>(map: Map<string, T>) =>
       ok([...map.values()].sort((a, b) => a.name.localeCompare(b.name)));
 
-    if (op.startsWith("incidents_") && op !== "incidents_list") {
+    if (op.startsWith("incidents_") && op !== "incidents_list" && op !== "incidents_clickhouse_context") {
       const inc = this.incidents.get(id);
       if (!inc) return fail(404, "not_found", tStatic("demo.errIncidentNotFound"));
       const note = String(body.note ?? "");
@@ -1525,6 +2299,13 @@ export class DemoServer {
       case "sources_config_update": {
         const record = { source_type: id, source_id: params[1] ?? "default", enabled: true, config_json: "{}", ...body, updated_at_ms: now } as SourceConfig;
         const same = (s: SourceConfig) => s.source_type === record.source_type && s.source_id === record.source_id;
+        if (record.source_type === "clickhouse") {
+          const previous = this.sources.find(same);
+          record.config_json = this.redactClickHouseSourceConfig(
+            typeof record.config_json === "string" ? record.config_json : "{}",
+            previous?.config_json,
+          );
+        }
         this.sources = this.sources.some(same) ? this.sources.map((s) => (same(s) ? record : s)) : [...this.sources, record];
         return ok(record);
       }
@@ -1532,7 +2313,53 @@ export class DemoServer {
         const before = this.sources.length;
         const source_id = params[1] ?? "default";
         this.sources = this.sources.filter((s) => !(s.source_type === id && s.source_id === source_id));
+        for (const [key, monitor] of [...this.sourceMonitors.entries()]) {
+          if (monitor.source_type === id && monitor.source_id === source_id) this.sourceMonitors.delete(key);
+        }
         return ok({ deleted: this.sources.length < before, source_type: id, source_id });
+      }
+      case "sources_clickhouse_test":
+        return this.clickHouseTest(body);
+      case "source_monitors_list": {
+        const sourceType = String(body.source_type ?? query.get("source_type") ?? "");
+        const sourceId = String(body.source_id ?? query.get("source_id") ?? "");
+        return this.listSourceMonitors(sourceType, sourceId);
+      }
+      case "source_monitors_get": {
+        const sourceType = String(body.source_type ?? "");
+        const sourceId = String(body.source_id ?? "");
+        const monitorId = String(body.id ?? body.monitor_id ?? id);
+        const item = this.sourceMonitors.get(monitorKey(sourceType, sourceId, monitorId));
+        return item ? ok(item) : fail(404, "not_found", "Source monitor not found.");
+      }
+      case "source_monitors_create": {
+        const sourceType = String(body.source_type ?? "clickhouse");
+        const sourceId = String(body.source_id ?? seed.DEMO_CLICKHOUSE_SOURCE_ID);
+        return this.saveSourceMonitor(sourceType, sourceId, "", body, undefined, now);
+      }
+      case "source_monitors_update": {
+        const sourceType = String(body.source_type ?? "clickhouse");
+        const sourceId = String(body.source_id ?? seed.DEMO_CLICKHOUSE_SOURCE_ID);
+        const monitorId = String(body.id ?? id);
+        const existing = this.sourceMonitors.get(monitorKey(sourceType, sourceId, monitorId));
+        if (!existing) return fail(404, "not_found", "Source monitor not found.");
+        return this.saveSourceMonitor(sourceType, sourceId, monitorId, body, existing, now);
+      }
+      case "source_monitors_delete": {
+        const sourceType = String(body.source_type ?? "clickhouse");
+        const sourceId = String(body.source_id ?? seed.DEMO_CLICKHOUSE_SOURCE_ID);
+        const monitorId = String(body.id ?? id);
+        return ok({ deleted: this.sourceMonitors.delete(monitorKey(sourceType, sourceId, monitorId)), id: monitorId });
+      }
+      case "source_monitors_preview": {
+        const sourceType = String(body.source_type ?? "clickhouse");
+        const sourceId = String(body.source_id ?? seed.DEMO_CLICKHOUSE_SOURCE_ID);
+        return this.previewSourceMonitor(sourceType, sourceId, body);
+      }
+      case "incidents_clickhouse_context": {
+        const incidentId = String(body.incident_id ?? id);
+        const refresh = body.refresh === true || body.refresh === "1" || body.refresh === "true";
+        return this.clickHouseIncidentContext(incidentId, refresh, now);
       }
       case "destinations_list":
         return ok(

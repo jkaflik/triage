@@ -270,6 +270,165 @@ export interface PrometheusTestResult {
   error: string;
 }
 
+export type ClickHouseEvalMode = "rows" | "threshold";
+export type ClickHouseThresholdOp = ">" | ">=" | "<" | "<=" | "==" | "!=";
+
+export interface ClickHouseColumn {
+  name: string;
+  type: string;
+}
+
+export interface ClickHouseMonitorSpec {
+  sql: string;
+  database_override: string;
+  eval_mode: ClickHouseEvalMode;
+  threshold_op: ClickHouseThresholdOp;
+  threshold_value: number;
+  value_column: string;
+  severity_column: string;
+  correlation_columns: string[];
+}
+
+export interface SourceMonitor {
+  id: string;
+  source_type: string;
+  source_id: string;
+  name: string;
+  enabled: boolean;
+  interval_sec: number;
+  for_consecutive: number;
+  clear_after_misses: number;
+  severity: Severity;
+  title_template: string;
+  summary_template: string;
+  static_attributes: Record<string, string>;
+  spec_json: string;
+  updated_at_ms: number;
+  active_alerts: number;
+  last_run_at_ms: number;
+  last_ok_at_ms: number;
+  last_duration_ms: number;
+  last_match_count: number;
+  last_error: string;
+}
+
+export interface SourceMonitorInput {
+  id: string;
+  name: string;
+  enabled: boolean;
+  interval_sec: number;
+  for_consecutive: number;
+  clear_after_misses: number;
+  severity: Severity;
+  title_template: string;
+  summary_template: string;
+  static_attributes: Record<string, string>;
+  spec_json: string;
+}
+
+export interface ClickHouseTestInput {
+  source_id?: string;
+  base_url?: string;
+  database?: string;
+  username?: string;
+  password?: string;
+  use_saved_password?: boolean;
+  timeout_sec?: number;
+}
+
+export interface ClickHouseTestResult {
+  ok: boolean;
+  base_url: string;
+  version: string;
+  database: string;
+  databases?: string[];
+  duration_ms: number;
+  error: string;
+}
+
+export interface ClickHouseSchemaColumn {
+  name: string;
+  type: string;
+}
+
+export interface ClickHouseSchemaTable {
+  name: string;
+  engine: string;
+  columns: ClickHouseSchemaColumn[];
+}
+
+export interface ClickHouseSchemaResult {
+  ok: boolean;
+  source_id: string;
+  database: string;
+  databases: string[];
+  tables: ClickHouseSchemaTable[];
+  functions: string[];
+  truncated: boolean;
+  duration_ms: number;
+  error: string;
+}
+
+export interface MonitorPreviewSampleSignal {
+  correlation_key: string;
+  severity: Severity;
+  title: string;
+  summary: string;
+  attributes: Record<string, string>;
+}
+
+export interface MonitorPreviewInput {
+  id?: string;
+  name?: string;
+  severity?: Severity;
+  title_template?: string;
+  summary_template?: string;
+  static_attributes?: Record<string, string>;
+  spec_json: string;
+  max_rows?: number;
+}
+
+export interface ClickHousePreviewPayload {
+  database: string;
+  row_count: number;
+  total_rows?: number | null;
+  columns: ClickHouseColumn[];
+  rows: string[][];
+}
+
+export interface MonitorPreviewResult {
+  ok: boolean;
+  source_type: string;
+  duration_ms: number;
+  would_fire: boolean;
+  match_count: number;
+  truncated: boolean;
+  sample_signals: MonitorPreviewSampleSignal[];
+  result_json: string;
+  error: string;
+}
+
+export interface ClickHouseIncidentContextResponse {
+  incident_id: string;
+  source_id: string;
+  query_id: string;
+  query_name: string;
+  database: string;
+  sql: string;
+  eval_mode: ClickHouseEvalMode;
+  threshold_op: ClickHouseThresholdOp;
+  threshold_value: number;
+  value_column: string;
+  mode: "snapshot" | "live";
+  fetched_at_ms: number;
+  duration_ms: number;
+  row_count: number;
+  truncated: boolean;
+  columns: ClickHouseColumn[];
+  rows: string[][];
+  error: string;
+}
+
 export interface Device {
   id: string;
   contact_id: string;

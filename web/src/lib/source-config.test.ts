@@ -1,8 +1,13 @@
 import { describe, expect, it } from "vitest";
 import {
+  CLICKHOUSE_DEFAULTS,
+  SOURCE_KINDS,
   emptyAlertmanagerDraft,
+  emptyClickHouseDraft,
   emptyCustomDraft,
+  emptyDraftFor,
   emptyFrigateDraft,
+  isClickHouseBaseUrlValue,
   isPrometheusBaseUrlValue,
   parseSourceConfig,
   serializeSourceConfig,
@@ -15,8 +20,167 @@ describe("structured source config", () => {
   it("classifies known types and treats everything else as custom", () => {
     expect(sourceKindOf("alertmanager")).toBe("alertmanager");
     expect(sourceKindOf("frigate")).toBe("frigate");
+    expect(sourceKindOf("clickhouse")).toBe("clickhouse");
     expect(sourceKindOf("homeassistant")).toBe("custom");
     expect(sourceKindOf("webhook")).toBe("custom");
+    expect(SOURCE_KINDS).toEqual(["alertmanager", "frigate", "clickhouse", "custom"]);
+  });
+
+  it("parses ClickHouse redacted configs with defaults and preserves unknown keys", () => {
+    const draft = parseSourceConfig(
+      "clickhouse",
+      JSON.stringify({
+        base_url: "https://clickhouse.example.com:8443",
+        database: "observability",
+        username: "triage",
+        has_password: true,
+        timeout_sec: 15,
+        max_result_rows: 500,
+        extra_setting: "kept",
+      }),
+    );
+    expect(draft).toEqual({
+      kind: "clickhouse",
+      base_url: "https://clickhouse.example.com:8443",
+      database: "observability",
+      username: "triage",
+      password: "",
+      has_password: true,
+      clear_password: false,
+      timeout_sec: 15,
+      max_result_rows: 500,
+      extra: { extra_setting: "kept" },
+    });
+
+    expect(parseSourceConfig("clickhouse", "{}")).toEqual({
+      kind: "clickhouse",
+      base_url: "",
+      database: CLICKHOUSE_DEFAULTS.database,
+      username: CLICKHOUSE_DEFAULTS.username,
+      password: "",
+      has_password: false,
+      clear_password: false,
+      timeout_sec: CLICKHOUSE_DEFAULTS.timeout_sec,
+      max_result_rows: CLICKHOUSE_DEFAULTS.max_result_rows,
+      extra: {},
+    });
+    expect(emptyClickHouseDraft()).toMatchObject({
+      kind: "clickhouse",
+      database: "default",
+      username: "",
+      password: "",
+      has_password: false,
+      clear_password: false,
+    });
+    expect(emptyDraftFor("clickhouse")).toEqual(emptyClickHouseDraft());
+
+    // A redacted server response never leaks a saved password; legacy payloads still flag presence.
+    expect(parseSourceConfig("clickhouse", JSON.stringify({ base_url: "http://clickhouse.example.com:8123" }))).toMatchObject({
+      database: "default",
+      username: "",
+      timeout_sec: 10,
+      max_result_rows: 100,
+    });
+    const legacy = parseSourceConfig(
+      "clickhouse",
+      JSON.stringify({ base_url: "http://clickhouse.example.com:8123", password: "secret", clear_password: true }),
+    );
+    expect(legacy).toMatchObject({ password: "", has_password: true, clear_password: false });
+    expect(legacy).not.toHaveProperty("extra.password");
+    expect(legacy).not.toHaveProperty("extra.clear_password");
+  });
+
+  it("serializes ClickHouse configs, preserving saved passwords unless a new one is sent or cleared", () => {
+    const base = {
+      ...emptyClickHouseDraft(),
+      base_url: " https://clickhouse.example.com:8443 ",
+      database: " observability ",
+      username: " triage ",
+      timeout_sec: 20,
+      max_result_rows: 250,
+      extra: { extra_setting: "kept" },
+    };
+
+    // Existing password kept: neither password nor clear_password is sent.
+    const preserved = JSON.parse(serializeSourceConfig({ ...base, password: "", has_password: true, clear_password: false })) as Record<
+      string,
+      unknown
+    >;
+    expect(preserved).toEqual({
+      extra_setting: "kept",
+      base_url: "https://clickhouse.example.com:8443",
+      database: "observability",
+      username: "triage",
+      timeout_sec: 20,
+      max_result_rows: 250,
+    });
+    expect(preserved).not.toHaveProperty("has_password");
+    expect(preserved).not.toHaveProperty("password");
+    expect(preserved).not.toHaveProperty("clear_password");
+
+    // New password: sent verbatim (not trimmed), no clear_password.
+    const withPassword = JSON.parse(
+      serializeSourceConfig({ ...base, password: " p@ss w0rd ", has_password: true, clear_password: false }),
+    ) as Record<string, unknown>;
+    expect(withPassword).toMatchObject({ password: " p@ss w0rd " });
+    expect(withPassword).not.toHaveProperty("clear_password");
+    expect(withPassword).not.toHaveProperty("has_password");
+
+    // Clearing wins over any typed password.
+    const cleared = JSON.parse(
+      serializeSourceConfig({ ...base, password: "ignored", has_password: true, clear_password: true }),
+    ) as Record<string, unknown>;
+    expect(cleared).toMatchObject({ clear_password: true });
+    expect(cleared).not.toHaveProperty("password");
+    expect(cleared).not.toHaveProperty("has_password");
+  });
+
+  it("validates ClickHouse URLs and numeric limits", () => {
+    const base = { ...emptyClickHouseDraft(), base_url: "https://clickhouse.example.com:8443" };
+    expect(sourceConfigIssues(emptyClickHouseDraft())).toEqual({ base_url: "required" });
+    expect(sourceConfigIssues(base)).toEqual({});
+    for (const valid of [
+      "http://clickhouse.example.com:8123",
+      "https://clickhouse.example.com",
+      "https://clickhouse.example.com:8443/prefix",
+      "http://192.0.2.10:8123",
+      "http://[::1]:8123",
+    ]) {
+      expect(sourceConfigIssues({ ...base, base_url: valid }), valid).toEqual({});
+      expect(isClickHouseBaseUrlValue(valid), valid).toBe(true);
+    }
+    for (const invalid of [
+      "",
+      "clickhouse.example.com:8123",
+      "FTP://clickhouse.example.com",
+      "HTTP://clickhouse.example.com:8123",
+      "http://",
+      "http://clickhouse.example.com:99999",
+      "http://clickhouse.example.com:8123?database=x",
+      "http://clickhouse.example.com:8123#frag",
+      "http://click house.example.com:8123",
+      "http://clickhouse.example.com:8123\n",
+      "http://clickhouse.example.com:8123\t",
+    ]) {
+      expect(sourceConfigIssues({ ...base, base_url: invalid }), invalid).toEqual({
+        base_url: invalid === "" ? "required" : "invalid_url",
+      });
+      expect(isClickHouseBaseUrlValue(invalid), invalid).toBe(false);
+    }
+    for (const credentials of [
+      "http://user:pass@clickhouse.example.com:8123",
+      "http://user@clickhouse.example.com:8123",
+      "https://@clickhouse.example.com:8443",
+    ]) {
+      expect(sourceConfigIssues({ ...base, base_url: credentials }), credentials).toEqual({
+        base_url: "credentials_not_allowed",
+      });
+    }
+    expect(sourceConfigIssues({ ...base, database: " ", username: "" })).toEqual({});
+    expect(sourceConfigIssues({ ...base, timeout_sec: 0 })).toEqual({ timeout_sec: "out_of_range" });
+    expect(sourceConfigIssues({ ...base, timeout_sec: 31 })).toEqual({ timeout_sec: "out_of_range" });
+    expect(sourceConfigIssues({ ...base, max_result_rows: 0 })).toEqual({ max_result_rows: "out_of_range" });
+    expect(sourceConfigIssues({ ...base, max_result_rows: 201 })).toEqual({ max_result_rows: "out_of_range" });
   });
 
   it("parses Alertmanager configs, migrating legacy base_url and preserving unknown keys", () => {
@@ -381,6 +545,17 @@ describe("structured source config", () => {
         JSON.stringify({ base_url: "https://nvr.example.com", mqtt_broker: "mosquitto.example.local", tracked_labels: [] }),
       ),
     ).toEqual({ primary: "https://nvr.example.com", detail: "mosquitto.example.local" });
+    expect(
+      sourceConfigSummary(
+        "clickhouse",
+        JSON.stringify({
+          base_url: "https://clickhouse.example.com:8443",
+          database: "observability",
+          username: "triage",
+          has_password: true,
+        }),
+      ),
+    ).toEqual({ primary: "https://clickhouse.example.com:8443", detail: "observability · triage" });
     expect(sourceConfigSummary("webhook", JSON.stringify({ display_name: "Home Assistant", default_severity: "Warning" }))).toEqual({ primary: "Home Assistant", detail: "Warning" });
   });
 });

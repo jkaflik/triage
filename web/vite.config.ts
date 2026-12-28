@@ -22,7 +22,9 @@ export default defineConfig(({ mode }) => {
         output: {
           manualChunks: (id) => {
             if (!id.includes("node_modules")) return undefined;
-            return /\/node_modules\/(react|react-dom|scheduler)\//.test(id) ? "react" : "vendor";
+            if (/\/node_modules\/(react|react-dom|scheduler)\//.test(id)) return "react";
+            if (/\/node_modules\/(@codemirror|@lezer|style-mod|w3c-keyname|crelt)\//.test(id)) return "codemirror";
+            return "vendor";
           },
         },
       },

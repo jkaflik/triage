@@ -7,6 +7,7 @@ import { ACTOR_TOKEN, ActorMention, interpolateActor } from "@/components/actor"
 import { Countdown, EscalationLadder, escalationState, useStepSummary } from "@/components/escalation";
 import { ActivityIndicator, SeverityLabel, StatusBadge, TestBadge, TimeAgo } from "@/components/incident-badges";
 import { IncidentCameraMedia } from "@/components/incident-camera-media";
+import { IncidentClickHouseCard } from "@/components/incident-clickhouse-card";
 import { IncidentPromqlCard } from "@/components/incident-promql-card";
 import { CommandButton, CopyButton, EmptyState, Facts, Loaded, Page, Panel, Picker } from "@/components/kit";
 import { Timeline } from "@/components/timeline";
@@ -527,6 +528,7 @@ function IncidentView({ detail }: { detail: IncidentDetail }) {
         <div className="flex min-w-0 flex-col gap-8">
           {showCamera && <IncidentCameraMedia incident={incident} />}
           {hasPromqlTrigger(incident) && <IncidentPromqlCard incident={incident} />}
+          {incident.source_type === "clickhouse" && <IncidentClickHouseCard incident={incident} />}
           <Loaded query={timeline}>
             {(events) => <Timeline events={events} attempts={detail.delivery_attempts} composer={<NoteComposer incidentId={incident.id} />} />}
           </Loaded>

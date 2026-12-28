@@ -20,4 +20,24 @@ public enum DisplayText {
         if line.isEmpty { return fallback }
         return line.count <= limit ? line : line.prefix(limit - 1).trimmingCharacters(in: .whitespaces) + "…"
     }
+
+    /// Human-readable source name for headers and lists.
+    public static func sourceLabel(for sourceType: String) -> String {
+        switch sourceType {
+        case "frigate": "Frigate"
+        case "alertmanager": "Alertmanager"
+        case "clickhouse": "ClickHouse"
+        default: sourceType.prefix(1).uppercased() + sourceType.dropFirst()
+        }
+    }
+
+    /// SF Symbol name for an incident's alert source.
+    public static func sourceSymbol(for sourceType: String) -> String {
+        switch sourceType {
+        case "frigate": "video.fill"
+        case "alertmanager": "server.rack"
+        case "clickhouse": "cylinder.split.1x2"
+        default: "dot.radiowaves.left.and.right"
+        }
+    }
 }

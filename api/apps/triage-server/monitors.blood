@@ -1,0 +1,1267 @@
+namespace triage.server
+
+// Generic Source Monitor Engine:
+// - Source-agnostic monitor DTOs and input validation (adapter spec dispatch by source_type)
+// - Single-pass bounded template rendering, escaped correlation keys, fail-safe error sanitization
+// - Shared per-monitor hysteresis state machine (for_consecutive / clear_after_misses)
+// - Preview sample signal rendering with identical logic to live evaluation
+// - Background scheduler loop dispatching jobs to source adapters by source_type
+
+priv const MONITOR_MAX_TEMPLATE_BYTES: u64 = 1024u64
+priv const MONITOR_MAX_RENDER_BYTES: u64 = 512u64
+priv const MONITOR_MAX_ERROR_BYTES: u64 = 240u64
+priv const MONITOR_MAX_PREVIEW_SIGNALS: u64 = 20u64
+priv const MONITOR_MAX_STATIC_ATTRIBUTES: u64 = 32u64
+priv const MONITOR_MAX_STATIC_KEY_BYTES: u64 = 64u64
+priv const MONITOR_MAX_STATIC_VALUE_BYTES: u64 = 512u64
+priv const MONITOR_POLL_STEP_MS: i64 = 1_000
+
+// ---------------------------------------------------------------------------
+// Capabilities & DTOs
+// ---------------------------------------------------------------------------
+
+/// Returns whether a source adapter implements monitor specs/evaluation.
+pub fn source_supports_monitors(source_type: str) -> bool {
+    match std.text.ascii_lower_str(source_type.trim()) {
+        "clickhouse" => true,
+        _ => false,
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MonitorUpsertInput {
+    pub id: str = "",
+    pub source_type: str = "",
+    pub source_id: str = "default",
+    pub name: str = "",
+    pub enabled: bool = true,
+    pub interval_sec: i64 = 60,
+    pub for_consecutive: i64 = 1,
+    pub clear_after_misses: i64 = 1,
+    pub severity: str = "High",
+    pub title_template: str = "",
+    pub summary_template: str = "",
+    pub static_attributes: Map<str, str> = Map.new(),
+    pub spec_json: str = "{}",
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MonitorView {
+    pub id: str,
+    pub source_type: str,
+    pub source_id: str,
+    pub name: str,
+    pub enabled: bool,
+    pub interval_sec: i64,
+    pub for_consecutive: i64,
+    pub clear_after_misses: i64,
+    pub severity: str,
+    pub title_template: str,
+    pub summary_template: str,
+    pub static_attributes: Map<str, str>,
+    pub spec_json: str,
+    pub updated_at_ms: i64,
+    pub active_alerts: u64 = 0u64,
+    pub last_run_at_ms: i64 = 0,
+    pub last_ok_at_ms: i64 = 0,
+    pub last_duration_ms: i64 = 0,
+    pub last_match_count: u64 = 0u64,
+    pub last_error: str = "",
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MonitorPreviewInput {
+    pub source_type: str = "",
+    pub source_id: str = "default",
+    pub id: str = "",
+    pub name: str = "",
+    pub severity: str = "High",
+    pub title_template: str = "",
+    pub summary_template: str = "",
+    pub static_attributes: Map<str, str> = Map.new(),
+    pub spec_json: str = "{}",
+    pub max_rows: u64 = 50u64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MonitorPreviewSampleSignal {
+    pub correlation_key: str,
+    pub severity: str,
+    pub title: str,
+    pub summary: str,
+    pub attributes: Map<str, str>,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MonitorPreviewResult {
+    pub ok: bool = false,
+    pub source_type: str = "",
+    pub duration_ms: i64 = 0,
+    pub would_fire: bool = false,
+    pub match_count: u64 = 0u64,
+    pub truncated: bool = false,
+    pub sample_signals: Vec<MonitorPreviewSampleSignal> = [],
+    pub result_json: str = "{}",
+    pub error: str = "",
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MonitorRuntimeState {
+    pub active_keys: Map<str, i64> = Map.new(),
+    pub pending_keys: Map<str, i64> = Map.new(),
+    pub miss_counts: Map<str, i64> = Map.new(),
+    pub last_run_at_ms: i64 = 0,
+    pub last_ok_at_ms: i64 = 0,
+    pub last_duration_ms: i64 = 0,
+    pub last_match_count: u64 = 0u64,
+    pub last_error: str = "",
+    pub last_context_json: str = "",
+}
+
+pub fn monitor_state_key(monitor_id: str) -> str {
+    "monitor:${monitor_id}"
+}
+
+// ---------------------------------------------------------------------------
+// Generic evaluation outcome
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct MonitorMatch {
+    /// Empty for a monitor-level alert, or an adapter-escaped tuple of correlation values.
+    pub group_key: str,
+    pub severity_override: Option<triage.core.Severity>,
+    /// Adapter-supplied variables used for single-pass `{{var}}` rendering and signal attributes.
+    pub variables: Map<str, str>,
+    pub default_title: str,
+    pub default_summary: str,
+}
+
+@derive(Eq, Show)
+pub enum MonitorEvalOutcome {
+    Complete {
+        matches: Vec<MonitorMatch>,
+        summary_count: u64,
+        context_json: str,
+    },
+    Partial {
+        matches: Vec<MonitorMatch>,
+        summary_count: u64,
+        context_json: str,
+    },
+    Failed {
+        error: str,
+        context_json: str,
+    },
+}
+
+// ---------------------------------------------------------------------------
+// Shared rendering, keys, and error sanitization
+// ---------------------------------------------------------------------------
+
+fn monitor_truncate_text(s: str, max_bytes: u64) -> str {
+    if max_bytes == 0u64 || s.len() <= max_bytes {
+        return s.clone()
+    }
+    let cut = s.floor_char_boundary(max_bytes)
+    s[0u64..cut].clone()
+}
+
+fn monitor_append_bounded(mut out: str, s: str, cap: u64) {
+    let remain = if out.len() >= cap { 0u64 } else { cap - out.len() }
+    if remain == 0u64 {
+        return
+    }
+    if s.len() <= remain {
+        out.push(s)
+    } else {
+        let cut = s.floor_char_boundary(remain)
+        out.push(s[0u64..cut].clone())
+    }
+}
+
+/// Single-pass, bounded (1024-byte) template expansion. Substituted values are appended
+/// literally and never re-scanned for placeholders.
+pub fn render_monitor_template(template: str, attrs: Map<str, str>) -> str {
+    let out = ""
+    let total = template.len()
+    let pos: u64 = 0u64
+    while pos < total && out.len() < MONITOR_MAX_TEMPLATE_BYTES {
+        let open_pos: u64 = try {
+            template.find_from("{{", pos)?
+        } catch {
+            NotFound => total,
+        }
+        if open_pos > pos {
+            monitor_append_bounded(mut out, template[pos..open_pos].clone(), MONITOR_MAX_TEMPLATE_BYTES)
+            pos = open_pos
+            if out.len() >= MONITOR_MAX_TEMPLATE_BYTES {
+                break
+            }
+        }
+        if pos >= total {
+            break
+        }
+        let close_opt: Option<u64> = try {
+            .Some(template.find_from("}}", pos + 2u64)?)
+        } catch {
+            NotFound => .None,
+        }
+        match close_opt {
+            .Some(close) => {
+                let key = template[(pos + 2u64)..close].clone()
+                match attrs.lookup(key) {
+                    .Some(val) => monitor_append_bounded(mut out, val.clone(), MONITOR_MAX_TEMPLATE_BYTES),
+                    .None => monitor_append_bounded(mut out, template[pos..(close + 2u64)].clone(), MONITOR_MAX_TEMPLATE_BYTES),
+                }
+                pos = close + 2u64
+            },
+            .None => {
+                monitor_append_bounded(mut out, template[pos..total].clone(), MONITOR_MAX_TEMPLATE_BYTES)
+                pos = total
+            },
+        }
+    }
+    out
+}
+
+/// Escapes a raw correlation tuple key/value so reserved separators (`%`, `|`, `=`) remain unambiguous.
+pub fn monitor_escape_key_part(raw: str) -> str {
+    let out = ""
+    for ch in raw.chars() {
+        if ch == 37u32 {
+            out.push("%25")
+        } else if ch == 124u32 {
+            out.push("%7C")
+        } else if ch == 61u32 {
+            out.push("%3D")
+        } else {
+            std.text.push_scalar(mut out, ch)
+        }
+    }
+    out
+}
+
+/// Builds the canonical monitor correlation key. `source_type`, `source_id`, and `monitor_id`
+/// are validated slugs; `group_key` must already be escaped by the adapter.
+pub fn monitor_correlation_key(
+    source_type: str,
+    source_id: str,
+    monitor_id: str,
+    group_key: str,
+) -> str {
+    let base = "mon:${source_type}:${source_id}:${monitor_id}"
+    if group_key.is_empty() {
+        base
+    } else {
+        "${base}:${group_key}"
+    }
+}
+
+/// Sanitizes an upstream error body: collapses/strips control characters, drops content
+/// following sensitive auth header markers, and caps at 240 bytes.
+pub fn sanitize_upstream_error(raw: str) -> str {
+    let out = ""
+    let prev_space = false
+    for ch in raw.chars() {
+        if ch == 10u32 || ch == 13u32 || ch == 9u32 || ch == 32u32 {
+            if !prev_space && !out.is_empty() {
+                out.push(" ")
+                prev_space = true
+            }
+        } else if ch >= 32u32 && ch != 127u32 && !(ch >= 128u32 && ch <= 159u32) {
+            std.text.push_scalar(mut out, ch)
+            prev_space = false
+        }
+    }
+    let clean = out.trim().clone()
+    let lower = std.text.ascii_lower_str(clean.clone())
+    let cut_pos: Option<u64> = .None
+    let markers = ["authorization", "proxy-authorization", "x-clickhouse-key", "x-clickhouse-user"]
+    for marker in markers {
+        let idx_opt: Option<u64> = try { .Some(lower.find(marker)?) } catch {
+            NotFound => .None,
+        }
+        if idx_opt is .Some(idx) {
+            match cut_pos {
+                .Some(cur) => if idx < cur { cut_pos = .Some(idx) },
+                .None => { cut_pos = .Some(idx) },
+            }
+        }
+    }
+    let bounded = match cut_pos {
+        .Some(pos) => clean[0u64..pos].clone().trim().clone(),
+        .None => clean,
+    }
+    monitor_truncate_text(bounded, MONITOR_MAX_ERROR_BYTES)
+}
+
+// ---------------------------------------------------------------------------
+// Validation
+// ---------------------------------------------------------------------------
+
+fn monitor_has_control_chars(s: str) -> bool {
+    for ch in s.chars() {
+        if ch < 32u32 || ch == 127u32 {
+            return true
+        }
+    }
+    false
+}
+
+fn monitor_is_valid_slug(s: str, max_len: u64) -> bool {
+    if s.is_empty() || s.len() > max_len {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let is_alpha = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+        let is_digit = b >= 48u8 && b <= 57u8
+        let is_mark = b == 46u8 || b == 45u8 || b == 95u8
+        if !(is_alpha || is_digit || is_mark) {
+            return false
+        }
+    }
+    true
+}
+
+fn monitor_clamp_i64(v: i64, lo: i64, hi: i64) -> i64 {
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+fn monitor_severity_label(sev: triage.core.Severity) -> str {
+    match sev {
+        .Info => "Info",
+        .Warning => "Warning",
+        .High => "High",
+        .Critical => "Critical",
+    }
+}
+
+fn monitor_parse_severity(raw: str) -> Option<triage.core.Severity> {
+    let lower = std.text.ascii_lower_str(raw.trim())
+    triage.core.severity_from_str(lower)
+}
+
+fn monitor_severity(monitor: MonitorUpsertInput) -> triage.core.Severity {
+    match monitor_parse_severity(monitor.severity) {
+        .Some(s) => s,
+        .None => .High,
+    }
+}
+
+/// Validates and normalizes a generic monitor upsert input, dispatching `spec_json`
+/// validation by `source_type` and storing the normalized adapter spec JSON.
+pub fn validate_monitor_input(input: MonitorUpsertInput) -> Result<MonitorUpsertInput, str> {
+    if !monitor_is_valid_slug(input.id.clone(), 128u64) {
+        return .Err("monitor.id is required and must be 1-128 characters of [a-zA-Z0-9._-]")
+    }
+    let id_lower = std.text.ascii_lower_str(input.id.clone())
+    if id_lower == "new" || id_lower == "preview" {
+        return .Err("monitor.id '${input.id}' is reserved")
+    }
+    let source_type = std.text.ascii_lower_str(input.source_type.trim())
+    if !source_supports_monitors(source_type.clone()) {
+        return .Err("monitor.source_type is not supported")
+    }
+    if !monitor_is_valid_slug(input.source_id.clone(), 128u64) {
+        return .Err("monitor.source_id is required and must be 1-128 characters of [a-zA-Z0-9._-]")
+    }
+    let name = input.name.trim().clone()
+    if name.is_empty() || name.len() > 120u64 {
+        return .Err("monitor.name is required (max 120 characters)")
+    }
+    if monitor_has_control_chars(name.clone()) {
+        return .Err("monitor.name contains invalid control characters")
+    }
+    if input.interval_sec < 10 || input.interval_sec > 86_400 {
+        return .Err("monitor.interval_sec must be between 10 and 86400")
+    }
+    if input.for_consecutive < 1 || input.for_consecutive > 100 {
+        return .Err("monitor.for_consecutive must be between 1 and 100")
+    }
+    if input.clear_after_misses < 1 || input.clear_after_misses > 100 {
+        return .Err("monitor.clear_after_misses must be between 1 and 100")
+    }
+    let severity = match monitor_parse_severity(input.severity) {
+        .Some(s) => monitor_severity_label(s),
+        .None => return .Err("monitor.severity must be one of Info, Warning, High, Critical"),
+    }
+    if input.static_attributes.len() > MONITOR_MAX_STATIC_ATTRIBUTES {
+        return .Err("monitor.static_attributes supports at most 32 entries")
+    }
+    let normalized_attrs: Map<str, str> = Map.new()
+    let attr_keys = input.static_attributes.keys_view()
+    for i in 0..attr_keys.len() {
+        let raw_key = attr_keys[i].clone()
+        let key = raw_key.trim().clone()
+        if key.is_empty() {
+            return .Err("monitor.static_attributes keys must be non-empty")
+        }
+        if key.len() > MONITOR_MAX_STATIC_KEY_BYTES {
+            return .Err("monitor.static_attributes keys must be at most 64 bytes")
+        }
+        if monitor_has_control_chars(key.clone()) {
+            return .Err("monitor.static_attributes keys contain invalid control characters")
+        }
+        let value = match input.static_attributes.lookup(raw_key) {
+            .Some(v) => v,
+            .None => "",
+        }
+        if value.len() > MONITOR_MAX_STATIC_VALUE_BYTES {
+            return .Err("monitor.static_attributes values must be at most 512 bytes")
+        }
+        if monitor_has_control_chars(value.clone()) {
+            return .Err("monitor.static_attributes values contain invalid control characters")
+        }
+        normalized_attrs.insert(key, value)
+    }
+    let spec_json = if source_type == "clickhouse" {
+        match validate_clickhouse_monitor_spec_json(input.spec_json.clone()) {
+            .Ok((_, normalized)) => normalized,
+            .Err(msg) => return .Err(msg),
+        }
+    } else {
+        return .Err("monitor.source_type is not supported")
+    }
+    .Ok(MonitorUpsertInput {
+        id: input.id.clone(),
+        source_type,
+        source_id: input.source_id.clone(),
+        name,
+        enabled: input.enabled,
+        interval_sec: input.interval_sec,
+        for_consecutive: input.for_consecutive,
+        clear_after_misses: input.clear_after_misses,
+        severity,
+        title_template: input.title_template.clone(),
+        summary_template: input.summary_template.clone(),
+        static_attributes: normalized_attrs,
+        spec_json,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Signal construction & evaluation application
+// ---------------------------------------------------------------------------
+
+fn monitor_merged_attributes(monitor: MonitorUpsertInput, matched: MonitorMatch) -> Map<str, str> {
+    let attrs = monitor.static_attributes.clone()
+    let var_keys = matched.variables.keys_view()
+    for i in 0..var_keys.len() {
+        let key = var_keys[i].clone()
+        if matched.variables.lookup(key.clone()) is .Some(val) {
+            attrs.insert(key, val)
+        }
+    }
+    attrs.insert("monitor_id", monitor.id.clone())
+    attrs.insert("monitor_name", monitor.name.clone())
+    attrs.insert("monitor_source_type", monitor.source_type.clone())
+    attrs.insert("monitor_source_id", monitor.source_id.clone())
+    attrs
+}
+
+fn monitor_build_signal(
+    monitor: MonitorUpsertInput,
+    matched: MonitorMatch,
+    kind: triage.core.SignalKind,
+    occurred_at_ms: i64,
+) -> triage.core.Signal {
+    let attrs = monitor_merged_attributes(monitor, matched)
+    let default_title = matched.default_title.trim().clone()
+    let default_summary = matched.default_summary.trim().clone()
+    let fallback_title = if !default_title.is_empty() {
+        default_title
+    } else if !monitor.name.trim().is_empty() {
+        monitor.name.trim().clone()
+    } else {
+        monitor.id.clone()
+    }
+    let fallback_summary = if !default_summary.is_empty() {
+        default_summary
+    } else if !monitor.name.trim().is_empty() {
+        "${monitor.name.trim()} matched"
+    } else {
+        "Monitor ${monitor.id} matched"
+    }
+    let title = if !monitor.title_template.trim().is_empty() {
+        let rendered = triage.core.sanitize_plain_text(
+            render_monitor_template(monitor.title_template.clone(), attrs.clone()),
+            MONITOR_MAX_RENDER_BYTES,
+        )
+        if !rendered.is_empty() { rendered } else { fallback_title.clone() }
+    } else {
+        fallback_title.clone()
+    }
+    let summary = if !monitor.summary_template.trim().is_empty() {
+        let rendered = triage.core.sanitize_plain_text(
+            render_monitor_template(monitor.summary_template.clone(), attrs.clone()),
+            MONITOR_MAX_RENDER_BYTES,
+        )
+        if !rendered.is_empty() { rendered } else { fallback_summary.clone() }
+    } else {
+        fallback_summary.clone()
+    }
+    let severity = match matched.severity_override {
+        .Some(s) => s,
+        .None => monitor_severity(monitor),
+    }
+    let key = monitor_correlation_key(
+        monitor.source_type.clone(),
+        monitor.source_id.clone(),
+        monitor.id.clone(),
+        matched.group_key.clone(),
+    )
+    triage.core.Signal {
+        source_type: monitor.source_type.clone(),
+        source_id: monitor.source_id.clone(),
+        correlation_key: key,
+        kind,
+        severity,
+        title,
+        summary,
+        attributes: attrs,
+        evidence_refs: [],
+        occurred_at_ms,
+        is_test: false,
+    }
+}
+
+fn monitor_clear_signal(monitor: MonitorUpsertInput, key: str, now_ms: i64) -> triage.core.Signal {
+    let attrs = monitor.static_attributes.clone()
+    attrs.insert("monitor_id", monitor.id.clone())
+    attrs.insert("monitor_name", monitor.name.clone())
+    attrs.insert("monitor_source_type", monitor.source_type.clone())
+    attrs.insert("monitor_source_id", monitor.source_id.clone())
+    let name = monitor.name.trim()
+    let title = if !name.is_empty() { name.clone() } else { monitor.id.clone() }
+    triage.core.Signal {
+        source_type: monitor.source_type.clone(),
+        source_id: monitor.source_id.clone(),
+        correlation_key: key.clone(),
+        kind: .Clear,
+        severity: monitor_severity(monitor),
+        title: title.clone(),
+        summary: "Monitor ${title} cleared",
+        attributes: attrs,
+        evidence_refs: [],
+        occurred_at_ms: now_ms,
+        is_test: false,
+    }
+}
+
+/// Renders preview sample signals using the exact same logic as live evaluation.
+pub fn build_monitor_preview_signals(
+    monitor: MonitorUpsertInput,
+    matches: Vec<MonitorMatch>,
+) -> Vec<MonitorPreviewSampleSignal> {
+    let out: Vec<MonitorPreviewSampleSignal> = []
+    let seen: Set<str> = Set.new()
+    for i in 0..matches.len() {
+        if out.len() >= MONITOR_MAX_PREVIEW_SIGNALS {
+            break
+        }
+        let sig = monitor_build_signal(monitor, matches[i], .Trigger, 0)
+        if seen.contains(sig.correlation_key.clone()) {
+            continue
+        }
+        seen.insert(sig.correlation_key.clone())
+        out.push(MonitorPreviewSampleSignal {
+            correlation_key: sig.correlation_key.clone(),
+            severity: monitor_severity_label(sig.severity),
+            title: sig.title.clone(),
+            summary: sig.summary.clone(),
+            attributes: sig.attributes.clone(),
+        })
+    }
+    out
+}
+
+/// Applies an adapter evaluation outcome through the shared per-monitor hysteresis state machine.
+/// - Failed is fail-safe: active/pending/miss state is preserved and no signals are emitted.
+/// - Partial never increments miss counts or clears active keys that were not observed in the page.
+/// - Complete resets unseen pending streaks and clears active keys after `clear_after_misses`.
+/// - `for_consecutive` delays Trigger until a key matches on that many consecutive ticks.
+pub fn apply_monitor_evaluation(
+    monitor: MonitorUpsertInput,
+    prev_state: MonitorRuntimeState,
+    outcome: MonitorEvalOutcome,
+    duration_ms: i64,
+    now_ms: i64,
+) -> (MonitorRuntimeState, Vec<triage.core.Signal>) {
+    let signals: Vec<triage.core.Signal> = []
+    let complete: bool = true
+    let matches: Vec<MonitorMatch> = []
+    let summary_count: u64 = 0u64
+    let context_json: str = ""
+    match outcome {
+        .Failed { error, context_json: failed_context } => {
+            let next_context = if !failed_context.is_empty() {
+                failed_context.clone()
+            } else {
+                prev_state.last_context_json.clone()
+            }
+            let next_state = MonitorRuntimeState {
+                last_run_at_ms: now_ms,
+                last_duration_ms: duration_ms,
+                last_error: sanitize_upstream_error(error.clone()),
+                last_context_json: next_context,
+                ..prev_state.clone()
+            }
+            return (next_state, signals)
+        },
+        .Complete { matches: m, summary_count: sc, context_json: cj } => {
+            complete = true
+            matches = m.clone()
+            summary_count = sc
+            context_json = cj.clone()
+        },
+        .Partial { matches: m, summary_count: sc, context_json: cj } => {
+            complete = false
+            matches = m.clone()
+            summary_count = sc
+            context_json = cj.clone()
+        },
+    }
+
+    let for_consecutive = monitor_clamp_i64(monitor.for_consecutive, 1, 100)
+    let clear_after_misses = monitor_clamp_i64(monitor.clear_after_misses, 1, 100)
+    let next_active: Map<str, i64> = prev_state.active_keys.clone()
+    let next_pending: Map<str, i64> = prev_state.pending_keys.clone()
+    let next_miss: Map<str, i64> = prev_state.miss_counts.clone()
+
+    let matched_keys: Set<str> = Set.new()
+    for i in 0..matches.len() {
+        let key = monitor_correlation_key(
+            monitor.source_type,
+            monitor.source_id,
+            monitor.id,
+            matches[i].group_key,
+        )
+        matched_keys.insert(key)
+    }
+
+    if complete {
+        let prev_pending_keys = prev_state.pending_keys.keys_view()
+        for i in 0..prev_pending_keys.len() {
+            let key = prev_pending_keys[i].clone()
+            if !matched_keys.contains(key.clone()) {
+                let _ = next_pending.remove(key)
+            }
+        }
+    }
+
+    let processed: Set<str> = Set.new()
+    for i in 0..matches.len() {
+        let match_item = matches[i].clone()
+        let key = monitor_correlation_key(
+            monitor.source_type,
+            monitor.source_id,
+            monitor.id,
+            match_item.group_key,
+        )
+        if processed.contains(key.clone()) {
+            continue
+        }
+        processed.insert(key.clone())
+        let candidate = monitor_build_signal(monitor, match_item, .Trigger, now_ms)
+        if next_active.contains(key.clone()) {
+            let out_sig = candidate.clone()
+            out_sig.kind = .Update
+            out_sig.occurred_at_ms = now_ms
+            signals.push(out_sig)
+            next_active.insert(key.clone(), now_ms)
+            let _ = next_miss.remove(key.clone())
+            let _ = next_pending.remove(key.clone())
+        } else {
+            let prev_count = next_pending.lookup(key.clone()) ?? 0
+            let next_count = prev_count + 1
+            if next_count >= for_consecutive {
+                let _ = next_pending.remove(key.clone())
+                let _ = next_miss.remove(key.clone())
+                next_active.insert(key.clone(), now_ms)
+                signals.push(candidate)
+            } else {
+                next_pending.insert(key.clone(), next_count)
+            }
+        }
+    }
+
+    if complete {
+        let prev_active_keys = prev_state.active_keys.keys_view()
+        for i in 0..prev_active_keys.len() {
+            let key = prev_active_keys[i].clone()
+            if matched_keys.contains(key.clone()) {
+                continue
+            }
+            let prev_misses = prev_state.miss_counts.lookup(key.clone()) ?? 0
+            let misses = prev_misses + 1
+            if misses >= clear_after_misses {
+                let _ = next_active.remove(key.clone())
+                let _ = next_miss.remove(key.clone())
+                let _ = next_pending.remove(key.clone())
+                signals.push(monitor_clear_signal(monitor, key, now_ms))
+            } else {
+                next_miss.insert(key.clone(), misses)
+            }
+        }
+    }
+
+    let next_context = if !context_json.is_empty() {
+        context_json
+    } else {
+        prev_state.last_context_json.clone()
+    }
+    let next_state = MonitorRuntimeState {
+        active_keys: next_active,
+        pending_keys: next_pending,
+        miss_counts: next_miss,
+        last_run_at_ms: now_ms,
+        last_ok_at_ms: now_ms,
+        last_duration_ms: duration_ms,
+        last_match_count: summary_count,
+        last_error: "",
+        last_context_json: next_context,
+    }
+    (next_state, signals)
+}
+
+// ---------------------------------------------------------------------------
+// Generic background poller
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct MonitorPollJob {
+    pub source_type: str,
+    pub source_id: str,
+    pub source_config_json: str,
+    pub monitor: MonitorUpsertInput,
+}
+
+@derive(Eq, Show)
+pub struct MonitorPollerSnapshot {
+    pub config_ver: u64 = 0u64,
+    pub jobs: Vec<MonitorPollJob> = [],
+}
+
+@derive(Eq, Show)
+pub struct MonitorPollResult {
+    pub config_ver: u64,
+    pub source_type: str,
+    pub source_id: str,
+    pub monitor_id: str,
+    pub duration_ms: i64,
+    pub polled_at_ms: i64,
+    pub outcome: MonitorEvalOutcome,
+}
+
+fn monitor_mono_ms() -> i64 needs { std.sys.Clock } {
+    (std.sys.Clock.now() / 1_000_000u64).to_i64()
+}
+
+fn monitor_wall_ms() -> i64 needs { std.sys.Clock } {
+    let ts = std.sys.Clock.wall()
+    ts.ns / 1_000_000
+}
+
+fn monitor_job_key(job: MonitorPollJob) -> str {
+    "${job.source_type}:${job.source_id}:${job.monitor.id}"
+}
+
+fn monitor_job_fingerprint(job: MonitorPollJob) -> str {
+    "${job.monitor.interval_sec}|${job.monitor.spec_json.len()}|${job.monitor.spec_json}|${job.source_config_json.len()}|${job.source_config_json}"
+}
+
+@derive(Eq, Show)
+priv struct MonitorScheduleEntry {
+    pub due_at_ms: i64,
+    pub fingerprint: str,
+}
+
+/// Runs the generic source monitor poller until the enclosing task scope is cancelled.
+/// Reads the current job snapshot from `snapshot_box` on every tick and emits poll results
+/// non-blockingly on `result_sink` (dropping results if the bounded channel is full).
+/// Hot reloads preserve schedules for unchanged jobs and reset only added/modified jobs.
+pub fn run_monitor_poller_loop(
+    snapshot_box: view std.sync.Mutex<MonitorPollerSnapshot>,
+    move result_sink: std.sync.Sink<MonitorPollResult>,
+    cancel: std.tasks.CancelToken,
+) needs { std.tasks.Tasks, http.Client, std.sys.Clock } {
+    defer {
+        std.sync.Sink.release(move result_sink)
+    }
+    let schedules: Map<str, MonitorScheduleEntry> = Map.new()
+    let last_ver: u64 = 0u64
+    while !cancel.is_cancelled() {
+        let snap = snapshot_box.with { s => s.clone() }
+        if snap.config_ver != last_ver {
+            let current_fps: Map<str, str> = Map.new()
+            for job in snap.jobs {
+                current_fps.insert(monitor_job_key(job.clone()), monitor_job_fingerprint(job.clone()))
+            }
+            let stale_keys: Vec<str> = []
+            let existing_keys = schedules.keys_view()
+            for i in 0..existing_keys.len() {
+                let k = existing_keys[i].clone()
+                let keep: bool = match (current_fps.lookup(k.clone()), schedules.lookup(k.clone())) {
+                    (.Some(fp), .Some(entry)) => fp == entry.fingerprint,
+                    _ => false,
+                }
+                if !keep {
+                    stale_keys.push(k)
+                }
+            }
+            for k in stale_keys {
+                let _ = schedules.remove(k)
+            }
+            last_ver = snap.config_ver
+        }
+        let now_mono_ms = monitor_mono_ms()
+        for job in snap.jobs {
+            if !job.monitor.enabled {
+                continue
+            }
+            let key = monitor_job_key(job.clone())
+            let fingerprint = monitor_job_fingerprint(job.clone())
+            let due = match schedules.lookup(key.clone()) {
+                .Some(entry) => if entry.fingerprint == fingerprint.clone() {
+                    entry.due_at_ms
+                } else {
+                    0
+                },
+                .None => 0,
+            }
+            if now_mono_ms < due {
+                continue
+            }
+            let interval_sec = if job.monitor.interval_sec < 1 {
+                1
+            } else {
+                job.monitor.interval_sec
+            }
+            schedules.insert(key, MonitorScheduleEntry {
+                due_at_ms: now_mono_ms + interval_sec * 1000,
+                fingerprint: fingerprint.clone(),
+            })
+            let polled_at_ms = monitor_wall_ms()
+            let (outcome, duration_ms): (MonitorEvalOutcome, i64) = if job.source_type.trim() == "clickhouse" {
+                execute_and_evaluate_clickhouse_job(job.clone(), polled_at_ms)
+            } else {
+                (
+                    MonitorEvalOutcome.Failed {
+                        error: "Unsupported monitor source_type '${job.source_type}'",
+                        context_json: "",
+                    },
+                    0,
+                )
+            }
+            let result = MonitorPollResult {
+                config_ver: snap.config_ver,
+                source_type: job.source_type.clone(),
+                source_id: job.source_id.clone(),
+                monitor_id: job.monitor.id.clone(),
+                duration_ms,
+                polled_at_ms,
+                outcome,
+            }
+            match std.sync.Sink.try_send(result_sink, move result) {
+                .Ok(_) => {},
+                .Err(.Closed { item: _ }) => return,
+                .Err(.Full { item: _ }) => {},
+            }
+        }
+        let _ = try {
+            std.tasks.sleep(std.time.millis(MONITOR_POLL_STEP_MS))?
+            true
+        } catch {
+            std.tasks.Cancelled => return,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests
+// ---------------------------------------------------------------------------
+
+test "monitors validate input, normalize severity and spec JSON, and dispatch adapter specs" {
+    assert source_supports_monitors("clickhouse")
+    assert source_supports_monitors(" ClickHouse ")
+    assert !source_supports_monitors("postgres")
+    assert monitor_state_key("err-rate") == "monitor:err-rate"
+
+    let valid = MonitorUpsertInput {
+        id: "clickhouse.high-errors_v1",
+        source_type: " ClickHouse ",
+        source_id: "prod-ch",
+        name: "  High errors  ",
+        interval_sec: 10,
+        for_consecutive: 3,
+        clear_after_misses: 2,
+        severity: "warning",
+        title_template: "{{service}} errors",
+        summary_template: "{{service}} has {{row_count}} rows",
+        static_attributes: {
+            let m: Map<str, str> = Map.new()
+            m.insert(" team ", " core ")
+            m
+        },
+        spec_json: "{\"sql\":\"  SELECT 1  \",\"eval_mode\":\" rows \",\"threshold_op\":\" >= \",\"threshold_value\":2,\"value_column\":\" \",\"correlation_columns\":[\" svc \",\"svc\",\"\"]}",
+        ..MonitorUpsertInput {}
+    }
+    let validated = match validate_monitor_input(valid) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    assert validated.source_type == "clickhouse"
+    assert validated.name == "High errors"
+    assert validated.severity == "Warning"
+    assert validated.static_attributes.lookup("team") == .Some(" core ")
+    assert !validated.spec_json.contains(" svc ")
+    let spec = try { std.json.decode<ClickHouseMonitorSpec>(validated.spec_json)? } catch {
+        std.json.Bad { .. } => {
+            assert false
+            return
+        },
+    }
+    assert spec.sql == "SELECT 1"
+    assert spec.eval_mode == "rows"
+    assert spec.threshold_op == ">="
+    assert spec.threshold_value == 2.0
+    assert spec.value_column == ""
+    assert spec.correlation_columns.len() == 1u64
+    assert spec.correlation_columns[0] == "svc"
+
+    let base = validated.clone()
+    let long_id = ""
+    while long_id.len() < 129u64 {
+        long_id.push("x")
+    }
+    assert validate_monitor_input(MonitorUpsertInput { id: "bad id", ..base.clone() }) is .Err(_)
+    assert validate_monitor_input(MonitorUpsertInput { id: " padded", ..base.clone() }) is .Err(_)
+    assert validate_monitor_input(MonitorUpsertInput { id: long_id, ..base.clone() }) is .Err(_)
+    let reserved_new = validate_monitor_input(MonitorUpsertInput { id: "new", ..base.clone() })
+    assert reserved_new is .Err(_)
+    match reserved_new {
+        .Err(msg) => assert msg.contains("reserved"),
+        .Ok(_) => assert false,
+    }
+    assert validate_monitor_input(MonitorUpsertInput { id: "NEW", ..base.clone() }) is .Err(_)
+    let reserved_preview = validate_monitor_input(MonitorUpsertInput { id: "preview", ..base.clone() })
+    assert reserved_preview is .Err(_)
+    match reserved_preview {
+        .Err(msg) => assert msg.contains("reserved"),
+        .Ok(_) => assert false,
+    }
+    assert validate_monitor_input(MonitorUpsertInput { id: "PrEvIeW", ..base.clone() }) is .Err(_)
+    assert validate_monitor_input(MonitorUpsertInput { source_type: "postgres", ..base.clone() }) is .Err(_)
+    assert validate_monitor_input(MonitorUpsertInput { source_id: "", ..base.clone() }) is .Err(_)
+    assert validate_monitor_input(MonitorUpsertInput { name: "  ", ..base.clone() }) is .Err(_)
+    assert validate_monitor_input(MonitorUpsertInput { interval_sec: 9, ..base.clone() }) is .Err(_)
+    assert validate_monitor_input(MonitorUpsertInput { interval_sec: 86_401, ..base.clone() }) is .Err(_)
+    assert validate_monitor_input(MonitorUpsertInput { for_consecutive: 0, ..base.clone() }) is .Err(_)
+    assert validate_monitor_input(MonitorUpsertInput { clear_after_misses: 101, ..base.clone() }) is .Err(_)
+    assert validate_monitor_input(MonitorUpsertInput { severity: "urgent", ..base.clone() }) is .Err(_)
+    assert validate_monitor_input(MonitorUpsertInput { spec_json: "{\"sql\":\"   \"}", ..base.clone() }) is .Err(_)
+
+    let too_many = MonitorUpsertInput {
+        static_attributes: {
+            let m: Map<str, str> = Map.new()
+            for i in 0..33u64 {
+                m.insert("k${i}", "v")
+            }
+            m
+        },
+        ..base.clone()
+    }
+    assert validate_monitor_input(too_many) is .Err(_)
+}
+
+test "monitors render templates single-pass bounded and escape correlation keys" {
+    let attrs: Map<str, str> = Map.new()
+    attrs.insert("a", "{{b}}")
+    attrs.insert("b", "X")
+    let rendered = render_monitor_template("{{a}}-{{b}}", attrs.clone())
+    assert rendered == "{{b}}-X"
+    assert rendered != "X-X"
+
+    let big = ""
+    while big.len() < 2048u64 {
+        big.push("x")
+    }
+    let big_attrs: Map<str, str> = Map.new()
+    big_attrs.insert("v", big)
+    assert render_monitor_template("{{v}}", big_attrs).len() == 1024u64
+
+    assert monitor_escape_key_part("a=b|c%") == "a%3Db%7Cc%25"
+    assert monitor_correlation_key("clickhouse", "prod", "errs", "") == "mon:clickhouse:prod:errs"
+    assert monitor_correlation_key("clickhouse", "prod", "errs", "svc=a%3Db%7Cc%25") == "mon:clickhouse:prod:errs:svc=a%3Db%7Cc%25"
+
+    let long = "Code: 500\nDB::Exception: Bad\tAuthorization: Bearer secret X-ClickHouse-Key: topsecret"
+    let sanitized = sanitize_upstream_error(long)
+    assert sanitized == "Code: 500 DB::Exception: Bad"
+    assert !sanitized.contains("secret")
+    let long_suffix = ""
+    while long_suffix.len() < 400u64 {
+        long_suffix.push("y")
+    }
+    let bounded = sanitize_upstream_error("prefix ${long_suffix}")
+    assert bounded.len() == 240u64
+}
+
+test "monitors apply hysteresis: trigger, update, misses, partial and failed fail-safe" {
+    let monitor = MonitorUpsertInput {
+        id: "errs",
+        source_type: "clickhouse",
+        source_id: "prod",
+        name: "Service errors",
+        for_consecutive: 2,
+        clear_after_misses: 2,
+        severity: "Warning",
+        title_template: "{{service}} errors",
+        summary_template: "{{service}} has {{metric}} (team {{team}})",
+        static_attributes: {
+            let m: Map<str, str> = Map.new()
+            m.insert("team", "core")
+            m
+        },
+        ..MonitorUpsertInput {}
+    }
+    let api_vars: Map<str, str> = Map.new()
+    api_vars.insert("service", "api")
+    api_vars.insert("metric", "5")
+    let worker_vars: Map<str, str> = Map.new()
+    worker_vars.insert("service", "worker")
+    worker_vars.insert("metric", "1")
+    let api_match = MonitorMatch {
+        group_key: "service=api",
+        severity_override: .Some(.Critical),
+        variables: api_vars,
+        default_title: "API errors",
+        default_summary: "API summary",
+    }
+    let worker_match = MonitorMatch {
+        group_key: "service=worker",
+        severity_override: .None,
+        variables: worker_vars,
+        default_title: "Worker errors",
+        default_summary: "Worker summary",
+    }
+    let key_api = "mon:clickhouse:prod:errs:service=api"
+    let key_worker = "mon:clickhouse:prod:errs:service=worker"
+
+    let outcome_full = MonitorEvalOutcome.Complete {
+        matches: [api_match.clone(), worker_match.clone()],
+        summary_count: 2u64,
+        context_json: "{\"v\":1}",
+    }
+    let (state1, sigs1) = apply_monitor_evaluation(monitor.clone(), MonitorRuntimeState {}, outcome_full.clone(), 12, 1000)
+    assert sigs1.is_empty()
+    assert state1.active_keys.is_empty()
+    assert state1.pending_keys.lookup(key_api) == .Some(1)
+    assert state1.pending_keys.lookup(key_worker) == .Some(1)
+    assert state1.last_run_at_ms == 1000
+    assert state1.last_ok_at_ms == 1000
+    assert state1.last_duration_ms == 12
+    assert state1.last_match_count == 2u64
+    assert state1.last_error == ""
+    assert state1.last_context_json == "{\"v\":1}"
+
+    let (state2, sigs2) = apply_monitor_evaluation(monitor.clone(), state1, outcome_full.clone(), 12, 2000)
+    assert sigs2.len() == 2u64
+    assert sigs2[0u64].kind == .Trigger
+    assert sigs2[0u64].correlation_key == key_api
+    assert sigs2[0u64].source_type == "clickhouse"
+    assert sigs2[0u64].source_id == "prod"
+    assert sigs2[0u64].title == "api errors"
+    assert sigs2[0u64].summary == "api has 5 (team core)"
+    assert sigs2[0u64].severity == .Critical
+    assert sigs2[0u64].occurred_at_ms == 2000
+    assert sigs2[0u64].attributes.lookup("service") == .Some("api")
+    assert sigs2[0u64].attributes.lookup("team") == .Some("core")
+    assert sigs2[0u64].attributes.lookup("monitor_id") == .Some("errs")
+    assert sigs2[0u64].attributes.lookup("monitor_name") == .Some("Service errors")
+    assert sigs2[0u64].attributes.lookup("monitor_source_type") == .Some("clickhouse")
+    assert sigs2[0u64].attributes.lookup("monitor_source_id") == .Some("prod")
+    assert sigs2[1u64].severity == .Warning
+    assert state2.active_keys.contains(key_api)
+    assert state2.active_keys.contains(key_worker)
+    assert state2.pending_keys.is_empty()
+
+    // Partial page: unseen active key is NOT missed/cleared and unseen pending streak is preserved.
+    let outcome_partial_api = MonitorEvalOutcome.Partial {
+        matches: [api_match.clone()],
+        summary_count: 1u64,
+        context_json: "{\"v\":2}",
+    }
+    let partial_pending_pending: Map<str, i64> = Map.new()
+    partial_pending_pending.insert("mon:clickhouse:prod:errs:service=new", 1)
+    let partial_state_in = MonitorRuntimeState {
+        pending_keys: partial_pending_pending,
+        ..state2.clone()
+    }
+    let (state3, sigs3) = apply_monitor_evaluation(monitor.clone(), partial_state_in, outcome_partial_api, 8, 3000)
+    assert sigs3.len() == 1u64
+    assert sigs3[0u64].kind == .Update
+    assert sigs3[0u64].correlation_key == key_api
+    assert state3.active_keys.contains(key_worker)
+    assert state3.miss_counts.lookup(key_worker) == .None
+    assert state3.pending_keys.lookup("mon:clickhouse:prod:errs:service=new") == .Some(1)
+    assert state3.last_ok_at_ms == 3000
+    assert state3.last_context_json == "{\"v\":2}"
+
+    // Failed: preserve active/pending/miss state and context, set sanitized error, emit nothing.
+    let failed_outcome = MonitorEvalOutcome.Failed {
+        error: "timeout Authorization: bearer secret",
+        context_json: "",
+    }
+    let (state4, sigs4) = apply_monitor_evaluation(monitor.clone(), state3, failed_outcome, 33, 4000)
+    assert sigs4.is_empty()
+    assert state4.active_keys.contains(key_api)
+    assert state4.active_keys.contains(key_worker)
+    assert state4.pending_keys.lookup("mon:clickhouse:prod:errs:service=new") == .Some(1)
+    assert state4.last_run_at_ms == 4000
+    assert state4.last_ok_at_ms == 3000
+    assert state4.last_duration_ms == 33
+    assert state4.last_error == "timeout"
+    assert state4.last_context_json == "{\"v\":2}"
+
+    // Complete with api present, worker missing: first miss keeps worker active, pending resets.
+    let outcome_api_only = MonitorEvalOutcome.Complete {
+        matches: [api_match.clone()],
+        summary_count: 1u64,
+        context_json: "{\"v\":3}",
+    }
+    let (state5, sigs5) = apply_monitor_evaluation(monitor.clone(), state4, outcome_api_only.clone(), 7, 5000)
+    assert sigs5.len() == 1u64
+    assert sigs5[0u64].kind == .Update
+    assert state5.active_keys.contains(key_worker)
+    assert state5.miss_counts.lookup(key_worker) == .Some(1)
+    assert state5.pending_keys.is_empty()
+
+    // Second consecutive miss clears worker.
+    let (state6, sigs6) = apply_monitor_evaluation(monitor.clone(), state5, outcome_api_only, 7, 6000)
+    assert sigs6.len() == 2u64
+    assert sigs6[1u64].kind == .Clear
+    assert sigs6[1u64].correlation_key == key_worker
+    assert sigs6[1u64].title == "Service errors"
+    assert sigs6[1u64].summary == "Monitor Service errors cleared"
+    assert sigs6[1u64].severity == .Warning
+    assert sigs6[1u64].attributes.lookup("team") == .Some("core")
+    assert sigs6[1u64].attributes.lookup("monitor_id") == .Some("errs")
+    assert !state6.active_keys.contains(key_worker)
+    assert state6.miss_counts.lookup(key_worker) == .None
+
+    // Pending streak resets when a key misses a complete tick.
+    let monitor_gap = MonitorUpsertInput {
+        id: "gap",
+        source_type: "clickhouse",
+        source_id: "src",
+        name: "Gap check",
+        for_consecutive: 2,
+        ..MonitorUpsertInput {}
+    }
+    let gap_match = MonitorMatch {
+        group_key: "",
+        severity_override: .None,
+        variables: Map.new(),
+        default_title: "Gap",
+        default_summary: "Gap matched",
+    }
+    let gap_out = MonitorEvalOutcome.Complete { matches: [gap_match.clone()], summary_count: 1u64, context_json: "" }
+    let gap_empty = MonitorEvalOutcome.Complete { matches: [], summary_count: 0u64, context_json: "" }
+    let (g1, gs1) = apply_monitor_evaluation(monitor_gap.clone(), MonitorRuntimeState {}, gap_out.clone(), 1, 1000)
+    assert gs1.is_empty()
+    assert g1.pending_keys.lookup("mon:clickhouse:src:gap") == .Some(1)
+    let (g2, gs2) = apply_monitor_evaluation(monitor_gap.clone(), g1, gap_empty, 1, 2000)
+    assert gs2.is_empty()
+    assert g2.pending_keys.is_empty()
+    let (g3, gs3) = apply_monitor_evaluation(monitor_gap.clone(), g2, gap_out.clone(), 1, 3000)
+    assert gs3.is_empty()
+    assert g3.pending_keys.lookup("mon:clickhouse:src:gap") == .Some(1)
+    let (g4, gs4) = apply_monitor_evaluation(monitor_gap, g3, gap_out, 1, 4000)
+    assert gs4.len() == 1u64
+    assert gs4[0u64].kind == .Trigger
+    assert gs4[0u64].correlation_key == "mon:clickhouse:src:gap"
+}
+
+test "monitors preview signals use live rendering logic and cap samples" {
+    let monitor = MonitorUpsertInput {
+        id: "errs",
+        source_type: "clickhouse",
+        source_id: "prod",
+        name: "Service errors",
+        severity: "Warning",
+        title_template: "{{service}} errors",
+        summary_template: "{{service}} at {{value}}",
+        static_attributes: {
+            let m: Map<str, str> = Map.new()
+            m.insert("team", "core")
+            m
+        },
+        ..MonitorUpsertInput {}
+    }
+    let matches: Vec<MonitorMatch> = []
+    for i in 0..25u64 {
+        let vars: Map<str, str> = Map.new()
+        vars.insert("service", "svc${i}")
+        vars.insert("value", "${i}")
+        matches.push(MonitorMatch {
+            group_key: "service=svc${i}",
+            severity_override: if i == 0u64 { .Some(.Critical) } else { .None },
+            variables: vars,
+            default_title: "fallback",
+            default_summary: "fallback",
+        })
+    }
+    let samples = build_monitor_preview_signals(monitor, matches)
+    assert samples.len() == 20u64
+    assert samples[0u64].correlation_key == "mon:clickhouse:prod:errs:service=svc0"
+    assert samples[0u64].severity == "Critical"
+    assert samples[0u64].title == "svc0 errors"
+    assert samples[0u64].summary == "svc0 at 0"
+    assert samples[0u64].attributes.lookup("team") == .Some("core")
+    assert samples[0u64].attributes.lookup("service") == .Some("svc0")
+    assert samples[0u64].attributes.lookup("monitor_id") == .Some("errs")
+    assert samples[1u64].severity == "Warning"
+}
+
+test "monitors job fingerprint tracks interval, spec and source config" {
+    let monitor = MonitorUpsertInput {
+        id: "errs",
+        source_type: "clickhouse",
+        source_id: "prod",
+        name: "Errs",
+        interval_sec: 60,
+        spec_json: "{\"sql\":\"SELECT 1\"}",
+        ..MonitorUpsertInput {}
+    }
+    let base = MonitorPollJob {
+        source_type: "clickhouse",
+        source_id: "prod",
+        source_config_json: "{\"base_url\":\"http://ch.example.local:8123\"}",
+        monitor: monitor.clone(),
+    }
+    assert monitor_job_key(base.clone()) == "clickhouse:prod:errs"
+    let fp_base = monitor_job_fingerprint(base.clone())
+    assert monitor_job_fingerprint(MonitorPollJob {
+        monitor: MonitorUpsertInput { interval_sec: 120, ..monitor.clone() },
+        ..base.clone()
+    }) != fp_base
+    assert monitor_job_fingerprint(MonitorPollJob {
+        monitor: MonitorUpsertInput { spec_json: "{\"sql\":\"SELECT 2\"}", ..monitor.clone() },
+        ..base.clone()
+    }) != fp_base
+    assert monitor_job_fingerprint(MonitorPollJob {
+        source_config_json: "{\"base_url\":\"http://ch2.example.local:8123\"}",
+        ..base
+    }) != fp_base
+}

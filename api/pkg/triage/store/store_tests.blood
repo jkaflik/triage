@@ -646,3 +646,240 @@ test "populated v1 database migrates cleanly to v3 with normalized apns_token an
         }
     }
 }
+
+test "v5 source_monitors migration, composite PK, and CRUD" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-store-monitors-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+
+        let store = Store.open(db_path)?
+        defer { Store.close(move store) }
+        assert store.applied_schema_version()? == 5
+        assert CURRENT_SCHEMA_VERSION == 5
+
+        let mig = query_sql(
+            mut store.db,
+            "SELECT name FROM schema_migrations WHERE version = 5",
+            [],
+        )?
+        assert mig.len() == 1u64
+        assert col_str(mig, 0u64, 0u64)? == "v5_source_monitors"
+        let tbl = query_sql(
+            mut store.db,
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'source_monitors'",
+            [],
+        )?
+        assert tbl.len() == 1u64
+        let idx = query_sql(
+            mut store.db,
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_source_monitors_source'",
+            [],
+        )?
+        assert idx.len() == 1u64
+        assert store.get_source_monitor("clickhouse", "zeta", "mon-none")? is .None
+
+        store.upsert_source_monitor(SourceMonitorRecord {
+            id: "mon-b",
+            source_type: "clickhouse",
+            source_id: "zeta",
+            name: "Connection errors",
+            enabled: false,
+            interval_sec: 30,
+            for_consecutive: 3,
+            clear_after_misses: 2,
+            severity: "Critical",
+            title_template: "High errors on {{host}}",
+            summary_template: "{{value}} errors/min",
+            static_attributes_json: "{\"team\":\"platform\"}",
+            spec_json: "{\"sql\":\"SELECT 1\",\"threshold\":87.5}",
+            updated_at_ms: 1_000,
+        }, 1_000)?
+        store.upsert_source_monitor(SourceMonitorRecord {
+            id: "mon-a",
+            source_type: "clickhouse",
+            source_id: "alpha",
+            name: "Ops rate",
+            spec_json: "{\"sql\":\"SELECT 2\"}",
+            updated_at_ms: 2_000,
+        }, 2_000)?
+        store.upsert_source_monitor(SourceMonitorRecord {
+            id: "mon-c",
+            source_type: "postgres",
+            source_id: "zeta",
+            name: "Replica lag",
+            updated_at_ms: 3_000,
+        }, 3_000)?
+        store.upsert_source_monitor(SourceMonitorRecord {
+            id: "mon-shared",
+            source_type: "clickhouse",
+            source_id: "zeta",
+            name: "Shared zeta",
+        }, 4_000)?
+        store.upsert_source_monitor(SourceMonitorRecord {
+            id: "mon-shared",
+            source_type: "clickhouse",
+            source_id: "alpha",
+            name: "Shared alpha",
+        }, 5_000)?
+        store.upsert_source_monitor(SourceMonitorRecord {
+            id: "mon-shared",
+            source_type: "promql",
+            source_id: "zeta",
+            name: "Shared promql",
+        }, 6_000)?
+
+        let .Some(got) = store.get_source_monitor("clickhouse", "zeta", "mon-b")? else {
+            assert false
+            return
+        }
+        assert got.id == "mon-b"
+        assert got.source_type == "clickhouse"
+        assert got.source_id == "zeta"
+        assert got.name == "Connection errors"
+        assert !got.enabled
+        assert got.interval_sec == 30
+        assert got.for_consecutive == 3
+        assert got.clear_after_misses == 2
+        assert got.severity == "Critical"
+        assert got.title_template == "High errors on {{host}}"
+        assert got.summary_template == "{{value}} errors/min"
+        assert got.static_attributes_json == "{\"team\":\"platform\"}"
+        assert got.spec_json == "{\"sql\":\"SELECT 1\",\"threshold\":87.5}"
+        assert got.updated_at_ms == 1_000
+
+        let .Some(defaulted) = store.get_source_monitor("clickhouse", "alpha", "mon-a")? else {
+            assert false
+            return
+        }
+        assert defaulted.enabled
+        assert defaulted.interval_sec == 60
+        assert defaulted.for_consecutive == 1
+        assert defaulted.clear_after_misses == 1
+        assert defaulted.severity == "High"
+        assert defaulted.title_template == ""
+        assert defaulted.summary_template == ""
+        assert defaulted.static_attributes_json == "{}"
+        assert defaulted.spec_json == "{\"sql\":\"SELECT 2\"}"
+        assert defaulted.updated_at_ms == 2_000
+        let .Some(pg_default) = store.get_source_monitor("postgres", "zeta", "mon-c")? else {
+            assert false
+            return
+        }
+        assert pg_default.static_attributes_json == "{}"
+        assert pg_default.spec_json == "{}"
+        assert pg_default.updated_at_ms == 3_000
+
+        // Composite PK allows the same id under different source_id/source_type
+        let .Some(sh1) = store.get_source_monitor("clickhouse", "zeta", "mon-shared")? else {
+            assert false
+            return
+        }
+        assert sh1.name == "Shared zeta"
+        let .Some(sh2) = store.get_source_monitor("clickhouse", "alpha", "mon-shared")? else {
+            assert false
+            return
+        }
+        assert sh2.name == "Shared alpha"
+        let .Some(sh3) = store.get_source_monitor("promql", "zeta", "mon-shared")? else {
+            assert false
+            return
+        }
+        assert sh3.name == "Shared promql"
+        assert store.get_source_monitor("clickhouse", "alpha", "mon-a")? is .Some(_)
+
+        let all = store.list_source_monitors(.None, .None)?
+        assert all.len() == 6u64
+        assert all[0].source_type == "clickhouse"
+        assert all[0].source_id == "alpha"
+        assert all[0].id == "mon-a"
+        assert all[1].source_id == "alpha"
+        assert all[1].id == "mon-shared"
+        assert all[2].source_id == "zeta"
+        assert all[2].id == "mon-b"
+        assert all[3].source_id == "zeta"
+        assert all[3].id == "mon-shared"
+        assert all[4].source_type == "postgres"
+        assert all[4].source_id == "zeta"
+        assert all[4].id == "mon-c"
+        assert all[5].source_type == "promql"
+        assert all[5].source_id == "zeta"
+        assert all[5].id == "mon-shared"
+
+        let ch = store.list_source_monitors(.Some("clickhouse"), .None)?
+        assert ch.len() == 4u64
+        assert ch[0].source_id == "alpha"
+        assert ch[0].id == "mon-a"
+        assert ch[1].source_id == "alpha"
+        assert ch[1].id == "mon-shared"
+        assert ch[2].source_id == "zeta"
+        assert ch[2].id == "mon-b"
+        assert ch[3].source_id == "zeta"
+        assert ch[3].id == "mon-shared"
+        let ch_zeta = store.list_source_monitors(.Some("clickhouse"), .Some("zeta"))?
+        assert ch_zeta.len() == 2u64
+        assert ch_zeta[0].id == "mon-b"
+        assert ch_zeta[1].id == "mon-shared"
+        let zeta = store.list_source_monitors(.None, .Some("zeta"))?
+        assert zeta.len() == 4u64
+        assert zeta[0].source_type == "clickhouse"
+        assert zeta[0].id == "mon-b"
+        assert zeta[1].source_type == "clickhouse"
+        assert zeta[1].id == "mon-shared"
+        assert zeta[2].source_type == "postgres"
+        assert zeta[2].id == "mon-c"
+        assert zeta[3].source_type == "promql"
+        assert zeta[3].id == "mon-shared"
+        assert store.list_source_monitors(.Some("missing"), .None)?.is_empty()
+        assert store.list_source_monitors(.Some("clickhouse"), .Some("missing"))?.is_empty()
+        assert store.list_source_monitors(.None, .Some("missing"))?.is_empty()
+
+        // Upsert updates existing row in place using now_ms
+        store.upsert_source_monitor(SourceMonitorRecord {
+            id: "mon-b",
+            source_type: "clickhouse",
+            source_id: "zeta",
+            name: "Connection errors v2",
+            spec_json: "{\"sql\":\"SELECT 2\"}",
+            updated_at_ms: 1_000,
+        }, 4_000)?
+        let .Some(updated) = store.get_source_monitor("clickhouse", "zeta", "mon-b")? else {
+            assert false
+            return
+        }
+        assert updated.name == "Connection errors v2"
+        assert updated.spec_json == "{\"sql\":\"SELECT 2\"}"
+        assert updated.updated_at_ms == 4_000
+        assert updated.enabled
+        assert updated.interval_sec == 60
+        assert updated.severity == "High"
+        assert store.list_source_monitors(.None, .None)?.len() == 6u64
+
+        // Delete single monitor
+        assert store.delete_source_monitor("clickhouse", "zeta", "mon-b")?
+        assert !store.delete_source_monitor("clickhouse", "zeta", "mon-b")?
+        assert store.get_source_monitor("clickhouse", "zeta", "mon-b")? is .None
+        assert store.list_source_monitors(.None, .None)?.len() == 5u64
+
+        // Deleting one composite key does not touch shared ids elsewhere
+        assert store.delete_source_monitor("clickhouse", "zeta", "mon-shared")?
+        assert store.get_source_monitor("clickhouse", "alpha", "mon-shared")? is .Some(_)
+        assert store.get_source_monitor("promql", "zeta", "mon-shared")? is .Some(_)
+        assert store.list_source_monitors(.None, .None)?.len() == 4u64
+
+        // Delete all monitors for a specific source
+        assert store.delete_source_monitors_for_source("clickhouse", "zeta")? == 0
+        assert store.delete_source_monitors_for_source("clickhouse", "alpha")? == 2
+        assert store.delete_source_monitors_for_source("clickhouse", "alpha")? == 0
+        let remaining = store.list_source_monitors(.None, .None)?
+        assert remaining.len() == 2u64
+        assert remaining[0].source_type == "postgres"
+        assert remaining[0].id == "mon-c"
+        assert remaining[1].source_type == "promql"
+        assert remaining[1].id == "mon-shared"
+        assert store.delete_source_monitors_for_source("postgres", "zeta")? == 1
+        assert store.get_source_monitor("promql", "zeta", "mon-shared")? is .Some(_)
+        assert store.delete_source_monitors_for_source("promql", "zeta")? == 1
+        assert store.list_source_monitors(.None, .None)?.is_empty()
+    }
+}

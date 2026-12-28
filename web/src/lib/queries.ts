@@ -7,6 +7,10 @@ import { tStatic } from "./i18n";
 import { useApi, useCan, useConnection, type Scope } from "./session";
 import type {
   AuditEntry,
+  ClickHouseIncidentContextResponse,
+  ClickHouseSchemaResult,
+  ClickHouseTestInput,
+  ClickHouseTestResult,
   Contact,
   ContactGroup,
   Destination,
@@ -19,6 +23,8 @@ import type {
   IncidentDetail,
   IncidentEvent,
   MessageTemplate,
+  MonitorPreviewInput,
+  MonitorPreviewResult,
   MqttDiscoverResult,
   OperationSpec,
   Principal,
@@ -27,6 +33,8 @@ import type {
   RoutingRule,
   SourceConfig,
   SourceHealth,
+  SourceMonitor,
+  SourceMonitorInput,
   UserProfile,
 } from "./types";
 
@@ -35,6 +43,11 @@ export const keys = {
   incident: (id: string) => ["incident", id] as const,
   timeline: (id: string) => ["timeline", id] as const,
   promql: (id: string, range: PromqlRange) => ["incident-promql", id, range] as const,
+  sourceMonitors: (sourceType: string, sourceId: string) => ["source-monitors", sourceType, sourceId] as const,
+  sourceMonitor: (sourceType: string, sourceId: string, monitorId: string) =>
+    ["source-monitor", sourceType, sourceId, monitorId] as const,
+  clickhouseIncident: (id: string, refresh: boolean) => ["incident-clickhouse", id, refresh] as const,
+  clickHouseSchema: (sourceId: string, database = "") => ["clickhouse-schema", sourceId, database] as const,
 };
 
 /** Event streams drop silently on some networks, so polling always runs, faster while disconnected. */
@@ -139,6 +152,154 @@ export function useTestPrometheus() {
   const { client } = useApi();
   return useMutation({
     mutationFn: (prometheusUrl: string): Promise<PrometheusTestResult> => client.testPrometheus(prometheusUrl),
+  });
+}
+
+/** Lists monitors configured for a specific source. */
+export function useSourceMonitors(sourceType: string, sourceId: string, enabled = true) {
+  const { client } = useApi();
+  const canRead = useCan("config:read");
+  return useQuery({
+    queryKey: keys.sourceMonitors(sourceType, sourceId),
+    queryFn: () =>
+      client.query<SourceMonitor[]>(
+        `/api/sources/${encodeURIComponent(sourceType)}/${encodeURIComponent(sourceId)}/monitors`,
+      ),
+    enabled: enabled && canRead && Boolean(sourceType) && Boolean(sourceId),
+  });
+}
+
+/** Loads a single source monitor by id. */
+export function useSourceMonitor(sourceType: string, sourceId: string, monitorId: string, enabled = true) {
+  const { client } = useApi();
+  const canRead = useCan("config:read");
+  return useQuery({
+    queryKey: keys.sourceMonitor(sourceType, sourceId, monitorId),
+    queryFn: () =>
+      client.query<SourceMonitor>(
+        `/api/sources/${encodeURIComponent(sourceType)}/${encodeURIComponent(sourceId)}/monitors/${encodeURIComponent(monitorId)}`,
+      ),
+    enabled: enabled && canRead && Boolean(sourceType) && Boolean(sourceId) && Boolean(monitorId),
+  });
+}
+
+function useInvalidateSourceMonitors(sourceType: string, sourceId: string) {
+  const queryClient = useQueryClient();
+  return (monitorId?: string) => {
+    void queryClient.invalidateQueries({ queryKey: keys.sourceMonitors(sourceType, sourceId) });
+    if (monitorId) {
+      void queryClient.invalidateQueries({ queryKey: keys.sourceMonitor(sourceType, sourceId, monitorId) });
+    }
+    void queryClient.invalidateQueries({ queryKey: ["sources"] });
+    void queryClient.invalidateQueries({ queryKey: ["source-health"] });
+  };
+}
+
+/** Creates a monitor attached to a source. */
+export function useCreateSourceMonitor(sourceType: string, sourceId: string) {
+  const { client } = useApi();
+  const invalidate = useInvalidateSourceMonitors(sourceType, sourceId);
+  return useMutation({
+    mutationFn: (input: SourceMonitorInput): Promise<SourceMonitor> =>
+      client.command<SourceMonitor>(
+        "POST",
+        `/api/sources/${encodeURIComponent(sourceType)}/${encodeURIComponent(sourceId)}/monitors`,
+        input,
+      ),
+    onSuccess: (output) => invalidate(output.id),
+  });
+}
+
+/** Updates a source monitor in place. */
+export function useUpdateSourceMonitor(sourceType: string, sourceId: string) {
+  const { client } = useApi();
+  const invalidate = useInvalidateSourceMonitors(sourceType, sourceId);
+  return useMutation({
+    mutationFn: (input: SourceMonitorInput): Promise<SourceMonitor> =>
+      client.command<SourceMonitor>(
+        "PUT",
+        `/api/sources/${encodeURIComponent(sourceType)}/${encodeURIComponent(sourceId)}/monitors/${encodeURIComponent(input.id)}`,
+        input,
+      ),
+    onSuccess: (output, input) => invalidate(output.id || input.id),
+  });
+}
+
+/** Deletes a source monitor. */
+export function useDeleteSourceMonitor(sourceType: string, sourceId: string) {
+  const { client } = useApi();
+  const invalidate = useInvalidateSourceMonitors(sourceType, sourceId);
+  return useMutation({
+    mutationFn: (id: string): Promise<{ deleted: boolean; id: string }> =>
+      client.command<{ deleted: boolean; id: string }>(
+        "DELETE",
+        `/api/sources/${encodeURIComponent(sourceType)}/${encodeURIComponent(sourceId)}/monitors/${encodeURIComponent(id)}`,
+      ),
+    onSuccess: (_output, id) => invalidate(id),
+  });
+}
+
+/** Runs a one-shot dry-run preview of a source monitor without persisting or opening incidents. */
+export function usePreviewSourceMonitor(sourceType: string, sourceId: string) {
+  const { client } = useApi();
+  return useMutation({
+    mutationFn: (input: MonitorPreviewInput): Promise<MonitorPreviewResult> =>
+      client.probe<MonitorPreviewResult>(
+        `/api/sources/${encodeURIComponent(sourceType)}/${encodeURIComponent(sourceId)}/monitors/preview`,
+        input,
+      ),
+  });
+}
+
+/** Probes ClickHouse connection settings before saving the source config. */
+export function useTestClickHouse() {
+  const { client } = useApi();
+  return useMutation({
+    mutationFn: (input: ClickHouseTestInput): Promise<ClickHouseTestResult> =>
+      client.read<ClickHouseTestResult>("sources_clickhouse_test", input),
+  });
+}
+
+/** Introspects ClickHouse databases, tables, columns, and functions for a configured source. */
+export function fetchClickHouseSchema(
+  client: ApiClient,
+  sourceId: string,
+  database?: string,
+): Promise<ClickHouseSchemaResult> {
+  const db = database?.trim() ?? "";
+  const qs = db ? `?database=${encodeURIComponent(db)}` : "";
+  return client.query<ClickHouseSchemaResult>(`/api/sources/clickhouse/${encodeURIComponent(sourceId)}/schema${qs}`);
+}
+
+/** Fetches ClickHouse schema metadata with a 5-minute cache to avoid hammering ClickHouse while editing SQL. */
+export function useClickHouseSchema(sourceId: string, database?: string, enabled = true) {
+  const { client } = useApi();
+  const canRead = useCan("config:read");
+  const trimmedSourceId = sourceId.trim();
+  const trimmedDatabase = database?.trim() ?? "";
+  return useQuery({
+    queryKey: keys.clickHouseSchema(trimmedSourceId, trimmedDatabase),
+    queryFn: () => fetchClickHouseSchema(client, trimmedSourceId, trimmedDatabase),
+    enabled: enabled && canRead && Boolean(trimmedSourceId),
+    staleTime: 5 * 60_000,
+    retry: false,
+    refetchOnWindowFocus: false,
+  });
+}
+
+/** ClickHouse rows attached to an incident. `refresh` asks the server to run the query live. */
+export function useIncidentClickHouse(incidentId: string, refresh: boolean, enabled: boolean) {
+  const { client } = useApi();
+  const canRead = useCan("incidents:read");
+  return useQuery({
+    queryKey: keys.clickhouseIncident(incidentId, refresh),
+    queryFn: () =>
+      client.query<ClickHouseIncidentContextResponse>(
+        `/api/incidents/${encodeURIComponent(incidentId)}/clickhouse${refresh ? "?refresh=1" : ""}`,
+      ),
+    enabled: enabled && canRead,
+    staleTime: refresh ? 0 : 15_000,
+    retry: false,
   });
 }
 
@@ -354,6 +515,7 @@ export function refreshIncident(queryClient: QueryClient, id: string) {
   void queryClient.invalidateQueries({ queryKey: keys.incident(id) });
   void queryClient.invalidateQueries({ queryKey: keys.timeline(id) });
   void queryClient.invalidateQueries({ queryKey: ["incident-promql", id] });
+  void queryClient.invalidateQueries({ queryKey: ["incident-clickhouse", id] });
 }
 
 /**
