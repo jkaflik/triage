@@ -22,6 +22,9 @@ pub struct InboundSmsInput {
     pub message_id: str,
     pub sender_phone: str,
     pub body: str,
+    pub pdu: str = "",
+    pub destination_id: Option<str> = .None,
+    pub received_at_ms: Option<i64> = .None,
 }
 
 @derive(Copy, Eq, Show, std.Json)
@@ -44,6 +47,10 @@ pub struct SmsDestinationConfigStored {
     pub from_number: str = "",
     pub device_path: str = "",
     pub baud_rate: u32 = 115200u32,
+    pub modem_port: str = "",
+    pub request_delivery_report: bool = false,
+    pub poll_inbox: bool = false,
+    pub poll_interval_sec: u32 = 15u32,
 }
 
 @derive(Eq, Show, std.Json)
@@ -58,6 +65,10 @@ pub struct SmsDestinationConfigView {
     pub from_number: str = "",
     pub device_path: str = "",
     pub baud_rate: u32 = 115200u32,
+    pub modem_port: str = "",
+    pub request_delivery_report: bool = false,
+    pub poll_inbox: bool = false,
+    pub poll_interval_sec: u32 = 15u32,
 }
 
 @derive(Eq, Show, std.Json)
@@ -73,6 +84,10 @@ pub struct SmsDestinationConfigInput {
     pub from_number: str = "",
     pub device_path: str = "",
     pub baud_rate: u32 = 115200u32,
+    pub modem_port: str = "",
+    pub request_delivery_report: bool = false,
+    pub poll_inbox: bool = false,
+    pub poll_interval_sec: u32 = 15u32,
 }
 
 @derive(Eq, Show, std.Json)
@@ -136,6 +151,10 @@ pub fn sms_destination_config_to_view(cfg: SmsDestinationConfigStored) -> SmsDes
         from_number: cfg.from_number.clone(),
         device_path: cfg.device_path.clone(),
         baud_rate: cfg.baud_rate,
+        modem_port: cfg.modem_port.clone(),
+        request_delivery_report: cfg.request_delivery_report,
+        poll_inbox: cfg.poll_inbox,
+        poll_interval_sec: cfg.poll_interval_sec,
     }
 }
 
@@ -337,15 +356,19 @@ pub fn prepare_destination_config(
         || mode == "http_json"
         || mode == "twilio"
         || mode == "at_serial"
+        || mode == "mikrotik_routeros"
     if !mode_ok {
-        return (.None, "sms.mode must be one of mock, hilink, android_sms_gateway, http_json, twilio, at_serial")
+        return (.None, "sms.mode must be one of mock, hilink, android_sms_gateway, http_json, twilio, at_serial, mikrotik_routeros")
     }
     let gateway_url: str = if input.gateway_url.trim().is_empty() { "" } else { input.gateway_url.clone() }
     if !gateway_url.is_empty() && !is_valid_http_url(gateway_url, true) {
         return (.None, "sms.gateway_url must be a valid http:// or https:// URL without credentials or control characters")
     }
-    if (mode == "hilink" || mode == "android_sms_gateway" || mode == "http_json") && gateway_url.is_empty() {
+    if (mode == "hilink" || mode == "android_sms_gateway" || mode == "http_json" || mode == "mikrotik_routeros") && gateway_url.is_empty() {
         return (.None, "sms.gateway_url is required for mode ${mode}")
+    }
+    if mode == "mikrotik_routeros" && (gateway_url.trim().contains("?") || gateway_url.trim().contains("#")) {
+        return (.None, "sms.gateway_url for mikrotik_routeros must not contain query string or fragment")
     }
     let test_redirect: str = if input.test_redirect_phone.trim().is_empty() { "" } else { input.test_redirect_phone.clone() }
     if !test_redirect.is_empty() && !is_valid_e164_destination(test_redirect) {
@@ -373,6 +396,38 @@ pub fn prepare_destination_config(
             return (.None, "sms.from_number is required for mode twilio")
         }
     }
+    if mode == "mikrotik_routeros" && auth_username.is_empty() {
+        return (.None, "sms.auth_username is required for mode mikrotik_routeros")
+    }
+    let modem_port: str = if mode == "mikrotik_routeros" {
+        let raw_port = input.modem_port.trim()
+        let port = if raw_port.is_empty() { "lte1" } else { raw_port.clone() }
+        if !is_valid_mikrotik_port(port.clone()) {
+            return (.None, "sms.modem_port must be 1-64 characters of [A-Za-z0-9._-]")
+        }
+        port
+    } else {
+        ""
+    }
+    let request_delivery_report = if mode == "mikrotik_routeros" {
+        input.request_delivery_report
+    } else {
+        false
+    }
+    let poll_inbox = if mode == "mikrotik_routeros" {
+        input.poll_inbox
+    } else {
+        false
+    }
+    let poll_interval_sec: u32 = if mode == "mikrotik_routeros" {
+        let normalized: u32 = if input.poll_interval_sec == 0u32 { 15u32 } else { input.poll_interval_sec }
+        if poll_inbox && (normalized < 5u32 || normalized > 300u32) {
+            return (.None, "sms.poll_interval_sec must be between 5 and 300 seconds")
+        }
+        normalized
+    } else {
+        15u32
+    }
     let secret: str = if input.clear_auth_secret {
         ""
     } else if input.auth_secret.trim().is_empty() {
@@ -391,6 +446,10 @@ pub fn prepare_destination_config(
         from_number: from_number.clone(),
         device_path: input.device_path.trim().clone(),
         baud_rate: input.baud_rate,
+        modem_port,
+        request_delivery_report,
+        poll_inbox,
+        poll_interval_sec,
     }), "" )
 }
 
@@ -585,6 +644,54 @@ priv fn dispatch_sms(
             error: if ok { "" } else { err },
         }
     }
+    if mode == "mikrotik_routeros" {
+        if !is_valid_e164_destination(plan.destination_phone.clone()) {
+            return SmsSendOutcome { plan, status: .Failed, error: "invalid E.164 destination phone" }
+        }
+        let normalized_msg = normalize_routeros_gsm7(plan.message.clone())
+        if normalized_msg.trim().is_empty() {
+            return SmsSendOutcome { plan, status: .Failed, error: "normalized GSM-7 SMS message is empty" }
+        }
+        plan.message = normalized_msg.clone()
+        let gw = config.gateway_url.trim()
+        if gw.is_empty() {
+            return SmsSendOutcome { plan, status: .Failed, error: "sms.gateway_url not configured" }
+        }
+        let username = config.auth_username.trim()
+        if username.is_empty() {
+            return SmsSendOutcome { plan, status: .Failed, error: "sms.auth_username is required for mode mikrotik_routeros" }
+        }
+        if config.auth_secret.trim().is_empty() {
+            return SmsSendOutcome { plan, status: .Failed, error: "sms.auth_secret is required for mode mikrotik_routeros" }
+        }
+        let port = if config.modem_port.trim().is_empty() { "lte1" } else { config.modem_port.trim() }
+        let url = mikrotik_send_url(gw)
+        let body = build_mikrotik_routeros_send_payload(
+            port,
+            plan.destination_phone.clone(),
+            normalized_msg.clone(),
+            config.request_delivery_report,
+        )
+        let auth_value = sms_basic_auth_value(username, config.auth_secret)
+        let (ok, err) = send_sms_http_call(
+            SmsHttpCall {
+                url,
+                content_type: "application/json",
+                auth_header: "Authorization",
+                auth_value,
+                body,
+                is_hilink: false,
+                timeout_ms: 30_000u64,
+            },
+            apns_relay_url,
+            apns_relay_auth_token,
+        )
+        return SmsSendOutcome {
+            plan,
+            status: if ok { .Sent } else { .Failed },
+            error: if ok { "" } else { err },
+        }
+    }
     SmsSendOutcome {
         plan,
         status: .Failed,
@@ -740,12 +847,121 @@ pub fn parse_inbound_sms_command(body: str) -> Option<ParsedSmsCommand> {
     })
 }
 
-/// Processes an inbound 2-way SMS message from a known responder contact against the active incident.
+priv fn gsm_delivery_outcome_label(outcome: GsmDeliveryOutcome) -> str {
+    match outcome {
+        .Delivered => "delivered",
+        .Pending => "pending",
+        .Failed => "failed",
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum DlrHandleOutcome {
+    Processed,
+    Duplicate,
+    Unmatched,
+    InvalidPdu,
+    StoreError,
+}
+
+/// Decodes a GSM 03.40 SMS-STATUS-REPORT PDU and atomically applies it against the newest
+/// outstanding `Sent` Hardware SMS attempt. Deduplicates replays by deterministic PDU fields,
+/// emits metrics/SSE only once, and never exposes raw phone numbers in timeline events.
+pub fn handle_sms_delivery_report(
+    mut rt: Runtime,
+    destination_id: Option<str>,
+    fallback_phone: str,
+    pdu_hex: str,
+    now_ms: i64,
+) -> (OperationResult, DlrHandleOutcome) needs { std.sys.Fs } {
+    let .Some(report) = parse_gsm_status_report_pdu(pdu_hex) else {
+        return (err_result(400u16, "invalid_delivery_report", "PDU is not a valid GSM SMS-STATUS-REPORT"), .InvalidPdu)
+    }
+    let recipient = report.recipient_phone.trim()
+    let fallback = fallback_phone.trim()
+    let phone: str = if recipient.starts_with("+") {
+        recipient.clone()
+    } else if fallback.starts_with("+") {
+        fallback.clone()
+    } else {
+        report.recipient_phone.clone()
+    }
+    let outcome_str = gsm_delivery_outcome_label(report.outcome)
+    let dest_scope: str = match destination_id.clone() {
+        .Some(d) if !d.trim().is_empty() => d.trim().clone(),
+        _ => "*",
+    }
+    let dedup_key = "gsm0340:${dest_scope}:${report.message_ref}:${phone}:${report.scts_hex}:${report.dt_hex}:${report.status_code}"
+    let masked = mask_sms_destination(phone.clone())
+    let code_hex = format_hex_byte(report.status_code)
+    let err_msg: str = if report.outcome == .Failed {
+        "SMS delivery failed (GSM TP-ST 0x${code_hex})"
+    } else {
+        ""
+    }
+    let min_ts = now_ms - 172_800_000
+    let ev_id = rt.next_id("ev", now_ms)
+    let result: triage.store.SmsDlrApplyResult = try {
+        rt.store.apply_sms_delivery_report_tx(
+            dedup_key,
+            phone.clone(),
+            destination_id.clone(),
+            min_ts,
+            outcome_str.clone(),
+            report.status_code.to_i64(),
+            err_msg,
+            report.message_ref.to_i64(),
+            masked,
+            ev_id,
+            "system:hardware_sms",
+            now_ms,
+        )?
+    } catch {
+        e => return (err_result(500u16, "store_error", "$e"), .StoreError),
+    }
+    match result {
+        .Duplicate => {
+            let body = "{\"matched\":true,\"duplicate\":true,\"outcome\":${std.json.encode(outcome_str)},\"status_code\":${report.status_code}}"
+            (OperationResult { status: 200u16, body_json: body }, .Duplicate)
+        },
+        .Unmatched => {
+            let body = "{\"matched\":false,\"outcome\":${std.json.encode(outcome_str)},\"status_code\":${report.status_code}}"
+            (OperationResult { status: 200u16, body_json: body }, .Unmatched)
+        },
+        .PendingRecorded { attempt_id } => {
+            let body = "{\"matched\":true,\"attempt_id\":${std.json.encode(attempt_id)},\"outcome\":\"pending\",\"status_code\":${report.status_code}}"
+            (OperationResult { status: 200u16, body_json: body }, .Processed)
+        },
+        .Applied { attempt, event } => {
+            if attempt.status == .Delivered {
+                rt.metrics.deliveries_delivered.inc()
+            } else if attempt.status == .Failed {
+                rt.metrics.deliveries_failed.inc()
+            }
+            rt.queue_sse("delivery.updated", std.json.encode(event), now_ms)
+            let outcome_label = if attempt.status == .Delivered { "delivered" } else { "failed" }
+            let body = "{\"matched\":true,\"attempt_id\":${std.json.encode(attempt.id.clone())},\"outcome\":\"${outcome_label}\",\"status_code\":${report.status_code},\"updated\":true}"
+            (OperationResult { status: 200u16, body_json: body }, .Processed)
+        },
+    }
+}
+
+/// Processes an inbound 2-way SMS message or RouterOS delivery report PDU.
 pub fn handle_inbound_sms(
     mut rt: Runtime,
     input: InboundSmsInput,
     now_ms: i64,
 ) -> OperationResult needs { std.sys.Fs, http.Client, std.sys.Clock, std.sys.Random } {
+    if input.body.trim().is_empty() && !input.pdu.trim().is_empty() {
+        let (res, _outcome) = handle_sms_delivery_report(
+            mut rt,
+            input.destination_id.clone(),
+            input.sender_phone.clone(),
+            input.pdu.clone(),
+            now_ms,
+        )
+        return res
+    }
     let .Some(cmd) = parse_inbound_sms_command(input.body) else {
         return err_result(400u16, "unrecognized_sms_command", "Unrecognized SMS command")
     }
@@ -765,24 +981,36 @@ pub fn handle_inbound_sms(
     let .Some(contact) = matched_contact else {
         return err_result(403u16, "unknown_sms_sender", "Sender phone is not a registered contact")
     }
+    if !contact.sms_enabled || contact.is_external {
+        return err_result(403u16, "sms_sender_not_authorized", "Sender contact is not authorized for 2-way SMS commands")
+    }
 
-    // Resolve target incident (explicit ID or latest open incident)
+    // Resolve target incident (explicit ID or recent SMS-paged active incident for this contact)
     let target_id: str = match cmd.incident_id {
         .Some(id) => id,
         .None => {
-            let active = try { rt.store.list_incidents(.Some("new"), true, 1u64)? } catch {
+            if input.received_at_ms is .Some(rx_ms) {
+                if now_ms - rx_ms > 3_600_000 {
+                    return err_result(400u16, "stale_sms_command", "SMS command without incident ID is too old")
+                }
+            }
+            let since_ms = now_ms - 7_200_000
+            let recent_real: Option<str> = try {
+                rt.store.find_recent_sms_incident_for_contact(contact.id.clone(), since_ms, true)?
+            } catch {
                 e => return err_result(500u16, "store_error", "$e"),
             }
-            if active.is_empty() {
-                let acked = try { rt.store.list_incidents(.Some("acked"), true, 1u64)? } catch {
+            let recent: Option<str> = match recent_real {
+                .Some(id) => .Some(id),
+                .None => try {
+                    rt.store.find_recent_sms_incident_for_contact(contact.id.clone(), since_ms, false)?
+                } catch {
                     e => return err_result(500u16, "store_error", "$e"),
-                }
-                if acked.is_empty() {
-                    return err_result(404u16, "no_active_incident", "No active incident found for SMS reply")
-                }
-                acked[0].id.clone()
-            } else {
-                active[0].id.clone()
+                },
+            }
+            match recent {
+                .Some(id) => id,
+                .None => return err_result(404u16, "no_active_incident", "No recent SMS-paged active incident found for responder"),
             }
         },
     }
@@ -800,4 +1028,73 @@ pub fn handle_inbound_sms(
     let params = "{\"incident_id\":${std.json.encode(target_id)},\"note\":${std.json.encode(cmd.note)}}"
     let idem = "sms_inbound_${input.message_id}"
     execute_operation(mut rt, principal, op_id, params, .Some(idem), now_ms)
+}
+
+/// Applies one polled RouterOS inbox batch, updating delivery attempts for DLR PDUs and
+/// running recognized 2-way responder commands. Returns inbox delete commands only for
+/// entries processed successfully or deduplicated delivery reports.
+pub fn Runtime.apply_sms_inbox_batch(
+    mut rt: Runtime,
+    batch: SmsInboxPollBatch,
+) -> Vec<SmsInboxDeleteCmd> needs { std.sys.Fs, http.Client, std.sys.Clock, std.sys.Random } {
+    let deletes: Vec<SmsInboxDeleteCmd> = []
+    let destination_id = batch.destination_id.clone()
+    let dest_rec = try { rt.store.get_destination(destination_id.clone())? } catch {
+        triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => return deletes,
+    }
+    let .Some(rec) = dest_rec else {
+        return deletes
+    }
+    if !rec.enabled || rec.kind != "hardware_sms" {
+        return deletes
+    }
+    let .Some(cfg) = decode_destination_config(rec) else {
+        return deletes
+    }
+    if cfg.mode != "mikrotik_routeros" || !cfg.poll_inbox {
+        return deletes
+    }
+    let config_ver = batch.config_ver
+    let polled_at_ms = batch.polled_at_ms
+    for i in 0..batch.entries.len() {
+        let entry = batch.entries[i].clone()
+        if entry.message.trim().is_empty() && !entry.pdu.trim().is_empty() {
+            let (_res, outcome) = handle_sms_delivery_report(
+                mut rt,
+                .Some(destination_id.clone()),
+                entry.phone.clone(),
+                entry.pdu.clone(),
+                polled_at_ms,
+            )
+            if outcome == .Processed || outcome == .Duplicate {
+                deletes.push(SmsInboxDeleteCmd {
+                    config_ver,
+                    destination_id: destination_id.clone(),
+                    entry_id: entry.id.clone(),
+                })
+            }
+        } else if !entry.message.trim().is_empty() {
+            let received_at_ms = parse_mikrotik_timestamp_ms(entry.timestamp.clone())
+            let res = handle_inbound_sms(
+                mut rt,
+                InboundSmsInput {
+                    message_id: "mikrotik:${destination_id}:${entry.id}:${entry.timestamp}",
+                    sender_phone: entry.phone.clone(),
+                    body: entry.message.clone(),
+                    pdu: entry.pdu.clone(),
+                    destination_id: .Some(destination_id.clone()),
+                    received_at_ms,
+                },
+                polled_at_ms,
+            )
+            if res.status >= 200u16 && res.status < 300u16 {
+                deletes.push(SmsInboxDeleteCmd {
+                    config_ver,
+                    destination_id: destination_id.clone(),
+                    entry_id: entry.id.clone(),
+                })
+            }
+        }
+    }
+    deletes
 }

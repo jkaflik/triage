@@ -1419,13 +1419,27 @@ export class DemoServer {
   }
 
   private resolveSmsView(input: Partial<SmsDestinationConfigInput>, existing?: Destination): SmsDestinationConfigView | null {
-    const modes: SmsGatewayMode[] = ["mock", "hilink", "android_sms_gateway", "http_json", "twilio", "at_serial"];
+    const modes: SmsGatewayMode[] = [
+      "mock",
+      "hilink",
+      "android_sms_gateway",
+      "http_json",
+      "twilio",
+      "at_serial",
+      "mikrotik_routeros",
+    ];
     const mode = (input.mode ?? existing?.sms.mode ?? "mock") as SmsGatewayMode;
     if (!modes.includes(mode)) return null;
     const previous = existing?.sms;
+    const mikrotik = mode === "mikrotik_routeros";
     let hasAuthSecret = previous?.has_auth_secret ?? false;
     if (input.clear_auth_secret === true) hasAuthSecret = false;
     else if (typeof input.auth_secret === "string" && input.auth_secret.length > 0) hasAuthSecret = true;
+    const modemPort = typeof input.modem_port === "string" ? input.modem_port.trim() : (previous?.modem_port ?? "");
+    const pollIntervalSec =
+      typeof input.poll_interval_sec === "number" && Number.isFinite(input.poll_interval_sec)
+        ? input.poll_interval_sec
+        : (previous?.poll_interval_sec ?? 15);
     return {
       mode,
       gateway_url: typeof input.gateway_url === "string" ? input.gateway_url : (previous?.gateway_url ?? ""),
@@ -1437,6 +1451,20 @@ export class DemoServer {
       from_number: typeof input.from_number === "string" ? input.from_number : (previous?.from_number ?? ""),
       device_path: typeof input.device_path === "string" ? input.device_path : (previous?.device_path ?? "/dev/ttyUSB2"),
       baud_rate: typeof input.baud_rate === "number" && Number.isFinite(input.baud_rate) ? input.baud_rate : (previous?.baud_rate ?? 115200),
+      modem_port: mikrotik ? modemPort || "lte1" : "",
+      request_delivery_report:
+        mikrotik
+          ? typeof input.request_delivery_report === "boolean"
+            ? input.request_delivery_report
+            : (previous?.request_delivery_report ?? false)
+          : false,
+      poll_inbox:
+        mikrotik
+          ? typeof input.poll_inbox === "boolean"
+            ? input.poll_inbox
+            : (previous?.poll_inbox ?? false)
+          : false,
+      poll_interval_sec: mikrotik ? pollIntervalSec : 15,
     };
   }
 

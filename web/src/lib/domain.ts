@@ -196,7 +196,7 @@ export function resolveStepTargets(step: EscalationStep, groups: ContactGroup[])
 
 /** Deliveries that would get a cancellation if the incident became a false alarm: one per recipient and channel. */
 export function planCancels(attempts: DeliveryAttempt[]): DeliveryAttempt[] {
-  const delivered = (a: DeliveryAttempt) => a.status === "Sent" || a.status === "SkippedDryRun";
+  const delivered = (a: DeliveryAttempt) => a.status === "Sent" || a.status === "Delivered" || a.status === "SkippedDryRun";
   const key = (a: DeliveryAttempt) => `${a.channel}|${a.contact_id}|${a.destination}`;
   const seen = new Set(attempts.filter((a) => a.is_cancel && delivered(a)).map(key));
   return attempts.filter((a) => {

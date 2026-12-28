@@ -3,6 +3,7 @@ import {
   ArrowUpRightIcon,
   BellOffIcon,
   CameraIcon,
+  CheckCheckIcon,
   CheckIcon,
   ChevronDownIcon,
   ChevronRightIcon,
@@ -77,6 +78,34 @@ function payloadAttributes(payload: Record<string, unknown>): Record<string, str
   return out;
 }
 
+/** Keep only the last three digits of any phone-like number in user-visible text. */
+function maskPhoneNumbers(text: string): string {
+  return text.replace(/\+?\d{6,}/g, (match) => `••• ${match.slice(-3)}`);
+}
+
+function smsDeliveryRecipient(
+  payload: Record<string, unknown>,
+  contactName?: (id: string) => string,
+): string {
+  const masked = typeof payload.masked_destination === "string" ? payload.masked_destination.trim() : "";
+  const legacy = typeof payload.destination === "string" ? payload.destination.trim() : "";
+  const raw = masked || legacy;
+  const safe = raw ? maskPhoneNumbers(raw) : "";
+  const contactId = typeof payload.contact_id === "string" ? payload.contact_id.trim() : "";
+  const name = contactId && contactName ? contactName(contactId).trim() : "";
+  if (name && name !== contactId) return name;
+  return safe;
+}
+
+function smsFailureDetail(message: string): string {
+  const trimmed = message.trim();
+  if (!trimmed) return "";
+  const masked = maskPhoneNumbers(trimmed);
+  const match = /^SMS delivery failed(?: for\s+.+?)?\s*\((.+)\)$/i.exec(masked);
+  if (match?.[1]) return match[1].trim();
+  return masked;
+}
+
 function cameraFromEvent(event: IncidentEvent, payload: Record<string, unknown>): string | undefined {
   const attrs = payloadAttributes(payload);
   const cam = attrs.camera?.trim();
@@ -98,7 +127,11 @@ function severityFromEvent(event: IncidentEvent, payload: Record<string, unknown
 
 const CHANNEL_BY_NAME: Record<string, ChannelKind> = { ios_push: "IosPush", ios_critical: "IosCritical", hardware_sms: "HardwareSms" };
 
-function describe(event: IncidentEvent, i18n: I18nContextValue): Omit<TimelineEntry, "id" | "at"> {
+export function describeEvent(
+  event: IncidentEvent,
+  i18n: I18nContextValue,
+  contactName?: (id: string) => string,
+): Omit<TimelineEntry, "id" | "at"> {
   const { locale, t } = i18n;
   const actor = <ActorMention actor={event.actor} />;
   const payload = parse(event.payload_json);
@@ -228,6 +261,29 @@ function describe(event: IncidentEvent, i18n: I18nContextValue): Omit<TimelineEn
     }
     case "false_alarm_cancels_dispatched":
       return { icon: Undo2Icon, text: t("timeline.falseAlarmNoticesSent") };
+    case "sms_delivery_confirmed": {
+      const destination = smsDeliveryRecipient(payload, contactName);
+      return {
+        icon: CheckCheckIcon,
+        tone: "ok",
+        text: destination
+          ? t("timeline.smsDelivered", { destination })
+          : maskPhoneNumbers(event.message.trim()) || t("timeline.smsDeliveredGeneric"),
+      };
+    }
+    case "sms_delivery_failed": {
+      const destination = smsDeliveryRecipient(payload, contactName);
+      const detail = smsFailureDetail(event.message);
+      return {
+        icon: XIcon,
+        tone: "critical",
+        text: destination
+          ? detail
+            ? t("timeline.smsDeliveryFailed", { destination, detail })
+            : t("timeline.smsDeliveryFailedNoDetail", { destination })
+          : detail || t("timeline.smsDeliveryFailedGeneric"),
+      };
+    }
     case "alertmanager_silence_created": {
       const seconds = /for (\d+)s/.exec(event.message)?.[1];
       return {
@@ -300,22 +356,31 @@ export function groupTimelineEntries(chronological: TimelineEntry[], order: "new
   return order === "newest" ? nodes.reverse() : nodes;
 }
 
-function Deliveries({ attempts, name }: { attempts: DeliveryAttempt[]; name: (id: string) => string }) {
+export function Deliveries({ attempts, name }: { attempts: DeliveryAttempt[]; name: (id: string) => string }) {
   const { locale, t } = useI18n();
   const texts = [...new Set(attempts.map((a) => a.rendered_text))];
   return (
     <div className="flex max-w-[65ch] flex-col gap-1.5">
       <ul className="flex flex-col gap-1">
-        {attempts.map((a) => (
-          <li key={a.id} className="flex flex-wrap items-center gap-x-2">
-            {name(a.contact_id)}
-            {a.is_cancel && <Badge variant="secondary">{t("common.cancelBadge")}</Badge>}
-            <span className={cn("text-xs", a.status === "Failed" ? "text-critical" : "text-muted-foreground")}>
-              {deliveryLabel(a.status, locale)}
-              {a.error_message && `: ${a.error_message}`}
-            </span>
-          </li>
-        ))}
+        {attempts.map((a) => {
+          const deliveredAt = a.status === "Delivered" && a.delivered_at_ms ? time(a.delivered_at_ms, locale) : undefined;
+          return (
+            <li key={a.id} className="flex flex-wrap items-center gap-x-2">
+              {name(a.contact_id)}
+              {a.is_cancel && <Badge variant="secondary">{t("common.cancelBadge")}</Badge>}
+              <span
+                className={cn(
+                  "text-xs",
+                  a.status === "Failed" ? "text-critical" : a.status === "Delivered" ? "text-ok" : "text-muted-foreground",
+                )}
+              >
+                {deliveryLabel(a.status, locale)}
+                {deliveredAt && ` · ${deliveredAt}`}
+                {a.error_message && `: ${a.error_message}`}
+              </span>
+            </li>
+          );
+        })}
       </ul>
       {texts.map((text) => (
         <p key={text} className="text-muted-foreground">
@@ -352,7 +417,12 @@ export function Timeline({ events, attempts, composer }: { events: IncidentEvent
     for (const a of own) claimed.add(a.id);
     return own;
   };
-  const entries: TimelineEntry[] = events.map((e) => ({ id: e.id, at: e.created_at_ms, ...describe(e, i18n), deliveries: sentBy(e) }));
+  const entries: TimelineEntry[] = events.map((e) => ({
+    id: e.id,
+    at: e.created_at_ms,
+    ...describeEvent(e, i18n, contactName),
+    deliveries: sentBy(e),
+  }));
   for (const a of attempts) {
     if (!claimed.has(a.id)) {
       entries.push({

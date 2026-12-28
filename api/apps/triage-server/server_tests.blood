@@ -7005,3 +7005,1413 @@ test "clickhouse schema endpoint 404s for missing source and fetches schema for 
         }
     }
 }
+
+test "RouterOS SMS delivery reports, inbox batches, and 2-way ACK handling" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}) } {
+        let dir = std.r#test.TempDir.with_prefix("triage-srv-mikrotik-dlr-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+
+        let rt = Runtime.open(test_config(db_path))?
+        defer { Runtime.close(move rt) }
+        let t0: i64 = 1_767_400_000_000
+        let dlr_prefix = "00062A0B915155100000F14221823150210042218231502100"
+        let pdu_delivered = "${dlr_prefix}00"
+        let pdu_pending = "${dlr_prefix}20"
+        let pdu_failed = "${dlr_prefix}46"
+
+        rt.config.apns_relay_url = "http://127.0.0.1:8091"
+        rt.config.apns_relay_auth_token = "relay-secret"
+
+        rt.store.upsert_contact(triage.core.Contact {
+            id: "c-owner",
+            name: "Owner",
+            role: "owner",
+            phone: "+15550199",
+            push_enabled: false,
+            sms_enabled: true,
+        }, t0)?
+        rt.store.upsert_destination(triage.store.DestinationRecord {
+            id: "sms-mikrotik",
+            kind: "hardware_sms",
+            name: "MikroTik LTE",
+            enabled: true,
+            config_json: std.json.encode(SmsDestinationConfigStored {
+                mode: "mikrotik_routeros",
+                gateway_url: "http://192.0.2.1",
+                auth_username: "triage",
+                auth_secret: "secret",
+                modem_port: "lte1",
+                request_delivery_report: true,
+                poll_inbox: true,
+                poll_interval_sec: 15u32,
+            }),
+            updated_at_ms: t0,
+        })?
+
+        let snap = rt.try_build_sms_poller_snapshot()?
+        assert snap.config_ver == rt.sms_poller_config_ver
+        assert snap.jobs.len() == 1u64
+        assert snap.jobs[0].destination_id == "sms-mikrotik"
+        assert snap.jobs[0].gateway_url == "http://192.0.2.1"
+        assert snap.jobs[0].auth_username == "triage"
+        assert snap.jobs[0].auth_secret == "secret"
+        assert snap.jobs[0].poll_interval_sec == 15u32
+        assert snap.jobs[0].apns_relay_url == "http://127.0.0.1:8091"
+        assert snap.jobs[0].apns_relay_auth_token == "relay-secret"
+
+        let sig1 = triage.core.Signal {
+            source_type: "mikrotik-dlr",
+            correlation_key: "corr-dlr",
+            kind: .Trigger,
+            severity: .Critical,
+            title: "Power outage",
+        }
+        let .Created(inc1) = rt.ingest_signal(sig1, t0, false, 1u32)? else {
+            assert false
+            return
+        }
+        rt.store.record_delivery_attempt(triage.core.DeliveryAttempt {
+            id: "att-dlr-1",
+            incident_id: inc1.id.clone(),
+            escalation_run_id: "run-manual-1",
+            step_index: 0u32,
+            channel: .HardwareSms,
+            contact_id: "c-owner",
+            destination: "+15550100001",
+            template_id: "tpl-sms",
+            destination_id: .Some("sms-mikrotik"),
+            is_cancel: false,
+            status: .Sent,
+            rendered_text: "Power outage",
+            created_at_ms: t0,
+        })?
+
+        let prev_delivered = rt.metrics.deliveries_delivered.get()
+        let prev_failed = rt.metrics.deliveries_failed.get()
+        let delivered_entry = MikrotikInboxEntry {
+            id: "*1",
+            phone: "+15550199",
+            message: "",
+            timestamp: "2026-01-01T00:00:01Z",
+            pdu: pdu_delivered.clone(),
+            entry_type: "received",
+        }
+        let deletes_delivered = rt.apply_sms_inbox_batch(SmsInboxPollBatch {
+            config_ver: snap.config_ver,
+            destination_id: "sms-mikrotik",
+            polled_at_ms: t0 + 60_000,
+            entries: [delivered_entry.clone()],
+        })
+        assert deletes_delivered.len() == 1u64
+        assert deletes_delivered[0].config_ver == snap.config_ver
+        assert deletes_delivered[0].destination_id == "sms-mikrotik"
+        assert deletes_delivered[0].entry_id == "*1"
+
+        let attempts1 = rt.store.list_delivery_attempts(inc1.id)?
+        assert attempts1.len() == 1u64
+        assert attempts1[0].status == .Delivered
+        assert attempts1[0].delivered_at_ms == .Some(t0 + 60_000)
+        assert attempts1[0].error_message == ""
+        assert rt.metrics.deliveries_delivered.get() == prev_delivered + 1u64
+
+        let dlr_event_count: u64 = 0u64
+        let dlr_event_message = ""
+        let dlr_event_payload = ""
+        let dlr_event_actor = ""
+        for ev in rt.store.list_incident_events(inc1.id)? {
+            if ev.event_type == "sms_delivery_confirmed" {
+                dlr_event_count = dlr_event_count + 1u64
+                dlr_event_message = ev.message.clone()
+                dlr_event_payload = ev.payload_json.clone()
+                dlr_event_actor = ev.actor.clone()
+            }
+        }
+        assert dlr_event_count == 1u64
+        assert dlr_event_actor == "system:hardware_sms"
+        assert dlr_event_message == "SMS delivered to ••• 001"
+        assert dlr_event_payload.contains("\"attempt_id\":\"att-dlr-1\"")
+        assert dlr_event_payload.contains("\"contact_id\":\"c-owner\"")
+        assert dlr_event_payload.contains("\"masked_destination\":\"••• 001\"")
+        assert !dlr_event_payload.contains("+15550100001")
+        assert !dlr_event_message.contains("+15550100001")
+        assert dlr_event_payload.contains("\"status_code\":0")
+        assert dlr_event_payload.contains("\"message_ref\":42")
+        assert dlr_event_payload.contains("\"delivered_at_ms\":${t0 + 60_000}")
+
+        let saw_delivery_sse = false
+        for ev in rt.drain_sse() {
+            if ev.event == "delivery.updated" && ev.data.contains("sms_delivery_confirmed") {
+                saw_delivery_sse = true
+            }
+        }
+        assert saw_delivery_sse
+
+        // Repeat DLR is idempotent: no duplicate event, no metric increment, no SSE
+        let deletes_repeat = rt.apply_sms_inbox_batch(SmsInboxPollBatch {
+            config_ver: snap.config_ver,
+            destination_id: "sms-mikrotik",
+            polled_at_ms: t0 + 120_000,
+            entries: [delivered_entry.clone()],
+        })
+        assert deletes_repeat.len() == 1u64
+        assert rt.metrics.deliveries_delivered.get() == prev_delivered + 1u64
+        let attempts_after_repeat = rt.store.list_delivery_attempts(inc1.id)?
+        assert attempts_after_repeat[0].status == .Delivered
+        assert attempts_after_repeat[0].delivered_at_ms == .Some(t0 + 60_000)
+        let confirmed_after_repeat: u64 = 0u64
+        for ev in rt.store.list_incident_events(inc1.id)? {
+            if ev.event_type == "sms_delivery_confirmed" {
+                confirmed_after_repeat = confirmed_after_repeat + 1u64
+            }
+        }
+        assert confirmed_after_repeat == 1u64
+        assert rt.drain_sse().is_empty()
+
+        // Permanent failure DLR transitions Sent -> Failed with TP-ST hex code
+        rt.store.record_delivery_attempt(triage.core.DeliveryAttempt {
+            id: "att-dlr-fail",
+            incident_id: inc1.id.clone(),
+            escalation_run_id: "run-manual-2",
+            step_index: 0u32,
+            channel: .HardwareSms,
+            contact_id: "c-owner",
+            destination: "+15550100001",
+            template_id: "tpl-sms",
+            destination_id: .Some("sms-mikrotik"),
+            is_cancel: false,
+            status: .Sent,
+            rendered_text: "Power outage",
+            created_at_ms: t0 + 120_000,
+        })?
+        let deletes_fail = rt.apply_sms_inbox_batch(SmsInboxPollBatch {
+            config_ver: snap.config_ver,
+            destination_id: "sms-mikrotik",
+            polled_at_ms: t0 + 180_000,
+            entries: [MikrotikInboxEntry {
+                id: "*2",
+                phone: "+15550199",
+                message: "",
+                timestamp: "2026-01-01T00:00:02Z",
+                pdu: pdu_failed.clone(),
+                entry_type: "received",
+            }],
+        })
+        assert deletes_fail.len() == 1u64
+        assert deletes_fail[0].entry_id == "*2"
+        let attempts_fail = rt.store.list_delivery_attempts(inc1.id)?
+        let fail_found = false
+        let fail_status = triage.core.DeliveryStatus.Pending
+        let fail_delivered_at: Option<i64> = .None
+        let fail_error = ""
+        for att in attempts_fail {
+            if att.id == "att-dlr-fail" {
+                fail_found = true
+                fail_status = att.status
+                fail_delivered_at = att.delivered_at_ms
+                fail_error = att.error_message.clone()
+            }
+        }
+        assert fail_found
+        assert fail_status == .Failed
+        assert fail_delivered_at is .None
+        assert fail_error == "SMS delivery failed (GSM TP-ST 0x46)"
+        assert rt.metrics.deliveries_failed.get() == prev_failed + 1u64
+        let failed_event_count: u64 = 0u64
+        let failed_event_message = ""
+        let failed_event_payload = ""
+        for ev in rt.store.list_incident_events(inc1.id)? {
+            if ev.event_type == "sms_delivery_failed" {
+                failed_event_count = failed_event_count + 1u64
+                failed_event_message = ev.message.clone()
+                failed_event_payload = ev.payload_json.clone()
+            }
+        }
+        assert failed_event_count == 1u64
+        assert failed_event_message == "SMS delivery failed for ••• 001 (GSM TP-ST 0x46)"
+        assert failed_event_payload.contains("\"attempt_id\":\"att-dlr-fail\"")
+        assert failed_event_payload.contains("\"masked_destination\":\"••• 001\"")
+        assert !failed_event_payload.contains("+15550100001")
+        assert failed_event_payload.contains("\"status_code\":70")
+        assert failed_event_payload.contains("\"message_ref\":42")
+        let saw_failure_sse = false
+        for ev in rt.drain_sse() {
+            if ev.event == "delivery.updated" && ev.data.contains("sms_delivery_failed") {
+                saw_failure_sse = true
+            }
+        }
+        assert saw_failure_sse
+
+        // Temporary pending DLR leaves Sent unchanged but is still recognized (delete emitted)
+        rt.store.record_delivery_attempt(triage.core.DeliveryAttempt {
+            id: "att-dlr-pending",
+            incident_id: inc1.id.clone(),
+            escalation_run_id: "run-manual-3",
+            step_index: 0u32,
+            channel: .HardwareSms,
+            contact_id: "c-owner",
+            destination: "+15550100001",
+            template_id: "tpl-sms",
+            destination_id: .Some("sms-mikrotik"),
+            is_cancel: false,
+            status: .Sent,
+            rendered_text: "Power outage",
+            created_at_ms: t0 + 240_000,
+        })?
+        let deletes_pending = rt.apply_sms_inbox_batch(SmsInboxPollBatch {
+            config_ver: snap.config_ver,
+            destination_id: "sms-mikrotik",
+            polled_at_ms: t0 + 300_000,
+            entries: [MikrotikInboxEntry {
+                id: "*3",
+                phone: "+15550199",
+                message: "",
+                timestamp: "2026-01-01T00:00:03Z",
+                pdu: pdu_pending.clone(),
+                entry_type: "received",
+            }],
+        })
+        assert deletes_pending.len() == 1u64
+        assert deletes_pending[0].entry_id == "*3"
+        let pending_status = triage.core.DeliveryStatus.Pending
+        let pending_delivered_at: Option<i64> = .None
+        let pending_error = "x"
+        for att in rt.store.list_delivery_attempts(inc1.id)? {
+            if att.id == "att-dlr-pending" {
+                pending_status = att.status
+                pending_delivered_at = att.delivered_at_ms
+                pending_error = att.error_message.clone()
+            }
+        }
+        assert pending_status == .Sent
+        assert pending_delivered_at is .None
+        assert pending_error == ""
+        assert rt.metrics.deliveries_delivered.get() == prev_delivered + 1u64
+        assert rt.metrics.deliveries_failed.get() == prev_failed + 1u64
+        assert rt.drain_sse().is_empty()
+
+        // Unmatched delivery report returns matched:false (destination filter excludes Sent attempts)
+        let unmatched = handle_sms_delivery_report(
+            mut rt,
+            .Some("other-dest"),
+            "+15550199",
+            pdu_delivered.clone(),
+            t0 + 360_000,
+        )
+        assert unmatched.1 == .Unmatched
+        assert unmatched.0.status == 200u16
+        assert unmatched.0.body_json.contains("\"matched\":false")
+        assert unmatched.0.body_json.contains("\"outcome\":\"delivered\"")
+
+        // Invalid PDU is not recognized
+        let invalid_dlr = handle_sms_delivery_report(
+            mut rt,
+            .None,
+            "+15550199",
+            "not-a-pdu",
+            t0 + 361_000,
+        )
+        assert invalid_dlr.1 == .InvalidPdu
+        assert invalid_dlr.0.status == 400u16
+        assert invalid_dlr.0.body_json.contains("invalid_delivery_report")
+
+        // Unrelated config version changes/dirty flags must NOT drop batches for an unchanged
+        // enabled polling destination; replay is still idempotent (Duplicate => delete emitted).
+        let stale_deletes = rt.apply_sms_inbox_batch(SmsInboxPollBatch {
+            config_ver: snap.config_ver - 1u64,
+            destination_id: "sms-mikrotik",
+            polled_at_ms: t0 + 370_000,
+            entries: [delivered_entry.clone()],
+        })
+        assert stale_deletes.len() == 1u64
+        assert stale_deletes[0].entry_id == "*1"
+        rt.sms_poller_config_dirty = true
+        let dirty_deletes = rt.apply_sms_inbox_batch(SmsInboxPollBatch {
+            config_ver: snap.config_ver + 99u64,
+            destination_id: "sms-mikrotik",
+            polled_at_ms: t0 + 371_000,
+            entries: [delivered_entry.clone()],
+        })
+        assert dirty_deletes.len() == 1u64
+        assert dirty_deletes[0].entry_id == "*1"
+        rt.sms_poller_config_dirty = false
+
+        // Disabled destination drops batches; enabling restores processing.
+        let .Some(dest_rec) = rt.store.get_destination("sms-mikrotik")? else {
+            assert false
+            return
+        }
+        rt.store.upsert_destination(triage.store.DestinationRecord {
+            enabled: false,
+            ..dest_rec.clone()
+        })?
+        let disabled_deletes = rt.apply_sms_inbox_batch(SmsInboxPollBatch {
+            config_ver: snap.config_ver,
+            destination_id: "sms-mikrotik",
+            polled_at_ms: t0 + 372_000,
+            entries: [delivered_entry.clone()],
+        })
+        assert disabled_deletes.is_empty()
+        rt.store.upsert_destination(dest_rec.clone())?
+        let missing_deletes = rt.apply_sms_inbox_batch(SmsInboxPollBatch {
+            config_ver: snap.config_ver,
+            destination_id: "no-such-dest",
+            polled_at_ms: t0 + 373_000,
+            entries: [delivered_entry.clone()],
+        })
+        assert missing_deletes.is_empty()
+
+        // 2-way ACK SMS from registered contact acknowledges incident and emits delete;
+        // unrecognized carrier SMS from unknown sender emits no delete.
+        let sig2 = triage.core.Signal {
+            source_type: "mikrotik-2way",
+            correlation_key: "corr-2way",
+            kind: .Trigger,
+            severity: .Critical,
+            title: "Door alarm",
+        }
+        let .Created(inc2) = rt.ingest_signal(sig2, t0 + 400_000, false, 1u32)? else {
+            assert false
+            return
+        }
+        let _ = rt.drain_sse()
+        let deletes_ack = rt.apply_sms_inbox_batch(SmsInboxPollBatch {
+            config_ver: snap.config_ver,
+            destination_id: "sms-mikrotik",
+            polled_at_ms: t0 + 420_000,
+            entries: [
+                MikrotikInboxEntry {
+                    id: "*7",
+                    phone: "+15550199",
+                    message: "ACK ${inc2.id}",
+                    timestamp: "2026-01-01T00:00:07Z",
+                    pdu: "",
+                    entry_type: "received",
+                },
+                MikrotikInboxEntry {
+                    id: "*8",
+                    phone: "+15550999",
+                    message: "Carrier promo",
+                    timestamp: "2026-01-01T00:00:08Z",
+                    pdu: "",
+                    entry_type: "received",
+                },
+            ],
+        })
+        assert deletes_ack.len() == 1u64
+        assert deletes_ack[0].entry_id == "*7"
+        let .Some(acked_inc2) = rt.store.get_incident(inc2.id)? else {
+            assert false
+            return
+        }
+        assert acked_inc2.status == .Acked
+        assert acked_inc2.acked_by == .Some("sms:c-owner")
+    }
+}
+
+test "RouterOS SMS delivery report webhook endpoint decodes PDU and is idempotent" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-srv-mikrotik-wh-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+
+        let rt = Runtime.open(test_config(db_path))?
+        let t0: i64 = current_wall_ms() - 60_000
+        let pdu_prefix = "00062A0B915155100000F14221823150210042218231502100"
+        let pdu_delivered = "${pdu_prefix}00"
+
+        let shared = std.sync.Mutex.new(move rt)
+        defer {
+            let inner = std.sync.Mutex.into_inner(move shared)
+            Runtime.close(move inner)
+        }
+        let inc_id_opt: Option<str> = shared.with { mut rt =>
+            let sig = triage.core.Signal {
+                source_type: "mikrotik-wh",
+                correlation_key: "corr-wh",
+                kind: .Trigger,
+                severity: .Critical,
+                title: "Webhook outage",
+            }
+            let outcome = try { rt.ingest_signal(sig, t0, false, 1u32)? } catch {
+                triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => return .None,
+            }
+            let .Created(inc) = outcome else {
+                return .None
+            }
+            let id = inc.id.clone()
+            let recorded = try {
+                rt.store.record_delivery_attempt(triage.core.DeliveryAttempt {
+                    id: "att-wh-1",
+                    incident_id: id.clone(),
+                    escalation_run_id: "run-wh",
+                    step_index: 0u32,
+                    channel: .HardwareSms,
+                    contact_id: "c-owner",
+                    destination: "+15550100001",
+                    template_id: "tpl-sms",
+                    destination_id: .Some("sms-mikrotik"),
+                    is_cancel: false,
+                    status: .Sent,
+                    rendered_text: "Webhook outage",
+                    created_at_ms: t0,
+                })?
+                true
+            } catch {
+                triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => false,
+            }
+            if !recorded {
+                return .None
+            }
+            .Some(id)
+        }
+        let .Some(inc_id) = inc_id_opt else {
+            assert false
+            return
+        }
+
+        provide {
+            http.Client.Stub(http.ClientStubConfig {}),
+            http.SseHub.None,
+            std.tasks.PoolTasks,
+            PrometheusQueryState.Empty,
+            TriageExchange(shared),
+        } {
+            let srv = http.TestServer.new()?
+            let wh_body = "{\"message_id\":\"dlr-wh-1\",\"sender_phone\":\"+15550100001\",\"body\":\"\",\"pdu\":\"${pdu_delivered}\",\"destination_id\":\"sms-mikrotik\"}"
+            let r_dlr = srv.call(
+                http.TestReq.post("/webhooks/sms-inbound")
+                    .header("Authorization", "Bearer wh-secret-token")
+                    .body_json(wh_body)
+            )
+            assert r_dlr.status == 200u16
+            let dlr_body = body_str(r_dlr)
+            assert dlr_body.contains("\"matched\":true")
+            assert dlr_body.contains("\"outcome\":\"delivered\"")
+            assert dlr_body.contains("\"attempt_id\":\"att-wh-1\"")
+
+            let first_state = shared.with { mut rt =>
+                let attempts = try { rt.store.list_delivery_attempts(inc_id.clone())? } catch {
+                    triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => [],
+                }
+                let confirmed: u64 = 0u64
+                let att_status = triage.core.DeliveryStatus.Pending
+                let att_delivered_at: Option<i64> = .None
+                for att in attempts {
+                    if att.id == "att-wh-1" {
+                        att_status = att.status
+                        att_delivered_at = att.delivered_at_ms
+                    }
+                }
+                let events = try { rt.store.list_incident_events(inc_id.clone())? } catch {
+                    triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => [],
+                }
+                for ev in events {
+                    if ev.event_type == "sms_delivery_confirmed" {
+                        confirmed = confirmed + 1u64
+                    }
+                }
+                (att_status, att_delivered_at, confirmed, rt.metrics.deliveries_delivered.get())
+            }
+            let (att_status, att_delivered_at, confirmed_count, delivered_metric) = first_state
+            assert att_status == .Delivered
+            assert att_delivered_at is .Some(_)
+            assert confirmed_count == 1u64
+            assert delivered_metric == 1u64
+
+            // Repeat same DLR: deduplicated atomically; no duplicate event/metric
+            let r_repeat = srv.call(
+                http.TestReq.post("/webhooks/sms-inbound")
+                    .header("Authorization", "Bearer wh-secret-token")
+                    .body_json(wh_body)
+            )
+            assert r_repeat.status == 200u16
+            assert body_str(r_repeat).contains("\"matched\":true")
+            assert body_str(r_repeat).contains("\"duplicate\":true")
+
+            let second_state = shared.with { mut rt =>
+                let events = try { rt.store.list_incident_events(inc_id.clone())? } catch {
+                    triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => [],
+                }
+                let confirmed: u64 = 0u64
+                for ev in events {
+                    if ev.event_type == "sms_delivery_confirmed" {
+                        confirmed = confirmed + 1u64
+                    }
+                }
+                (confirmed, rt.metrics.deliveries_delivered.get())
+            }
+            let (confirmed_after, metric_after) = second_state
+            assert confirmed_after == 1u64
+            assert metric_after == 1u64
+
+            let r_bad = srv.call(
+                http.TestReq.post("/webhooks/sms-inbound")
+                    .header("Authorization", "Bearer wh-secret-token")
+                    .body_json("{\"message_id\":\"dlr-wh-bad\",\"sender_phone\":\"+15550100001\",\"body\":\"\",\"pdu\":\"00\"}")
+            )
+            assert r_bad.status == 400u16
+            assert body_str(r_bad).contains("invalid_delivery_report")
+        }
+    }
+}
+
+test "RouterOS SMS inbox poller loop polls GET and sends DELETE commands" {
+    let stub_cfg = http.ClientStubConfig {
+        routes: [
+            http.StubRoute {
+                method: .Some(.Get),
+                matcher: .Exact { path: "/rest/tool/sms/inbox" },
+                reply: .Ok { status: 200u16, headers: http.ClientHeaders.new(), body: std.bytes.of_str("[{\".id\":\"*1\",\"phone\":\"+15550199\",\"message\":\"hello\",\"timestamp\":\"2026-01-01T00:00:00Z\",\"type\":\"received\"}]") },
+            },
+            http.StubRoute {
+                method: .Some(.Delete),
+                matcher: .Prefix { prefix: "/rest/tool/sms/inbox/" },
+                reply: .Ok { status: 204u16, headers: http.ClientHeaders.new(), body: [] },
+            },
+        ],
+        chunk_size: 0u64,
+        default_reply: .None,
+    }
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(move stub_cfg) } {
+        let snapshot_box = std.sync.Mutex.new(SmsPollerSnapshot {
+            config_ver: 7u64,
+            jobs: [
+                SmsPollerJob {
+                    destination_id: "sms-mikrotik",
+                    gateway_url: "http://192.0.2.1",
+                    auth_username: "triage",
+                    auth_secret: "secret",
+                    poll_interval_sec: 15u32,
+                },
+            ],
+        })
+        defer {
+            let _ = std.sync.Mutex.into_inner(move snapshot_box)
+        }
+        let poll_ch = std.sync.Channel.new<SmsInboxPollBatch>(8u64)
+        defer {
+            std.sync.Channel.release(move poll_ch)
+        }
+        let del_ch = std.sync.Channel.new<SmsInboxDeleteCmd>(8u64)
+        defer {
+            std.sync.Channel.release(move del_ch)
+        }
+        let _ = std.sync.Channel.try_send(del_ch, SmsInboxDeleteCmd {
+            config_ver: 7u64,
+            destination_id: "sms-mikrotik",
+            entry_id: "*2",
+        })
+
+        let got_batch = false
+        let got_entry_id = ""
+        let got_message = ""
+        scope {
+            let poll_task = fork {
+                scope {
+                    let tok = std.tasks.scope_token()
+                    let sink = std.sync.Channel.sink(poll_ch)
+                    run_sms_poller_loop(snapshot_box, move sink, del_ch, tok)
+                }
+            }
+            let recv = std.sync.Channel.recv_timeout(poll_ch, 5_000_000_000u64)
+            std.tasks.Task.cancel(move poll_task)
+            match recv {
+                .Ok(batch) => {
+                    got_batch = true
+                    assert batch.config_ver == 7u64
+                    assert batch.destination_id == "sms-mikrotik"
+                    assert batch.entries.len() == 1u64
+                    got_entry_id = batch.entries[0].id.clone()
+                    got_message = batch.entries[0].message.clone()
+                },
+                .Err(_) => assert false,
+            }
+        }
+        assert got_batch
+        assert got_entry_id == "*1"
+        assert got_message == "hello"
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 2u64
+        let expected_auth = "Basic ${base64_standard_encode(std.bytes.of_str("triage:secret"))}"
+        assert reqs[0].method == .Delete
+        assert reqs[0].url == "http://192.0.2.1/rest/tool/sms/inbox/*2"
+        assert reqs[0].headers.get("Authorization") == .Some(expected_auth.clone())
+        assert reqs[1].method == .Get
+        assert reqs[1].url == "http://192.0.2.1/rest/tool/sms/inbox"
+        assert reqs[1].headers.get("Authorization") == .Some(expected_auth)
+    }
+}
+
+test "RouterOS SMS DLR atomic replay, masked phone, and delete command policy" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}) } {
+        let dir = std.r#test.TempDir.with_prefix("triage-srv-dlr-replay-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+
+        let rt = Runtime.open(test_config(db_path))?
+        defer { Runtime.close(move rt) }
+        let t0: i64 = 1_767_400_000_000
+        let pdu_delivered_111 = "00062A089151551011422182315021004221823150210000"
+        let pdu_failed_111 = "00062A089151551011422182315021004221823150210046"
+        let pdu_unmatched_001 = "00062A0B915155100000F1422182315021004221823150210000"
+
+        rt.store.upsert_contact(triage.core.Contact {
+            id: "c-owner",
+            name: "Owner",
+            role: "owner",
+            phone: "+15550111",
+            push_enabled: false,
+            sms_enabled: true,
+        }, t0)?
+        rt.store.upsert_destination(triage.store.DestinationRecord {
+            id: "sms-mikrotik",
+            kind: "hardware_sms",
+            name: "MikroTik LTE",
+            enabled: true,
+            config_json: std.json.encode(SmsDestinationConfigStored {
+                mode: "mikrotik_routeros",
+                gateway_url: "http://192.0.2.1",
+                auth_username: "triage",
+                auth_secret: "secret",
+                modem_port: "lte1",
+                request_delivery_report: true,
+                poll_inbox: true,
+                poll_interval_sec: 15u32,
+            }),
+            updated_at_ms: t0,
+        })?
+
+        let .Created(inc) = rt.ingest_signal(triage.core.Signal {
+            source_type: "dlr-replay",
+            correlation_key: "corr-dlr-replay",
+            kind: .Trigger,
+            severity: .Critical,
+            title: "Replay outage",
+        }, t0, false, 1u32)? else {
+            assert false
+            return
+        }
+        rt.store.record_delivery_attempt(triage.core.DeliveryAttempt {
+            id: "att-old",
+            incident_id: inc.id.clone(),
+            escalation_run_id: "run-old",
+            step_index: 0u32,
+            channel: .HardwareSms,
+            contact_id: "c-owner",
+            destination: "+15550111",
+            template_id: "tpl-sms",
+            destination_id: .Some("sms-mikrotik"),
+            is_cancel: false,
+            status: .Sent,
+            rendered_text: "Replay outage old",
+            created_at_ms: t0 - 10_000,
+        })?
+        rt.store.record_delivery_attempt(triage.core.DeliveryAttempt {
+            id: "att-new",
+            incident_id: inc.id.clone(),
+            escalation_run_id: "run-new",
+            step_index: 0u32,
+            channel: .HardwareSms,
+            contact_id: "c-owner",
+            destination: "+15550111",
+            template_id: "tpl-sms",
+            destination_id: .Some("sms-mikrotik"),
+            is_cancel: false,
+            status: .Sent,
+            rendered_text: "Replay outage new",
+            created_at_ms: t0,
+        })?
+        let _ = rt.drain_sse()
+        let delivered_before = rt.metrics.deliveries_delivered.get()
+        let failed_before = rt.metrics.deliveries_failed.get()
+
+        // First DLR confirms the newest Sent attempt and masks the destination in the timeline.
+        let first = handle_sms_delivery_report(
+            mut rt,
+            .Some("sms-mikrotik"),
+            "+15550111",
+            pdu_delivered_111.clone(),
+            t0 + 1_000,
+        )
+        assert first.1 == .Processed
+        assert first.0.status == 200u16
+        assert first.0.body_json.contains("\"matched\":true")
+        assert first.0.body_json.contains("\"attempt_id\":\"att-new\"")
+        assert !first.0.body_json.contains("+15550111")
+        assert rt.metrics.deliveries_delivered.get() == delivered_before + 1u64
+
+        for att in rt.store.list_delivery_attempts(inc.id.clone())? {
+            if att.id == "att-new" {
+                assert att.status == .Delivered
+                assert att.delivered_at_ms == .Some(t0 + 1_000)
+            } else if att.id == "att-old" {
+                assert att.status == .Sent
+                assert att.delivered_at_ms is .None
+            }
+        }
+        let confirmed_count: u64 = 0u64
+        let confirmed_event: Option<triage.core.IncidentEvent> = .None
+        for ev in rt.store.list_incident_events(inc.id.clone())? {
+            if ev.event_type == "sms_delivery_confirmed" {
+                confirmed_count = confirmed_count + 1u64
+                confirmed_event = .Some(ev.clone())
+            }
+        }
+        assert confirmed_count == 1u64
+        let .Some(cev) = confirmed_event else {
+            assert false
+            return
+        }
+        assert cev.message == "SMS delivered to ••• 111"
+        assert !cev.message.contains("+15550111")
+        assert cev.payload_json.contains("\"masked_destination\":\"••• 111\"")
+        assert !cev.payload_json.contains("+15550111")
+        let first_sse: u64 = 0u64
+        for ev in rt.drain_sse() {
+            if ev.event == "delivery.updated" {
+                first_sse = first_sse + 1u64
+            }
+        }
+        assert first_sse == 1u64
+
+        // Replaying the exact same PDU returns Duplicate with no metric/event/SSE and leaves older attempt untouched.
+        let replay = handle_sms_delivery_report(
+            mut rt,
+            .Some("sms-mikrotik"),
+            "+15550111",
+            pdu_delivered_111.clone(),
+            t0 + 2_000,
+        )
+        assert replay.1 == .Duplicate
+        assert replay.0.status == 200u16
+        assert replay.0.body_json.contains("\"matched\":true")
+        assert replay.0.body_json.contains("\"duplicate\":true")
+        assert replay.0.body_json.contains("\"outcome\":\"delivered\"")
+        assert replay.0.body_json.contains("\"status_code\":0")
+        assert rt.metrics.deliveries_delivered.get() == delivered_before + 1u64
+        assert rt.metrics.deliveries_failed.get() == failed_before
+        assert rt.drain_sse().is_empty()
+        let confirmed_after_replay: u64 = 0u64
+        for ev in rt.store.list_incident_events(inc.id.clone())? {
+            if ev.event_type == "sms_delivery_confirmed" {
+                confirmed_after_replay = confirmed_after_replay + 1u64
+            }
+        }
+        assert confirmed_after_replay == 1u64
+        for att in rt.store.list_delivery_attempts(inc.id.clone())? {
+            if att.id == "att-old" {
+                assert att.status == .Sent
+                assert att.delivered_at_ms is .None
+            }
+            if att.id == "att-new" {
+                assert att.delivered_at_ms == .Some(t0 + 1_000)
+            }
+        }
+
+        // Unmatched DLR must NOT emit a delete command.
+        let unmatched_deletes = rt.apply_sms_inbox_batch(SmsInboxPollBatch {
+            config_ver: 1u64,
+            destination_id: "sms-mikrotik",
+            polled_at_ms: t0 + 3_000,
+            entries: [MikrotikInboxEntry {
+                id: "*90",
+                phone: "+15550100001",
+                message: "",
+                timestamp: "2026-01-01T00:00:03Z",
+                pdu: pdu_unmatched_001,
+                entry_type: "received",
+            }],
+        })
+        assert unmatched_deletes.is_empty()
+
+        // Processed (failed DLR for older outstanding attempt) emits delete.
+        let processed_deletes = rt.apply_sms_inbox_batch(SmsInboxPollBatch {
+            config_ver: 1u64,
+            destination_id: "sms-mikrotik",
+            polled_at_ms: t0 + 4_000,
+            entries: [MikrotikInboxEntry {
+                id: "*91",
+                phone: "+15550111",
+                message: "",
+                timestamp: "2026-01-01T00:00:04Z",
+                pdu: pdu_failed_111,
+                entry_type: "received",
+            }],
+        })
+        assert processed_deletes.len() == 1u64
+        assert processed_deletes[0].entry_id == "*91"
+        for att in rt.store.list_delivery_attempts(inc.id.clone())? {
+            if att.id == "att-old" {
+                assert att.status == .Failed
+            }
+        }
+
+        // Duplicate DLR also emits delete without touching any attempt again.
+        let duplicate_deletes = rt.apply_sms_inbox_batch(SmsInboxPollBatch {
+            config_ver: 1u64,
+            destination_id: "sms-mikrotik",
+            polled_at_ms: t0 + 5_000,
+            entries: [MikrotikInboxEntry {
+                id: "*92",
+                phone: "+15550111",
+                message: "",
+                timestamp: "2026-01-01T00:00:05Z",
+                pdu: pdu_delivered_111.clone(),
+                entry_type: "received",
+            }],
+        })
+        assert duplicate_deletes.len() == 1u64
+        assert duplicate_deletes[0].entry_id == "*92"
+        assert rt.metrics.deliveries_delivered.get() == delivered_before + 1u64
+        assert rt.metrics.deliveries_failed.get() == failed_before + 1u64
+    }
+}
+
+test "RouterOS SMS inbox batch survives unrelated destination edits and large backlogs" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}) } {
+        let dir = std.r#test.TempDir.with_prefix("triage-srv-inbox-batch-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+
+        let rt = Runtime.open(test_config(db_path))?
+        defer { Runtime.close(move rt) }
+        let t0: i64 = 1_767_400_000_000
+        let pdu_delivered = "00062A0B915155100000F1422182315021004221823150210000"
+        let pdu_backlog = "00062A0B915155100000F1422182315031004221823150310000"
+
+        rt.store.upsert_contact(triage.core.Contact {
+            id: "c-owner",
+            name: "Owner",
+            role: "owner",
+            phone: "+15550199",
+            push_enabled: false,
+            sms_enabled: true,
+        }, t0)?
+        rt.store.upsert_destination(triage.store.DestinationRecord {
+            id: "sms-a",
+            kind: "hardware_sms",
+            name: "MikroTik A",
+            enabled: true,
+            config_json: std.json.encode(SmsDestinationConfigStored {
+                mode: "mikrotik_routeros",
+                gateway_url: "http://192.0.2.1",
+                auth_username: "triage",
+                auth_secret: "secret",
+                poll_inbox: true,
+                poll_interval_sec: 15u32,
+            }),
+            updated_at_ms: t0,
+        })?
+        rt.store.upsert_destination(triage.store.DestinationRecord {
+            id: "sms-b",
+            kind: "hardware_sms",
+            name: "MikroTik B",
+            enabled: true,
+            config_json: std.json.encode(SmsDestinationConfigStored {
+                mode: "mikrotik_routeros",
+                gateway_url: "http://192.0.2.2",
+                auth_username: "triage",
+                auth_secret: "secret2",
+                poll_inbox: true,
+                poll_interval_sec: 15u32,
+            }),
+            updated_at_ms: t0,
+        })?
+        let snap1 = rt.try_build_sms_poller_snapshot()?
+        assert snap1.jobs.len() == 2u64
+
+        let .Created(inc) = rt.ingest_signal(triage.core.Signal {
+            source_type: "inbox-batch",
+            correlation_key: "corr-inbox-batch",
+            kind: .Trigger,
+            severity: .Critical,
+            title: "Batch outage",
+        }, t0, false, 1u32)? else {
+            assert false
+            return
+        }
+        rt.store.record_delivery_attempt(triage.core.DeliveryAttempt {
+            id: "att-first",
+            incident_id: inc.id.clone(),
+            escalation_run_id: "run-1",
+            step_index: 0u32,
+            channel: .HardwareSms,
+            contact_id: "c-owner",
+            destination: "+15550100001",
+            template_id: "tpl-sms",
+            destination_id: .Some("sms-a"),
+            is_cancel: false,
+            status: .Sent,
+            rendered_text: "Batch outage",
+            created_at_ms: t0,
+        })?
+
+        // Editing unrelated destination sms-b bumps poller config version and marks dirty.
+        let .Some(dest_b) = rt.store.get_destination("sms-b")? else {
+            assert false
+            return
+        }
+        rt.store.upsert_destination(triage.store.DestinationRecord {
+            name: "MikroTik B Edited",
+            updated_at_ms: t0 + 1_000,
+            ..dest_b
+        })?
+        rt.sms_poller_config_dirty = true
+        let snap2 = rt.try_build_sms_poller_snapshot()?
+        assert snap2.config_ver == snap1.config_ver + 1u64
+
+        // In-flight batch for unchanged sms-a (old config_ver) is still applied.
+        let deletes_a = rt.apply_sms_inbox_batch(SmsInboxPollBatch {
+            config_ver: snap1.config_ver,
+            destination_id: "sms-a",
+            polled_at_ms: t0 + 2_000,
+            entries: [MikrotikInboxEntry {
+                id: "*1",
+                phone: "+15550199",
+                message: "",
+                timestamp: "2026-01-01T00:00:02Z",
+                pdu: pdu_delivered,
+                entry_type: "received",
+            }],
+        })
+        assert deletes_a.len() == 1u64
+        assert deletes_a[0].entry_id == "*1"
+        for att in rt.store.list_delivery_attempts(inc.id.clone())? {
+            if att.id == "att-first" {
+                assert att.status == .Delivered
+            }
+        }
+
+        // >100 carrier messages ahead of a valid DLR: parser discovers all and DLR processes.
+        rt.store.record_delivery_attempt(triage.core.DeliveryAttempt {
+            id: "att-backlog",
+            incident_id: inc.id.clone(),
+            escalation_run_id: "run-2",
+            step_index: 0u32,
+            channel: .HardwareSms,
+            contact_id: "c-owner",
+            destination: "+15550100001",
+            template_id: "tpl-sms",
+            destination_id: .Some("sms-a"),
+            is_cancel: false,
+            status: .Sent,
+            rendered_text: "Backlog outage",
+            created_at_ms: t0 + 3_000,
+        })?
+        let raw = "["
+        for i in 0..105u64 {
+            if i > 0u64 {
+                raw.push(",")
+            }
+            raw.push("{\".id\":\"*${i}\",\"phone\":\"+15550999\",\"message\":\"carrier promo ${i}\",\"timestamp\":\"2026-01-01T00:00:00Z\",\"type\":\"received\"}")
+        }
+        raw.push(",{\".id\":\"*105\",\"phone\":\"+15550199\",\"message\":\"\",\"timestamp\":\"2026-01-01T00:00:05Z\",\"pdu\":\"${pdu_backlog}\",\"type\":\"received\"}]")
+        let entries = parse_mikrotik_inbox_json(raw)
+        assert entries.len() == 106u64
+        assert entries[105].id == "*105"
+        assert entries[105].pdu == pdu_backlog
+        let deletes_backlog = rt.apply_sms_inbox_batch(SmsInboxPollBatch {
+            config_ver: snap2.config_ver,
+            destination_id: "sms-a",
+            polled_at_ms: t0 + 4_000,
+            entries,
+        })
+        assert deletes_backlog.len() == 1u64
+        assert deletes_backlog[0].entry_id == "*105"
+        for att in rt.store.list_delivery_attempts(inc.id.clone())? {
+            if att.id == "att-backlog" {
+                assert att.status == .Delivered
+            }
+        }
+    }
+}
+
+test "RouterOS SMS inbound authorization, freshness, and responder incident association" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}) } {
+        let dir = std.r#test.TempDir.with_prefix("triage-srv-inbound-assoc-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+
+        let rt = Runtime.open(test_config(db_path))?
+        defer { Runtime.close(move rt) }
+        let t0: i64 = 1_767_400_000_000
+
+        rt.store.upsert_contact(triage.core.Contact { id: "c-owner", name: "Owner", role: "owner", phone: "+15550199", sms_enabled: true }, t0)?
+        rt.store.upsert_contact(triage.core.Contact { id: "c-ext", name: "External", phone: "+15550188", sms_enabled: true, is_external: true }, t0)?
+        rt.store.upsert_contact(triage.core.Contact { id: "c-off", name: "SMS Off", phone: "+15550177", sms_enabled: false }, t0)?
+        rt.store.upsert_contact(triage.core.Contact { id: "c-nopage", name: "Never Paged", phone: "+15550166", sms_enabled: true }, t0)?
+        rt.store.upsert_contact(triage.core.Contact { id: "c-pref", name: "Prefers Real", phone: "+15550155", sms_enabled: true }, t0)?
+        rt.store.upsert_contact(triage.core.Contact { id: "c-test", name: "Test Only", phone: "+15550144", sms_enabled: true }, t0)?
+
+        let .Created(inc1) = rt.ingest_signal(triage.core.Signal {
+            source_type: "sms-assoc",
+            correlation_key: "assoc-owner",
+            kind: .Trigger,
+            severity: .Critical,
+            title: "Owner outage",
+        }, t0, false, 1u32)? else {
+            assert false
+            return
+        }
+        let .Created(inc_real) = rt.ingest_signal(triage.core.Signal {
+            source_type: "sms-assoc",
+            correlation_key: "assoc-real",
+            kind: .Trigger,
+            severity: .Critical,
+            title: "Real outage",
+        }, t0, false, 1u32)? else {
+            assert false
+            return
+        }
+        let .Created(inc_test) = rt.ingest_signal(triage.core.Signal {
+            source_type: "sms-assoc",
+            correlation_key: "assoc-test",
+            kind: .Trigger,
+            severity: .Critical,
+            title: "Test drill",
+            is_test: true,
+        }, t0 + 10_000, false, 1u32)? else {
+            assert false
+            return
+        }
+        let .Created(inc_test_only) = rt.ingest_signal(triage.core.Signal {
+            source_type: "sms-assoc",
+            correlation_key: "assoc-test-only",
+            kind: .Trigger,
+            severity: .Critical,
+            title: "Only drill",
+            is_test: true,
+        }, t0 + 20_000, false, 1u32)? else {
+            assert false
+            return
+        }
+        let .Created(inc_explicit) = rt.ingest_signal(triage.core.Signal {
+            source_type: "sms-assoc",
+            correlation_key: "assoc-explicit",
+            kind: .Trigger,
+            severity: .Critical,
+            title: "Explicit outage",
+        }, t0 + 30_000, false, 1u32)? else {
+            assert false
+            return
+        }
+
+        rt.store.record_delivery_attempt(triage.core.DeliveryAttempt {
+            id: "att-owner",
+            incident_id: inc1.id.clone(),
+            escalation_run_id: "run-owner",
+            step_index: 0u32,
+            channel: .HardwareSms,
+            contact_id: "c-owner",
+            destination: "+15550199",
+            template_id: "tpl-sms",
+            destination_id: .Some("sms-mikrotik"),
+            is_cancel: false,
+            status: .Sent,
+            rendered_text: "Owner outage",
+            created_at_ms: t0,
+        })?
+        rt.store.record_delivery_attempt(triage.core.DeliveryAttempt {
+            id: "att-pref-real",
+            incident_id: inc_real.id.clone(),
+            escalation_run_id: "run-pref-real",
+            step_index: 0u32,
+            channel: .HardwareSms,
+            contact_id: "c-pref",
+            destination: "+15550155",
+            template_id: "tpl-sms",
+            destination_id: .Some("sms-mikrotik"),
+            is_cancel: false,
+            status: .Sent,
+            rendered_text: "Real outage",
+            created_at_ms: t0,
+        })?
+        rt.store.record_delivery_attempt(triage.core.DeliveryAttempt {
+            id: "att-pref-test",
+            incident_id: inc_test.id.clone(),
+            escalation_run_id: "run-pref-test",
+            step_index: 0u32,
+            channel: .HardwareSms,
+            contact_id: "c-pref",
+            destination: "+15550155",
+            template_id: "tpl-sms",
+            destination_id: .Some("sms-mikrotik"),
+            is_cancel: false,
+            status: .Sent,
+            rendered_text: "Test drill",
+            created_at_ms: t0 + 10_000,
+        })?
+        rt.store.record_delivery_attempt(triage.core.DeliveryAttempt {
+            id: "att-test-only",
+            incident_id: inc_test_only.id.clone(),
+            escalation_run_id: "run-test-only",
+            step_index: 0u32,
+            channel: .HardwareSms,
+            contact_id: "c-test",
+            destination: "+15550144",
+            template_id: "tpl-sms",
+            destination_id: .Some("sms-mikrotik"),
+            is_cancel: false,
+            status: .Sent,
+            rendered_text: "Only drill",
+            created_at_ms: t0 + 20_000,
+        })?
+
+        // External and sms_enabled=false contacts are rejected even with an explicit incident ID.
+        let ext_res = handle_inbound_sms(
+            mut rt,
+            InboundSmsInput { message_id: "sms-ext-1", sender_phone: "+15550188", body: "ACK ${inc1.id}" },
+            t0 + 1_000,
+        )
+        assert ext_res.status == 403u16
+        assert ext_res.body_json.contains("sms_sender_not_authorized")
+        let off_res = handle_inbound_sms(
+            mut rt,
+            InboundSmsInput { message_id: "sms-off-1", sender_phone: "+15550177", body: "ACK ${inc1.id}" },
+            t0 + 1_100,
+        )
+        assert off_res.status == 403u16
+        assert off_res.body_json.contains("sms_sender_not_authorized")
+        let .Some(still_new) = rt.store.get_incident(inc1.id.clone())? else {
+            assert false
+            return
+        }
+        assert still_new.status == .New
+
+        // Bare ACK from a contact with no recent SMS-paged incident is rejected 404.
+        let nopage_res = handle_inbound_sms(
+            mut rt,
+            InboundSmsInput {
+                message_id: "sms-nopage-1",
+                sender_phone: "+15550166",
+                body: "ACK",
+                received_at_ms: .Some(t0 + 1_000_000),
+            },
+            t0 + 1_001_000,
+        )
+        assert nopage_res.status == 404u16
+        assert nopage_res.body_json.contains("no_active_incident")
+
+        // Stale bare command (>1h old) is rejected 400 even when association would otherwise succeed.
+        let stale_rx = t0 + 100_000
+        let stale_res = handle_inbound_sms(
+            mut rt,
+            InboundSmsInput {
+                message_id: "sms-stale-1",
+                sender_phone: "+15550199",
+                body: "ACK",
+                received_at_ms: .Some(stale_rx),
+            },
+            stale_rx + 3_600_001,
+        )
+        assert stale_res.status == 400u16
+        assert stale_res.body_json.contains("stale_sms_command")
+        let .Some(still_new2) = rt.store.get_incident(inc1.id.clone())? else {
+            assert false
+            return
+        }
+        assert still_new2.status == .New
+
+        // Fresh bare ACK resolves to the incident paged to this responder via SMS.
+        let ack_res = handle_inbound_sms(
+            mut rt,
+            InboundSmsInput {
+                message_id: "sms-ack-1",
+                sender_phone: "+15550199",
+                body: "ACK",
+                received_at_ms: .Some(t0 + 199_000),
+            },
+            t0 + 200_000,
+        )
+        assert ack_res.status == 200u16
+        let .Some(acked_inc) = rt.store.get_incident(inc1.id.clone())? else {
+            assert false
+            return
+        }
+        assert acked_inc.status == .Acked
+        assert acked_inc.acked_by == .Some("sms:c-owner")
+
+        // Fresh bare FALSE resolves to the same associated incident and marks false alarm.
+        let false_res = handle_inbound_sms(
+            mut rt,
+            InboundSmsInput {
+                message_id: "sms-false-1",
+                sender_phone: "+15550199",
+                body: "FALSE",
+                received_at_ms: .Some(t0 + 209_000),
+            },
+            t0 + 210_000,
+        )
+        assert false_res.status == 200u16
+        let .Some(fa_inc) = rt.store.get_incident(inc1.id.clone())? else {
+            assert false
+            return
+        }
+        assert fa_inc.status == .FalseAlarm
+
+        // Prefer non-test real incident over a newer test drill for the same responder.
+        let pref_res = handle_inbound_sms(
+            mut rt,
+            InboundSmsInput {
+                message_id: "sms-pref-1",
+                sender_phone: "+15550155",
+                body: "ACK",
+                received_at_ms: .Some(t0 + 49_000),
+            },
+            t0 + 50_000,
+        )
+        assert pref_res.status == 200u16
+        let .Some(real_after) = rt.store.get_incident(inc_real.id.clone())? else {
+            assert false
+            return
+        }
+        let .Some(test_after) = rt.store.get_incident(inc_test.id.clone())? else {
+            assert false
+            return
+        }
+        assert real_after.status == .Acked
+        assert test_after.status == .New
+
+        // Fallback allows test drill when it is the only SMS-paged incident for the contact.
+        let test_res = handle_inbound_sms(
+            mut rt,
+            InboundSmsInput {
+                message_id: "sms-test-1",
+                sender_phone: "+15550144",
+                body: "ACK",
+                received_at_ms: .Some(t0 + 59_000),
+            },
+            t0 + 60_000,
+        )
+        assert test_res.status == 200u16
+        let .Some(test_only_after) = rt.store.get_incident(inc_test_only.id.clone())? else {
+            assert false
+            return
+        }
+        assert test_only_after.status == .Acked
+
+        // Explicit incident ID bypasses bare-command freshness and association checks.
+        let explicit_res = handle_inbound_sms(
+            mut rt,
+            InboundSmsInput {
+                message_id: "sms-explicit-1",
+                sender_phone: "+15550155",
+                body: "ACK ${inc_explicit.id}",
+                received_at_ms: .Some(t0),
+            },
+            t0 + 10_000_000,
+        )
+        assert explicit_res.status == 200u16
+        let .Some(explicit_after) = rt.store.get_incident(inc_explicit.id.clone())? else {
+            assert false
+            return
+        }
+        assert explicit_after.status == .Acked
+    }
+}
+
+test "RouterOS SMS poller keeps failed deletes in seen cache and retries with backoff" {
+    let stub_cfg = http.ClientStubConfig {
+        routes: [
+            http.StubRoute {
+                method: .Some(.Get),
+                matcher: .Exact { path: "/rest/tool/sms/inbox" },
+                reply: .Ok { status: 200u16, headers: http.ClientHeaders.new(), body: std.bytes.of_str("[{\".id\":\"*1\",\"phone\":\"+15550199\",\"message\":\"hello\",\"timestamp\":\"2026-01-01T00:00:00Z\",\"type\":\"received\"}]") },
+            },
+            http.StubRoute {
+                method: .Some(.Delete),
+                matcher: .Prefix { prefix: "/rest/tool/sms/inbox/" },
+                reply: .Ok { status: 500u16, headers: http.ClientHeaders.new(), body: [] },
+            },
+        ],
+        chunk_size: 0u64,
+        default_reply: .None,
+    }
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(move stub_cfg) } {
+        let snapshot_box = std.sync.Mutex.new(SmsPollerSnapshot {
+            config_ver: 7u64,
+            jobs: [
+                SmsPollerJob {
+                    destination_id: "sms-mikrotik",
+                    gateway_url: "http://192.0.2.1",
+                    auth_username: "triage",
+                    auth_secret: "secret",
+                    poll_interval_sec: 5u32,
+                },
+            ],
+        })
+        defer {
+            let _ = std.sync.Mutex.into_inner(move snapshot_box)
+        }
+        let poll_ch = std.sync.Channel.new<SmsInboxPollBatch>(8u64)
+        defer {
+            std.sync.Channel.release(move poll_ch)
+        }
+        let del_ch = std.sync.Channel.new<SmsInboxDeleteCmd>(8u64)
+        defer {
+            std.sync.Channel.release(move del_ch)
+        }
+        let got_first = false
+        scope {
+            let poll_task = fork {
+                scope {
+                    let tok = std.tasks.scope_token()
+                    let sink = std.sync.Channel.sink(poll_ch)
+                    run_sms_poller_loop(snapshot_box, move sink, del_ch, tok)
+                }
+            }
+            let recv = std.sync.Channel.recv_timeout(poll_ch, 5_000_000_000u64)
+            match recv {
+                .Ok(batch) => {
+                    got_first = batch.entries.len() == 1u64 && batch.entries[0].id == "*1"
+                    let _ = std.sync.Channel.try_send(del_ch, SmsInboxDeleteCmd {
+                        config_ver: 7u64,
+                        destination_id: "sms-mikrotik",
+                        entry_id: "*1",
+                    })
+                },
+                .Err(_) => {},
+            }
+            let delete_attempts: u64 = 0u64
+            let waited_ms: u64 = 0u64
+            let unexpected_second_batch = false
+            while got_first && !unexpected_second_batch && delete_attempts < 2u64 && waited_ms < 12_000u64 {
+                match std.sync.Channel.recv_timeout(poll_ch, 200_000_000u64) {
+                    .Ok(_) => {
+                        unexpected_second_batch = true
+                    },
+                    .Err(_) => {},
+                }
+                waited_ms = waited_ms + 200u64
+                let reqs = http.ClientStubCtrl.requests()
+                delete_attempts = 0u64
+                for r in reqs {
+                    if r.method == .Delete {
+                        delete_attempts = delete_attempts + 1u64
+                    }
+                }
+            }
+            assert !unexpected_second_batch
+            std.tasks.Task.cancel(move poll_task)
+        }
+        assert got_first
+        let reqs_after = http.ClientStubCtrl.requests()
+        let get_count: u64 = 0u64
+        let delete_count: u64 = 0u64
+        for r in reqs_after {
+            if r.method == .Get {
+                get_count = get_count + 1u64
+            } else if r.method == .Delete {
+                delete_count = delete_count + 1u64
+            }
+        }
+        assert get_count >= 2u64
+        assert delete_count >= 2u64
+        match std.sync.Channel.try_recv(poll_ch) {
+            .Ok(_) => assert false,
+            .Err(_) => {},
+        }
+    }
+}

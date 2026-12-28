@@ -132,6 +132,7 @@ export const STATUS_LABEL: Record<IncidentStatus, string> = {
 export const DELIVERY_LABEL: Record<DeliveryStatus, string> = {
   Pending: "Pending",
   Sent: "Sent",
+  Delivered: "Delivered",
   Failed: "Failed",
   SkippedDryRun: "Dry run, not sent",
   Cancelled: "Cancelled",

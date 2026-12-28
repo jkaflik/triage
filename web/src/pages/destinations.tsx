@@ -20,6 +20,9 @@ import { Input } from "@/components/ui/input";
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { Switch } from "@/components/ui/switch";
 import {
+  DEFAULT_MODEM_PORT,
+  MAX_POLL_INTERVAL_SEC,
+  MIN_POLL_INTERVAL_SEC,
   SMS_MODES,
   buildDestinationCreateBody,
   buildDestinationToggleBody,
@@ -75,6 +78,10 @@ function smsErrorText(t: ReturnType<typeof useI18n>["t"], field: keyof SmsValida
       return t("destinations.errorDevicePathRequired");
     case "baud_rate:invalid":
       return t("destinations.errorBaudInvalid");
+    case "modem_port:invalid":
+      return t("destinations.errorModemPortInvalid");
+    case "poll_interval_sec:invalid":
+      return t("destinations.errorPollIntervalInvalid");
     default:
       return t("destinations.errorInvalid");
   }
@@ -116,7 +123,8 @@ export function SmsModeFields({
   const fields = smsModeFields(draft.mode);
   const patch = (partial: Partial<SmsFormDraft>) => onChange({ ...draft, ...partial });
   const err = (field: keyof SmsValidationErrors) => (showErrors ? smsErrorText(t, field, errors[field]) : undefined);
-  const hiddenSecret = !fields.authSecret && draft.has_auth_secret ? (
+  const canClearSecret = draft.has_auth_secret && draft.mode !== "mikrotik_routeros";
+  const hiddenSecret = !fields.authSecret && canClearSecret ? (
     <div className="flex flex-col gap-3 rounded-lg border border-dashed bg-muted/30 p-4">
       <p className="text-sm text-muted-foreground">{t("destinations.secretModeHidden")}</p>
       <SwitchField
@@ -158,7 +166,13 @@ export function SmsModeFields({
           value={draft.gateway_url}
           onChange={(gateway_url) => patch({ gateway_url })}
           error={err("gateway_url")}
-          description={draft.mode === "twilio" ? t("destinations.apiBaseUrlDesc") : t("destinations.gatewayUrlDesc")}
+          description={
+            draft.mode === "twilio"
+              ? t("destinations.apiBaseUrlDesc")
+              : draft.mode === "mikrotik_routeros"
+                ? t("destinations.gatewayUrlMikrotikDesc")
+                : t("destinations.gatewayUrlDesc")
+          }
         />
       )}
       {fields.authHeader && (
@@ -220,7 +234,7 @@ export function SmsModeFields({
                   : t("destinations.authSecretDesc")
             }
           />
-          {draft.has_auth_secret && (
+          {canClearSecret && (
             <SwitchField
               id="sms-clear-secret"
               label={t("destinations.clearSecret")}
@@ -243,6 +257,63 @@ export function SmsModeFields({
           error={err("from_number")}
           description={t("destinations.fromNumberDesc")}
         />
+      )}
+      {fields.modemPort && (
+        <TextField
+          id="sms-modem-port"
+          label={t("destinations.modemPort")}
+          mono
+          placeholder={DEFAULT_MODEM_PORT}
+          value={draft.modem_port}
+          onChange={(modem_port) => patch({ modem_port })}
+          error={err("modem_port")}
+          description={t("destinations.modemPortDesc")}
+        />
+      )}
+      {fields.deliveryReport && (
+        <SwitchField
+          id="sms-request-delivery-report"
+          label={t("destinations.requestDeliveryReport")}
+          description={t("destinations.requestDeliveryReportDesc")}
+          checked={draft.request_delivery_report}
+          onChange={(request_delivery_report) => patch({ request_delivery_report })}
+        />
+      )}
+      {fields.inboxPolling && (
+        <>
+          <SwitchField
+            id="sms-poll-inbox"
+            label={t("destinations.pollInbox")}
+            description={t("destinations.pollInboxDesc")}
+            checked={draft.poll_inbox}
+            onChange={(poll_inbox) => patch({ poll_inbox })}
+          />
+          {draft.poll_inbox && (
+            <Field data-invalid={Boolean(showErrors && errors.poll_interval_sec)}>
+              <FieldLabel htmlFor="sms-poll-interval">{t("destinations.pollIntervalSec")}</FieldLabel>
+              <Input
+                id="sms-poll-interval"
+                type="number"
+                inputMode="numeric"
+                min={MIN_POLL_INTERVAL_SEC}
+                max={MAX_POLL_INTERVAL_SEC}
+                step={1}
+                className="bg-card tabular-nums"
+                aria-invalid={Boolean(showErrors && errors.poll_interval_sec)}
+                value={draft.poll_interval_sec || ""}
+                onChange={(e) => patch({ poll_interval_sec: e.target.value === "" ? 0 : Number(e.target.value) })}
+              />
+              {err("poll_interval_sec") ? (
+                <FieldError>{err("poll_interval_sec")}</FieldError>
+              ) : (
+                <FieldDescription>{t("destinations.pollIntervalSecDesc")}</FieldDescription>
+              )}
+            </Field>
+          )}
+          <p className="rounded-lg border border-dashed bg-muted/30 p-4 text-sm text-muted-foreground">
+            {t("destinations.mikrotikGsm7Note")}
+          </p>
+        </>
       )}
       {fields.devicePath && (
         <div className="grid gap-5 sm:grid-cols-2">
@@ -390,7 +461,12 @@ function SmsGatewaySheet({ initial, destinations, referencingPaths, usagePending
             id="sms-mode"
             value={draft.mode}
             options={SMS_MODES.map((mode) => ({ value: mode.value, label: t(mode.labelKey) }))}
-            onChange={(mode) => patch({ mode })}
+            onChange={(mode) =>
+              patch({
+                mode,
+                ...(mode === "mikrotik_routeros" ? { clear_auth_secret: false } : {}),
+              })
+            }
           />
           <FieldDescription>{t(selectedMode.descriptionKey)}</FieldDescription>
         </Field>

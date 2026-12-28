@@ -17,27 +17,39 @@ import (
 	"unicode"
 )
 
-// smsRelayTimeout bounds one outbound SMS gateway request.
-const smsRelayTimeout = 10 * time.Second
+// smsRelayTimeout bounds one outbound SMS gateway request. RouterOS
+// /rest/tool/sms/send blocks until the LTE/GSM modem completes SMSC
+// submission, which can exceed 10s on weak signal or during cell handover;
+// 30s avoids false timeout failures while still bounding slow calls.
+const smsRelayTimeout = 30 * time.Second
+
+// maxSMSRelayResponseBodyBytes caps the upstream response body returned for an
+// opted-in GET request. Larger bodies fail closed instead of returning
+// truncated JSON.
+const maxSMSRelayResponseBodyBytes = 256 << 10
 
 // smsRelayRequest is the JSON contract for POST /v1/sms/relay. The relay
-// forwards Body verbatim to the configured HTTPS SMS gateway or webhook.
+// forwards Body verbatim to the configured HTTPS SMS gateway or webhook, and
+// supports GET/DELETE for gateway REST APIs such as SMS inbox polling.
 type smsRelayRequest struct {
+	Method         string `json:"method,omitempty"`
 	URL            string `json:"url"`
-	ContentType    string `json:"content_type"`
+	ContentType    string `json:"content_type,omitempty"`
 	AuthHeader     string `json:"auth_header,omitempty"`
 	AuthValue      string `json:"auth_value,omitempty"`
-	Body           string `json:"body"`
+	Body           string `json:"body,omitempty"`
 	RejectXMLError bool   `json:"reject_xml_error,omitempty"`
+	ReturnBody     bool   `json:"return_body,omitempty"`
 }
 
 // smsRelayResponse is returned by POST /v1/sms/relay after dispatch. Reasons
 // are static identifiers and never contain credentials or upstream response
-// bodies.
+// bodies. Body is only populated for opted-in successful GET requests.
 type smsRelayResponse struct {
 	OK         bool   `json:"ok"`
 	StatusCode int    `json:"status_code"`
 	Reason     string `json:"reason"`
+	Body       string `json:"body,omitempty"`
 }
 
 // smsRelayErrorResponse is returned for request validation failures.
@@ -165,16 +177,45 @@ func (s *apiServer) handleSMSRelay(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	method := strings.ToUpper(strings.TrimSpace(req.Method))
+	if method == "" {
+		method = http.MethodPost
+	}
+	switch method {
+	case http.MethodPost, http.MethodGet, http.MethodDelete:
+	default:
+		writeSMSInvalidRequest(w, "unsupported method")
+		return
+	}
+
+	if method != http.MethodGet && req.ReturnBody {
+		writeSMSInvalidRequest(w, "return_body is only supported for GET requests")
+		return
+	}
+	if method != http.MethodPost {
+		if req.Body != "" {
+			writeSMSInvalidRequest(w, "body is not allowed for GET/DELETE requests")
+			return
+		}
+		if req.RejectXMLError {
+			writeSMSInvalidRequest(w, "reject_xml_error is only supported for POST requests")
+			return
+		}
+	}
+
 	targetURL, message := validateSMSRelayURL(req.URL, s.cfg.AllowInsecureHTTPForTesting)
 	if message != "" {
 		writeSMSInvalidRequest(w, message)
 		return
 	}
 
-	contentType, message := normalizeSMSContentType(req.ContentType)
-	if message != "" {
-		writeSMSInvalidRequest(w, message)
-		return
+	var contentType string
+	if method == http.MethodPost || req.ContentType != "" {
+		contentType, message = normalizeSMSContentType(req.ContentType)
+		if message != "" {
+			writeSMSInvalidRequest(w, message)
+			return
+		}
 	}
 
 	authHeader, authValue, message := normalizeSMSAuth(req.AuthHeader, req.AuthValue)
@@ -183,12 +224,18 @@ func (s *apiServer) handleSMSRelay(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	upstreamReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, targetURL.String(), strings.NewReader(req.Body))
+	var upstreamBody io.Reader
+	if method == http.MethodPost {
+		upstreamBody = strings.NewReader(req.Body)
+	}
+	upstreamReq, err := http.NewRequestWithContext(r.Context(), method, targetURL.String(), upstreamBody)
 	if err != nil {
 		writeSMSInvalidRequest(w, "invalid url")
 		return
 	}
-	upstreamReq.Header.Set("Content-Type", contentType)
+	if contentType != "" {
+		upstreamReq.Header.Set("Content-Type", contentType)
+	}
 	if authHeader != "" {
 		upstreamReq.Header.Set(authHeader, authValue)
 	}
@@ -216,6 +263,33 @@ func (s *apiServer) handleSMSRelay(w http.ResponseWriter, r *http.Request) {
 			})
 			return
 		}
+	}
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 && req.ReturnBody {
+		data, err := io.ReadAll(io.LimitReader(resp.Body, maxSMSRelayResponseBodyBytes+1))
+		if err != nil {
+			writeNoStoreJSON(w, http.StatusBadGateway, smsRelayResponse{
+				OK:         false,
+				StatusCode: resp.StatusCode,
+				Reason:     "upstream_read_error",
+			})
+			return
+		}
+		if len(data) > maxSMSRelayResponseBodyBytes {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+			writeNoStoreJSON(w, http.StatusBadGateway, smsRelayResponse{
+				OK:         false,
+				StatusCode: resp.StatusCode,
+				Reason:     "upstream_body_too_large",
+			})
+			return
+		}
+		writeNoStoreJSON(w, http.StatusOK, smsRelayResponse{
+			OK:         true,
+			StatusCode: resp.StatusCode,
+			Reason:     "",
+			Body:       string(data),
+		})
+		return
 	}
 	// Drain a bounded amount so the connection can be reused. The upstream body
 	// is never echoed back to the caller.

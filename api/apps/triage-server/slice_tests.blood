@@ -2050,3 +2050,527 @@ test "destinations CRUD, secret redaction, validation, and legacy SMS compatibil
         }
     }
 }
+
+test "mikrotik_routeros destination validation, secret handling, and HTTP/HTTPS SMS dispatch" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-slice-mikrotik-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+
+        let cfg = slice_config(db_path)
+        cfg.apns_relay_url = "http://127.0.0.1:8091"
+        cfg.apns_relay_auth_token = "relay-secret"
+        cfg.auth.tokens.push(TokenSpec { token: "tok-config", actor: "config-only", scopes: [.ConfigWrite] })
+        cfg.auth.tokens.push(TokenSpec { token: "tok-config-inc", actor: "config-inc", scopes: [.ConfigWrite, .IncidentsWrite] })
+        let rt = Runtime.open(cfg)?
+        let shared = std.sync.Mutex.new(move rt)
+        defer {
+            let inner = std.sync.Mutex.into_inner(move shared)
+            Runtime.close(move inner)
+        }
+
+        let stub_cfg = http.ClientStubConfig {
+            routes: [
+                http.StubRoute {
+                    method: .Some(.Post),
+                    matcher: .Exact { path: "/rest/tool/sms/send" },
+                    reply: .Ok { status: 200u16, headers: http.ClientHeaders.new(), body: std.bytes.of_str("{\"status\":\"sent\"}") },
+                },
+                http.StubRoute {
+                    method: .Some(.Post),
+                    matcher: .Exact { path: "/v1/sms/relay" },
+                    reply: .Ok { status: 200u16, headers: http.ClientHeaders.new(), body: std.bytes.of_str("{\"ok\":true,\"status_code\":200,\"reason\":\"\",\"body\":\"\"}") },
+                },
+            ],
+            chunk_size: 0u64,
+            default_reply: .None,
+        }
+
+        provide {
+            http.Client.Stub(move stub_cfg),
+            http.SseHub.None,
+            std.tasks.PoolTasks,
+            PrometheusQueryState.Empty,
+            TriageExchange(shared),
+        } {
+            let srv = http.TestServer.new()?
+
+            // Validation rejections
+            let r_missing_gw = srv.call(
+                http.TestReq.post("/api/destinations")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "mt-bad-missing-gw")
+                    .body_json("{\"id\":\"mt-bad\",\"name\":\"Bad\",\"sms\":{\"mode\":\"mikrotik_routeros\",\"auth_username\":\"triage\",\"auth_secret\":\"secret\"}}")
+            )
+            assert r_missing_gw.status == 400u16
+            assert slice_body_str(r_missing_gw).contains("sms.gateway_url is required for mode mikrotik_routeros")
+
+            // RouterOS gateway_url must not contain query strings or fragments
+            let r_bad_query = srv.call(
+                http.TestReq.post("/api/destinations")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "mt-bad-query")
+                    .body_json("{\"id\":\"mt-bad-q\",\"name\":\"Bad Q\",\"sms\":{\"mode\":\"mikrotik_routeros\",\"gateway_url\":\"http://192.0.2.1?x=1\",\"auth_username\":\"triage\",\"auth_secret\":\"secret\"}}")
+            )
+            assert r_bad_query.status == 400u16
+            assert slice_body_str(r_bad_query).contains("sms.gateway_url for mikrotik_routeros must not contain query string or fragment")
+
+            let r_bad_frag = srv.call(
+                http.TestReq.post("/api/destinations")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "mt-bad-frag")
+                    .body_json("{\"id\":\"mt-bad-f\",\"name\":\"Bad F\",\"sms\":{\"mode\":\"mikrotik_routeros\",\"gateway_url\":\"http://192.0.2.1#frag\",\"auth_username\":\"triage\",\"auth_secret\":\"secret\"}}")
+            )
+            assert r_bad_frag.status == 400u16
+            assert slice_body_str(r_bad_frag).contains("sms.gateway_url for mikrotik_routeros must not contain query string or fragment")
+
+            // Enabling SMS inbox polling requires incidents:write in addition to config:write
+            let r_poll_forbidden = srv.call(
+                http.TestReq.post("/api/destinations")
+                    .bearer("tok-config")
+                    .header("Idempotency-Key", "mt-config-only-poll")
+                    .body_json("{\"id\":\"mt-config-only\",\"name\":\"Config Only\",\"sms\":{\"mode\":\"mikrotik_routeros\",\"gateway_url\":\"http://192.0.2.1\",\"auth_username\":\"triage\",\"auth_secret\":\"secret\",\"poll_inbox\":true,\"test_redirect_phone\":\"+15550111\"}}")
+            )
+            assert r_poll_forbidden.status == 403u16
+            assert slice_body_str(r_poll_forbidden).contains("Enabling SMS inbox polling requires incidents:write scope")
+
+            let r_poll_no = srv.call(
+                http.TestReq.post("/api/destinations")
+                    .bearer("tok-config")
+                    .header("Idempotency-Key", "mt-config-only-nopoll")
+                    .body_json("{\"id\":\"mt-config-only\",\"name\":\"Config Only\",\"sms\":{\"mode\":\"mikrotik_routeros\",\"gateway_url\":\"http://192.0.2.1\",\"auth_username\":\"triage\",\"auth_secret\":\"secret\",\"poll_inbox\":false,\"test_redirect_phone\":\"+15550111\"}}")
+            )
+            assert r_poll_no.status == 200u16
+            let r_poll_update_forbidden = srv.call(
+                http.TestReq.put("/api/destinations/mt-config-only")
+                    .bearer("tok-config")
+                    .header("Idempotency-Key", "mt-config-only-update-poll")
+                    .body_json("{\"name\":\"Config Only\",\"sms\":{\"mode\":\"mikrotik_routeros\",\"gateway_url\":\"http://192.0.2.1\",\"auth_username\":\"triage\",\"auth_secret\":\"\",\"poll_inbox\":true,\"test_redirect_phone\":\"+15550111\"}}")
+            )
+            assert r_poll_update_forbidden.status == 403u16
+            assert slice_body_str(r_poll_update_forbidden).contains("Enabling SMS inbox polling requires incidents:write scope")
+
+            let r_poll_allowed = srv.call(
+                http.TestReq.post("/api/destinations")
+                    .bearer("tok-config-inc")
+                    .header("Idempotency-Key", "mt-config-inc-poll")
+                    .body_json("{\"id\":\"mt-config-inc\",\"name\":\"Config Inc\",\"sms\":{\"mode\":\"mikrotik_routeros\",\"gateway_url\":\"http://192.0.2.1\",\"auth_username\":\"triage\",\"auth_secret\":\"secret\",\"poll_inbox\":true,\"test_redirect_phone\":\"+15550111\"}}")
+            )
+            assert r_poll_allowed.status == 200u16
+
+            let r_missing_user = srv.call(
+                http.TestReq.post("/api/destinations")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "mt-bad-missing-user")
+                    .body_json("{\"id\":\"mt-bad\",\"name\":\"Bad\",\"sms\":{\"mode\":\"mikrotik_routeros\",\"gateway_url\":\"http://192.0.2.1\",\"auth_secret\":\"secret\"}}")
+            )
+            assert r_missing_user.status == 400u16
+            assert slice_body_str(r_missing_user).contains("sms.auth_username is required for mode mikrotik_routeros")
+
+            let r_missing_secret = srv.call(
+                http.TestReq.post("/api/destinations")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "mt-bad-missing-secret")
+                    .body_json("{\"id\":\"mt-bad\",\"name\":\"Bad\",\"sms\":{\"mode\":\"mikrotik_routeros\",\"gateway_url\":\"http://192.0.2.1\",\"auth_username\":\"triage\"}}")
+            )
+            assert r_missing_secret.status == 400u16
+            assert slice_body_str(r_missing_secret).contains("sms.auth_secret is required for mode mikrotik_routeros")
+
+            let r_bad_port = srv.call(
+                http.TestReq.post("/api/destinations")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "mt-bad-port")
+                    .body_json("{\"id\":\"mt-bad\",\"name\":\"Bad\",\"sms\":{\"mode\":\"mikrotik_routeros\",\"gateway_url\":\"http://192.0.2.1\",\"auth_username\":\"triage\",\"auth_secret\":\"secret\",\"modem_port\":\"lte 1\"}}")
+            )
+            assert r_bad_port.status == 400u16
+            assert slice_body_str(r_bad_port).contains("sms.modem_port must be 1-64 characters of [A-Za-z0-9._-]")
+
+            let r_bad_low = srv.call(
+                http.TestReq.post("/api/destinations")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "mt-bad-poll-low")
+                    .body_json("{\"id\":\"mt-bad\",\"name\":\"Bad\",\"sms\":{\"mode\":\"mikrotik_routeros\",\"gateway_url\":\"http://192.0.2.1\",\"auth_username\":\"triage\",\"auth_secret\":\"secret\",\"poll_inbox\":true,\"poll_interval_sec\":4}}")
+            )
+            assert r_bad_low.status == 400u16
+            assert slice_body_str(r_bad_low).contains("sms.poll_interval_sec must be between 5 and 300 seconds")
+
+            let r_bad_high = srv.call(
+                http.TestReq.post("/api/destinations")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "mt-bad-poll-high")
+                    .body_json("{\"id\":\"mt-bad\",\"name\":\"Bad\",\"sms\":{\"mode\":\"mikrotik_routeros\",\"gateway_url\":\"http://192.0.2.1\",\"auth_username\":\"triage\",\"auth_secret\":\"secret\",\"poll_inbox\":true,\"poll_interval_sec\":301}}")
+            )
+            assert r_bad_high.status == 400u16
+            assert slice_body_str(r_bad_high).contains("sms.poll_interval_sec must be between 5 and 300 seconds")
+
+            // Create valid destination with defaults normalized
+            let r_create = srv.call(
+                http.TestReq.post("/api/destinations")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "mt-create-1")
+                    .body_json("{\"id\":\"mikrotik-dest\",\"kind\":\"hardware_sms\",\"name\":\"MikroTik LTE\",\"enabled\":true,\"sms\":{\"mode\":\"mikrotik_routeros\",\"gateway_url\":\"http://192.0.2.1\",\"auth_username\":\"triage\",\"auth_secret\":\"gw-secret\",\"request_delivery_report\":true,\"poll_inbox\":true,\"poll_interval_sec\":15,\"test_redirect_phone\":\"+15550111\"}}")
+            )
+            assert r_create.status == 200u16
+            let create_body = slice_body_str(r_create)
+            assert !create_body.contains("gw-secret")
+            assert !create_body.contains("\"auth_secret\"")
+            let created = std.json.decode<DestinationView>(create_body)?
+            assert created.id == "mikrotik-dest"
+            assert created.sms.mode == "mikrotik_routeros"
+            assert created.sms.gateway_url == "http://192.0.2.1"
+            assert created.sms.has_auth_secret
+            assert created.sms.modem_port == "lte1"
+            assert created.sms.request_delivery_report
+            assert created.sms.poll_inbox
+            assert created.sms.poll_interval_sec == 15u32
+            let dirty_after_create = shared.with { mut rt => rt.sms_poller_config_dirty }
+            assert dirty_after_create
+
+            // zero poll_interval_sec normalizes to 15 when polling is enabled
+            let r_zero = srv.call(
+                http.TestReq.post("/api/destinations")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "mt-create-zero")
+                    .body_json("{\"id\":\"mikrotik-zero\",\"name\":\"MikroTik Zero\",\"enabled\":true,\"sms\":{\"mode\":\"mikrotik_routeros\",\"gateway_url\":\"http://192.0.2.2\",\"auth_username\":\"triage\",\"auth_secret\":\"secret\",\"poll_inbox\":true,\"poll_interval_sec\":0,\"test_redirect_phone\":\"+15550111\"}}")
+            )
+            assert r_zero.status == 200u16
+            let zero_view = std.json.decode<DestinationView>(slice_body_str(r_zero))?
+            assert zero_view.sms.poll_interval_sec == 15u32
+
+            // Non-mikrotik modes reset RouterOS-specific fields
+            let r_plain = srv.call(
+                http.TestReq.post("/api/destinations")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "mt-create-plain")
+                    .body_json("{\"id\":\"plain-mock\",\"name\":\"Plain Mock\",\"enabled\":true,\"sms\":{\"mode\":\"mock\",\"modem_port\":\"lte9\",\"request_delivery_report\":true,\"poll_inbox\":true,\"poll_interval_sec\":60,\"test_redirect_phone\":\"+15550111\"}}")
+            )
+            assert r_plain.status == 200u16
+            let plain_view = std.json.decode<DestinationView>(slice_body_str(r_plain))?
+            assert plain_view.sms.modem_port == ""
+            assert !plain_view.sms.request_delivery_report
+            assert !plain_view.sms.poll_inbox
+            assert plain_view.sms.poll_interval_sec == 15u32
+
+            // Update without secret preserves stored secret and allows changing port/interval
+            let r_upd = srv.call(
+                http.TestReq.put("/api/destinations/mikrotik-dest")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "mt-upd-1")
+                    .body_json("{\"name\":\"MikroTik LTE\",\"enabled\":true,\"sms\":{\"mode\":\"mikrotik_routeros\",\"gateway_url\":\"http://192.0.2.1\",\"auth_username\":\"triage\",\"auth_secret\":\"\",\"modem_port\":\"usb0\",\"request_delivery_report\":true,\"poll_inbox\":true,\"poll_interval_sec\":30,\"test_redirect_phone\":\"+15550111\"}}")
+            )
+            assert r_upd.status == 200u16
+            assert !slice_body_str(r_upd).contains("gw-secret")
+            let updated = std.json.decode<DestinationView>(slice_body_str(r_upd))?
+            assert updated.sms.has_auth_secret
+            assert updated.sms.modem_port == "usb0"
+            assert updated.sms.poll_interval_sec == 30u32
+
+            let stored_secret = shared.with { mut rt =>
+                match try { rt.store.get_destination("mikrotik-dest")? } catch {
+                    triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => .None,
+                } {
+                    .Some(rec) => match decode_destination_config(rec) {
+                        .Some(cfg) => cfg.auth_secret,
+                        .None => "",
+                    },
+                    .None => "",
+                }
+            }
+            assert stored_secret == "gw-secret"
+
+            // Credential-context change without providing a new secret is rejected
+            let r_ctx = srv.call(
+                http.TestReq.put("/api/destinations/mikrotik-dest")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "mt-upd-ctx")
+                    .body_json("{\"name\":\"MikroTik LTE\",\"enabled\":true,\"sms\":{\"mode\":\"mikrotik_routeros\",\"gateway_url\":\"http://192.0.2.1\",\"auth_username\":\"other\",\"auth_secret\":\"\",\"modem_port\":\"usb0\",\"request_delivery_report\":true,\"poll_inbox\":true,\"poll_interval_sec\":30,\"test_redirect_phone\":\"+15550111\"}}")
+            )
+            assert r_ctx.status == 400u16
+            assert slice_body_str(r_ctx).contains("Changing mode, gateway URL, or auth context requires providing a new auth_secret or setting clear_auth_secret=true")
+
+            // Live HTTP dispatch: hard test guardrail redirects phone + adds prefix, GSM-7 normalization applied
+            http.ClientStubCtrl.clear_requests()
+            let r_send = srv.call(
+                http.TestReq.post("/api/destinations/mikrotik-dest/test")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "mt-test-http")
+                    .body_json("{\"destination_phone\":\"+15550000\",\"message\":\"Łódź alarm — {check}\"}")
+            )
+            assert r_send.status == 200u16
+            let send_body = slice_body_str(r_send)
+            assert !send_body.contains("gw-secret")
+            let out = std.json.decode<DestinationTestOutput>(send_body)?
+            assert out.mode == "mikrotik_routeros"
+            assert out.status == .Sent
+            assert out.error == ""
+            assert out.plan.destination_phone == "+15550111"
+            assert out.plan.original_phone == "+15550000"
+            assert out.plan.redirected
+            assert out.plan.message == "[TEST] Lodz alarm - {check}"
+            let reqs = http.ClientStubCtrl.requests()
+            assert reqs.len() == 1u64
+            assert reqs[0].method == .Post
+            assert reqs[0].url == "http://192.0.2.1/rest/tool/sms/send"
+            let expected_http_auth = "Basic ${base64_standard_encode(std.bytes.of_str("triage:gw-secret"))}"
+            assert reqs[0].headers.get("Authorization") == .Some(expected_http_auth)
+            let ct = reqs[0].headers.get("Content-Type") ?? ""
+            assert ct.contains("application/json")
+            let req_body = slice_req_body(reqs[0].clone())
+            assert req_body.contains("\"port\":\"usb0\"")
+            assert req_body.contains("\"phone-number\":\"+15550111\"")
+            assert req_body.contains("\"message\":\"[TEST] Lodz alarm - {check}\"")
+            assert req_body.contains("\"status-report-request\":\"yes\"")
+
+            // HTTPS dispatch routes through apns-relay /v1/sms/relay with normalized base URL
+            let r_https_create = srv.call(
+                http.TestReq.post("/api/destinations")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "mt-create-https")
+                    .body_json("{\"id\":\"mikrotik-https\",\"name\":\"MikroTik HTTPS\",\"enabled\":true,\"sms\":{\"mode\":\"mikrotik_routeros\",\"gateway_url\":\"https://router.example.com/gw/rest/tool/sms/send\",\"auth_username\":\"triage\",\"auth_secret\":\"s3cr3t\",\"test_redirect_phone\":\"+15550111\"}}")
+            )
+            assert r_https_create.status == 200u16
+            http.ClientStubCtrl.clear_requests()
+            let r_https_test = srv.call(
+                http.TestReq.post("/api/destinations/mikrotik-https/test")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "mt-test-https")
+                    .body_json("{\"destination_phone\":\"+15550000\",\"message\":\"ping\"}")
+            )
+            assert r_https_test.status == 200u16
+            let https_out = std.json.decode<DestinationTestOutput>(slice_body_str(r_https_test))?
+            assert https_out.status == .Sent
+            assert https_out.plan.destination_phone == "+15550111"
+            assert https_out.plan.message == "[TEST] ping"
+            let reqs_https = http.ClientStubCtrl.requests()
+            assert reqs_https.len() == 1u64
+            assert reqs_https[0].url == "http://127.0.0.1:8091/v1/sms/relay"
+            assert reqs_https[0].headers.get("Authorization") == .Some("Bearer relay-secret")
+            let relay = slice_req_body(reqs_https[0].clone())
+            assert !relay.contains("\"method\"")
+            assert !relay.contains("\"return_body\"")
+            assert relay.contains("\"url\":\"https://router.example.com/gw/rest/tool/sms/send\"")
+            assert relay.contains("\"content_type\":\"application/json\"")
+            assert relay.contains("\"auth_header\":\"Authorization\"")
+            let expected_https_auth = "Basic ${base64_standard_encode(std.bytes.of_str("triage:s3cr3t"))}"
+            assert relay.contains("\"auth_value\":\"${expected_https_auth}\"")
+            assert relay.contains("\"reject_xml_error\":false")
+            let relay_req = std.json.decode<SmsRelayPostRequest>(relay)?
+            assert relay_req.url == "https://router.example.com/gw/rest/tool/sms/send"
+            assert relay_req.content_type == "application/json"
+            assert relay_req.auth_header == "Authorization"
+            assert relay_req.auth_value == expected_https_auth
+            assert !relay_req.reject_xml_error
+            assert relay_req.body.contains("\"port\":\"lte1\"")
+            assert relay_req.body.contains("\"phone-number\":\"+15550111\"")
+            assert relay_req.body.contains("\"message\":\"[TEST] ping\"")
+            assert relay_req.body.contains("\"status-report-request\":\"no\"")
+
+            // Invalid E.164 recipient and emoji-only message fail before any HTTP dispatch
+            let mik_cfg = SmsDestinationConfigStored {
+                mode: "mikrotik_routeros",
+                gateway_url: "http://192.0.2.1",
+                auth_username: "triage",
+                auth_secret: "s3cr3t",
+                modem_port: "lte1",
+                request_delivery_report: true,
+                test_redirect_phone: "+15550111",
+            }
+            let mik_guard = triage.core.SmsGuardrailConfig { test_redirect_phone: "+15550111", test_prefix: "[TEST] " }
+            http.ClientStubCtrl.clear_requests()
+            let bad_phone_opt: Option<SmsSendOutcome> = try {
+                .Some(dispatch_sms(mik_cfg.clone(), mik_guard.clone(), false, "not-a-phone", "hello", false, "http://127.0.0.1:8091", "relay-secret")?)
+            } catch {
+                triage.core.SmsGuardrailError.MissingTestRedirectPhone | triage.core.SmsGuardrailError.EmptyDestinationPhone => .None,
+            }
+            let .Some(bad_phone_out) = bad_phone_opt else {
+                assert false
+                return
+            }
+            assert bad_phone_out.status == .Failed
+            assert bad_phone_out.error == "invalid E.164 destination phone"
+            let empty_msg_opt: Option<SmsSendOutcome> = try {
+                .Some(dispatch_sms(mik_cfg, mik_guard, false, "+15550111", "🚨🔥", false, "http://127.0.0.1:8091", "relay-secret")?)
+            } catch {
+                triage.core.SmsGuardrailError.MissingTestRedirectPhone | triage.core.SmsGuardrailError.EmptyDestinationPhone => .None,
+            }
+            let .Some(empty_msg_out) = empty_msg_opt else {
+                assert false
+                return
+            }
+            assert empty_msg_out.status == .Failed
+            assert empty_msg_out.error == "normalized GSM-7 SMS message is empty"
+            assert http.ClientStubCtrl.request_count() == 0u64
+
+            // Delete marks poller config dirty too
+            let r_del = srv.call(
+                http.TestReq.delete("/api/destinations/mikrotik-https")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "mt-del-https")
+            )
+            assert r_del.status == 200u16
+            let dirty_after_delete = shared.with { mut rt => rt.sms_poller_config_dirty }
+            assert dirty_after_delete
+        }
+    }
+}
+
+test "SMS HTTP GET and DELETE helpers enforce auth, body cap, and 404 idempotency" {
+    let big_body = ""
+    while big_body.len() < 262_145u64 {
+        big_body.push("a")
+    }
+    let stub_cfg = http.ClientStubConfig {
+        routes: [
+            http.StubRoute {
+                method: .Some(.Get),
+                matcher: .Exact { path: "/rest/tool/sms/inbox" },
+                reply: .Ok { status: 200u16, headers: http.ClientHeaders.new(), body: std.bytes.of_str("[{\".id\":\"*1\"}]") },
+            },
+            http.StubRoute {
+                method: .Some(.Get),
+                matcher: .Exact { path: "/large" },
+                reply: .Ok { status: 200u16, headers: http.ClientHeaders.new(), body: std.bytes.of_str(big_body) },
+            },
+            http.StubRoute {
+                method: .Some(.Delete),
+                matcher: .Prefix { prefix: "/rest/tool/sms/inbox/" },
+                reply: .Ok { status: 204u16, headers: http.ClientHeaders.new(), body: [] },
+            },
+            http.StubRoute {
+                method: .Some(.Delete),
+                matcher: .Exact { path: "/missing" },
+                reply: .Ok { status: 404u16, headers: http.ClientHeaders.new(), body: [] },
+            },
+            http.StubRoute {
+                method: .Some(.Delete),
+                matcher: .Exact { path: "/fail" },
+                reply: .Ok { status: 500u16, headers: http.ClientHeaders.new(), body: [] },
+            },
+        ],
+        chunk_size: 0u64,
+        default_reply: .None,
+    }
+    provide { http.Client.Stub(move stub_cfg) } {
+        let (bad_ok, bad_body, bad_err) = fetch_sms_http_get("http://192.0.2.1/rest/tool/sms/inbox", "Authorization", "", "", "")
+        assert !bad_ok
+        assert bad_body == ""
+        assert bad_err == "invalid SMS authentication header"
+
+        let (ok, body, err) = fetch_sms_http_get("http://192.0.2.1/rest/tool/sms/inbox", "Authorization", "Basic abc", "", "")
+        assert ok
+        assert body == "[{\".id\":\"*1\"}]"
+        assert err == ""
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1u64
+        assert reqs[0].method == .Get
+        assert reqs[0].url == "http://192.0.2.1/rest/tool/sms/inbox"
+        assert reqs[0].headers.get("Authorization") == .Some("Basic abc")
+
+        http.ClientStubCtrl.clear_requests()
+        let (big_ok, big_text, big_err) = fetch_sms_http_get("http://192.0.2.1/large", "", "", "", "")
+        assert !big_ok
+        assert big_text == ""
+        assert big_err == "SMS gateway response body too large"
+
+        let (d1_ok, d1_err) = send_sms_http_delete("http://192.0.2.1/rest/tool/sms/inbox/*1", "Authorization", "Basic abc", "", "")
+        assert d1_ok
+        assert d1_err == ""
+        let (d2_ok, d2_err) = send_sms_http_delete("http://192.0.2.1/missing", "", "", "", "")
+        assert d2_ok
+        assert d2_err == ""
+        let (d3_ok, d3_err) = send_sms_http_delete("http://192.0.2.1/fail", "", "", "", "")
+        assert !d3_ok
+        assert d3_err == "SMS gateway HTTP 500"
+        let after_reqs = http.ClientStubCtrl.requests()
+        assert after_reqs.len() == 4u64
+        assert after_reqs[1u64].method == .Delete
+        assert after_reqs[1u64].url == "http://192.0.2.1/rest/tool/sms/inbox/*1"
+        assert after_reqs[1u64].headers.get("Authorization") == .Some("Basic abc")
+    }
+}
+
+test "SMS HTTP GET and DELETE helpers route HTTPS through apns-relay" {
+    let stub_cfg = http.ClientStubConfig {
+        routes: [
+            http.StubRoute {
+                method: .Some(.Post),
+                matcher: .Exact { path: "/v1/sms/relay" },
+                reply: .Ok { status: 200u16, headers: http.ClientHeaders.new(), body: std.bytes.of_str("{\"ok\":true,\"status_code\":200,\"reason\":\"\",\"body\":\"{\\\"entries\\\":1}\"}") },
+            },
+        ],
+        chunk_size: 0u64,
+        default_reply: .None,
+    }
+    provide { http.Client.Stub(move stub_cfg) } {
+        let (ok, body, err) = fetch_sms_http_get(
+            "https://router.example.com/rest/tool/sms/inbox",
+            "Authorization",
+            "Basic xyz",
+            "http://127.0.0.1:8091",
+            "relay-secret",
+        )
+        assert ok
+        assert body == "{\"entries\":1}"
+        assert err == ""
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1u64
+        assert reqs[0].url == "http://127.0.0.1:8091/v1/sms/relay"
+        assert reqs[0].headers.get("Authorization") == .Some("Bearer relay-secret")
+        let relay_req = std.json.decode<SmsRelayRequest>(slice_req_body(reqs[0].clone()))?
+        assert relay_req.method == "GET"
+        assert relay_req.url == "https://router.example.com/rest/tool/sms/inbox"
+        assert relay_req.content_type == ""
+        assert relay_req.auth_header == "Authorization"
+        assert relay_req.auth_value == "Basic xyz"
+        assert relay_req.body == ""
+        assert !relay_req.reject_xml_error
+        assert relay_req.return_body
+
+        let (no_relay_ok, no_relay_body, no_relay_err) = fetch_sms_http_get(
+            "https://router.example.com/rest/tool/sms/inbox",
+            "Authorization",
+            "Basic xyz",
+            "",
+            "",
+        )
+        assert !no_relay_ok
+        assert no_relay_body == ""
+        assert no_relay_err == "HTTPS SMS gateway requires apns-relay sidecar"
+
+        // Relay DELETE with upstream 404 is treated as idempotent success
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .Some(.Post),
+            matcher: .Exact { path: "/v1/sms/relay" },
+            reply: .Ok { status: 502u16, headers: http.ClientHeaders.new(), body: std.bytes.of_str("{\"ok\":false,\"status_code\":404,\"reason\":\"upstream_error\"}") },
+        })
+        http.ClientStubCtrl.clear_requests()
+        let (del_ok, del_err) = send_sms_http_delete(
+            "https://router.example.com/rest/tool/sms/inbox/*1",
+            "Authorization",
+            "Basic xyz",
+            "http://127.0.0.1:8091",
+            "relay-secret",
+        )
+        assert del_ok
+        assert del_err == ""
+        let del_reqs = http.ClientStubCtrl.requests()
+        assert del_reqs.len() == 1u64
+        let del_relay = std.json.decode<SmsRelayRequest>(slice_req_body(del_reqs[0].clone()))?
+        assert del_relay.method == "DELETE"
+        assert del_relay.url == "https://router.example.com/rest/tool/sms/inbox/*1"
+        assert del_relay.body == ""
+        assert !del_relay.return_body
+        assert !del_relay.reject_xml_error
+
+        let (del_no_relay_ok, del_no_relay_err) = send_sms_http_delete(
+            "https://router.example.com/rest/tool/sms/inbox/*1",
+            "",
+            "",
+            "",
+            "",
+        )
+        assert !del_no_relay_ok
+        assert del_no_relay_err == "HTTPS SMS gateway requires apns-relay sidecar"
+    }
+}

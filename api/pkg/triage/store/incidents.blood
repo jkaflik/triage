@@ -515,10 +515,41 @@ pub fn Store.list_due_test_escalation_runs(mut store: Store, now_ms: i64) -> Vec
     out
 }
 
+priv const DELIVERY_ATTEMPT_SELECT_COLS: str = "id, incident_id, escalation_run_id, step_index, channel, contact_id, destination, template_id, cancel_template_id, is_cancel, status, rendered_text, error_message, created_at_ms, destination_id, delivered_at_ms"
+
+priv fn decode_delivery_attempt_row(rows: bsqlite.RowSet, i: u64) -> triage.core.DeliveryAttempt fails { Error } {
+    let ch_s = col_str(rows, i, 4u64)?
+    let .Some(channel) = triage.core.channel_kind_from_str(ch_s) else {
+        fail Error.Decode("invalid channel: ${ch_s}")
+    }
+    let st_s = col_str(rows, i, 10u64)?
+    let .Some(status) = triage.core.delivery_status_from_str(st_s) else {
+        fail Error.Decode("invalid delivery status: ${st_s}")
+    }
+    triage.core.DeliveryAttempt {
+        id: col_str(rows, i, 0u64)?,
+        incident_id: col_str(rows, i, 1u64)?,
+        escalation_run_id: col_str(rows, i, 2u64)?,
+        step_index: col_i64_req(rows, i, 3u64)?.to_u32(),
+        channel,
+        contact_id: col_str(rows, i, 5u64)?,
+        destination: col_str(rows, i, 6u64)?,
+        template_id: col_str(rows, i, 7u64)?,
+        cancel_template_id: col_opt_str(rows, i, 8u64),
+        destination_id: col_opt_str(rows, i, 14u64),
+        is_cancel: col_bool(rows, i, 9u64),
+        status,
+        rendered_text: col_str(rows, i, 11u64)?,
+        error_message: col_str(rows, i, 12u64)?,
+        created_at_ms: col_i64_req(rows, i, 13u64)?,
+        delivered_at_ms: col_i64(rows, i, 15u64),
+    }
+}
+
 pub fn Store.record_delivery_attempt(mut store: Store, attempt: triage.core.DeliveryAttempt) needs { std.sys.Fs } fails { Error } {
     let _ = exec_params(
         mut store.db,
-        "INSERT OR REPLACE INTO delivery_attempts (id, incident_id, escalation_run_id, step_index, channel, contact_id, destination, template_id, cancel_template_id, destination_id, is_cancel, status, rendered_text, error_message, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT OR REPLACE INTO delivery_attempts (id, incident_id, escalation_run_id, step_index, channel, contact_id, destination, template_id, cancel_template_id, destination_id, is_cancel, status, rendered_text, error_message, created_at_ms, delivered_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         [
             val_text(attempt.id),
             val_text(attempt.incident_id),
@@ -535,6 +566,7 @@ pub fn Store.record_delivery_attempt(mut store: Store, attempt: triage.core.Deli
             val_text(attempt.rendered_text),
             val_text(attempt.error_message),
             val_i64(attempt.created_at_ms),
+            val_opt_i64(attempt.delivered_at_ms),
         ],
     )?
 }
@@ -542,38 +574,244 @@ pub fn Store.record_delivery_attempt(mut store: Store, attempt: triage.core.Deli
 pub fn Store.list_delivery_attempts(mut store: Store, incident_id: str) -> Vec<triage.core.DeliveryAttempt> needs { std.sys.Fs } fails { Error } {
     let rows = query_sql(
         mut store.db,
-        "SELECT id, incident_id, escalation_run_id, step_index, channel, contact_id, destination, template_id, cancel_template_id, is_cancel, status, rendered_text, error_message, created_at_ms, destination_id FROM delivery_attempts WHERE incident_id = ? ORDER BY created_at_ms ASC, id ASC",
+        "SELECT ${DELIVERY_ATTEMPT_SELECT_COLS} FROM delivery_attempts WHERE incident_id = ? ORDER BY created_at_ms ASC, id ASC",
         [val_text(incident_id)],
     )?
     let out: Vec<triage.core.DeliveryAttempt> = []
     for i in 0..rows.len() {
-        let ch_s = col_str(rows, i, 4u64)?
-        let .Some(channel) = triage.core.channel_kind_from_str(ch_s) else {
-            fail Error.Decode("invalid channel: ${ch_s}")
-        }
-        let st_s = col_str(rows, i, 10u64)?
-        let .Some(status) = triage.core.delivery_status_from_str(st_s) else {
-            fail Error.Decode("invalid delivery status: ${st_s}")
-        }
-        out.push(triage.core.DeliveryAttempt {
-            id: col_str(rows, i, 0u64)?,
-            incident_id: col_str(rows, i, 1u64)?,
-            escalation_run_id: col_str(rows, i, 2u64)?,
-            step_index: col_i64_req(rows, i, 3u64)?.to_u32(),
-            channel,
-            contact_id: col_str(rows, i, 5u64)?,
-            destination: col_str(rows, i, 6u64)?,
-            template_id: col_str(rows, i, 7u64)?,
-            cancel_template_id: col_opt_str(rows, i, 8u64),
-            destination_id: col_opt_str(rows, i, 14u64),
-            is_cancel: col_bool(rows, i, 9u64),
-            status,
-            rendered_text: col_str(rows, i, 11u64)?,
-            error_message: col_str(rows, i, 12u64)?,
-            created_at_ms: col_i64_req(rows, i, 13u64)?,
-        })
+        out.push(decode_delivery_attempt_row(rows, i)?)
     }
     out
+}
+
+/// Outcome of applying a GSM SMS delivery report inside a single SQLite transaction.
+@derive(Eq, Show)
+pub enum SmsDlrApplyResult {
+    Applied {
+        attempt: triage.core.DeliveryAttempt,
+        event: triage.core.IncidentEvent,
+    },
+    PendingRecorded {
+        attempt_id: str,
+    },
+    Duplicate,
+    Unmatched,
+}
+
+pub fn Store.find_recent_sent_sms_attempt(
+    mut store: Store,
+    destination_phone: str,
+    destination_id: Option<str>,
+    min_created_at_ms: i64,
+) -> Option<triage.core.DeliveryAttempt> needs { std.sys.Fs } fails { Error } {
+    let rows = match destination_id {
+        .Some(did) if !did.trim().is_empty() => query_sql(
+            mut store.db,
+            "SELECT ${DELIVERY_ATTEMPT_SELECT_COLS} FROM delivery_attempts WHERE channel = 'hardware_sms' AND status = 'sent' AND destination = ? AND created_at_ms >= ? AND destination_id = ? ORDER BY created_at_ms DESC, id DESC LIMIT 1",
+            [val_text(destination_phone), val_i64(min_created_at_ms), val_text(did.trim())],
+        )?,
+        _ => query_sql(
+            mut store.db,
+            "SELECT ${DELIVERY_ATTEMPT_SELECT_COLS} FROM delivery_attempts WHERE channel = 'hardware_sms' AND status = 'sent' AND destination = ? AND created_at_ms >= ? ORDER BY created_at_ms DESC, id DESC LIMIT 1",
+            [val_text(destination_phone), val_i64(min_created_at_ms)],
+        )?,
+    }
+    if rows.is_empty() {
+        return .None
+    }
+    .Some(decode_delivery_attempt_row(rows, 0u64)?)
+}
+
+pub fn Store.update_delivery_attempt_status(
+    mut store: Store,
+    attempt_id: str,
+    expected_status: triage.core.DeliveryStatus,
+    new_status: triage.core.DeliveryStatus,
+    delivered_at_ms: Option<i64>,
+    error_message: str,
+) -> bool needs { std.sys.Fs } fails { Error } {
+    let changed = exec_params(
+        mut store.db,
+        "UPDATE delivery_attempts SET status = ?, delivered_at_ms = ?, error_message = ? WHERE id = ? AND status = ?",
+        [
+            val_text(new_status.as_str()),
+            val_opt_i64(delivered_at_ms),
+            val_text(error_message),
+            val_text(attempt_id),
+            val_text(expected_status.as_str()),
+        ],
+    )?
+    changed > 0
+}
+
+/// Finds the most recent open (`new` or `acked`) incident that paged `contact_id` via
+/// Hardware SMS within the supplied freshness window. Used to resolve bare 2-way SMS
+/// commands (e.g. `ACK` without an incident id) to a responder-associated incident.
+pub fn Store.find_recent_sms_incident_for_contact(
+    mut store: Store,
+    contact_id: str,
+    min_created_at_ms: i64,
+    prefer_real_only: bool,
+) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    let rows = if prefer_real_only {
+        query_sql(
+            mut store.db,
+            "SELECT d.incident_id FROM delivery_attempts d JOIN incidents i ON i.id = d.incident_id WHERE d.channel = 'hardware_sms' AND d.contact_id = ? AND d.status IN ('sent', 'delivered') AND d.created_at_ms >= ? AND i.status IN ('new', 'acked') AND i.is_test = 0 ORDER BY d.created_at_ms DESC, d.id DESC LIMIT 1",
+            [val_text(contact_id), val_i64(min_created_at_ms)],
+        )?
+    } else {
+        query_sql(
+            mut store.db,
+            "SELECT d.incident_id FROM delivery_attempts d JOIN incidents i ON i.id = d.incident_id WHERE d.channel = 'hardware_sms' AND d.contact_id = ? AND d.status IN ('sent', 'delivered') AND d.created_at_ms >= ? AND i.status IN ('new', 'acked') ORDER BY d.created_at_ms DESC, d.id DESC LIMIT 1",
+            [val_text(contact_id), val_i64(min_created_at_ms)],
+        )?
+    }
+    if rows.is_empty() {
+        return .None
+    }
+    .Some(col_str(rows, 0u64, 0u64)?)
+}
+
+/// Atomically applies a GSM SMS delivery report:
+/// - deduplicates by `dedup_key` inside the same SQLite transaction,
+/// - matches the latest outstanding `sent` Hardware SMS attempt for the destination,
+/// - records pending reports, or transitions the attempt to `delivered`/`failed` and appends
+///   the matching timeline event with only the masked destination (never the raw phone number).
+pub fn Store.apply_sms_delivery_report_tx(
+    mut store: Store,
+    dedup_key: str,
+    destination_phone: str,
+    destination_id: Option<str>,
+    min_created_at_ms: i64,
+    outcome: str,
+    status_code: i64,
+    error_message: str,
+    message_ref: i64,
+    masked_destination: str,
+    event_id: str,
+    event_actor: str,
+    now_ms: i64,
+) -> SmsDlrApplyResult needs { std.sys.Fs } fails { Error } {
+    let result: SmsDlrApplyResult = try {
+        store.db.transaction_immediate { mut tx =>
+            let dup_rows = tx.query_params(
+                "SELECT 1 FROM processed_sms_dlrs WHERE dedup_key = ? LIMIT 1",
+                [val_text(dedup_key)],
+            )?
+            if !dup_rows.is_empty() {
+                SmsDlrApplyResult.Duplicate
+            } else {
+                let rows = match destination_id {
+                    .Some(did) if !did.trim().is_empty() => tx.query_params(
+                        "SELECT ${DELIVERY_ATTEMPT_SELECT_COLS} FROM delivery_attempts WHERE channel = 'hardware_sms' AND status = 'sent' AND destination = ? AND created_at_ms >= ? AND destination_id = ? ORDER BY created_at_ms DESC, id DESC LIMIT 1",
+                        [val_text(destination_phone), val_i64(min_created_at_ms), val_text(did.trim())],
+                    )?,
+                    _ => tx.query_params(
+                        "SELECT ${DELIVERY_ATTEMPT_SELECT_COLS} FROM delivery_attempts WHERE channel = 'hardware_sms' AND status = 'sent' AND destination = ? AND created_at_ms >= ? ORDER BY created_at_ms DESC, id DESC LIMIT 1",
+                        [val_text(destination_phone), val_i64(min_created_at_ms)],
+                    )?,
+                }
+                if rows.is_empty() {
+                    SmsDlrApplyResult.Unmatched
+                } else {
+                    let attempt = decode_delivery_attempt_row(rows, 0u64)?
+                    if outcome == "pending" {
+                        let _ = tx.exec_params(
+                            "INSERT INTO processed_sms_dlrs (dedup_key, attempt_id, outcome, status_code, processed_at_ms) VALUES (?, ?, ?, ?, ?)",
+                            [
+                                val_text(dedup_key),
+                                val_text(attempt.id),
+                                val_text(outcome),
+                                val_i64(status_code),
+                                val_i64(now_ms),
+                            ],
+                        )?
+                        SmsDlrApplyResult.PendingRecorded { attempt_id: attempt.id.clone() }
+                    } else {
+                        let is_delivered = outcome == "delivered"
+                        let new_status: triage.core.DeliveryStatus = if is_delivered { .Delivered } else { .Failed }
+                        let delivered_at: Option<i64> = if is_delivered { .Some(now_ms) } else { .None }
+                        let new_error = if is_delivered { "" } else { error_message.clone() }
+                        let changed = tx.exec_params(
+                            "UPDATE delivery_attempts SET status = ?, delivered_at_ms = ?, error_message = ? WHERE id = ? AND status = 'sent'",
+                            [
+                                val_text(new_status.as_str()),
+                                val_opt_i64(delivered_at),
+                                val_text(new_error),
+                                val_text(attempt.id),
+                            ],
+                        )?
+                        if changed <= 0 {
+                            SmsDlrApplyResult.Unmatched
+                        } else {
+                            let _ = tx.exec_params(
+                                "INSERT INTO processed_sms_dlrs (dedup_key, attempt_id, outcome, status_code, processed_at_ms) VALUES (?, ?, ?, ?, ?)",
+                                [
+                                    val_text(dedup_key),
+                                    val_text(attempt.id),
+                                    val_text(outcome),
+                                    val_i64(status_code),
+                                    val_i64(now_ms),
+                                ],
+                            )?
+                            let attempt_id_json = std.json.encode(attempt.id.clone())
+                            let contact_id_json = std.json.encode(attempt.contact_id.clone())
+                            let masked_json = std.json.encode(masked_destination)
+                            let event_type: str = if is_delivered {
+                                "sms_delivery_confirmed"
+                            } else {
+                                "sms_delivery_failed"
+                            }
+                            let payload_json: str = if is_delivered {
+                                "{\"attempt_id\":${attempt_id_json},\"contact_id\":${contact_id_json},\"masked_destination\":${masked_json},\"status_code\":${status_code},\"message_ref\":${message_ref},\"delivered_at_ms\":${now_ms}}"
+                            } else {
+                                let err_json = std.json.encode(error_message)
+                                "{\"attempt_id\":${attempt_id_json},\"contact_id\":${contact_id_json},\"masked_destination\":${masked_json},\"status_code\":${status_code},\"message_ref\":${message_ref},\"error\":${err_json}}"
+                            }
+                            let event_message: str = if is_delivered {
+                                "SMS delivered to ${masked_destination}"
+                            } else if error_message.starts_with("SMS delivery failed") {
+                                let detail = error_message.replace("SMS delivery failed", "").trim()
+                                if detail.is_empty() {
+                                    "SMS delivery failed for ${masked_destination}"
+                                } else {
+                                    "SMS delivery failed for ${masked_destination} ${detail}"
+                                }
+                            } else if error_message.trim().is_empty() {
+                                "SMS delivery failed for ${masked_destination}"
+                            } else {
+                                "SMS delivery failed for ${masked_destination} (${error_message.trim()})"
+                            }
+                            let ev = triage.core.IncidentEvent {
+                                id: event_id.clone(),
+                                incident_id: attempt.incident_id.clone(),
+                                event_type,
+                                actor: event_actor.clone(),
+                                message: event_message,
+                                payload_json,
+                                created_at_ms: now_ms,
+                            }
+                            insert_event_tx(mut tx, ev.clone())?
+                            let updated_attempt = triage.core.DeliveryAttempt {
+                                status: new_status,
+                                delivered_at_ms: delivered_at,
+                                error_message: new_error,
+                                ..attempt
+                            }
+                            SmsDlrApplyResult.Applied { attempt: updated_attempt, event: ev }
+                        }
+                    }
+                }
+            }
+        }?
+    } catch {
+        Error.Db(msg) => fail Error.Db(msg),
+        Error.Decode(msg) => fail Error.Decode(msg),
+        Error.NotFound(msg) => fail Error.NotFound(msg),
+        Error.Conflict(msg) => fail Error.Conflict(msg),
+        e => fail Error.Db(bsqlite.error_text(e)),
+    }
+    result
 }
 
 // ---------------------------------------------------------------------------

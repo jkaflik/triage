@@ -1509,7 +1509,7 @@ test "v4 database migrates losslessly to v6 with AI tables and escalation ai_con
             let s1 = Store.open(db_path)?
             defer { Store.close(move s1) }
             assert s1.applied_schema_version()? == CURRENT_SCHEMA_VERSION
-            assert CURRENT_SCHEMA_VERSION == 14
+            assert CURRENT_SCHEMA_VERSION >= 10
 
             let mig = query_sql(mut s1.db, "SELECT name FROM schema_migrations WHERE version = 10", [])?
             assert mig.len() == 1u64
@@ -2057,8 +2057,8 @@ test "v14 intelligence_config CRUD persists across reopen and deletes cleanly" {
         {
             let store = Store.open(db_path)?
             defer { Store.close(move store) }
-            assert CURRENT_SCHEMA_VERSION == 14
-            assert store.applied_schema_version()? == 14
+            assert CURRENT_SCHEMA_VERSION >= 14
+            assert store.applied_schema_version()? == CURRENT_SCHEMA_VERSION
             let mig = query_sql(mut store.db, "SELECT name FROM schema_migrations WHERE version = 14", [])?
             assert mig.len() == 1u64
             assert col_str(mig, 0u64, 0u64)? == "v14_intelligence_config"
@@ -2158,5 +2158,951 @@ test "deleting an AI profile clears dangling advisor reference in intelligence_c
         assert after_adv.advisor_profile_id.is_empty()
         assert after_adv.advisor_model.is_empty()
         assert after_adv.updated_at_ms == 12_345
+    }
+}
+
+test "v5 database migrates to v6 with delivered_at_ms column and existing attempts default to None" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-store-v5-v6-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("legacy.db")?
+
+        // Seed a real v5 database with a legacy delivery attempt (no delivered_at_ms column yet)
+        {
+            let db = bsqlite.Database.open_rw(db_path)?
+            defer { bsqlite.Database.close(move db) }
+            let _ = db.exec("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at_ms INTEGER NOT NULL)")?
+            apply_v1(mut db)?
+            apply_v2(mut db)?
+            apply_v3(mut db)?
+            apply_v4(mut db)?
+            apply_v5(mut db)?
+            let _ = db.exec_params(
+                "INSERT INTO incidents (id, source_type, source_id, correlation_key, title, summary, severity, status, activity_state, requires_ack, is_test, dry_run, time_scale, attributes_json, evidence_refs_json, signal_count, created_at_ms, updated_at_ms, last_signal_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    val_text("inc-v5"),
+                    val_text("simulator"),
+                    val_text("default"),
+                    val_text("corr-v5"),
+                    val_text("Legacy v5 incident"),
+                    val_text(""),
+                    val_text("info"),
+                    val_text("new"),
+                    val_text("live"),
+                    val_bool(true),
+                    val_bool(false),
+                    val_bool(false),
+                    val_i64(1),
+                    val_text("{}"),
+                    val_text("[]"),
+                    val_i64(1),
+                    val_i64(1_000),
+                    val_i64(1_000),
+                    val_i64(1_000),
+                ],
+            )?
+            let _ = db.exec_params(
+                "INSERT INTO delivery_attempts (id, incident_id, escalation_run_id, step_index, channel, contact_id, destination, template_id, cancel_template_id, is_cancel, status, rendered_text, error_message, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    val_text("att-v5"),
+                    val_text("inc-v5"),
+                    val_text("run-v5"),
+                    val_i64(0),
+                    val_text("hardware_sms"),
+                    val_text("c-owner"),
+                    val_text("+15550100001"),
+                    val_text("tpl-sms"),
+                    .Null,
+                    val_bool(false),
+                    val_text("sent"),
+                    val_text("legacy sms"),
+                    val_text(""),
+                    val_i64(1_000),
+                ],
+            )?
+        }
+
+        {
+            let s1 = Store.open(db_path)?
+            defer { Store.close(move s1) }
+            assert s1.applied_schema_version()? == 15
+
+            let mig = query_sql(
+                mut s1.db,
+                "SELECT name FROM schema_migrations WHERE version = 15",
+                [],
+            )?
+            assert mig.len() == 1u64
+            assert col_str(mig, 0u64, 0u64)? == "v15_delivery_status_delivered"
+
+            let cols = query_sql(mut s1.db, "PRAGMA table_info(delivery_attempts)", [])?
+            let found_delivered_col = false
+            for i in 0..cols.len() {
+                if col_str(cols, i, 1u64)? == "delivered_at_ms" {
+                    found_delivered_col = true
+                }
+            }
+            assert found_delivered_col
+
+            let idx = query_sql(
+                mut s1.db,
+                "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_delivery_attempts_sms_dlr'",
+                [],
+            )?
+            assert idx.len() == 1u64
+
+            let dlr_tbl = query_sql(
+                mut s1.db,
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'processed_sms_dlrs'",
+                [],
+            )?
+            assert dlr_tbl.len() == 1u64
+
+            let legacy_attempts = s1.list_delivery_attempts("inc-v5")?
+            assert legacy_attempts.len() == 1u64
+            assert legacy_attempts[0].delivered_at_ms is .None
+
+            // Roundtrip delivered_at_ms through record_delivery_attempt and list_delivery_attempts
+            s1.record_delivery_attempt(triage.core.DeliveryAttempt {
+                id: "att-v6",
+                incident_id: "inc-v5",
+                escalation_run_id: "run-v5",
+                step_index: 0u32,
+                channel: .HardwareSms,
+                contact_id: "c-owner",
+                destination: "+15550100001",
+                template_id: "tpl-sms",
+                status: .Delivered,
+                rendered_text: "new sms",
+                created_at_ms: 2_000,
+                delivered_at_ms: .Some(2_500),
+            })?
+            let attempts = s1.list_delivery_attempts("inc-v5")?
+            assert attempts.len() == 2u64
+            assert attempts[0].delivered_at_ms is .None
+            assert attempts[1].status == .Delivered
+            assert attempts[1].delivered_at_ms == .Some(2_500)
+        }
+
+        // Re-open to verify migration is idempotent
+        {
+            let s2 = Store.open(db_path)?
+            defer { Store.close(move s2) }
+            assert s2.applied_schema_version()? == 15
+            assert s2.list_delivery_attempts("inc-v5")?.len() == 2u64
+        }
+    }
+}
+
+test "find_recent_sent_sms_attempt filters sent SMS within window and by destination_id" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-store-dlr-find-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+        let store = Store.open(db_path)?
+        defer { Store.close(move store) }
+
+        store.save_incident(triage.core.Incident {
+            id: "inc-dlr",
+            source_type: "sensor",
+            correlation_key: "dlr",
+            title: "DLR lookup",
+            severity: .High,
+            status: .New,
+            activity_state: .Live,
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+            last_signal_at_ms: 1_000,
+        })?
+
+        store.record_delivery_attempt(triage.core.DeliveryAttempt {
+            id: "att-a-old",
+            incident_id: "inc-dlr",
+            escalation_run_id: "run-dlr",
+            step_index: 0u32,
+            channel: .HardwareSms,
+            contact_id: "c-1",
+            destination: "+15550100001",
+            template_id: "tpl-sms",
+            destination_id: .Some("sms-a"),
+            status: .Sent,
+            rendered_text: "A1",
+            created_at_ms: 1_000,
+        })?
+        store.record_delivery_attempt(triage.core.DeliveryAttempt {
+            id: "att-b",
+            incident_id: "inc-dlr",
+            escalation_run_id: "run-dlr",
+            step_index: 0u32,
+            channel: .HardwareSms,
+            contact_id: "c-1",
+            destination: "+15550100001",
+            template_id: "tpl-sms",
+            destination_id: .Some("sms-b"),
+            status: .Sent,
+            rendered_text: "B1",
+            created_at_ms: 2_000,
+        })?
+        // Non-sent statuses must be ignored even if newer
+        store.record_delivery_attempt(triage.core.DeliveryAttempt {
+            id: "att-a-failed",
+            incident_id: "inc-dlr",
+            escalation_run_id: "run-dlr",
+            step_index: 0u32,
+            channel: .HardwareSms,
+            contact_id: "c-1",
+            destination: "+15550100001",
+            template_id: "tpl-sms",
+            destination_id: .Some("sms-a"),
+            status: .Failed,
+            rendered_text: "A2",
+            created_at_ms: 3_000,
+        })?
+        store.record_delivery_attempt(triage.core.DeliveryAttempt {
+            id: "att-a-delivered",
+            incident_id: "inc-dlr",
+            escalation_run_id: "run-dlr",
+            step_index: 0u32,
+            channel: .HardwareSms,
+            contact_id: "c-1",
+            destination: "+15550100001",
+            template_id: "tpl-sms",
+            destination_id: .Some("sms-a"),
+            status: .Delivered,
+            rendered_text: "A3",
+            created_at_ms: 4_000,
+            delivered_at_ms: .Some(4_500),
+        })?
+        store.record_delivery_attempt(triage.core.DeliveryAttempt {
+            id: "att-a-dry",
+            incident_id: "inc-dlr",
+            escalation_run_id: "run-dlr",
+            step_index: 0u32,
+            channel: .HardwareSms,
+            contact_id: "c-1",
+            destination: "+15550100001",
+            template_id: "tpl-sms",
+            destination_id: .Some("sms-a"),
+            status: .SkippedDryRun,
+            rendered_text: "A4",
+            created_at_ms: 5_000,
+        })?
+        store.record_delivery_attempt(triage.core.DeliveryAttempt {
+            id: "att-other-phone",
+            incident_id: "inc-dlr",
+            escalation_run_id: "run-dlr",
+            step_index: 0u32,
+            channel: .HardwareSms,
+            contact_id: "c-2",
+            destination: "+15550100002",
+            template_id: "tpl-sms",
+            destination_id: .Some("sms-a"),
+            status: .Sent,
+            rendered_text: "other",
+            created_at_ms: 6_000,
+        })?
+        store.record_delivery_attempt(triage.core.DeliveryAttempt {
+            id: "att-push",
+            incident_id: "inc-dlr",
+            escalation_run_id: "run-dlr",
+            step_index: 0u32,
+            channel: .IosPush,
+            contact_id: "c-1",
+            destination: "+15550100001",
+            template_id: "tpl-push",
+            destination_id: .Some("sms-a"),
+            status: .Sent,
+            rendered_text: "push",
+            created_at_ms: 7_000,
+        })?
+
+        // Latest Sent SMS for sms-a is att-a-old (newer statuses are not Sent)
+        let .Some(found_a) = store.find_recent_sent_sms_attempt("+15550100001", .Some("sms-a"), 0)? else {
+            assert false
+            return
+        }
+        assert found_a.id == "att-a-old"
+
+        // Whitepace around destination_id is trimmed
+        let .Some(found_trimmed) = store.find_recent_sent_sms_attempt("+15550100001", .Some("  sms-b  "), 0)? else {
+            assert false
+            return
+        }
+        assert found_trimmed.id == "att-b"
+
+        // No destination_id filter picks the latest Sent SMS across destinations
+        let .Some(found_any) = store.find_recent_sent_sms_attempt("+15550100001", .None, 0)? else {
+            assert false
+            return
+        }
+        assert found_any.id == "att-b"
+
+        let .Some(found_empty) = store.find_recent_sent_sms_attempt("+15550100001", .Some("   "), 0)? else {
+            assert false
+            return
+        }
+        assert found_empty.id == "att-b"
+
+        // Window excludes older attempts
+        assert store.find_recent_sent_sms_attempt("+15550100001", .Some("sms-a"), 1_001)? is .None
+        let .Some(found_b_window) = store.find_recent_sent_sms_attempt("+15550100001", .Some("sms-b"), 2_000)? else {
+            assert false
+            return
+        }
+        assert found_b_window.id == "att-b"
+
+        // Missing destination returns None
+        assert store.find_recent_sent_sms_attempt("+15550199999", .None, 0)? is .None
+    }
+}
+
+test "update_delivery_attempt_status transitions Sent to Delivered and Failed idempotently" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-store-dlr-update-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+        let store = Store.open(db_path)?
+        defer { Store.close(move store) }
+
+        store.save_incident(triage.core.Incident {
+            id: "inc-upd",
+            source_type: "sensor",
+            correlation_key: "upd",
+            title: "DLR update",
+            severity: .High,
+            status: .New,
+            activity_state: .Live,
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+            last_signal_at_ms: 1_000,
+        })?
+
+        store.record_delivery_attempt(triage.core.DeliveryAttempt {
+            id: "att-deliver",
+            incident_id: "inc-upd",
+            escalation_run_id: "run-upd",
+            step_index: 0u32,
+            channel: .HardwareSms,
+            contact_id: "c-1",
+            destination: "+15550100001",
+            template_id: "tpl-sms",
+            status: .Sent,
+            rendered_text: "sms",
+            created_at_ms: 1_000,
+        })?
+        store.record_delivery_attempt(triage.core.DeliveryAttempt {
+            id: "att-fail",
+            incident_id: "inc-upd",
+            escalation_run_id: "run-upd",
+            step_index: 1u32,
+            channel: .HardwareSms,
+            contact_id: "c-1",
+            destination: "+15550100001",
+            template_id: "tpl-sms",
+            status: .Sent,
+            rendered_text: "sms 2",
+            created_at_ms: 2_000,
+        })?
+
+        // Sent -> Delivered succeeds once
+        assert store.update_delivery_attempt_status("att-deliver", .Sent, .Delivered, .Some(9_000), "")?
+        // Repeating with expected Sent returns false (status is now Delivered)
+        assert !store.update_delivery_attempt_status("att-deliver", .Sent, .Delivered, .Some(9_500), "")?
+
+        // Sent -> Failed with error message
+        assert store.update_delivery_attempt_status("att-fail", .Sent, .Failed, .None, "modem timeout")?
+        assert !store.update_delivery_attempt_status("att-fail", .Sent, .Failed, .None, "modem timeout")?
+
+        let attempts = store.list_delivery_attempts("inc-upd")?
+        assert attempts.len() == 2u64
+        assert attempts[0].id == "att-deliver"
+        assert attempts[0].status == .Delivered
+        assert attempts[0].delivered_at_ms == .Some(9_000)
+        assert attempts[1].id == "att-fail"
+        assert attempts[1].status == .Failed
+        assert attempts[1].delivered_at_ms is .None
+        assert attempts[1].error_message == "modem timeout"
+    }
+}
+
+test "apply_sms_delivery_report_tx applies newest sent attempt, persists event, and dedupes replay atomically" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-store-dlr-tx-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+        let store = Store.open(db_path)?
+        defer { Store.close(move store) }
+
+        store.save_incident(triage.core.Incident {
+            id: "inc-dlr-tx",
+            source_type: "sensor",
+            correlation_key: "dlr-tx",
+            title: "DLR transaction",
+            severity: .High,
+            status: .New,
+            activity_state: .Live,
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+            last_signal_at_ms: 1_000,
+        })?
+
+        // Two outstanding Sent attempts for the same phone: older and newer.
+        store.record_delivery_attempt(triage.core.DeliveryAttempt {
+            id: "att-older",
+            incident_id: "inc-dlr-tx",
+            escalation_run_id: "run-dlr-tx",
+            step_index: 0u32,
+            channel: .HardwareSms,
+            contact_id: "c-1",
+            destination: "+15550100001",
+            template_id: "tpl-sms",
+            destination_id: .Some("sms-a"),
+            status: .Sent,
+            rendered_text: "older",
+            created_at_ms: 1_000,
+        })?
+        store.record_delivery_attempt(triage.core.DeliveryAttempt {
+            id: "att-newer",
+            incident_id: "inc-dlr-tx",
+            escalation_run_id: "run-dlr-tx",
+            step_index: 1u32,
+            channel: .HardwareSms,
+            contact_id: "c-1",
+            destination: "+15550100001",
+            template_id: "tpl-sms",
+            destination_id: .Some("sms-a"),
+            status: .Sent,
+            rendered_text: "newer",
+            created_at_ms: 2_000,
+        })?
+
+        let first = store.apply_sms_delivery_report_tx(
+            "dlr-key-1",
+            "+15550100001",
+            .Some("sms-a"),
+            0,
+            "delivered",
+            0,
+            "",
+            777,
+            "+1555***0001",
+            "ev-dlr-1",
+            "system:hardware_sms",
+            5_000,
+        )?
+        let .Applied { attempt: updated, event: ev } = first else {
+            assert false
+            return
+        }
+        assert updated.id == "att-newer"
+        assert updated.status == .Delivered
+        assert updated.delivered_at_ms == .Some(5_000)
+        assert ev.id == "ev-dlr-1"
+        assert ev.incident_id == "inc-dlr-tx"
+        assert ev.event_type == "sms_delivery_confirmed"
+        assert ev.actor == "system:hardware_sms"
+        assert ev.message == "SMS delivered to +1555***0001"
+        assert ev.payload_json.contains("\"attempt_id\":\"att-newer\"")
+        assert ev.payload_json.contains("\"contact_id\":\"c-1\"")
+        assert ev.payload_json.contains("\"masked_destination\":\"+1555***0001\"")
+        assert ev.payload_json.contains("\"status_code\":0")
+        assert ev.payload_json.contains("\"message_ref\":777")
+        assert ev.payload_json.contains("\"delivered_at_ms\":5000")
+        assert !ev.message.contains("+15550100001")
+        assert !ev.payload_json.contains("+15550100001")
+
+        // Event is visible in the incident timeline after the transaction commits.
+        let events = store.list_incident_events("inc-dlr-tx")?
+        assert events.len() == 1u64
+        assert events[0].id == "ev-dlr-1"
+        assert events[0].event_type == "sms_delivery_confirmed"
+
+        // Replay with the SAME dedup key returns Duplicate immediately, writes no extra event,
+        // and leaves the older Sent attempt untouched.
+        let replay = store.apply_sms_delivery_report_tx(
+            "dlr-key-1",
+            "+15550100001",
+            .Some("sms-a"),
+            0,
+            "delivered",
+            0,
+            "",
+            777,
+            "+1555***0001",
+            "ev-dlr-replay",
+            "system:hardware_sms",
+            6_000,
+        )?
+        assert replay == SmsDlrApplyResult.Duplicate
+        let events_after = store.list_incident_events("inc-dlr-tx")?
+        assert events_after.len() == 1u64
+        let attempts = store.list_delivery_attempts("inc-dlr-tx")?
+        assert attempts.len() == 2u64
+        assert attempts[0].id == "att-older"
+        assert attempts[0].status == .Sent
+        assert attempts[0].delivered_at_ms is .None
+        assert attempts[1].id == "att-newer"
+        assert attempts[1].status == .Delivered
+        assert attempts[1].delivered_at_ms == .Some(5_000)
+    }
+}
+
+test "apply_sms_delivery_report_tx handles failed, pending, unmatched, and rolls back on event failure" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-store-dlr-modes-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+        let store = Store.open(db_path)?
+        defer { Store.close(move store) }
+
+        store.save_incident(triage.core.Incident {
+            id: "inc-fail",
+            source_type: "sensor",
+            correlation_key: "dlr-fail",
+            title: "DLR failed",
+            severity: .High,
+            status: .New,
+            activity_state: .Live,
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+            last_signal_at_ms: 1_000,
+        })?
+        store.save_incident(triage.core.Incident {
+            id: "inc-pending",
+            source_type: "sensor",
+            correlation_key: "dlr-pending",
+            title: "DLR pending",
+            severity: .High,
+            status: .New,
+            activity_state: .Live,
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+            last_signal_at_ms: 1_000,
+        })?
+        store.record_delivery_attempt(triage.core.DeliveryAttempt {
+            id: "att-fail",
+            incident_id: "inc-fail",
+            escalation_run_id: "run-fail",
+            step_index: 0u32,
+            channel: .HardwareSms,
+            contact_id: "c-1",
+            destination: "+15550100001",
+            template_id: "tpl-sms",
+            status: .Sent,
+            rendered_text: "fail sms",
+            created_at_ms: 1_000,
+        })?
+        store.record_delivery_attempt(triage.core.DeliveryAttempt {
+            id: "att-pending",
+            incident_id: "inc-pending",
+            escalation_run_id: "run-pending",
+            step_index: 0u32,
+            channel: .HardwareSms,
+            contact_id: "c-1",
+            destination: "+15550100002",
+            template_id: "tpl-sms",
+            status: .Sent,
+            rendered_text: "pending sms",
+            created_at_ms: 1_000,
+        })?
+
+        // Permanent carrier failure updates attempt and records a masked event.
+        let failed = store.apply_sms_delivery_report_tx(
+            "dlr-fail-key",
+            "+15550100001",
+            .None,
+            0,
+            "failed",
+            70,
+            "SMS delivery failed (GSM TP-ST 0x46)",
+            888,
+            "+1555***0001",
+            "ev-fail",
+            "system:hardware_sms",
+            3_000,
+        )?
+        let .Applied { attempt: failed_attempt, event: fail_event } = failed else {
+            assert false
+            return
+        }
+        assert failed_attempt.id == "att-fail"
+        assert failed_attempt.status == .Failed
+        assert failed_attempt.delivered_at_ms is .None
+        assert failed_attempt.error_message == "SMS delivery failed (GSM TP-ST 0x46)"
+        assert fail_event.event_type == "sms_delivery_failed"
+        assert fail_event.message == "SMS delivery failed for +1555***0001 (GSM TP-ST 0x46)"
+        assert fail_event.payload_json.contains("\"attempt_id\":\"att-fail\"")
+        assert fail_event.payload_json.contains("\"contact_id\":\"c-1\"")
+        assert fail_event.payload_json.contains("\"masked_destination\":\"+1555***0001\"")
+        assert fail_event.payload_json.contains("\"status_code\":70")
+        assert fail_event.payload_json.contains("\"message_ref\":888")
+        assert fail_event.payload_json.contains("\"error\":\"SMS delivery failed (GSM TP-ST 0x46)\"")
+        assert !fail_event.message.contains("+15550100001")
+        assert !fail_event.payload_json.contains("+15550100001")
+
+        // Replaying the same failed report dedupes.
+        let failed_replay = store.apply_sms_delivery_report_tx(
+            "dlr-fail-key",
+            "+15550100001",
+            .None,
+            0,
+            "failed",
+            70,
+            "SMS delivery failed (GSM TP-ST 0x46)",
+            888,
+            "+1555***0001",
+            "ev-fail-replay",
+            "system:hardware_sms",
+            3_500,
+        )?
+        assert failed_replay == SmsDlrApplyResult.Duplicate
+        assert store.list_incident_events("inc-fail")?.len() == 1u64
+
+        // Pending report records dedup key, does not mutate attempt, and emits no event.
+        let pending = store.apply_sms_delivery_report_tx(
+            "dlr-pending-key",
+            "+15550100002",
+            .None,
+            0,
+            "pending",
+            32,
+            "",
+            55,
+            "+1555***0002",
+            "ev-pending",
+            "system:hardware_sms",
+            4_000,
+        )?
+        let SmsDlrApplyResult.PendingRecorded { attempt_id } = pending else {
+            assert false
+            return
+        }
+        assert attempt_id == "att-pending"
+        assert store.list_incident_events("inc-pending")?.is_empty()
+        let pending_attempts = store.list_delivery_attempts("inc-pending")?
+        assert pending_attempts.len() == 1u64
+        assert pending_attempts[0].status == .Sent
+        let pending_replay = store.apply_sms_delivery_report_tx(
+            "dlr-pending-key",
+            "+15550100002",
+            .None,
+            0,
+            "pending",
+            32,
+            "",
+            55,
+            "+1555***0002",
+            "ev-pending-replay",
+            "system:hardware_sms",
+            4_100,
+        )?
+        assert pending_replay == SmsDlrApplyResult.Duplicate
+
+        // Unmatched report does not insert a dedup row.
+        let unmatched = store.apply_sms_delivery_report_tx(
+            "dlr-unmatched-key",
+            "+15550199999",
+            .None,
+            0,
+            "delivered",
+            0,
+            "",
+            1,
+            "+1555***9999",
+            "ev-unmatched",
+            "system:hardware_sms",
+            5_000,
+        )?
+        assert unmatched == SmsDlrApplyResult.Unmatched
+        let unmatched_rows = query_sql(
+            mut store.db,
+            "SELECT COUNT(*) FROM processed_sms_dlrs WHERE dedup_key = ?",
+            [val_text("dlr-unmatched-key")],
+        )?
+        assert col_i64_req(unmatched_rows, 0u64, 0u64)? == 0
+
+        // Name collision on incident_events forces the whole transaction to roll back:
+        // attempt status, dedup row, and event insert all remain untouched.
+        store.save_incident(triage.core.Incident {
+            id: "inc-rollback",
+            source_type: "sensor",
+            correlation_key: "dlr-rollback",
+            title: "DLR rollback",
+            severity: .High,
+            status: .New,
+            activity_state: .Live,
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+            last_signal_at_ms: 1_000,
+        })?
+        store.record_delivery_attempt(triage.core.DeliveryAttempt {
+            id: "att-rollback",
+            incident_id: "inc-rollback",
+            escalation_run_id: "run-rollback",
+            step_index: 0u32,
+            channel: .HardwareSms,
+            contact_id: "c-1",
+            destination: "+15550100003",
+            template_id: "tpl-sms",
+            status: .Sent,
+            rendered_text: "rollback sms",
+            created_at_ms: 1_000,
+        })?
+        store.append_incident_event(triage.core.IncidentEvent {
+            id: "ev-collision",
+            incident_id: "inc-rollback",
+            event_type: "seed",
+            actor: "test",
+            message: "seed event",
+            payload_json: "{}",
+            created_at_ms: 1_500,
+        })?
+        let rolled_back = try {
+            let _ = store.apply_sms_delivery_report_tx(
+                "dlr-rollback-key",
+                "+15550100003",
+                .None,
+                0,
+                "delivered",
+                0,
+                "",
+                99,
+                "+1555***0003",
+                "ev-collision",
+                "system:hardware_sms",
+                6_000,
+            )?
+            false
+        } catch {
+            Error.Db(_) => true,
+            Error.Decode(_) | Error.NotFound(_) | Error.Conflict(_) => false,
+        }
+        assert rolled_back
+        let rollback_attempts = store.list_delivery_attempts("inc-rollback")?
+        assert rollback_attempts.len() == 1u64
+        assert rollback_attempts[0].status == .Sent
+        assert rollback_attempts[0].delivered_at_ms is .None
+        assert store.list_incident_events("inc-rollback")?.len() == 1u64
+        let rollback_rows = query_sql(
+            mut store.db,
+            "SELECT COUNT(*) FROM processed_sms_dlrs WHERE dedup_key = ?",
+            [val_text("dlr-rollback-key")],
+        )?
+        assert col_i64_req(rollback_rows, 0u64, 0u64)? == 0
+    }
+}
+
+test "find_recent_sms_incident_for_contact finds freshest open paged incident and respects filters" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-store-2way-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+        let store = Store.open(db_path)?
+        defer { Store.close(move store) }
+
+        let incidents: [triage.core.Incident] = [
+            triage.core.Incident {
+                id: "inc-old",
+                source_type: "sensor",
+                correlation_key: "old",
+                title: "Old open",
+                severity: .High,
+                status: .New,
+                activity_state: .Live,
+                created_at_ms: 1_000,
+                updated_at_ms: 1_000,
+                last_signal_at_ms: 1_000,
+            },
+            triage.core.Incident {
+                id: "inc-closed",
+                source_type: "sensor",
+                correlation_key: "closed",
+                title: "Closed",
+                severity: .High,
+                status: .Resolved,
+                activity_state: .Quiet,
+                created_at_ms: 2_000,
+                updated_at_ms: 2_500,
+                last_signal_at_ms: 2_500,
+            },
+            triage.core.Incident {
+                id: "inc-real-acked",
+                source_type: "sensor",
+                correlation_key: "real-acked",
+                title: "Real acknowledged",
+                severity: .High,
+                status: .Acked,
+                activity_state: .Quiet,
+                created_at_ms: 4_000,
+                updated_at_ms: 4_000,
+                last_signal_at_ms: 4_000,
+            },
+            triage.core.Incident {
+                id: "inc-test-latest",
+                source_type: "sensor",
+                correlation_key: "test-latest",
+                title: "Test latest",
+                severity: .High,
+                status: .New,
+                activity_state: .Live,
+                is_test: true,
+                created_at_ms: 5_500,
+                updated_at_ms: 5_500,
+                last_signal_at_ms: 5_500,
+            },
+            triage.core.Incident {
+                id: "inc-failed-attempt",
+                source_type: "sensor",
+                correlation_key: "failed-attempt",
+                title: "Failed attempt",
+                severity: .High,
+                status: .New,
+                activity_state: .Live,
+                created_at_ms: 7_000,
+                updated_at_ms: 7_000,
+                last_signal_at_ms: 7_000,
+            },
+            triage.core.Incident {
+                id: "inc-push-attempt",
+                source_type: "sensor",
+                correlation_key: "push-attempt",
+                title: "Push attempt",
+                severity: .High,
+                status: .New,
+                activity_state: .Live,
+                created_at_ms: 8_000,
+                updated_at_ms: 8_000,
+                last_signal_at_ms: 8_000,
+            },
+            triage.core.Incident {
+                id: "inc-other-contact",
+                source_type: "sensor",
+                correlation_key: "other-contact",
+                title: "Other contact",
+                severity: .High,
+                status: .New,
+                activity_state: .Live,
+                created_at_ms: 9_000,
+                updated_at_ms: 9_000,
+                last_signal_at_ms: 9_000,
+            },
+        ]
+        for i in 0..incidents.len() {
+            store.save_incident(incidents[i].clone())?
+        }
+
+        let attempts: [triage.core.DeliveryAttempt] = [
+            triage.core.DeliveryAttempt {
+                id: "att-old",
+                incident_id: "inc-old",
+                escalation_run_id: "run-1",
+                step_index: 0u32,
+                channel: .HardwareSms,
+                contact_id: "c-1",
+                destination: "+15550100001",
+                template_id: "tpl-sms",
+                status: .Sent,
+                rendered_text: "old",
+                created_at_ms: 1_000,
+            },
+            triage.core.DeliveryAttempt {
+                id: "att-closed",
+                incident_id: "inc-closed",
+                escalation_run_id: "run-1",
+                step_index: 0u32,
+                channel: .HardwareSms,
+                contact_id: "c-1",
+                destination: "+15550100001",
+                template_id: "tpl-sms",
+                status: .Delivered,
+                rendered_text: "closed",
+                created_at_ms: 2_500,
+                delivered_at_ms: .Some(2_600),
+            },
+            triage.core.DeliveryAttempt {
+                id: "att-real-acked",
+                incident_id: "inc-real-acked",
+                escalation_run_id: "run-1",
+                step_index: 0u32,
+                channel: .HardwareSms,
+                contact_id: "c-1",
+                destination: "+15550100001",
+                template_id: "tpl-sms",
+                status: .Sent,
+                rendered_text: "real",
+                created_at_ms: 4_000,
+            },
+            triage.core.DeliveryAttempt {
+                id: "att-test-latest",
+                incident_id: "inc-test-latest",
+                escalation_run_id: "run-1",
+                step_index: 0u32,
+                channel: .HardwareSms,
+                contact_id: "c-1",
+                destination: "+15550100001",
+                template_id: "tpl-sms",
+                status: .Delivered,
+                rendered_text: "test",
+                created_at_ms: 6_000,
+                delivered_at_ms: .Some(6_100),
+            },
+            triage.core.DeliveryAttempt {
+                id: "att-failed",
+                incident_id: "inc-failed-attempt",
+                escalation_run_id: "run-1",
+                step_index: 0u32,
+                channel: .HardwareSms,
+                contact_id: "c-1",
+                destination: "+15550100001",
+                template_id: "tpl-sms",
+                status: .Failed,
+                rendered_text: "failed",
+                created_at_ms: 7_000,
+            },
+            triage.core.DeliveryAttempt {
+                id: "att-push",
+                incident_id: "inc-push-attempt",
+                escalation_run_id: "run-1",
+                step_index: 0u32,
+                channel: .IosPush,
+                contact_id: "c-1",
+                destination: "+15550100001",
+                template_id: "tpl-push",
+                status: .Sent,
+                rendered_text: "push",
+                created_at_ms: 8_000,
+            },
+            triage.core.DeliveryAttempt {
+                id: "att-other-contact",
+                incident_id: "inc-other-contact",
+                escalation_run_id: "run-1",
+                step_index: 0u32,
+                channel: .HardwareSms,
+                contact_id: "c-2",
+                destination: "+15550100002",
+                template_id: "tpl-sms",
+                status: .Sent,
+                rendered_text: "other",
+                created_at_ms: 9_000,
+            },
+        ]
+        for i in 0..attempts.len() {
+            store.record_delivery_attempt(attempts[i].clone())?
+        }
+
+        // Window excludes inc-old (1_000 < 1_500); closed/resolved, failed, and push attempts are ignored.
+        // prefer_real_only skips inc-test-latest and lands on the newest real open incident.
+        assert store.find_recent_sms_incident_for_contact("c-1", 1_500, true)? == .Some("inc-real-acked")
+        // With test incidents allowed, the fresher test incident wins.
+        assert store.find_recent_sms_incident_for_contact("c-1", 1_500, false)? == .Some("inc-test-latest")
+
+        // Tight window where only the test incident remains.
+        assert store.find_recent_sms_incident_for_contact("c-1", 5_500, true)? is .None
+        assert store.find_recent_sms_incident_for_contact("c-1", 5_500, false)? == .Some("inc-test-latest")
+        assert store.find_recent_sms_incident_for_contact("c-1", 6_500, false)? is .None
+
+        // Contact-scoped lookup and unknown contact.
+        assert store.find_recent_sms_incident_for_contact("c-2", 1_500, true)? == .Some("inc-other-contact")
+        assert store.find_recent_sms_incident_for_contact("missing-contact", 0, false)? is .None
     }
 }

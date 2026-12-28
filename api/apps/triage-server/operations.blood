@@ -4741,6 +4741,12 @@ priv fn dispatch_op_inner(
             } else {
                 candidate_cfg
             }
+            if cfg.mode == "mikrotik_routeros" && cfg.auth_secret.trim().is_empty() {
+                return (err_result(400u16, "invalid_input", "sms.auth_secret is required for mode mikrotik_routeros"), input.id)
+            }
+            if cfg.mode == "mikrotik_routeros" && cfg.poll_inbox && !principal.has_scope(.IncidentsWrite) {
+                return (err_result(403u16, "forbidden", "Enabling SMS inbox polling requires incidents:write scope"), input.id)
+            }
             let effective_redirect = !cfg.test_redirect_phone.trim().is_empty()
                 || !rt.config.sms_guardrail.test_redirect_phone.trim().is_empty()
             let cfg_json = std.json.encode(cfg.clone())
@@ -4753,6 +4759,7 @@ priv fn dispatch_op_inner(
                 updated_at_ms: now_ms,
             }
             rt.store.upsert_destination(rec)?
+            rt.sms_poller_config_dirty = true
             let view = DestinationView {
                 id: rec.id.clone(),
                 kind: rec.kind.clone(),
@@ -4798,6 +4805,9 @@ priv fn dispatch_op_inner(
                 )
             }
             let deleted = rt.store.delete_destination(input.id)?
+            if deleted {
+                rt.sms_poller_config_dirty = true
+            }
             (ok_json(200u16, OkDeletedOutput { deleted, id: input.id.clone() }), input.id)
         },
         "destinations_test" => {

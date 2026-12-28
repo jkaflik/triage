@@ -59,6 +59,54 @@ describe("destination mode fields", () => {
     expect(html).not.toContain("Gateway URL");
   });
 
+  it("renders MikroTik RouterOS endpoint, credentials, modem port and options", () => {
+    const html = render("mikrotik_routeros", { auth_username: "triage", has_auth_secret: true, modem_port: "lte2" });
+    expect(html).toContain("Gateway URL");
+    expect(html).toContain("http://192.0.2.1");
+    expect(html).toContain("/rest/tool/sms/send");
+    expect(html).toContain("Username");
+    expect(html).toContain("Password / secret");
+    expect(html).toContain("Saved — leave blank to keep.");
+    expect(html).toContain("Modem port");
+    expect(html).toContain("lte2");
+    expect(html).toContain("Request delivery reports");
+    expect(html).toContain("Poll router inbox");
+    expect(html).toContain("GSM-7");
+    expect(html).not.toContain("Poll interval (seconds)");
+    expect(html).not.toContain("Clear saved secret");
+  });
+
+  it("does not offer to clear a saved secret for RouterOS destinations", () => {
+    const html = render("mikrotik_routeros", { auth_username: "triage", has_auth_secret: true });
+    expect(html).toContain("Saved — leave blank to keep.");
+    expect(html).not.toContain("Clear saved secret");
+    expect(html).not.toContain("sms-clear-secret");
+  });
+
+  it("shows the RouterOS poll interval only when inbox polling is enabled", () => {
+    const off = render("mikrotik_routeros", { poll_inbox: false });
+    expect(off).not.toContain("Poll interval (seconds)");
+    const html = render("mikrotik_routeros", { poll_inbox: true, poll_interval_sec: 30 });
+    expect(html).toContain("Poll interval (seconds)");
+    expect(html).toContain('id="sms-poll-interval"');
+    expect(html).toContain('min="5"');
+    expect(html).toContain('max="300"');
+    expect(html).toContain('value="30"');
+  });
+
+  it("renders RouterOS validation messages for the modem port and poll interval", () => {
+    const html = renderToStaticMarkup(
+      <SmsModeFields
+        draft={draft("mikrotik_routeros", { modem_port: "bad port", poll_inbox: true, poll_interval_sec: 1 })}
+        onChange={() => {}}
+        errors={{ modem_port: "invalid", poll_interval_sec: "invalid" }}
+        showErrors
+      />,
+    );
+    expect(html).toContain("Use 1–64 letters, digits, dots, dashes or underscores.");
+    expect(html).toContain("Enter a whole number of seconds from 5 to 300.");
+  });
+
   it("renders the simulation note for mock mode", () => {
     const html = render("mock");
     expect(html).toContain("Simulation mode");

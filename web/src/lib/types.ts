@@ -6,7 +6,7 @@ export type IncidentStatus = "New" | "Acked" | "Resolved" | "FalseAlarm" | "Auto
 export type ActivityState = "Live" | "Quiet";
 export type SignalKind = "Trigger" | "Update" | "Clear" | "Suppress";
 export type ChannelKind = "IosPush" | "IosCritical" | "HardwareSms";
-export type DeliveryStatus = "Pending" | "Sent" | "Failed" | "SkippedDryRun" | "Cancelled";
+export type DeliveryStatus = "Pending" | "Sent" | "Delivered" | "Failed" | "SkippedDryRun" | "Cancelled";
 export type EscalationRunStatus = "PendingGrace" | "Active" | "Acked" | "Completed" | "Cancelled";
 export type OnDeliveryError = "AdvanceImmediately" | "WaitNormal";
 export type MatchOp = "Equals" | "InList" | "Prefix" | "Contains";
@@ -112,6 +112,7 @@ export interface DeliveryAttempt {
   rendered_text: string;
   error_message: string;
   created_at_ms: number;
+  delivered_at_ms?: Maybe<number>;
 }
 
 export interface IncidentDetail {
@@ -477,7 +478,14 @@ export interface HardwareSmsStatus {
   healthy: boolean;
 }
 
-export type SmsGatewayMode = "mock" | "hilink" | "android_sms_gateway" | "http_json" | "twilio" | "at_serial";
+export type SmsGatewayMode =
+  | "mock"
+  | "hilink"
+  | "android_sms_gateway"
+  | "http_json"
+  | "twilio"
+  | "at_serial"
+  | "mikrotik_routeros";
 
 export interface SmsDestinationConfigView {
   mode: SmsGatewayMode;
@@ -490,6 +498,10 @@ export interface SmsDestinationConfigView {
   from_number: string;
   device_path: string;
   baud_rate: number;
+  modem_port?: string;
+  request_delivery_report?: boolean;
+  poll_inbox?: boolean;
+  poll_interval_sec?: number;
 }
 
 export interface SmsDestinationConfigInput {
@@ -504,6 +516,10 @@ export interface SmsDestinationConfigInput {
   from_number: string;
   device_path: string;
   baud_rate: number;
+  modem_port?: string;
+  request_delivery_report?: boolean;
+  poll_inbox?: boolean;
+  poll_interval_sec?: number;
 }
 
 export interface Destination {

@@ -723,8 +723,8 @@ func TestSMSRelayRejectXMLError(t *testing.T) {
 
 func TestNewSMSHTTPClientDefaults(t *testing.T) {
 	client := newSMSHTTPClient(nil, false)
-	if client.Timeout != 10*time.Second {
-		t.Fatalf("Timeout = %v, want 10s", client.Timeout)
+	if client.Timeout != 30*time.Second {
+		t.Fatalf("Timeout = %v, want 30s", client.Timeout)
 	}
 	transport, ok := client.Transport.(*http.Transport)
 	if !ok {
@@ -822,5 +822,448 @@ func TestIsBlockedSMSIPAddr(t *testing.T) {
 		if isBlockedSMSIPAddr(netip.MustParseAddr(raw), false) {
 			t.Fatalf("expected %s to be allowed", raw)
 		}
+	}
+}
+
+func TestSMSRelayGETWithReturnBody(t *testing.T) {
+	var (
+		mu        sync.Mutex
+		gotMethod string
+		gotPath   string
+		gotQuery  string
+		gotType   string
+		gotAuth   string
+		gotBody   string
+	)
+	const upstreamJSON = `[{"id":"msg-1","message":"hello"}]`
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		gotMethod = r.Method
+		gotPath = r.URL.Path
+		gotQuery = r.URL.RawQuery
+		gotType = r.Header.Get("Content-Type")
+		gotAuth = r.Header.Get("Authorization")
+		gotBody = string(body)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, upstreamJSON)
+	}))
+	defer upstream.Close()
+
+	handler := newHandler(serverConfig{
+		AuthToken:                   "relay-secret",
+		SMSTransport:                upstream.Client().Transport,
+		AllowInsecureHTTPForTesting: true,
+	})
+	reqBody := marshalSMSRelayRequest(t, smsRelayRequest{
+		Method:     " get ",
+		URL:        upstream.URL + "/rest/tool/sms/inbox?unread=yes",
+		AuthHeader: "Authorization",
+		AuthValue:  "Bearer router-secret",
+		ReturnBody: true,
+	})
+	rec := doRequest(handler, http.MethodPost, "/v1/sms/relay", "relay-secret", reqBody)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if cc := rec.Header().Get("Cache-Control"); cc != "no-store" {
+		t.Fatalf("Cache-Control = %q, want no-store", cc)
+	}
+	if strings.Contains(rec.Body.String(), "router-secret") {
+		t.Fatalf("response leaked auth_value: %s", rec.Body.String())
+	}
+	resp := decodeSMSRelayResponse(t, rec.Body.Bytes())
+	if !resp.OK || resp.StatusCode != http.StatusOK || resp.Reason != "" || resp.Body != upstreamJSON {
+		t.Fatalf("unexpected GET relay response: %+v", resp)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if gotMethod != http.MethodGet {
+		t.Fatalf("upstream method = %q, want GET", gotMethod)
+	}
+	if gotPath != "/rest/tool/sms/inbox" || gotQuery != "unread=yes" {
+		t.Fatalf("upstream target = %q?%q, want /rest/tool/sms/inbox?unread=yes", gotPath, gotQuery)
+	}
+	if gotType != "" {
+		t.Fatalf("upstream Content-Type = %q, want empty", gotType)
+	}
+	if gotAuth != "Bearer router-secret" {
+		t.Fatalf("upstream Authorization = %q, want Bearer router-secret", gotAuth)
+	}
+	if gotBody != "" {
+		t.Fatalf("upstream body = %q, want empty", gotBody)
+	}
+}
+
+func TestSMSRelayGETWithoutReturnBodyDoesNotEcho(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `{"error":"UPSTREAM_SECRET_DETAIL"}`)
+	}))
+	defer upstream.Close()
+
+	handler := newHandler(serverConfig{
+		AuthToken:                   "relay-secret",
+		AllowInsecureHTTPForTesting: true,
+	})
+	reqBody := marshalSMSRelayRequest(t, smsRelayRequest{
+		Method: "GET",
+		URL:    upstream.URL + "/rest/tool/sms/inbox",
+	})
+	rec := doRequest(handler, http.MethodPost, "/v1/sms/relay", "relay-secret", reqBody)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), "UPSTREAM_SECRET_DETAIL") {
+		t.Fatalf("response echoed upstream body: %s", rec.Body.String())
+	}
+	resp := decodeSMSRelayResponse(t, rec.Body.Bytes())
+	if !resp.OK || resp.StatusCode != http.StatusOK || resp.Reason != "" || resp.Body != "" {
+		t.Fatalf("unexpected GET relay response without return_body: %+v", resp)
+	}
+}
+
+func TestSMSRelayGETDoesNotEchoUpstreamFailure(t *testing.T) {
+	for _, status := range []int{http.StatusUnauthorized, http.StatusInternalServerError} {
+		t.Run(fmt.Sprintf("status %d", status), func(t *testing.T) {
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(status)
+				_, _ = io.WriteString(w, `{"error":"UPSTREAM_SECRET_DETAIL"}`)
+			}))
+			defer upstream.Close()
+
+			handler := newHandler(serverConfig{
+				AuthToken:                   "relay-secret",
+				AllowInsecureHTTPForTesting: true,
+			})
+			reqBody := marshalSMSRelayRequest(t, smsRelayRequest{
+				Method:     "GET",
+				URL:        upstream.URL + "/rest/tool/sms/inbox",
+				AuthHeader: "Authorization",
+				AuthValue:  "Bearer sms-secret-token",
+				ReturnBody: true,
+			})
+			rec := doRequest(handler, http.MethodPost, "/v1/sms/relay", "relay-secret", reqBody)
+			if rec.Code != http.StatusBadGateway {
+				t.Fatalf("expected 502, got %d: %s", rec.Code, rec.Body.String())
+			}
+			if cc := rec.Header().Get("Cache-Control"); cc != "no-store" {
+				t.Fatalf("Cache-Control = %q, want no-store", cc)
+			}
+			raw := rec.Body.String()
+			for _, secret := range []string{"UPSTREAM_SECRET_DETAIL", "sms-secret-token"} {
+				if strings.Contains(raw, secret) {
+					t.Fatalf("response leaked %q: %s", secret, raw)
+				}
+			}
+			resp := decodeSMSRelayResponse(t, rec.Body.Bytes())
+			if resp.OK || resp.StatusCode != status || resp.Reason != "upstream_error" || resp.Body != "" {
+				t.Fatalf("unexpected upstream failure response: %+v", resp)
+			}
+		})
+	}
+}
+
+func TestSMSRelayGETResponseBodyLimit(t *testing.T) {
+	var (
+		mu           sync.Mutex
+		responseBody string
+	)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		mu.Lock()
+		body := responseBody
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, body)
+	}))
+	defer upstream.Close()
+
+	handler := newHandler(serverConfig{
+		AuthToken:                   "relay-secret",
+		AllowInsecureHTTPForTesting: true,
+	})
+	exact := `{"items":"` + strings.Repeat("a", maxSMSRelayResponseBodyBytes-len(`{"items":""}`)) + `"}`
+
+	t.Run("exact limit accepted", func(t *testing.T) {
+		mu.Lock()
+		responseBody = exact
+		mu.Unlock()
+
+		reqBody := marshalSMSRelayRequest(t, smsRelayRequest{
+			Method:     "GET",
+			URL:        upstream.URL + "/rest/tool/sms/inbox",
+			ReturnBody: true,
+		})
+		rec := doRequest(handler, http.MethodPost, "/v1/sms/relay", "relay-secret", reqBody)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+		}
+		resp := decodeSMSRelayResponse(t, rec.Body.Bytes())
+		if !resp.OK || resp.StatusCode != http.StatusOK || resp.Reason != "" {
+			t.Fatalf("unexpected exact-limit response: %+v", resp)
+		}
+		if len(resp.Body) != maxSMSRelayResponseBodyBytes || resp.Body != exact {
+			t.Fatalf("response body length = %d, want %d", len(resp.Body), maxSMSRelayResponseBodyBytes)
+		}
+	})
+
+	t.Run("over limit rejected", func(t *testing.T) {
+		mu.Lock()
+		responseBody = `{"items":"` + strings.Repeat("a", maxSMSRelayResponseBodyBytes-len(`{"items":""}`)+1) + `"}`
+		mu.Unlock()
+
+		reqBody := marshalSMSRelayRequest(t, smsRelayRequest{
+			Method:     "GET",
+			URL:        upstream.URL + "/rest/tool/sms/inbox",
+			ReturnBody: true,
+		})
+		rec := doRequest(handler, http.MethodPost, "/v1/sms/relay", "relay-secret", reqBody)
+		if rec.Code != http.StatusBadGateway {
+			t.Fatalf("expected 502, got %d: %s", rec.Code, rec.Body.String())
+		}
+		if cc := rec.Header().Get("Cache-Control"); cc != "no-store" {
+			t.Fatalf("Cache-Control = %q, want no-store", cc)
+		}
+		raw := rec.Body.String()
+		if strings.Contains(raw, "items") || strings.Contains(raw, strings.Repeat("a", 64)) {
+			t.Fatalf("response echoed oversized upstream body: %s", raw)
+		}
+		resp := decodeSMSRelayResponse(t, rec.Body.Bytes())
+		if resp.OK || resp.StatusCode != http.StatusOK || resp.Reason != "upstream_body_too_large" || resp.Body != "" {
+			t.Fatalf("unexpected oversized response: %+v", resp)
+		}
+	})
+}
+
+type smsRelayRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f smsRelayRoundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+type smsRelayFailingBody struct{}
+
+func (smsRelayFailingBody) Read([]byte) (int, error) {
+	return 0, errors.New("upstream read failed")
+}
+
+func (smsRelayFailingBody) Close() error { return nil }
+
+func TestSMSRelayGETUpstreamReadError(t *testing.T) {
+	handler := newHandler(serverConfig{
+		AuthToken: "relay-secret",
+		SMSTransport: smsRelayRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode:    http.StatusOK,
+				Status:        "200 OK",
+				Header:        make(http.Header),
+				Body:          smsRelayFailingBody{},
+				ContentLength: -1,
+				Request:       req,
+			}, nil
+		}),
+	})
+	reqBody := marshalSMSRelayRequest(t, smsRelayRequest{
+		Method:     "GET",
+		URL:        "https://sms.example.com/rest/tool/sms/inbox",
+		ReturnBody: true,
+	})
+	rec := doRequest(handler, http.MethodPost, "/v1/sms/relay", "relay-secret", reqBody)
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("expected 502, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if cc := rec.Header().Get("Cache-Control"); cc != "no-store" {
+		t.Fatalf("Cache-Control = %q, want no-store", cc)
+	}
+	resp := decodeSMSRelayResponse(t, rec.Body.Bytes())
+	if resp.OK || resp.StatusCode != http.StatusOK || resp.Reason != "upstream_read_error" || resp.Body != "" {
+		t.Fatalf("unexpected read-error response: %+v", resp)
+	}
+}
+
+func TestSMSRelayDELETEDispatch(t *testing.T) {
+	var (
+		mu        sync.Mutex
+		gotMethod string
+		gotPath   string
+		gotType   string
+		gotAuth   string
+		gotBody   string
+	)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		gotMethod = r.Method
+		gotPath = r.URL.Path
+		gotType = r.Header.Get("Content-Type")
+		gotAuth = r.Header.Get("Authorization")
+		gotBody = string(body)
+		mu.Unlock()
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer upstream.Close()
+
+	handler := newHandler(serverConfig{
+		AuthToken:                   "relay-secret",
+		AllowInsecureHTTPForTesting: true,
+	})
+	reqBody := marshalSMSRelayRequest(t, smsRelayRequest{
+		Method:     "delete",
+		URL:        upstream.URL + "/rest/tool/sms/inbox/msg-1",
+		AuthHeader: "Authorization",
+		AuthValue:  "Bearer router-secret",
+	})
+	rec := doRequest(handler, http.MethodPost, "/v1/sms/relay", "relay-secret", reqBody)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if cc := rec.Header().Get("Cache-Control"); cc != "no-store" {
+		t.Fatalf("Cache-Control = %q, want no-store", cc)
+	}
+	if strings.Contains(rec.Body.String(), "router-secret") {
+		t.Fatalf("response leaked auth_value: %s", rec.Body.String())
+	}
+	resp := decodeSMSRelayResponse(t, rec.Body.Bytes())
+	if !resp.OK || resp.StatusCode != http.StatusNoContent || resp.Reason != "" || resp.Body != "" {
+		t.Fatalf("unexpected DELETE relay response: %+v", resp)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if gotMethod != http.MethodDelete {
+		t.Fatalf("upstream method = %q, want DELETE", gotMethod)
+	}
+	if gotPath != "/rest/tool/sms/inbox/msg-1" {
+		t.Fatalf("upstream path = %q, want /rest/tool/sms/inbox/msg-1", gotPath)
+	}
+	if gotType != "" {
+		t.Fatalf("upstream Content-Type = %q, want empty", gotType)
+	}
+	if gotAuth != "Bearer router-secret" {
+		t.Fatalf("upstream Authorization = %q, want Bearer router-secret", gotAuth)
+	}
+	if gotBody != "" {
+		t.Fatalf("upstream body = %q, want empty", gotBody)
+	}
+}
+
+func TestSMSRelayMethodValidation(t *testing.T) {
+	var upstreamCalls atomic.Int64
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		upstreamCalls.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	handler := newHandler(serverConfig{
+		AuthToken:                   "relay-secret",
+		AllowInsecureHTTPForTesting: true,
+	})
+	target := upstream.URL + "/rest/tool/sms/inbox"
+	cases := []struct {
+		name        string
+		req         smsRelayRequest
+		wantMessage string
+	}{
+		{
+			name: "post return_body rejected",
+			req: smsRelayRequest{
+				Method:      http.MethodPost,
+				URL:         target,
+				ContentType: "application/json",
+				Body:        `{"to":"+15550100","text":"hello"}`,
+				ReturnBody:  true,
+			},
+			wantMessage: "return_body is only supported for GET requests",
+		},
+		{
+			name: "put rejected",
+			req: smsRelayRequest{
+				Method:      http.MethodPut,
+				URL:         target,
+				ContentType: "application/json",
+				Body:        `{"to":"+15550100","text":"hello"}`,
+			},
+			wantMessage: "unsupported method",
+		},
+		{
+			name: "get body rejected",
+			req: smsRelayRequest{
+				Method: http.MethodGet,
+				URL:    target,
+				Body:   `{"to":"+15550100"}`,
+			},
+			wantMessage: "body is not allowed for GET/DELETE requests",
+		},
+		{
+			name: "delete body rejected",
+			req: smsRelayRequest{
+				Method: http.MethodDelete,
+				URL:    target,
+				Body:   "payload",
+			},
+			wantMessage: "body is not allowed for GET/DELETE requests",
+		},
+		{
+			name: "get reject_xml_error rejected",
+			req: smsRelayRequest{
+				Method:         http.MethodGet,
+				URL:            target,
+				RejectXMLError: true,
+				ReturnBody:     true,
+			},
+			wantMessage: "reject_xml_error is only supported for POST requests",
+		},
+		{
+			name: "delete return_body rejected",
+			req: smsRelayRequest{
+				Method:     http.MethodDelete,
+				URL:        target,
+				ReturnBody: true,
+			},
+			wantMessage: "return_body is only supported for GET requests",
+		},
+		{
+			name: "get invalid content_type rejected",
+			req: smsRelayRequest{
+				Method:      http.MethodGet,
+				URL:         target,
+				ContentType: "text/plain",
+				ReturnBody:  true,
+			},
+			wantMessage: "unsupported content_type",
+		},
+		{
+			name: "delete invalid content_type rejected",
+			req: smsRelayRequest{
+				Method:      http.MethodDelete,
+				URL:         target,
+				ContentType: "text/plain",
+			},
+			wantMessage: "unsupported content_type",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := doRequest(handler, http.MethodPost, "/v1/sms/relay", "relay-secret", marshalSMSRelayRequest(t, tc.req))
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("expected 400, got %d: %s", rec.Code, rec.Body.String())
+			}
+			if cc := rec.Header().Get("Cache-Control"); cc != "no-store" {
+				t.Fatalf("Cache-Control = %q, want no-store", cc)
+			}
+			resp := decodeSMSRelayError(t, rec.Body.Bytes())
+			if resp.Error != "invalid_request" || resp.Message != tc.wantMessage {
+				t.Fatalf("unexpected validation response: %+v, want message %q", resp, tc.wantMessage)
+			}
+		})
+	}
+	if upstreamCalls.Load() != 0 {
+		t.Fatalf("invalid requests must not reach upstream, got %d calls", upstreamCalls.Load())
 	}
 }

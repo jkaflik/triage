@@ -8451,7 +8451,10 @@ pub layer TriageTicker(
     mon_cfg_box: view std.sync.Mutex<MonitorPollerSnapshot>,
     ai_job_tx: view std.sync.Channel<AutoBriefJob>,
     ai_done_rx: view std.sync.Channel<AutoBriefCompleted>,
-): http.Ticker needs { http.SseHub, http.Client, RaftOutboundQueue, BgIoQueue, ProposalGate, FrigateMediaState, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    sms_poll_rx: view std.sync.Channel<SmsInboxPollBatch>,
+    sms_del_tx: view std.sync.Channel<SmsInboxDeleteCmd>,
+    sms_cfg_box: view std.sync.Mutex<SmsPollerSnapshot>,
+): http.Ticker needs { http.SseHub, http.Client, RaftOutboundQueue, BgIoQueue, ProposalGate, FrigateMediaState, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     fn on_tick(_mono_ms: u64) -> http.TickAction {
         let now_ms = current_wall_ms()
         let mono_ms = current_raft_mono_ms()
@@ -8469,6 +8472,8 @@ pub layer TriageTicker(
         if can_drain_mon {
             let _ = std.sync.Channel.drain(mon_rx, mut inbound_mon)
         }
+        let inbound_sms: Vec<SmsInboxPollBatch> = []
+        let _ = std.sync.Channel.drain(sms_poll_rx, mut inbound_sms)
         // Serialize ticker Raft proposals against HTTP/MCP workers without blocking the reactor.
         let ticker_gate = ProposalGate.try_acquire()
         let completed_briefs: Vec<AutoBriefCompleted> = []
@@ -8483,6 +8488,7 @@ pub layer TriageTicker(
             mqtt_update,
             media_update,
             mon_update,
+            sms_out,
             batches,
             cancels,
             follower_reconcile,
@@ -8494,7 +8500,7 @@ pub layer TriageTicker(
             rt.raft_tick(mono_ms)
 
             // #3: Automatically activate MQTT persistent session on leader promotion and
-            // scheduled monitor polling ONLY while the strict leader lease holds (`can_run_escalations()`).
+            // scheduled monitor / SMS inbox polling ONLY while the strict leader lease holds (`can_run_escalations()`).
             if rt.config.cluster.enabled {
                 let should_mqtt = rt.can_accept_mutations()
                 if should_mqtt != rt.mqtt_leader_active {
@@ -8511,6 +8517,11 @@ pub layer TriageTicker(
                 if should_monitors != rt.monitors_leader_active {
                     rt.monitors_leader_active = should_monitors
                     rt.mark_monitors_dirty()
+                }
+                let should_sms = rt.can_run_escalations()
+                if should_sms != rt.sms_poller_leader_active {
+                    rt.sms_poller_leader_active = should_sms
+                    rt.sms_poller_config_dirty = true
                 }
             }
             let auto_brief_ready_job: Option<AutoBriefJob> = .None
@@ -8612,6 +8623,21 @@ pub layer TriageTicker(
                     rt.monitors_config_dirty = false
                 } else {
                     rt.monitors_config_dirty = true
+                }
+                rebuilt
+            } else {
+                .None
+            }
+            let sms_update: Option<SmsPollerSnapshot> = if rt.sms_poller_config_dirty {
+                let rebuilt: Option<SmsPollerSnapshot> = try {
+                    .Some(rt.try_build_sms_poller_snapshot()?)
+                } catch {
+                    triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => .None,
+                }
+                if rebuilt.is_some() {
+                    rt.sms_poller_config_dirty = false
+                } else {
+                    rt.sms_poller_config_dirty = true
                 }
                 rebuilt
             } else {
@@ -8767,6 +8793,19 @@ pub layer TriageTicker(
                     rt.ticker_prefer_monitors = true
                 }
             }
+            let sms_deletes: Vec<SmsInboxDeleteCmd> = if !rt.config.cluster.enabled || rt.can_run_escalations() {
+                let out_deletes: Vec<SmsInboxDeleteCmd> = std.mem.take(mut rt.pending_sms_deletes)
+                for batch in inbound_sms {
+                    let batch_deletes = rt.apply_sms_inbox_batch(batch)
+                    for d in batch_deletes {
+                        out_deletes.push(d.clone())
+                    }
+                }
+                out_deletes
+            } else {
+                rt.pending_sms_deletes.clear()
+                []
+            }
             let acks_out: Vec<MqttAck> = if rt.mqtt_connected {
                 std.mem.take(mut rt.pending_mqtt_acks)
             } else {
@@ -8893,11 +8932,12 @@ pub layer TriageTicker(
             for ev in tail_events {
                 base_events.push(ev.clone())
             }
-            (base_events, should_keepalive, hb, acks_out, mqtt_update, media_update, mon_update, planned_batches, planned_cancels, f_reconcile, outbound_rpcs, auto_brief_job)
+            (base_events, should_keepalive, hb, acks_out, mqtt_update, media_update, mon_update, (sms_update, sms_deletes), planned_batches, planned_cancels, f_reconcile, outbound_rpcs, auto_brief_job)
         })
         if ticker_gate {
             ProposalGate.release()
         }
+        let (sms_update, sms_deletes) = sms_out
         if media_update is .Some((f_en, f_cfg)) {
             FrigateMediaState.update(f_en, f_cfg)
         }
@@ -8922,6 +8962,38 @@ pub layer TriageTicker(
         }
         if !outbound.is_empty() {
             RaftOutboundQueue.enqueue(outbound)
+        }
+        if sms_update is .Some(desired_sms) {
+            let _ = sms_cfg_box.with { mut c =>
+                c.jobs = desired_sms.jobs.clone()
+                c.config_ver = desired_sms.config_ver
+                true
+            }
+        }
+        let sms_overflow: Vec<SmsInboxDeleteCmd> = []
+        for del_cmd in sms_deletes {
+            match std.sync.Channel.try_send(sms_del_tx, move del_cmd.clone()) {
+                .Ok(_) => {},
+                .Err(.Full { item }) => sms_overflow.push(item),
+                .Err(.Closed { item: _ }) => {},
+            }
+        }
+        if !sms_overflow.is_empty() {
+            let _ = std.sync.Shared.with_mutex(runtime, |mut rt| {
+                for item in sms_overflow {
+                    rt.pending_sms_deletes.push(item.clone())
+                }
+                if rt.pending_sms_deletes.len() > 512u64 {
+                    let start = rt.pending_sms_deletes.len() - 512u64
+                    let end = rt.pending_sms_deletes.len()
+                    let trimmed = rt.pending_sms_deletes.slice(start, end)
+                    rt.pending_sms_deletes.clear()
+                    for item in trimmed {
+                        rt.pending_sms_deletes.push(item.clone())
+                    }
+                }
+                true
+            })
         }
         if !acks_to_send.is_empty() {
             let unsent: Vec<MqttAck> = []

@@ -735,6 +735,14 @@ struct TimelineSection: View {
             return (L("Note"), event.message, "text.bubble.fill", TriageTheme.slate)
         case "escalation_step_executed":
             return (stepTitle(event), nil, "arrow.up.forward", TriageTheme.orange)
+        case "sms_delivery_confirmed":
+            let delivery = deliveryPayload(from: event)
+            let title = delivery?.destination.map { L("SMS to \($0) delivered") } ?? L("SMS delivered")
+            return (title, nil, "checkmark.circle.fill", TriageTheme.positive)
+        case "sms_delivery_failed":
+            let delivery = deliveryPayload(from: event)
+            let title = delivery?.destination.map { L("SMS to \($0) failed") } ?? L("SMS delivery failed")
+            return (title, delivery.flatMap(\.errorDetail), "xmark.circle.fill", TriageTheme.accentText)
         case "false_alarm_cancels_dispatched":
             return (L("Responders told to stand down"), nil, "arrow.uturn.backward", TriageTheme.slate)
         case "alertmanager_silence_created":
@@ -822,6 +830,41 @@ struct TimelineSection: View {
         guard let step = try? JSONDecoder().decode(StepPayload.self, from: Data(event.payloadJSON.utf8)) else { return event.message }
         let number = StepNumber(index: step.stepIndex).rawValue
         return step.failed == true ? L("Step \(number): \(step.channel.label) failed") : L("Step \(number): \(step.channel.label)")
+    }
+
+    private struct DeliveryPayload: Decodable {
+        let maskedDestination: String?
+        let error: String?
+        let errorMessage: String?
+        let detail: String?
+
+        enum CodingKeys: String, CodingKey {
+            case maskedDestination = "masked_destination"
+            case error
+            case errorMessage = "error_message"
+            case detail
+        }
+
+        /// The payload's pre-masked destination, never the raw phone number or event message.
+        var destination: String? {
+            guard let value = maskedDestination?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty else { return nil }
+            return value
+        }
+
+        var errorDetail: String? {
+            for candidate in [error, errorMessage, detail] {
+                if let candidate {
+                    let cleaned = DisplayText.sanitize(candidate, limit: 200)
+                    if !cleaned.isEmpty { return cleaned }
+                }
+            }
+            return nil
+        }
+    }
+
+    private static func deliveryPayload(from event: IncidentEvent) -> DeliveryPayload? {
+        guard !event.payloadJSON.isEmpty, let data = event.payloadJSON.data(using: .utf8) else { return nil }
+        return try? JSONDecoder().decode(DeliveryPayload.self, from: data)
     }
 
     /// `source:frigate` becomes `Frigate`; people keep their names.

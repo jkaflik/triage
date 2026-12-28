@@ -32,6 +32,7 @@ pub struct DeliveryAttempt {
     pub rendered_text: str,
     pub error_message: str = "",
     pub created_at_ms: i64,
+    pub delivered_at_ms: Option<i64> = .None,
 }
 
 /// Concrete delivery job planned for immediate execution by a channel adapter.
@@ -301,7 +302,9 @@ pub fn retry_escalation_step(run: EscalationRun, path: EscalationPath, failures:
 /// Computes exact-once cancellation notifications (`sms_cancel`) for all previously notified
 /// recipients whose delivery step specified a `cancel_template_id`.
 /// Idempotent across repeated calls and process restarts by filtering out any `(contact_id, destination)`
-/// that already has a recorded cancellation attempt (`is_cancel == true` and status `Sent` or `SkippedDryRun`).
+/// that already has a recorded cancellation attempt (`is_cancel == true` and status `Sent`, `Delivered`,
+/// `SkippedDryRun`, or a permanent carrier GSM delivery failure). Treating a permanent GSM TP-ST DLR
+/// failure as handled prevents `reconcile_pending_cancels` from endlessly resending chargeable SMS.
 pub fn plan_false_alarm_cancels(
     inc: Incident,
     attempts: [DeliveryAttempt],
@@ -317,7 +320,7 @@ pub fn plan_false_alarm_cancels(
         if a.incident_id != inc.id {
             continue
         }
-        if a.is_cancel && (a.status == .Sent || a.status == .SkippedDryRun) {
+        if a.is_cancel && (a.status == .Sent || a.status == .Delivered || a.status == .SkippedDryRun || (a.status == .Failed && a.error_message.contains("GSM TP-ST"))) {
             let key = "${a.channel.as_str()}|${a.contact_id}|${a.destination}"
             already_cancelled.insert(key)
         }
@@ -330,7 +333,7 @@ pub fn plan_false_alarm_cancels(
         if a.incident_id != inc.id || a.is_cancel {
             continue
         }
-        if a.status != .Sent && a.status != .SkippedDryRun {
+        if a.status != .Sent && a.status != .Delivered && a.status != .SkippedDryRun {
             continue
         }
         let .Some(cancel_tpl) = a.cancel_template_id else {

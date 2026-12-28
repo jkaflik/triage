@@ -359,7 +359,7 @@ public final class PushRegistration {
                 return L("Nothing was sent: the server has no push relay configured, so it can’t page this phone.")
             }
             switch result.status {
-            case .sent: return L("Sent. It should arrive within a few seconds.")
+            case .sent, .delivered: return L("Sent. It should arrive within a few seconds.")
             case .failed: return L("The push failed. \(DisplayText.sanitize(result.error, limit: 200))")
             default: return L("The server didn’t confirm that the push was sent.")
             }
