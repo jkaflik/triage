@@ -66,11 +66,11 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
         )
     }
 
-    /// Follows the `aps-environment` entitlement, because a token is only valid in the environment that
-    /// issued it. Both read the `APS_ENVIRONMENT` build setting.
+    /// Resolves the APNs environment from `embedded.mobileprovision` first (matching the actual signing
+    /// entitlement even on Development-signed Release device builds), falling back to `TriageAPNsEnvironment`
+    /// in `Info.plist` for App Store / TestFlight / Simulator builds.
     private static var apnsEnvironment: APNsEnvironment {
-        (Bundle.main.object(forInfoDictionaryKey: "TriageAPNsEnvironment") as? String)
-            .flatMap(APNsEnvironment.init(rawValue:)) ?? .production
+        APNsEnvironment.resolve(bundle: .main)
     }
 
     /// Set together with the entitlement in `Local.xcconfig`, because an app cannot read its own entitlements.
