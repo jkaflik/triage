@@ -1,0 +1,1829 @@
+namespace triage.server
+
+priv fn raft_test_peers() -> Vec<ClusterPeer> {
+    [
+        ClusterPeer { id: 1u64, url: "http://127.0.0.1:18081" },
+        ClusterPeer { id: 2u64, url: "http://127.0.0.1:18082" },
+        ClusterPeer { id: 3u64, url: "http://127.0.0.1:18083" },
+    ]
+}
+
+priv fn raft_test_config(
+    db_path: str,
+    node_id: u64,
+    peers: Vec<ClusterPeer>,
+    auth_token: str,
+    quorum_timeout_ms: u64,
+) -> RuntimeConfig {
+    RuntimeConfig {
+        db_path: db_path.clone(),
+        sms_guardrail: triage.core.SmsGuardrailConfig {
+            test_redirect_phone: "+15550199",
+            test_prefix: "[TEST] ",
+        },
+        cluster: ClusterConfig {
+            enabled: true,
+            node_id,
+            peers: peers.clone(),
+            auth_token: auth_token.clone(),
+            election_timeout_ms: 300u64,
+            heartbeat_ms: 100u64,
+            quorum_timeout_ms,
+            snapshot_threshold: 50u64,
+        },
+    }
+}
+
+priv fn raft_test_contact(tag: str) -> triage.core.Contact {
+    triage.core.Contact {
+        id: "c-${tag}",
+        name: "Raft Responder",
+        role: "responder",
+        phone: "+15550111",
+        push_enabled: true,
+        sms_enabled: true,
+        is_external: false,
+    }
+}
+
+priv fn raft_test_device(tag: str, now_ms: i64) -> triage.store.DeviceRecord {
+    triage.store.DeviceRecord {
+        id: "dev-${tag}",
+        contact_id: "c-${tag}",
+        name: "Raft iPhone",
+        platform: "ios",
+        apns_token: "aabbccdd112233",
+        environment: "production",
+        critical_alerts_enabled: true,
+        registered_at_ms: now_ms,
+        last_seen_at_ms: now_ms,
+    }
+}
+
+priv fn raft_test_template(tag: str) -> triage.core.MessageTemplate {
+    triage.core.MessageTemplate {
+        id: "tpl-${tag}",
+        name: "Raft Alert",
+        channel: .IosPush,
+        title_template: "[{{severity}}] {{title}}",
+        body_template: "Incident {{incident_id}}: {{title}}",
+        max_length: 240u64,
+    }
+}
+
+priv fn raft_test_path(tag: str) -> triage.core.EscalationPath {
+    triage.core.EscalationPath {
+        id: "path-${tag}",
+        name: "Raft Path",
+        description: "",
+        steps: [
+            triage.core.EscalationStep {
+                step_index: 0u32,
+                delay_sec: 0u64,
+                channel: .IosPush,
+                target_contact_ids: ["c-${tag}"],
+                template_id: "tpl-${tag}",
+            },
+        ],
+    }
+}
+
+priv fn raft_test_rule(tag: str) -> triage.core.RoutingRule {
+    triage.core.RoutingRule {
+        id: "rule-${tag}",
+        name: "Raft Rule",
+        priority: 10,
+        enabled: true,
+        source_type: "rafttest",
+        escalation_path_id: "path-${tag}",
+    }
+}
+
+priv fn raft_seed_dataset(
+    mut rt: Runtime,
+    tag: str,
+    now_ms: i64,
+) needs { std.sys.Fs } fails { triage.store.Error } {
+    rt.store.upsert_contact(raft_test_contact(tag.clone()), now_ms)?
+    rt.store.upsert_device(raft_test_device(tag.clone(), now_ms))?
+    rt.store.upsert_message_template(raft_test_template(tag.clone()), now_ms)?
+    rt.store.upsert_escalation_path(raft_test_path(tag.clone()), now_ms)?
+    rt.store.upsert_routing_rule(raft_test_rule(tag.clone()), now_ms)?
+}
+
+priv fn raft_seed_plan(tag: str, now_ms: i64) -> triage.store.TxnPlan {
+    triage.store.TxnPlan {
+        kind: "seed",
+        contact: .Some(raft_test_contact(tag.clone())),
+        device: .Some(raft_test_device(tag.clone(), now_ms)),
+        template: .Some(raft_test_template(tag.clone())),
+        escalation_path: .Some(raft_test_path(tag.clone())),
+        routing_rule: .Some(raft_test_rule(tag.clone())),
+        replicated_now_ms: now_ms,
+        ..triage.store.TxnPlan {}
+    }
+}
+
+priv fn raft_signal(source_type: str, correlation_key: str) -> triage.core.Signal {
+    triage.core.Signal {
+        source_type: source_type.clone(),
+        source_id: "default",
+        correlation_key: correlation_key.clone(),
+        kind: .Trigger,
+        severity: .Critical,
+        title: "Critical Raft alert",
+        summary: "Critical non-test alert",
+        attributes: Map.new(),
+        occurred_at_ms: 0,
+        is_test: false,
+    }
+}
+
+priv fn raft_leader_count3(a: Runtime, b: Runtime, c: Runtime) -> u64 {
+    let n = 0u64
+    if a.raft_is_leader() {
+        n = n + 1u64
+    }
+    if b.raft_is_leader() {
+        n = n + 1u64
+    }
+    if c.raft_is_leader() {
+        n = n + 1u64
+    }
+    n
+}
+
+priv fn deliver_source_rpcs(
+    mut source: Runtime,
+    mut peer_a: Runtime,
+    mut peer_b: Runtime,
+    now_ms: i64,
+) needs { std.sys.Fs } {
+    let rpcs = source.take_pending_outbound()
+    for rpc in rpcs {
+        let from = rpc.from_node_id
+        let to = rpc.to_node_id
+        let msg = rpc.msg
+        if to == peer_a.config.cluster.node_id {
+            let reply = peer_a.handle_raft_rpc(from, msg, now_ms)
+            if reply is .Some(rep) {
+                let _ = source.handle_raft_rpc(to, rep, now_ms)
+            }
+        } else if to == peer_b.config.cluster.node_id {
+            let reply = peer_b.handle_raft_rpc(from, msg, now_ms)
+            if reply is .Some(rep) {
+                let _ = source.handle_raft_rpc(to, rep, now_ms)
+            }
+        }
+    }
+}
+
+priv fn pump_round3(
+    mut a: Runtime,
+    mut b: Runtime,
+    mut c: Runtime,
+    now_ms: i64,
+) needs { std.sys.Fs } {
+    a.raft_tick(now_ms)
+    b.raft_tick(now_ms)
+    c.raft_tick(now_ms)
+    let round = 0u64
+    while round < 8u64 {
+        deliver_source_rpcs(mut a, mut b, mut c, now_ms)
+        deliver_source_rpcs(mut b, mut a, mut c, now_ms)
+        deliver_source_rpcs(mut c, mut a, mut b, now_ms)
+        round = round + 1u64
+    }
+}
+
+priv fn leader_escalation_exercise(
+    mut rt: Runtime,
+    now_ms: i64,
+) -> (u64, u64, bool, u64, u64, u64) needs { std.sys.Fs, http.Client } fails { triage.store.Error } {
+    let first = rt.plan_due_escalations(now_ms)?
+    let first_len = first.len()
+    let dispatch_count = if first_len > 0u64 { first[0].dispatches.len() } else { 0u64 }
+    let idem_ok = if first_len > 0u64 && dispatch_count > 0u64 {
+        let d = first[0].dispatches[0].clone()
+        d.idempotency_key.contains(":0:") && d.idempotency_key.ends_with(":ios_push:dev-raft") && d.fence_header.contains(":")
+    } else {
+        false
+    }
+    let second = rt.plan_due_escalations(now_ms)?
+    let second_dispatches = if second.len() > 0u64 { second[0].dispatches.len() } else { 0u64 }
+    let second_in_flight = if second.len() > 0u64 { second[0].in_flight_count } else { 0u64 }
+    let results = execute_planned_dispatches(first)
+    let executed = rt.commit_planned_dispatches(results, now_ms)?
+    (first_len, dispatch_count, idem_ok, second_dispatches, second_in_flight, executed)
+}
+
+test "cluster helpers parse ordinals and peers and cluster auth fails closed" {
+    assert parse_node_id_from_name("triage-0") == .Some(1u64)
+    assert parse_node_id_from_name("triage-1") == .Some(2u64)
+    assert parse_node_id_from_name("triage-2") == .Some(3u64)
+    assert parse_node_id_from_name("triage") == .None
+    assert parse_node_id_from_name("triage-x") == .None
+    assert parse_node_id_from_name("") == .None
+
+    let peers = parse_cluster_peers("1=http://triage-0.triage-headless:8080,2=http://triage-1.triage-headless:8080, 3=https://triage-2.example:8443/")
+    assert peers.len() == 3u64
+    assert peers[0].id == 1u64
+    assert peers[0].url == "http://triage-0.triage-headless:8080"
+    assert peers[1].id == 2u64
+    assert peers[2].url == "https://triage-2.example:8443"
+
+    assert !verify_cluster_auth("", .None)
+    assert !verify_cluster_auth("   ", .Some("token"))
+    assert !verify_cluster_auth("cluster-secret", .None)
+    assert !verify_cluster_auth("cluster-secret", .Some("wrong"))
+    assert verify_cluster_auth("cluster-secret", .Some("cluster-secret"))
+    assert verify_cluster_auth(" cluster-secret ", .Some("cluster-secret"))
+}
+
+test "3-node in-process Raft cluster elects one leader, replicates TxnPlan, and runs leader-only escalations" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}) } {
+        let dir = std.r#test.TempDir.with_prefix("triage-raft-cluster-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db1 = dir.join("n1.db")?
+        let db2 = dir.join("n2.db")?
+        let db3 = dir.join("n3.db")?
+        let peers = raft_test_peers()
+        let t0 = current_wall_ms() + 500
+
+        let rt1 = Runtime.open(raft_test_config(db1, 1u64, peers.clone(), "cluster-secret", 60_000u64))?
+        defer { Runtime.close(move rt1) }
+        let rt2 = Runtime.open(raft_test_config(db2, 2u64, peers.clone(), "cluster-secret", 60_000u64))?
+        defer { Runtime.close(move rt2) }
+        let rt3 = Runtime.open(raft_test_config(db3, 3u64, peers.clone(), "cluster-secret", 60_000u64))?
+        defer { Runtime.close(move rt3) }
+
+        let now = t0
+        let round = 0u64
+        while round < 40u64 && raft_leader_count3(rt1, rt2, rt3) != 1u64 {
+            pump_round3(mut rt1, mut rt2, mut rt3, now)
+            now = now + 100
+            round = round + 1u64
+        }
+        assert raft_leader_count3(rt1, rt2, rt3) == 1u64
+
+        // Metrics reflect leader role and term on the elected node.
+        if rt1.raft_is_leader() {
+            assert rt1.metrics.raft_role.get() == 3
+            assert rt1.metrics.raft_leader_changes.get() >= 1u64
+            assert rt1.metrics.raft_term.get() >= 1
+            assert rt1.metrics.raft_quorum_lost.get() == 0
+        } else if rt2.raft_is_leader() {
+            assert rt2.metrics.raft_role.get() == 3
+            assert rt2.metrics.raft_leader_changes.get() >= 1u64
+            assert rt2.metrics.raft_term.get() >= 1
+            assert rt2.metrics.raft_quorum_lost.get() == 0
+        } else {
+            assert rt3.raft_is_leader()
+            assert rt3.metrics.raft_role.get() == 3
+            assert rt3.metrics.raft_leader_changes.get() >= 1u64
+            assert rt3.metrics.raft_term.get() >= 1
+            assert rt3.metrics.raft_quorum_lost.get() == 0
+        }
+
+        let t1 = now
+        let seed = raft_seed_plan("raft", t1)
+        if rt1.raft_is_leader() {
+            assert rt1.propose_raft_plan(seed.clone(), t1)
+        } else if rt2.raft_is_leader() {
+            assert rt2.propose_raft_plan(seed.clone(), t1)
+        } else {
+            assert rt3.propose_raft_plan(seed.clone(), t1)
+        }
+        let pump = 0u64
+        while pump < 10u64 {
+            pump_round3(mut rt1, mut rt2, mut rt3, now)
+            now = now + 100
+            pump = pump + 1u64
+        }
+        // TxnPlan replicated and applied to all 3 SQLite databases.
+        assert rt1.store.list_contacts()?.len() == 1u64
+        assert rt2.store.list_contacts()?.len() == 1u64
+        assert rt3.store.list_contacts()?.len() == 1u64
+        assert rt1.store.list_contacts()?[0].id == "c-raft"
+        assert rt2.store.list_contacts()?[0].id == "c-raft"
+        assert rt3.store.list_contacts()?[0].id == "c-raft"
+        assert rt1.store.list_escalation_paths()?.len() == 1u64
+        assert rt2.store.list_escalation_paths()?.len() == 1u64
+        assert rt3.store.list_escalation_paths()?.len() == 1u64
+
+        // Mutating OperationRegistry operation on the leader replicates to all replicas.
+        let t2 = now
+        let admin = Principal { actor: "owner", scopes: [.Admin], auth_method: "bearer" }
+        let op_status = if rt1.raft_is_leader() {
+            execute_operation(
+                mut rt1,
+                admin.clone(),
+                "contacts_create",
+                "{\"id\":\"c-op\",\"name\":\"Op Contact\"}",
+                .Some("idem-op"),
+                t2,
+            ).status
+        } else if rt2.raft_is_leader() {
+            execute_operation(
+                mut rt2,
+                admin.clone(),
+                "contacts_create",
+                "{\"id\":\"c-op\",\"name\":\"Op Contact\"}",
+                .Some("idem-op"),
+                t2,
+            ).status
+        } else {
+            execute_operation(
+                mut rt3,
+                admin.clone(),
+                "contacts_create",
+                "{\"id\":\"c-op\",\"name\":\"Op Contact\"}",
+                .Some("idem-op"),
+                t2,
+            ).status
+        }
+        assert op_status == 200u16
+        let pump2 = 0u64
+        while pump2 < 10u64 {
+            pump_round3(mut rt1, mut rt2, mut rt3, now)
+            now = now + 100
+            pump2 = pump2 + 1u64
+        }
+        assert rt1.store.list_contacts()?.len() == 2u64
+        assert rt2.store.list_contacts()?.len() == 2u64
+        assert rt3.store.list_contacts()?.len() == 2u64
+
+        // Ingest a critical signal on the leader -> incident + due escalation replicated.
+        let t3 = now
+        let sig = raft_signal("rafttest", "cluster-crit-1")
+        let inc_id = if rt1.raft_is_leader() {
+            match rt1.ingest_signal(sig.clone(), t3, false, 1u32)? {
+                .Created(i) | .Updated(i) => i.id,
+                .IgnoredUnmatchedClear => "",
+            }
+        } else if rt2.raft_is_leader() {
+            match rt2.ingest_signal(sig.clone(), t3, false, 1u32)? {
+                .Created(i) | .Updated(i) => i.id,
+                .IgnoredUnmatchedClear => "",
+            }
+        } else {
+            match rt3.ingest_signal(sig.clone(), t3, false, 1u32)? {
+                .Created(i) | .Updated(i) => i.id,
+                .IgnoredUnmatchedClear => "",
+            }
+        }
+        assert !inc_id.is_empty()
+        let pump3 = 0u64
+        while pump3 < 10u64 {
+            pump_round3(mut rt1, mut rt2, mut rt3, now)
+            now = now + 100
+            pump3 = pump3 + 1u64
+        }
+        assert rt1.store.get_incident(inc_id.clone())?.is_some()
+        assert rt2.store.get_incident(inc_id.clone())?.is_some()
+        assert rt3.store.get_incident(inc_id.clone())?.is_some()
+
+        // Followers NEVER plan/dispatch escalations.
+        let t4 = now
+        let follower_batches = if !rt1.raft_is_leader() {
+            rt1.plan_due_escalations(t4)?
+        } else if !rt2.raft_is_leader() {
+            rt2.plan_due_escalations(t4)?
+        } else {
+            rt3.plan_due_escalations(t4)?
+        }
+        assert follower_batches.is_empty()
+
+        // Leader plans one fenced dispatch, deduplicates an immediate replay, executes and commits.
+        let check_now = t4 + 100
+        let (first_len, dispatch_count, idem_ok, second_dispatches, second_skipped, executed) = if rt1.raft_is_leader() {
+            leader_escalation_exercise(mut rt1, check_now)?
+        } else if rt2.raft_is_leader() {
+            leader_escalation_exercise(mut rt2, check_now)?
+        } else {
+            leader_escalation_exercise(mut rt3, check_now)?
+        }
+        assert first_len == 1u64
+        assert dispatch_count == 1u64
+        assert idem_ok
+        assert second_dispatches == 0u64
+        assert second_skipped == 1u64
+        assert executed == 1u64
+    }
+}
+
+test "effect fencing rejects stale (term, epoch) and deduplicates replayed Idempotency-Key" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}) } {
+        let dir = std.r#test.TempDir.with_prefix("triage-raft-fence-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+        let rt = Runtime.open(RuntimeConfig { db_path: db_path.clone() })? 
+        defer { Runtime.close(move rt) }
+        let t0 = current_wall_ms() + 1_000
+        raft_seed_dataset(mut rt, "fence", t0)?
+
+        let sig1 = raft_signal("rafttest", "fence-inc-1")
+        let inc1_id = match rt.ingest_signal(sig1, t0, false, 1u32)? {
+            .Created(i) | .Updated(i) => i.id,
+            .IgnoredUnmatchedClear => "",
+        }
+        assert !inc1_id.is_empty()
+        let run1 = rt.store.get_escalation_run_for_incident(inc1_id.clone())?
+        assert run1 is .Some(_)
+        let run1_id = match run1 {
+            .Some(r) => r.id,
+            .None => "",
+        }
+
+        let first = rt.plan_due_escalations(t0)?
+        assert first.len() == 1u64
+        assert first[0].dispatches.len() == 1u64
+        let dispatch = first[0].dispatches[0].clone()
+        assert dispatch.idempotency_key == "${run1_id}:0:${t0}:ios_push:dev-fence"
+        assert dispatch.fence_header == "0:0"
+
+        // Replaying while in-flight is tracked as in_flight (H2: NOT skipped_existing / done!).
+        let replay_inflight = rt.plan_due_escalations(t0)?
+        assert replay_inflight.len() == 1u64
+        assert replay_inflight[0].dispatches.is_empty()
+        assert replay_inflight[0].in_flight_count == 1u64
+        assert replay_inflight[0].skipped_existing == 0u64
+        // Committing an in-flight-only replay MUST NOT advance the escalation run!
+        let noop_exec = rt.commit_planned_dispatches(execute_planned_dispatches(replay_inflight), t0)?
+        assert noop_exec == 0u64
+
+        // Execute + commit the first valid batch BEFORE testing replay_done (#6: ownership requires in_flight).
+        let results = execute_planned_dispatches(first)
+        let executed = rt.commit_planned_dispatches(results, t0)?
+        assert executed == 1u64
+        assert rt.metrics.deliveries_dry_run.get() == 1u64
+        let after_run = rt.store.get_escalation_run_for_incident(inc1_id.clone())?
+        assert after_run is .Some(_)
+        match after_run {
+            .Some(r) => assert r.status == .Completed,
+            .None => assert false,
+        }
+
+        // Stale fence: another writer advanced (term, epoch) for a second incident.
+        let sig2 = raft_signal("rafttest", "fence-inc-2")
+        let inc2_id = match rt.ingest_signal(sig2, t0, false, 1u32)? {
+            .Created(i) | .Updated(i) => i.id,
+            .IgnoredUnmatchedClear => "",
+        }
+        assert !inc2_id.is_empty()
+        let fence = rt.store.check_and_begin_effect(
+            "pre-fence-writer",
+            "escalation",
+            inc2_id.clone(),
+            10u64,
+            2u64,
+            t0,
+        )?
+        assert fence == triage.store.EffectFenceStatus.Proceed
+
+        let stale_batches = rt.plan_due_escalations(t0)?
+        let stale_batch = for b in stale_batches {
+            if b.inc.id == inc2_id {
+                break Option.Some(b.clone())
+            }
+        } else {
+            .None
+        }
+        let .Some(sb) = stale_batch else {
+            assert false
+            return
+        }
+        assert sb.dispatches.is_empty()
+        assert sb.pre_failed_attempts.len() == 1u64
+        assert sb.pre_failed_attempts[0].error_message.contains("stale fence")
+    }
+}
+
+test "DEGRADED-MINORITY rejects replicated writes but dispatches critical non-test alerts and reconciles" {
+    let stub_cfg = http.ClientStubConfig {
+        routes: [
+            http.StubRoute {
+                method: .Some(.Post),
+                matcher: .Exact { path: "/v1/apns/send" },
+                reply: .Ok { status: 200u16, headers: http.ClientHeaders.new(), body: std.bytes.of_str("{\"ok\":true,\"apns_id\":\"apns-min-1\"}") },
+            },
+        ],
+        chunk_size: 0u64,
+        default_reply: .None,
+    }
+    provide { std.sys.Host, http.Client.Stub(move stub_cfg) } {
+        let dir = std.r#test.TempDir.with_prefix("triage-raft-minority-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+        let peers = raft_test_peers()
+        let base_cfg = raft_test_config(db_path, 1u64, peers, "cluster-secret", 500u64)
+        let rt = Runtime.open(RuntimeConfig {
+            apns_relay_url: "http://127.0.0.1:8090",
+            ..base_cfg
+        })?
+        defer { Runtime.close(move rt) }
+
+        let t0 = current_wall_ms() + 3_000
+        raft_seed_dataset(mut rt, "min", t0)?
+
+        // Isolated from both peers past quorum_timeout_ms -> DEGRADED-MINORITY.
+        rt.raft_tick(t0)
+        assert rt.is_degraded_minority()
+        assert rt.metrics.raft_quorum_lost.get() == 1
+        assert !rt.can_accept_mutations()
+        assert !rt.can_run_escalations()
+        assert !rt.propose_raft_plan(triage.store.TxnPlan { kind: "config_write", ..triage.store.TxnPlan {} }, t0)
+
+        let sig = raft_signal("rafttest", "minority-crit-1")
+        let plan = match rt.plan_minority_emergency_checked(sig.clone(), t0)? {
+            .Planned(p) => p,
+            .Duplicate | .NotEligible => {
+                assert false
+                return
+            },
+        }
+        let rec_id = plan.record.id.clone()
+        assert !rec_id.is_empty()
+        assert plan.dispatches.len() == 1u64
+        assert !plan.dispatches[0].fence_header.is_empty()
+        // H7: Dedup/unreconciled row is NOT written before delivery succeeds.
+        assert rt.store.list_unreconciled_minority_emergencies()?.is_empty()
+        assert !rt.store.has_recent_minority_emergency("rafttest", "minority-crit-1", t0 - 300_000)?
+
+        // Test and non-critical signals never trigger fail-operational paging.
+        let test_sig = triage.core.Signal {
+            correlation_key: "minority-test-1",
+            is_test: true,
+            ..sig.clone()
+        }
+        assert rt.plan_minority_emergency_checked(test_sig, t0)? is .NotEligible
+        let warn_sig = triage.core.Signal {
+            correlation_key: "minority-warn-1",
+            severity: .Warning,
+            ..sig.clone()
+        }
+        assert rt.plan_minority_emergency_checked(warn_sig, t0)? is .NotEligible
+
+        // Fail-operational dispatch executes outside the mutex and commits metrics/attempts + dedup row.
+        let executed = execute_minority_plan(plan)
+        let dispatched = rt.commit_minority_emergency_counts(executed, t0).1
+        assert dispatched == 1u64
+        assert rt.metrics.minority_emergency_dispatches.get() == 1u64
+        assert rt.recent_dispatches.len() == 1u64
+        assert rt.store.list_unreconciled_minority_emergencies()?.len() == 1u64
+        assert rt.store.has_recent_minority_emergency("rafttest", "minority-crit-1", t0 - 300_000)?
+
+        // Repeat trigger for the same correlation key AFTER successful delivery is deduplicated.
+        assert rt.plan_minority_emergency_checked(sig.clone(), t0 + 1_000)? is .Duplicate
+        assert rt.store.list_unreconciled_minority_emergencies()?.len() == 1u64
+
+        // H8: While still in DEGRADED-MINORITY (no quorum), local reconciliation MUST NOT
+        // mark rows reconciled prematurely (reconciliation requires Raft quorum commit).
+        let reconciled_while_partitioned = rt.reconcile_minority_emergencies(t0 + 5_000)?
+        assert reconciled_while_partitioned == 0u64
+        assert rt.store.list_unreconciled_minority_emergencies()?.len() == 1u64
+        assert !rec_id.is_empty()
+    }
+}
+
+test "C1+M2 commit-before-visibility hides uncommitted writes until quorum commit and emits one canonical audit" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}) } {
+        let dir = std.r#test.TempDir.with_prefix("triage-raft-c1-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let peers = raft_test_peers()
+        let rt1 = Runtime.open(raft_test_config(dir.join("n1.db")?, 1u64, peers.clone(), "cluster-secret", 2000u64))?
+        defer { Runtime.close(move rt1) }
+        let rt2 = Runtime.open(raft_test_config(dir.join("n2.db")?, 2u64, peers.clone(), "cluster-secret", 2000u64))?
+        defer { Runtime.close(move rt2) }
+        let rt3 = Runtime.open(raft_test_config(dir.join("n3.db")?, 3u64, peers, "cluster-secret", 2000u64))?
+        defer { Runtime.close(move rt3) }
+
+        let now = current_wall_ms() + 1_000
+        let rounds = 0u64
+        while rounds < 45u64 {
+            pump_round3(mut rt1, mut rt2, mut rt3, now)
+            now = now + 100
+            if (rt1.can_accept_mutations() || rt2.can_accept_mutations() || rt3.can_accept_mutations()) {
+                break ()
+            }
+            rounds = rounds + 1u64
+        }
+        assert rt1.can_accept_mutations() || rt2.can_accept_mutations() || rt3.can_accept_mutations()
+
+        let admin = Principal {
+            actor: "admin-c1",
+            subject: "admin-c1",
+            scopes: [.Admin, .ConfigWrite, .ConfigRead, .IncidentsWrite, .IncidentsRead],
+            role: "admin",
+            auth_method: "bearer",
+        }
+        let body = "{\"id\":\"c-uncommitted\",\"name\":\"Uncommitted Contact\",\"role\":\"owner\",\"phone\":\"+15550009999\",\"push_enabled\":true,\"sms_enabled\":false,\"is_external\":false}"
+
+        // Stage write on leader WITHOUT delivering Raft RPCs to peers yet!
+        let (staged_ok, leader_count_before) = if rt1.can_accept_mutations() {
+            let st = execute_operation_staged(mut rt1, admin.clone(), "contacts_create", body.clone(), .Some("idem-c1-1"), now)
+            let ok = match st { .Proposed { .. } => true, _ => false }
+            let cnt = rt1.store.list_contacts()?.len()
+            (ok, cnt)
+        } else if rt2.can_accept_mutations() {
+            let st = execute_operation_staged(mut rt2, admin.clone(), "contacts_create", body.clone(), .Some("idem-c1-1"), now)
+            let ok = match st { .Proposed { .. } => true, _ => false }
+            let cnt = rt2.store.list_contacts()?.len()
+            (ok, cnt)
+        } else {
+            let st = execute_operation_staged(mut rt3, admin.clone(), "contacts_create", body.clone(), .Some("idem-c1-1"), now)
+            let ok = match st { .Proposed { .. } => true, _ => false }
+            let cnt = rt3.store.list_contacts()?.len()
+            (ok, cnt)
+        }
+        assert staged_ok
+        // C1: Must NOT be visible in local SQLite before Raft quorum commits!
+        assert leader_count_before == 0u64
+        assert rt1.store.list_contacts()?.is_empty()
+        assert rt2.store.list_contacts()?.is_empty()
+        assert rt3.store.list_contacts()?.is_empty()
+
+        // Pump Raft rounds -> quorum commits and applies everywhere.
+        let p = 0u64
+        while p < 10u64 {
+            pump_round3(mut rt1, mut rt2, mut rt3, now)
+            now = now + 100
+            p = p + 1u64
+        }
+        assert rt1.store.list_contacts()?.len() == 1u64
+        assert rt2.store.list_contacts()?.len() == 1u64
+        assert rt3.store.list_contacts()?.len() == 1u64
+        // M2: Exactly ONE canonical audit record per replicated operation (never duplicated).
+        let a1 = rt1.store.list_audit(50u64)?
+        let a2 = rt2.store.list_audit(50u64)?
+        let count_c1 = 0u64
+        for a in a1 {
+            if a.operation_id == "contacts_create" && a.target_id == "c-uncommitted" {
+                count_c1 = count_c1 + 1u64
+            }
+        }
+        assert count_c1 == 1u64
+        assert a1.len() == a2.len()
+    }
+}
+
+test "C2 malformed committed TxnPlan halts application, sets storage_fault, and withholds RPC reply" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}) } {
+        let dir = std.r#test.TempDir.with_prefix("triage-raft-c2-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let peers = raft_test_peers()
+        let rt = Runtime.open(raft_test_config(dir.join("n2.db")?, 2u64, peers, "cluster-secret", 2000u64))?
+        defer { Runtime.close(move rt) }
+
+        let now = current_wall_ms() + 1_000
+        let bad_entry = triage.raft.LogEntry {
+            index: 1u64,
+            term: 1u64,
+            kind: "txn_plan",
+            payload_json: "{not valid txn plan json!!!",
+        }
+        let ae = triage.raft.RaftMessage.AppendEntries(triage.raft.AppendEntriesReq {
+            term: 1u64,
+            leader_id: 1u64,
+            prev_log_index: 0u64,
+            prev_log_term: 0u64,
+            entries: [bad_entry],
+            leader_commit: 1u64,
+            read_round: 0u64,
+        })
+        let reply = rt.handle_raft_rpc(1u64, ae, now)
+        // C2: Reply MUST be withheld on storage/apply failure, node marked unhealthy, applied_index NOT advanced!
+        assert reply.is_none()
+        assert rt.cluster.storage_fault.is_some()
+        assert !rt.is_ready()
+        assert !rt.can_accept_mutations()
+        assert rt.store.load_raft_meta()?.applied_index == 0u64
+    }
+}
+
+test "C3 delayed dispatch completion never overwrites concurrent ACK" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}) } {
+        let dir = std.r#test.TempDir.with_prefix("triage-raft-c3-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let rt = Runtime.open(RuntimeConfig { db_path: dir.join("triage.db")? })?
+        defer { Runtime.close(move rt) }
+
+        let t0 = current_wall_ms() + 1_000
+        raft_seed_dataset(mut rt, "c3", t0)?
+        let sig = raft_signal("rafttest", "c3-race-1")
+        let inc_id = match rt.ingest_signal(sig, t0, false, 1u32)? {
+            .Created(i) | .Updated(i) => i.id,
+            .IgnoredUnmatchedClear => "",
+        }
+        assert !inc_id.is_empty()
+
+        // Plan escalation step (captured incident has status == New, run == Active/PendingGrace).
+        let planned = rt.plan_due_escalations(t0)?
+        assert planned.len() == 1u64
+        let dispatch_results = execute_planned_dispatches(planned)
+
+        // Operator ACKs the incident while dispatch is in flight!
+        let admin = Principal {
+            actor: "responder-c3",
+            subject: "responder-c3",
+            scopes: [.Admin, .IncidentsWrite, .IncidentsRead],
+            role: "admin",
+            auth_method: "bearer",
+        }
+        let ack_body = std.json.encode(IncidentActionInput { incident_id: inc_id.clone(), note: "" })
+        let ack_res = execute_operation(mut rt, admin, "incidents_ack", ack_body, .Some("idem-c3-ack"), t0 + 100)
+        assert ack_res.status == 200u16
+
+        // Delayed dispatch finishes and commits -> MUST NOT overwrite ACKed incident or ACKed run!
+        let _ = rt.commit_planned_dispatches(dispatch_results, t0 + 200)?
+        let live_inc = rt.store.get_incident(inc_id.clone())?
+        match live_inc {
+            .Some(i) => assert i.status == .Acked,
+            .None => assert false,
+        }
+        let live_run = rt.store.get_escalation_run_for_incident(inc_id)?
+        match live_run {
+            .Some(r) => assert r.status == .Acked,
+            .None => assert false,
+        }
+    }
+}
+
+test "H2 release reservation recovers dropped enqueue and repeating step uses distinct occurrence key" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}) } {
+        let dir = std.r#test.TempDir.with_prefix("triage-raft-h2-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let rt = Runtime.open(RuntimeConfig { db_path: dir.join("triage.db")? })?
+        defer { Runtime.close(move rt) }
+
+        let t0 = current_wall_ms() + 1_000
+        rt.store.upsert_contact(triage.core.Contact {
+            id: "c-rep",
+            name: "Repeat Responder",
+            role: "owner",
+            phone: "+15550004444",
+            push_enabled: true,
+            sms_enabled: false,
+            is_external: false,
+        }, t0)?
+        rt.store.upsert_device(triage.store.DeviceRecord {
+            id: "dev-rep",
+            contact_id: "c-rep",
+            owner_actor: "owner",
+            name: "iPhone",
+            platform: "ios",
+            apns_token: "token_rep_0001",
+            environment: "sandbox",
+            critical_alerts_enabled: true,
+            live_activities_enabled: false,
+            push_to_start_token: "",
+            registered_at_ms: t0,
+            last_seen_at_ms: t0,
+        })?
+        rt.store.upsert_message_template(triage.core.MessageTemplate {
+            id: "tpl-rep",
+            name: "Rep Push",
+            channel: .IosPush,
+            title_template: "{{severity}}: {{title}}",
+            body_template: "{{summary}}",
+            max_length: 240u64,
+        }, t0)?
+        rt.store.upsert_escalation_path(triage.core.EscalationPath {
+            id: "path-rep",
+            name: "Repeat Path",
+            description: "Repeats every 30s",
+            steps: [triage.core.EscalationStep {
+                step_index: 0u32,
+                delay_sec: 0u64,
+                channel: .IosPush,
+                target_contact_ids: ["c-rep"],
+                target_group_ids: [],
+                template_id: "tpl-rep",
+                repeat_every_sec: .Some(30u64),
+                on_delivery_error: .WaitNormal,
+                cancel_template_id: .None,
+                destination_id: .None,
+            }],
+        }, t0)?
+        rt.store.upsert_routing_rule(triage.core.RoutingRule {
+            id: "rule-rep",
+            name: "Rep Rule",
+            priority: 10i32,
+            enabled: true,
+            source_type: "rafttest",
+            min_severity: .Some(.Critical),
+            conditions: [],
+            time_window: .None,
+            escalation_path_id: "path-rep",
+            grace_window_sec: 0u64,
+            requires_ack: true,
+            auto_resolve_on_clear: false,
+        }, t0)?
+
+        let sig = raft_signal("rafttest", "rep-inc-1")
+        let _ = rt.ingest_signal(sig, t0, false, 1u32)?
+
+        // Plan, then simulate queue-full drop -> release reservations -> re-planning succeeds!
+        let dropped = rt.plan_due_escalations(t0)?
+        assert dropped.len() == 1u64
+        assert dropped[0].dispatches.len() == 1u64
+        rt.release_planned_batch_reservations(dropped)
+
+        let first = rt.plan_due_escalations(t0)?
+        assert first.len() == 1u64
+        assert first[0].dispatches.len() == 1u64
+        let key1 = first[0].dispatches[0].idempotency_key.clone()
+        let exec1 = rt.commit_planned_dispatches(execute_planned_dispatches(first), t0)?
+        assert exec1 == 1u64
+
+        // After repeat_every_sec (30s), second occurrence MUST NOT be suppressed by key1!
+        let second = rt.plan_due_escalations(t0 + 30_000)?
+        assert second.len() == 1u64
+        assert second[0].dispatches.len() == 1u64
+        let key2 = second[0].dispatches[0].idempotency_key.clone()
+        assert key2 != key1
+        let exec2 = rt.commit_planned_dispatches(execute_planned_dispatches(second), t0 + 30_000)?
+        assert exec2 == 1u64
+    }
+}
+
+test "H8 follower minority emergency records reconcile durably across all nodes via Raft" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}) } {
+        let dir = std.r#test.TempDir.with_prefix("triage-raft-h8-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let peers = raft_test_peers()
+        let rt1 = Runtime.open(raft_test_config(dir.join("n1.db")?, 1u64, peers.clone(), "cluster-secret", 2000u64))?
+        defer { Runtime.close(move rt1) }
+        let rt2 = Runtime.open(raft_test_config(dir.join("n2.db")?, 2u64, peers.clone(), "cluster-secret", 2000u64))?
+        defer { Runtime.close(move rt2) }
+        let rt3 = Runtime.open(raft_test_config(dir.join("n3.db")?, 3u64, peers, "cluster-secret", 2000u64))?
+        defer { Runtime.close(move rt3) }
+
+        let now = current_wall_ms() + 1_000
+        let rounds = 0u64
+        while rounds < 45u64 {
+            pump_round3(mut rt1, mut rt2, mut rt3, now)
+            now = now + 100
+            if rt1.can_accept_mutations() || rt2.can_accept_mutations() || rt3.can_accept_mutations() {
+                break ()
+            }
+            rounds = rounds + 1u64
+        }
+        assert rt1.can_accept_mutations() || rt2.can_accept_mutations() || rt3.can_accept_mutations()
+
+        let follower_rec = triage.store.MinorityEmergencyRecord {
+            id: "min_follower_2_1",
+            incident_id: "inc_min_follower_2",
+            source_type: "alertmanager",
+            correlation_key: "partition-crit-1",
+            severity: "critical",
+            title: "Partitioned Critical Alert",
+            dispatched_channels_json: "[\"ios_push\"]",
+            created_at_ms: now,
+            reconciled: false,
+            origin_node_id: 2u64,
+        }
+        let prop_ok = if rt1.can_accept_mutations() {
+            rt1.propose_minority_reconciliation_batch([follower_rec.clone()], now).is_some()
+        } else if rt2.can_accept_mutations() {
+            rt2.propose_minority_reconciliation_batch([follower_rec.clone()], now).is_some()
+        } else {
+            rt3.propose_minority_reconciliation_batch([follower_rec.clone()], now).is_some()
+        }
+        assert prop_ok
+
+        let p = 0u64
+        while p < 10u64 {
+            pump_round3(mut rt1, mut rt2, mut rt3, now)
+            now = now + 100
+            p = p + 1u64
+        }
+        // Every node must have the canonical audit record and zero unreconciled rows!
+        assert rt1.store.list_unreconciled_minority_emergencies()?.is_empty()
+        assert rt2.store.list_unreconciled_minority_emergencies()?.is_empty()
+        assert rt3.store.list_unreconciled_minority_emergencies()?.is_empty()
+        let found_on_n3 = for a in rt3.store.list_audit(50u64)? {
+            if a.operation_id == "minority_emergency_reconciled" && a.detail_json.contains("min_follower_2_1") {
+                break true
+            }
+        } else {
+            false
+        }
+        assert found_on_n3
+    }
+}
+
+test "H10 strict cluster config validation rejects malformed peers, missing auth token, and <3 peers" {
+    let empty_err = try {
+        let _ = parse_cluster_peers_strict("")?
+        false
+    } catch {
+        triage.store.Error.Conflict(_) => true,
+        triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) => false,
+    }
+    assert empty_err
+
+    let bad_entry_err = try {
+        let _ = parse_cluster_peers_strict("1=http://n1:8080,garbage,3=http://n3:8080")?
+        false
+    } catch {
+        triage.store.Error.Conflict(_) => true,
+        triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) => false,
+    }
+    assert bad_entry_err
+
+    let dup_err = try {
+        let _ = parse_cluster_peers_strict("1=http://n1:8080,1=http://n2:8080,3=http://n3:8080")?
+        false
+    } catch {
+        triage.store.Error.Conflict(_) => true,
+        triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) => false,
+    }
+    assert dup_err
+
+    let valid_peers = parse_cluster_peers_strict("1=http://n1:8080,2=http://n2:8080,3=http://n3:8080")?
+    assert valid_peers.len() == 3u64
+
+    // Missing auth token fails closed.
+    let no_auth_err = try {
+        validate_cluster_config(ClusterConfig {
+            enabled: true,
+            node_id: 1u64,
+            peers: valid_peers.clone(),
+            auth_token: "",
+            ..ClusterConfig {}
+        })?
+        false
+    } catch {
+        triage.store.Error.Conflict(_) => true,
+        triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) => false,
+    }
+    assert no_auth_err
+
+    // < 3 peers without allow_single_node fails closed.
+    let small_cluster_err = try {
+        validate_cluster_config(ClusterConfig {
+            enabled: true,
+            node_id: 1u64,
+            peers: [ClusterPeer { id: 1u64, url: "http://n1:8080" }],
+            auth_token: "secret",
+            allow_single_node: false,
+            ..ClusterConfig {}
+        })?
+        false
+    } catch {
+        triage.store.Error.Conflict(_) => true,
+        triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) => false,
+    }
+    assert small_cluster_err
+
+    // Valid 3-node config passes.
+    validate_cluster_config(ClusterConfig {
+        enabled: true,
+        node_id: 1u64,
+        peers: valid_peers,
+        auth_token: "secret",
+        ..ClusterConfig {}
+    })?
+}
+
+test "H5 cluster member validation rejects unknown nodes and forwarded writes require valid client credentials" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}), http.SseHub.Memory(http.SseHubConfig {}), RaftOutboundQueue.Noop } {
+        let dir = std.r#test.TempDir.with_prefix("triage-raft-h5-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let peers: Vec<ClusterPeer> = [ClusterPeer { id: 1u64, url: "http://127.0.0.1:19101" }]
+        let cfg = RuntimeConfig {
+            db_path: dir.join("n1.db")?,
+            auth: AuthConfig {
+                tokens: parse_tokens_env("valid-admin-token=admin=admin"),
+                allow_anonymous_dev: false,
+            },
+            cluster: ClusterConfig {
+                enabled: true,
+                node_id: 1u64,
+                peers,
+                auth_token: "cluster-secret",
+                election_timeout_ms: 300u64,
+                heartbeat_ms: 100u64,
+                quorum_timeout_ms: 2000u64,
+                snapshot_threshold: 50u64,
+                allow_single_node: true,
+            },
+        }
+        let rt = Runtime.open(cfg)?
+        let now = current_wall_ms() + 2_000
+        rt.raft_tick(now)
+        rt.raft_tick(now + 400)
+        assert rt.is_cluster_member(1u64)
+        assert !rt.is_cluster_member(0u64)
+        assert !rt.is_cluster_member(99u64)
+        assert rt.can_accept_mutations()
+
+        let mtx = std.sync.Mutex.new(move rt)
+        defer {
+            let r = std.sync.Mutex.into_inner(move mtx)
+            Runtime.close(move r)
+        }
+
+        // Even with a valid cluster bearer token at the HTTP layer, a forwarded request
+        // WITHOUT valid client credentials MUST be rejected with 401 (no forged Admin scopes!).
+        let forged_fwd = std.json.encode(RaftForwardRequest {
+            kind: "operation",
+            op_id: "contacts_create",
+            payload_json: "{\"id\":\"c-forged\",\"name\":\"Forged\",\"role\":\"owner\",\"phone\":\"+15550009999\"}",
+            client_bearer: .Some("invalid-or-forged-token"),
+            ..RaftForwardRequest {}
+        })
+        let (st_forged, _, _, pending_forged) = handle_internal_raft_forward(mtx, forged_fwd, "", now + 500)
+        assert st_forged == 401u16
+        assert pending_forged.is_none()
+
+        // With valid client credentials, leader accepts and stages the write.
+        let valid_fwd = std.json.encode(RaftForwardRequest {
+            kind: "operation",
+            op_id: "contacts_create",
+            payload_json: "{\"id\":\"c-legit\",\"name\":\"Legit\",\"role\":\"owner\",\"phone\":\"+15550009998\",\"push_enabled\":true,\"sms_enabled\":false,\"is_external\":false}",
+            client_bearer: .Some("valid-admin-token"),
+            idempotency_key: .Some("idem-h5-1"),
+            ..RaftForwardRequest {}
+        })
+        let (st_ok, _, _, pending_ok) = handle_internal_raft_forward(mtx, valid_fwd, "", now + 600)
+        assert st_ok == 200u16
+        assert pending_ok.is_some()
+    }
+}
+
+test "R5 non-zero grace period escalation run advances from PendingGrace through step 0 to step 1" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}) } {
+        let dir = std.r#test.TempDir.with_prefix("triage-raft-grace-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let rt = Runtime.open(RuntimeConfig { db_path: dir.join("triage.db")? })?
+        defer { Runtime.close(move rt) }
+
+        let t0 = current_wall_ms() + 1_000
+        rt.store.upsert_contact(triage.core.Contact {
+            id: "c-grace",
+            name: "Grace Responder",
+            role: "owner",
+            phone: "+15550005555",
+            push_enabled: true,
+            sms_enabled: false,
+            is_external: false,
+        }, t0)?
+        rt.store.upsert_device(triage.store.DeviceRecord {
+            id: "dev-grace",
+            contact_id: "c-grace",
+            owner_actor: "owner",
+            name: "iPhone",
+            platform: "ios",
+            apns_token: "token_grace_0001",
+            environment: "sandbox",
+            critical_alerts_enabled: true,
+            live_activities_enabled: false,
+            push_to_start_token: "",
+            registered_at_ms: t0,
+            last_seen_at_ms: t0,
+        })?
+        rt.store.upsert_message_template(triage.core.MessageTemplate {
+            id: "tpl-grace",
+            name: "Grace Push",
+            channel: .IosPush,
+            title_template: "{{severity}}: {{title}}",
+            body_template: "{{summary}}",
+            max_length: 240u64,
+        }, t0)?
+        rt.store.upsert_escalation_path(triage.core.EscalationPath {
+            id: "path-grace",
+            name: "Two-Step Grace Path",
+            description: "Step 0 then step 1",
+            steps: [
+                triage.core.EscalationStep {
+                    step_index: 0u32,
+                    delay_sec: 0u64,
+                    channel: .IosPush,
+                    target_contact_ids: ["c-grace"],
+                    target_group_ids: [],
+                    template_id: "tpl-grace",
+                    repeat_every_sec: .None,
+                    on_delivery_error: .WaitNormal,
+                    cancel_template_id: .None,
+                    destination_id: .None,
+                },
+                triage.core.EscalationStep {
+                    step_index: 1u32,
+                    delay_sec: 15u64,
+                    channel: .IosPush,
+                    target_contact_ids: ["c-grace"],
+                    target_group_ids: [],
+                    template_id: "tpl-grace",
+                    repeat_every_sec: .None,
+                    on_delivery_error: .WaitNormal,
+                    cancel_template_id: .None,
+                    destination_id: .None,
+                },
+            ],
+        }, t0)?
+        rt.store.upsert_routing_rule(triage.core.RoutingRule {
+            id: "rule-grace",
+            name: "Grace Rule",
+            priority: 10i32,
+            enabled: true,
+            source_type: "rafttest",
+            min_severity: .Some(.Critical),
+            conditions: [],
+            time_window: .None,
+            escalation_path_id: "path-grace",
+            grace_window_sec: 5u64,
+            requires_ack: true,
+            auto_resolve_on_clear: false,
+        }, t0)?
+
+        let sig = raft_signal("rafttest", "grace-inc-1")
+        let inc_id = match rt.ingest_signal(sig, t0, false, 1u32)? {
+            .Created(i) | .Updated(i) => i.id,
+            .IgnoredUnmatchedClear => "",
+        }
+        assert !inc_id.is_empty()
+        // Before grace window expires: run is PendingGrace and not yet due.
+        match rt.store.get_escalation_run_for_incident(inc_id.clone())? {
+            .Some(r) => {
+                assert r.status == .PendingGrace
+                assert r.current_step_index == 0u32
+            },
+            .None => assert false,
+        }
+        assert rt.plan_due_escalations(t0 + 2_000)?.is_empty()
+
+        // After 5s grace window: step 0 executes AND run MUST advance from PendingGrace to Active step 1!
+        let due0 = rt.plan_due_escalations(t0 + 5_000)?
+        assert due0.len() == 1u64
+        let exec0 = rt.commit_planned_dispatches(execute_planned_dispatches(due0), t0 + 5_000)?
+        assert exec0 == 1u64
+        match rt.store.get_escalation_run_for_incident(inc_id.clone())? {
+            .Some(r) => {
+                assert r.status == .Active
+                assert r.current_step_index == 1u32
+            },
+            .None => assert false,
+        }
+
+        // After step 1 delay (15s): step 1 executes and completes the run!
+        let due1 = rt.plan_due_escalations(t0 + 20_000)?
+        assert due1.len() == 1u64
+        let exec1 = rt.commit_planned_dispatches(execute_planned_dispatches(due1), t0 + 20_000)?
+        assert exec1 == 1u64
+        match rt.store.get_escalation_run_for_incident(inc_id)? {
+            .Some(r) => assert r.status == .Completed,
+            .None => assert false,
+        }
+    }
+}
+
+test "R6 hardware SMS in-flight reservation does not count as delivered or advance escalation run" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}) } {
+        let dir = std.r#test.TempDir.with_prefix("triage-raft-sms-inflight-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let rt = Runtime.open(RuntimeConfig {
+            db_path: dir.join("triage.db")?,
+            sms_gateway_mode: "mock",
+        })?
+        defer { Runtime.close(move rt) }
+
+        let t0 = current_wall_ms() + 1_000
+        rt.store.upsert_contact(triage.core.Contact {
+            id: "c-sms",
+            name: "SMS Responder",
+            role: "owner",
+            phone: "+15550006666",
+            push_enabled: false,
+            sms_enabled: true,
+            is_external: false,
+        }, t0)?
+        rt.store.upsert_message_template(triage.core.MessageTemplate {
+            id: "tpl-sms",
+            name: "SMS Alert",
+            channel: .HardwareSms,
+            title_template: "{{title}}",
+            body_template: "{{summary}}",
+            max_length: 160u64,
+        }, t0)?
+        rt.store.upsert_escalation_path(triage.core.EscalationPath {
+            id: "path-sms",
+            name: "SMS Path",
+            description: "SMS step",
+            steps: [triage.core.EscalationStep {
+                step_index: 0u32,
+                delay_sec: 0u64,
+                channel: .HardwareSms,
+                target_contact_ids: ["c-sms"],
+                target_group_ids: [],
+                template_id: "tpl-sms",
+                repeat_every_sec: .None,
+                on_delivery_error: .WaitNormal,
+                cancel_template_id: .None,
+                destination_id: .None,
+            }],
+        }, t0)?
+        rt.store.upsert_routing_rule(triage.core.RoutingRule {
+            id: "rule-sms",
+            name: "SMS Rule",
+            priority: 10i32,
+            enabled: true,
+            source_type: "rafttest",
+            min_severity: .Some(.Critical),
+            conditions: [],
+            time_window: .None,
+            escalation_path_id: "path-sms",
+            grace_window_sec: 0u64,
+            requires_ack: true,
+            auto_resolve_on_clear: false,
+        }, t0)?
+
+        let inc_id = match rt.ingest_signal(raft_signal("rafttest", "sms-inf-1"), t0, false, 1u32)? {
+            .Created(i) | .Updated(i) => i.id,
+            .IgnoredUnmatchedClear => "",
+        }
+        assert !inc_id.is_empty()
+
+        let first = rt.plan_due_escalations(t0)?
+        assert first.len() == 1u64
+        assert first[0].dispatches.len() == 1u64
+
+        // Second tick while first SMS is STILL in flight: MUST report in_flight_count == 1, skipped_existing == 0!
+        let second = rt.plan_due_escalations(t0 + 100)?
+        assert second.len() == 1u64
+        assert second[0].dispatches.is_empty()
+        assert second[0].in_flight_count == 1u64
+        assert second[0].skipped_existing == 0u64
+        // Committing the second empty tick MUST NOT advance the escalation run!
+        let advanced = rt.commit_planned_dispatches(execute_planned_dispatches(second), t0 + 100)?
+        assert advanced == 0u64
+        match rt.store.get_escalation_run_for_incident(inc_id)? {
+            .Some(r) => assert r.status != .Completed,
+            .None => assert false,
+        }
+    }
+}
+
+test "R9 minority mode refuses to count unconfigured dry-run as emergency delivery success" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}) } {
+        let dir = std.r#test.TempDir.with_prefix("triage-raft-r9-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let peers = raft_test_peers()
+        // Deliberately leave apns_relay_url EMPTY -> APNs returns SkippedDryRun.
+        let rt = Runtime.open(raft_test_config(dir.join("n1.db")?, 1u64, peers, "cluster-secret", 500u64))?
+        defer { Runtime.close(move rt) }
+
+        let t0 = current_wall_ms() + 3_000
+        raft_seed_dataset(mut rt, "r9", t0)?
+        rt.raft_tick(t0)
+        assert rt.is_degraded_minority()
+
+        let sig = raft_signal("rafttest", "r9-dryrun-1")
+        let .Planned(plan) = rt.plan_minority_emergency_checked(sig, t0)? else {
+            assert false
+            return
+        }
+        let executed = execute_minority_plan(plan)
+        let (_, succeeded, failed, persist_ok) = rt.commit_minority_emergency_counts(executed, t0)
+        assert persist_ok
+        // #9: SkippedDryRun MUST NOT count as succeeded and MUST NOT write a 5-min dedup row!
+        assert succeeded == 0u64
+        assert failed >= 1u64
+        assert rt.store.list_unreconciled_minority_emergencies()?.is_empty()
+    }
+}
+
+test "R11+R12 per-peer token binding rejects spoofed node IDs and persisted membership rejects silent scaling" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}) } {
+        let peer_toks = parse_cluster_peer_tokens("1=tok-n1,2=tok-n2,3=tok-n3")?
+        let cfg_auth = ClusterConfig {
+            enabled: true,
+            node_id: 1u64,
+            peers: raft_test_peers(),
+            auth_token: "shared",
+            peer_tokens: peer_toks,
+        }
+        assert verify_cluster_peer_auth(cfg_auth.clone(), 1u64, .Some("tok-n1"))
+        assert !verify_cluster_peer_auth(cfg_auth.clone(), 1u64, .Some("tok-n2"))
+        assert !verify_cluster_peer_auth(cfg_auth, 1u64, .Some("shared"))
+
+        // #12: First boot pins membership [1,2,3]; reopening with [1,2,3,4,5] fails closed!
+        let dir = std.r#test.TempDir.with_prefix("triage-raft-r12-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db = dir.join("n1.db")?
+        let rt = Runtime.open(raft_test_config(db.clone(), 1u64, raft_test_peers(), "cluster-secret", 2000u64))?
+        Runtime.close(move rt)
+
+        let five_peers: Vec<ClusterPeer> = [
+            ClusterPeer { id: 1u64, url: "http://127.0.0.1:19101" },
+            ClusterPeer { id: 2u64, url: "http://127.0.0.1:19102" },
+            ClusterPeer { id: 3u64, url: "http://127.0.0.1:19103" },
+            ClusterPeer { id: 4u64, url: "http://127.0.0.1:19104" },
+            ClusterPeer { id: 5u64, url: "http://127.0.0.1:19105" },
+        ]
+        let rejected = try {
+            let rt2 = Runtime.open(raft_test_config(db, 1u64, five_peers, "cluster-secret", 2000u64))?
+            Runtime.close(move rt2)
+            false
+        } catch {
+            triage.store.Error.Conflict(_) => true,
+            triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) => false,
+        }
+        assert rejected
+    }
+}
+
+test "S6+S12+S15 stale reservation_gen discarded, waiter outcomes survive compaction, and peer_tokens validation rejects gaps/dups" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}) } {
+        // #15: Duplicate peer ID and duplicate secret token MUST be rejected.
+        let dup_id_err = try {
+            let _ = parse_cluster_peer_tokens("1=tokA,1=tokB")?
+            false
+        } catch {
+            triage.store.Error.Conflict(_) => true,
+            triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) => false,
+        }
+        assert dup_id_err
+
+        let dup_tok_err = try {
+            let _ = parse_cluster_peer_tokens("1=same,2=same,3=other")?
+            false
+        } catch {
+            triage.store.Error.Conflict(_) => true,
+            triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) => false,
+        }
+        assert dup_tok_err
+
+        let partial_toks = parse_cluster_peer_tokens("1=tok1,2=tok2")?
+        let incomplete_err = try {
+            validate_cluster_config(ClusterConfig {
+                enabled: true,
+                node_id: 1u64,
+                peers: raft_test_peers(),
+                auth_token: "shared",
+                peer_tokens: partial_toks,
+            })?
+            false
+        } catch {
+            triage.store.Error.Conflict(_) => true,
+            triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) => false,
+        }
+        assert incomplete_err
+
+        // #6: Expired reservation reclaimed with a new reservation_gen causes old worker
+        // result to be completely discarded (zero attempts recorded, run NOT advanced).
+        let dir = std.r#test.TempDir.with_prefix("triage-raft-s6-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let rt = Runtime.open(RuntimeConfig { db_path: dir.join("triage.db")? })?
+        defer { Runtime.close(move rt) }
+
+        let t0 = current_wall_ms() + 1_000
+        raft_seed_dataset(mut rt, "s6", t0)?
+        let inc_id = match rt.ingest_signal(raft_signal("rafttest", "s6-gen-1"), t0, false, 1u32)? {
+            .Created(i) | .Updated(i) => i.id,
+            .IgnoredUnmatchedClear => "",
+        }
+        assert !inc_id.is_empty()
+        let first = rt.plan_due_escalations(t0)?
+        assert first.len() == 1u64
+        let old_results = execute_planned_dispatches(first)
+
+        // Advance past 60s reservation TTL -> second worker reacquires with a NEW reservation_gen!
+        let second = rt.plan_due_escalations(t0 + 65_000)?
+        assert second.len() == 1u64
+        assert second[0].dispatches.len() == 1u64
+
+        // Old worker finishes late -> MUST be discarded completely (0 executed, 0 attempts, run NOT Completed)!
+        let stale_exec = rt.commit_planned_dispatches(old_results, t0 + 65_100)?
+        assert stale_exec == 0u64
+        assert rt.store.list_delivery_attempts(inc_id.clone())?.is_empty()
+        match rt.store.get_escalation_run_for_incident(inc_id.clone())? {
+            .Some(r) => assert r.status != .Completed,
+            .None => assert false,
+        }
+
+        // #11: Allowlisted error classification never leaks arbitrary upstream credentials/PII.
+        assert classify_delivery_error("HTTP 503 upstream failed Bearer sk_secret_12345") == "upstream_5xx"
+        assert classify_delivery_error("BadDeviceToken: deadbeef123456") == "invalid_device_token"
+        assert classify_delivery_error("random secret +15551234567 token=xyz") == "delivery_failed"
+    }
+}
+
+test "S2+S5+S14 external ops stage intent before I/O, MQTT defers QoS1 PUBACK until commit, and storage fault blocks outbound" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}) } {
+        let dir = std.r#test.TempDir.with_prefix("triage-raft-s2514-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let peers: Vec<ClusterPeer> = [ClusterPeer { id: 1u64, url: "http://127.0.0.1:19201" }]
+        let cfg = RuntimeConfig {
+            db_path: dir.join("n1.db")?,
+            cluster: ClusterConfig {
+                enabled: true,
+                node_id: 1u64,
+                peers,
+                auth_token: "cluster-secret",
+                election_timeout_ms: 300u64,
+                heartbeat_ms: 100u64,
+                quorum_timeout_ms: 2000u64,
+                snapshot_threshold: 50u64,
+                allow_single_node: true,
+            },
+        }
+        let rt = Runtime.open(cfg)?
+        defer { Runtime.close(move rt) }
+
+        let t0 = current_wall_ms() + 2_000
+        raft_seed_dataset(mut rt, "s5", t0)?
+        rt.raft_tick(t0)
+        rt.raft_tick(t0 + 400)
+        assert rt.can_accept_mutations()
+
+        let admin = Principal {
+            actor: "admin-s5",
+            subject: "admin-s5",
+            scopes: [.Admin, .DevicesWrite, .IncidentsWrite, .IncidentsRead],
+            role: "admin",
+            auth_method: "bearer",
+        }
+        let staged = execute_operation_staged(
+            mut rt,
+            admin,
+            "devices_test_push",
+            "{\"device_id\":\"dev-s5\"}",
+            .Some("idem-s5-test-push"),
+            t0 + 500,
+        )
+        // #5: External op MUST stage `.ExternalIntent` (commit intent first, NO HTTP I/O during staging).
+        match staged {
+            .ExternalIntent { proposed_index, operation_id, idem_key, effect, .. } => {
+                assert proposed_index >= 1u64
+                assert operation_id == "devices_test_push"
+                assert idem_key == .Some("idem-s5-test-push")
+                match effect {
+                    .DeviceTestPush { device_id, .. } => assert device_id == "dev-s5",
+                    _ => assert false,
+                }
+            },
+            _ => assert false,
+        }
+
+        // #2: Native MQTT QoS1 frame in HA mode defers PUBACK into `pending_mqtt_commit_acks`
+        // (and NEVER immediately into `pending_mqtt_acks`) when a Raft proposal is appended!
+        handle_mqtt_worker_msg(mut rt, .Connected { session_id: 1u64, config_gen: rt.mqtt_config_gen }, t0 + 510)
+        let frigate_ev = "{\"type\":\"new\",\"after\":{\"id\":\"mqtt-s2-ev-1\",\"camera\":\"front_door\",\"label\":\"person\",\"top_score\":0.92,\"start_time\":1700000000.0}}"
+        let frigate_bytes = std.bytes.of_str(frigate_ev)
+        let raw_frame = encode_mqtt_publish("frigate/events", frigate_bytes.view_of(), 1u8, false, .Some(77u16))
+        handle_mqtt_worker_msg(
+            mut rt,
+            .Frame {
+                session_id: 1u64,
+                config_gen: rt.mqtt_config_gen,
+                raw: raw_frame,
+                qos1_packet_id: .Some(77u16),
+            },
+            t0 + 520,
+        )
+        assert rt.pending_mqtt_acks.is_empty()
+        assert rt.pending_mqtt_commit_acks.len() == 1u64
+        assert rt.pending_mqtt_commit_acks[0].ack.packet_id == 77u16
+
+        // #14: When storage_fault is active, take_pending_outbound MUST suppress all outbound RPCs.
+        let dummy_msg = triage.raft.RaftMessage.RequestVoteReply(triage.raft.RequestVoteResp {
+            term: 1u64,
+            voter_id: 2u64,
+            vote_granted: true,
+            pre_vote: false,
+        })
+        rt.cluster.pending_outbound.push(OutboundRaftRpc {
+            to_node_id: 2u64,
+            to_url: "http://127.0.0.1:19202",
+            msg: dummy_msg,
+            auth_token: "tok",
+            from_node_id: 1u64,
+        })
+        rt.cluster.storage_fault = .Some("simulated disk fault")
+        let suppressed = rt.take_pending_outbound()
+        assert suppressed.is_empty()
+        assert rt.cluster.pending_outbound.is_empty()
+    }
+}
+
+test "R4 MCP staged external intent, leader-only persistent MQTT, and waiter survival across compaction" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig {}) } {
+        let dir = std.r#test.TempDir.with_prefix("triage-raft-r4-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let peers: Vec<ClusterPeer> = [ClusterPeer { id: 1u64, url: "http://127.0.0.1:19211" }]
+        let cfg = RuntimeConfig {
+            db_path: dir.join("n1.db")?,
+            mqtt: MqttClientConfig {
+                broker: "mqtt.example.com:1883",
+                topic_prefix: "frigate",
+                client_id: "triage-cluster",
+                keep_alive_sec: 30u16,
+            },
+            cluster: ClusterConfig {
+                enabled: true,
+                node_id: 1u64,
+                peers,
+                auth_token: "cluster-secret",
+                election_timeout_ms: 300u64,
+                heartbeat_ms: 100u64,
+                quorum_timeout_ms: 2000u64,
+                snapshot_threshold: 2u64,
+                allow_single_node: true,
+            },
+        }
+        let rt0 = Runtime.open(cfg)?
+        let mtx = std.sync.Mutex.new(move rt0)
+        defer {
+            let r = std.sync.Mutex.into_inner(move mtx)
+            Runtime.close(move r)
+        }
+        let t0 = current_wall_ms() + 2_000
+        let (target_idx, target_term): (u64, u64) = mtx.with { mut rt =>
+            raft_seed_dataset(mut rt, "r4", t0)?
+
+            // #3: Before leader election (follower state), MQTT MUST stay disconnected (broker == "")
+            // with clean_session == false for persistent leader-only sessions!
+            match refresh_mqtt_runtime_config(mut rt, t0) {
+                .Some(mc) => {
+                    assert mc.broker.is_empty()
+                    assert !mc.clean_session
+                },
+                .None => assert false,
+            }
+
+            // Elect node 1 as leader -> MQTT activates with configured broker and clean_session == false!
+            rt.raft_tick(t0)
+            rt.raft_tick(t0 + 400)
+            assert rt.can_accept_mutations()
+            match refresh_mqtt_runtime_config(mut rt, t0 + 410) {
+                .Some(mc2) => {
+                    assert mc2.broker == "mqtt.example.com:1883"
+                    assert !mc2.clean_session
+                },
+                .None => assert false,
+            }
+
+            // #1: MCP tools/call for external op MUST stage `.ExternalIntent` (NO pre-commit HTTP I/O),
+            // and non-staged `handle_mcp_request` MUST fail closed with 503!
+            let admin = Principal {
+                actor: "admin-r4",
+                subject: "admin-r4",
+                scopes: [.Admin, .DevicesWrite, .IncidentsWrite, .IncidentsRead],
+                role: "admin",
+                auth_method: "bearer",
+            }
+            let mcp_body = "{\"jsonrpc\":\"2.0\",\"id\":42,\"method\":\"tools/call\",\"params\":{\"name\":\"devices_test_push\",\"arguments\":{\"device_id\":\"dev-r4\"}}}"
+            match handle_mcp_request_staged(mut rt, admin.clone(), mcp_body.clone(), .Some("idem-r4-mcp-1"), t0 + 420) {
+                .Staged { rpc_id_raw, staged } => {
+                    assert rpc_id_raw == "42"
+                    match staged {
+                        .ExternalIntent { operation_id, .. } => assert operation_id == "devices_test_push",
+                        _ => assert false,
+                    }
+                },
+                .Immediate { .. } => assert false,
+            }
+            let (_, closed_body) = handle_mcp_request(mut rt, admin, mcp_body, .Some("idem-r4-mcp-2"), t0 + 430)
+            assert closed_body.contains("raft_commit_required")
+
+            // #10/#12: Commit entries past `snapshot_threshold = 2` so log compaction prunes `target_idx`,
+            // then assert `wait_for_raft_applied_outcome` STILL returns `.Applied(.Applied)` via `recent_waiter_outcomes`!
+            let .Some((tidx, tterm)) = rt.propose_raft_plan_tracked(raft_seed_plan("r4a", t0 + 440), t0 + 440) else {
+                assert false
+                return (0u64, 0u64)
+            }
+            let _ = rt.propose_raft_plan_tracked(raft_seed_plan("r4b", t0 + 450), t0 + 450)
+            let _ = rt.propose_raft_plan_tracked(raft_seed_plan("r4c", t0 + 460), t0 + 460)
+            match rt.raft_status() {
+                .Some(s) => assert s.snapshot_index >= tidx,
+                .None => assert false,
+            }
+            // Confirm `raft_log` actually compacted `tidx` away from disk.
+            let remaining_log = rt.store.load_raft_entries(1u64)?
+            for e in remaining_log {
+                assert e.idx != tidx
+            }
+            (tidx, tterm)
+        }
+        match wait_for_raft_applied_outcome(mtx, target_idx, target_term, 100u64) {
+            .Applied(.Applied) => {},
+            _ => assert false,
+        }
+    }
+}
+
+test "HA cluster mode stages ClickHouse source/monitors via Raft, enforces leader-only polling, and stages atomic poll TxnPlan" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig {}) } {
+        let dir = std.r#test.TempDir.with_prefix("triage-raft-ch-mon-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("ch-mon.db")?
+        let t0 = 1_750_000_000_000
+
+        // 1. Multi-node follower (no quorum yet) MUST produce empty monitor poller snapshot.
+        let follower_peers: Vec<ClusterPeer> = [
+            ClusterPeer { id: 1u64, url: "http://127.0.0.1:19101" },
+            ClusterPeer { id: 2u64, url: "http://127.0.0.1:19102" },
+            ClusterPeer { id: 3u64, url: "http://127.0.0.1:19103" },
+        ]
+        let follower_cfg = RuntimeConfig {
+            db_path: dir.join("follower.db")?,
+            cluster: ClusterConfig {
+                enabled: true,
+                node_id: 2u64,
+                peers: follower_peers,
+                auth_token: "secret-mon-test",
+                election_timeout_ms: 1_000u64,
+                heartbeat_ms: 200u64,
+                quorum_timeout_ms: 3_000u64,
+                snapshot_threshold: 50u64,
+                allow_single_node: false,
+            },
+        }
+        {
+            let frt = Runtime.open(follower_cfg)?
+            defer { Runtime.close(move frt) }
+            frt.store.upsert_source_config(triage.store.SourceConfigRecord {
+                source_type: "clickhouse",
+                source_id: "default",
+                enabled: true,
+                config_json: "{\"base_url\":\"http://clickhouse.example.com:8123\",\"database\":\"default\"}",
+                updated_at_ms: t0,
+            })?
+            frt.store.upsert_source_monitor(triage.store.SourceMonitorRecord {
+                id: "m1",
+                source_type: "clickhouse",
+                source_id: "default",
+                name: "M1",
+                enabled: true,
+                interval_sec: 60,
+                for_consecutive: 1,
+                clear_after_misses: 1,
+                severity: "High",
+                spec_json: "{\"sql\":\"SELECT 1\"}",
+                updated_at_ms: t0,
+            }, t0)?
+            let f_snap = frt.try_build_monitor_poller_snapshot()?
+            assert f_snap.jobs.is_empty()
+        }
+
+        // 2. Active leader (single-node Raft test cluster) stages ClickHouse source + monitor CRUD
+        //    via Raft, marks monitors dirty on apply, builds non-empty poller snapshot, and stages
+        //    poll results atomically without mutating SQLite prior to Raft apply.
+        let leader_peers: Vec<ClusterPeer> = [
+            ClusterPeer { id: 1u64, url: "http://127.0.0.1:19111" },
+        ]
+        let leader_cfg = RuntimeConfig {
+            db_path,
+            cluster: ClusterConfig {
+                enabled: true,
+                node_id: 1u64,
+                peers: leader_peers,
+                auth_token: "secret-mon-test",
+                election_timeout_ms: 500u64,
+                heartbeat_ms: 100u64,
+                quorum_timeout_ms: 2_000u64,
+                snapshot_threshold: 50u64,
+                allow_single_node: true,
+            },
+        }
+        let rt = Runtime.open(leader_cfg)?
+        defer { Runtime.close(move rt) }
+        rt.raft_tick(t0)
+        rt.raft_tick(t0 + 1_000)
+        assert rt.can_accept_mutations()
+
+        let admin = Principal {
+            actor: "admin",
+            subject: "admin",
+            scopes: [.Admin, .ConfigRead, .ConfigWrite, .IncidentsRead, .IncidentsWrite],
+            role: "admin",
+            auth_method: "bearer",
+        }
+        rt.monitors_config_dirty = false
+        let src_params = "{\"source_type\":\"clickhouse\",\"source_id\":\"default\",\"enabled\":true,\"config_json\":\"{\\\"base_url\\\":\\\"http://clickhouse.example.com:8123\\\",\\\"database\\\":\\\"default\\\",\\\"username\\\":\\\"default\\\",\\\"password\\\":\\\"supersecret\\\"}\"}"
+        match execute_operation_staged(mut rt, admin.clone(), "sources_config_update", src_params, .Some("idem-ch-src-1"), t0) {
+            .Proposed { result, .. } => {
+                assert result.status == 200u16
+                assert !result.body_json.contains("supersecret")
+            },
+            _ => assert false,
+        }
+        assert rt.monitors_config_dirty
+        rt.monitors_config_dirty = false
+
+        let mon_params = "{\"source_type\":\"clickhouse\",\"source_id\":\"default\",\"id\":\"ch-err\",\"name\":\"CH Errors\",\"enabled\":true,\"interval_sec\":30,\"for_consecutive\":1,\"clear_after_misses\":1,\"severity\":\"High\",\"spec_json\":\"{\\\"sql\\\":\\\"SELECT 1\\\"}\"}"
+        match execute_operation_staged(mut rt, admin.clone(), "source_monitors_create", mon_params, .Some("idem-ch-mon-1"), t0 + 10) {
+            .Proposed { result, .. } => assert result.status == 201u16,
+            _ => assert false,
+        }
+        assert rt.monitors_config_dirty
+
+        let leader_snap = rt.try_build_monitor_poller_snapshot()?
+        rt.monitors_config_dirty = false
+        assert leader_snap.jobs.len() == 1u64
+        assert leader_snap.jobs[0].monitor.id == "ch-err"
+
+        let poll_res = MonitorPollResult {
+            config_ver: leader_snap.config_ver,
+            source_type: "clickhouse",
+            source_id: "default",
+            monitor_id: "ch-err",
+            duration_ms: 12,
+            polled_at_ms: t0 + 50,
+            outcome: .Complete {
+                matches: [
+                    MonitorMatch {
+                        group_key: "svc=api",
+                        severity_override: .None,
+                        variables: Map.new(),
+                        default_title: "CH Error Spike",
+                        default_summary: "Spike detected",
+                    },
+                    MonitorMatch {
+                        group_key: "svc=worker",
+                        severity_override: .None,
+                        variables: Map.new(),
+                        default_title: "CH Worker Spike",
+                        default_summary: "Worker spike detected",
+                    },
+                ],
+                summary_count: 2u64,
+                context_json: "{\"rows\":[{\"v\":1}]}",
+            },
+        }
+        let .Some((plan, sse_evs, sig_cnt, created_cnt)) = rt.stage_monitor_poll_result_for_raft(poll_res) else {
+            assert false
+            return
+        }
+        assert sig_cnt == 2u64
+        assert created_cnt == 2u64
+        assert !sse_evs.is_empty()
+        // Shared context must be stored ONCE with both incident IDs rather than duplicated per incident.
+        assert plan.extra_source_states.is_empty()
+        match plan.shared_incident_context.clone() {
+            .Some(sctx) => assert sctx.incident_ids.len() == 2u64,
+            .None => assert false,
+        }
+        // Before proposing/applying, SQLite must remain untouched.
+        assert rt.store.list_incidents(.None, true, 50u64)?.is_empty()
+        assert rt.store.get_source_state("clickhouse", "default", "monitor:ch-err")?.is_none()
+
+        assert rt.propose_raft_plan_tracked(plan, t0 + 50).is_some()
+        let incs = rt.store.list_incidents(.None, true, 50u64)?
+        assert incs.len() == 2u64
+        assert incs[0].source_type == "clickhouse"
+        assert rt.store.get_source_state("clickhouse", "default", "monitor:ch-err")?.is_some()
+        assert rt.store.get_source_state("clickhouse", "default", "incident_ctx:${incs[0].id}")?.is_some()
+        assert rt.store.get_source_state("clickhouse", "default", "incident_ctx:${incs[1].id}")?.is_some()
+
+        // Oversized context_json (> 256 KiB) is bounded to a compact truncated marker.
+        let chunk = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        let big = ""
+        for _ in 0..4200u64 {
+            big = "${big}${chunk}"
+        }
+        assert big.len() > MONITOR_RAFT_CONTEXT_MAX_BYTES
+        let big_res = MonitorPollResult {
+            config_ver: leader_snap.config_ver,
+            source_type: "clickhouse",
+            source_id: "default",
+            monitor_id: "ch-err",
+            duration_ms: 5,
+            polled_at_ms: t0 + 100,
+            outcome: .Complete {
+                matches: [
+                    MonitorMatch {
+                        group_key: "svc=big",
+                        severity_override: .None,
+                        variables: Map.new(),
+                        default_title: "Big Context",
+                        default_summary: "Large snapshot",
+                    },
+                ],
+                summary_count: 1u64,
+                context_json: big,
+            },
+        }
+        let .Some((big_plan, _, _, _)) = rt.stage_monitor_poll_result_for_raft(big_res) else {
+            assert false
+            return
+        }
+        match big_plan.shared_incident_context.clone() {
+            .Some(sctx) => assert sctx.state_json.contains("\"truncated\":true"),
+            .None => assert false,
+        }
+        assert std.json.encode(big_plan).len() <= MONITOR_RAFT_PLAN_MAX_BYTES
+
+        // 3. ProposalGate.try_acquire() is non-blocking and mutually exclusive with acquire().
+        provide { ProposalGate.Live } {
+            assert ProposalGate.acquire()
+            assert !ProposalGate.try_acquire()
+            ProposalGate.release()
+            assert ProposalGate.try_acquire()
+            assert !ProposalGate.try_acquire()
+            ProposalGate.release()
+        }
+    }
+}

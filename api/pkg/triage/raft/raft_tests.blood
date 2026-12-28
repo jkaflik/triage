@@ -1,0 +1,2239 @@
+namespace triage.raft
+
+// ---------------------------------------------------------------------------
+// Formal model checking: Election Safety & Log Matching
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash, Show)
+struct ElectedLeader {
+    term: u64,
+    node: u64,
+}
+
+@derive(Eq, Hash, Show)
+struct RaftModelState {
+    terms: Vec<u64>,
+    voted: Vec<u64>,
+    roles: Vec<Role>,
+    logs: Vec<Vec<u64>>,
+    granted: Vec<Vec<u64>>,
+    leaders: Vec<ElectedLeader>,
+}
+
+@derive(Copy, Eq, Hash, Show)
+enum RaftModelAction {
+    FireTimeout { node: u64 },
+    RequestVote { from: u64, to: u64 },
+    AppendEntries { from: u64, to: u64 },
+    Propose { node: u64 },
+}
+
+@derive(Copy)
+struct RaftModel {}
+
+impl verify.Model<RaftModelState, RaftModelAction> for RaftModel {
+    fn init(_m: Self, mut out: Vec<RaftModelState>) {
+        let terms: Vec<u64> = []
+        let voted: Vec<u64> = []
+        let roles: Vec<Role> = []
+        let logs: Vec<Vec<u64>> = []
+        let granted: Vec<Vec<u64>> = []
+        let i = 0u64
+        while i < 3u64 {
+            terms.push(0u64)
+            voted.push(0u64)
+            roles.push(.Follower)
+            let empty_log: Vec<u64> = []
+            logs.push(empty_log)
+            let empty_votes: Vec<u64> = []
+            granted.push(empty_votes)
+            i = i + 1u64
+        }
+        out.push(RaftModelState {
+            terms: terms,
+            voted: voted,
+            roles: roles,
+            logs: logs,
+            granted: granted,
+            leaders: [],
+        })
+    }
+
+    fn actions(_m: Self, s: RaftModelState, mut out: Vec<RaftModelAction>) {
+        for i in 0..3u64 {
+            if s.roles[i] != .Leader && s.terms[i] < 2u64 {
+                out.push(.FireTimeout { node: i })
+            }
+            if s.roles[i] == .Candidate {
+                for j in 0..3u64 {
+                    if i != j {
+                        out.push(.RequestVote { from: i, to: j })
+                    }
+                }
+            }
+            if s.roles[i] == .Leader {
+                for j in 0..3u64 {
+                    if i != j {
+                        out.push(.AppendEntries { from: i, to: j })
+                    }
+                }
+                if s.logs[i].len() < 2u64 {
+                    out.push(.Propose { node: i })
+                }
+            }
+        }
+    }
+
+    fn step(_m: Self, s: RaftModelState, a: RaftModelAction) -> Option<RaftModelState> {
+        let next = s.clone()
+        match a {
+            .FireTimeout { node } => {
+                if next.roles[node] == .Leader || next.terms[node] >= 2u64 {
+                    return .None
+                }
+                next.terms[node] = next.terms[node] + 1u64
+                next.voted[node] = node + 1u64
+                next.roles[node] = .Candidate
+                let voters: Vec<u64> = []
+                voters.push(node + 1u64)
+                next.granted[node] = voters
+                .Some(next)
+            },
+            .RequestVote { from, to } => {
+                if next.roles[from] != .Candidate || from == to {
+                    return .None
+                }
+                let cand_term = next.terms[from]
+                if cand_term < next.terms[to] {
+                    return .None
+                }
+                let cand_len = next.logs[from].len()
+                let cand_last: u64 = if cand_len == 0u64 { 0u64 } else { next.logs[from][cand_len - 1u64] }
+                let voter_len = next.logs[to].len()
+                let voter_last: u64 = if voter_len == 0u64 { 0u64 } else { next.logs[to][voter_len - 1u64] }
+                let up_to_date = if cand_last != voter_last {
+                    cand_last > voter_last
+                } else {
+                    cand_len >= voter_len
+                }
+                if cand_term > next.terms[to] {
+                    next.terms[to] = cand_term
+                    next.voted[to] = 0u64
+                    next.roles[to] = .Follower
+                }
+                if next.voted[to] != 0u64 && next.voted[to] != from + 1u64 {
+                    return .Some(next)
+                }
+                if !up_to_date {
+                    return .Some(next)
+                }
+                next.voted[to] = from + 1u64
+                if !next.granted[from].contains(to + 1u64) {
+                    next.granted[from].push(to + 1u64)
+                }
+                if next.granted[from].len() >= 2u64 {
+                    next.roles[from] = .Leader
+                    next.leaders.push(ElectedLeader { term: cand_term, node: from + 1u64 })
+                    if next.logs[from].len() < 2u64 {
+                        next.logs[from].push(cand_term)
+                    }
+                }
+                .Some(next)
+            },
+            .AppendEntries { from, to } => {
+                if next.roles[from] != .Leader || from == to {
+                    return .None
+                }
+                let lterm = next.terms[from]
+                if lterm < next.terms[to] {
+                    return .None
+                }
+                if lterm > next.terms[to] {
+                    next.terms[to] = lterm
+                    next.voted[to] = 0u64
+                }
+                next.roles[to] = .Follower
+                next.logs[to] = next.logs[from].clone()
+                let voters: Vec<u64> = []
+                next.granted[to] = voters
+                .Some(next)
+            },
+            .Propose { node } => {
+                if next.roles[node] != .Leader || next.logs[node].len() >= 2u64 {
+                    return .None
+                }
+                let t = next.terms[node]
+                next.logs[node].push(t)
+                .Some(next)
+            },
+        }
+    }
+
+    fn check(_m: Self, s: RaftModelState, mut broken: Vec<verify.FailureId>) {
+        let election_ok = true
+        let i = 0u64
+        while i < s.leaders.len() {
+            let j = i + 1u64
+            while j < s.leaders.len() {
+                if s.leaders[i].term == s.leaders[j].term && s.leaders[i].node != s.leaders[j].node {
+                    election_ok = false
+                }
+                j = j + 1u64
+            }
+            i = i + 1u64
+        }
+        if !election_ok {
+            broken.push(verify.FailureId.invariant("election_safety", .Custom("Two leaders elected in the same term")))
+        }
+        let log_ok = true
+        for a in 0..3u64 {
+            for b in (a + 1u64)..3u64 {
+                let la = s.logs[a]
+                let lb = s.logs[b]
+                let m = if la.len() < lb.len() { la.len() } else { lb.len() }
+                for k in 0..m {
+                    if la[k] == lb[k] {
+                        for p in 0..=k {
+                            if la[p] != lb[p] {
+                                log_ok = false
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !log_ok {
+            broken.push(verify.FailureId.invariant("log_matching", .Custom("Log Matching invariant violated")))
+        }
+    }
+}
+
+impl verify.Named<RaftModelAction> for RaftModel {
+    fn action_name(_m: Self, a: RaftModelAction) -> str {
+        match a {
+            .FireTimeout { node } => "FireTimeout",
+            .RequestVote { from, to } => "RequestVote",
+            .AppendEntries { from, to } => "AppendEntries",
+            .Propose { node } => "Propose",
+        }
+    }
+}
+
+test "verify model: raft election safety and log matching" {
+    let sp = verify.spec<RaftModel, RaftModelState, RaftModelAction>(RaftModel {})
+    let _ = sp.explore(verify.ExploreOptions {
+        name: "triage_raft_election_log_matching",
+        max_states: .Some(25_000u64),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Unit test helpers
+// ---------------------------------------------------------------------------
+
+priv fn ids3() -> Vec<u64> {
+    let ids: Vec<u64> = []
+    ids.push(1u64)
+    ids.push(2u64)
+    ids.push(3u64)
+    ids
+}
+
+priv fn cfg3(id: u64) -> RaftConfig {
+    RaftConfig {
+        node_id: id,
+        peer_ids: ids3(),
+        election_timeout_ms: 1000u64,
+        heartbeat_ms: 100u64,
+        quorum_timeout_ms: 3000u64,
+        max_entries_per_append: 64u64,
+        snapshot_threshold: 50u64,
+        jitter_seed: 13u64,
+    }
+}
+
+pub fn ids_without(v: Vec<u64>, skip: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for x in v {
+        if x != skip {
+            out.push(x)
+        }
+    }
+    out
+}
+
+priv fn sends(effects: Vec<RaftEffect>) -> Vec<(u64, RaftMessage)> {
+    let out: Vec<(u64, RaftMessage)> = []
+    for e in effects {
+        match e {
+            .Send { to, msg } => out.push((to, msg.clone())),
+            _ => {}
+        }
+    }
+    out
+}
+
+priv fn has_apply(effects: Vec<RaftEffect>) -> bool {
+    let found = false
+    for e in effects {
+        match e {
+            .ApplyCommitted { entries } => {
+                if entries.len() > 0u64 {
+                    found = true
+                }
+            },
+            _ => {}
+        }
+    }
+    found
+}
+
+priv fn test_entry(index: u64, term: u64, kind: str, payload: str) -> LogEntry {
+    LogEntry {
+        index: index,
+        term: term,
+        kind: kind.clone(),
+        payload_json: payload.clone(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests
+// ---------------------------------------------------------------------------
+
+test "version enums config and single node lifecycle" {
+    assert version() == "0.1.0"
+    assert Role.as_str(.Follower) == "follower"
+    assert Role.as_str(.PreCandidate) == "pre_candidate"
+    assert Role.as_str(.Candidate) == "candidate"
+    assert Role.as_str(.Leader) == "leader"
+    assert Role.as_metric_i64(.Follower) == 0
+    assert Role.as_metric_i64(.PreCandidate) == 1
+    assert Role.as_metric_i64(.Candidate) == 2
+    assert Role.as_metric_i64(.Leader) == 3
+    assert ClusterMode.as_str(.Normal) == "normal"
+    assert ClusterMode.as_str(.DegradedMinority) == "degraded_minority"
+
+    let single_peers: Vec<u64> = []
+    single_peers.push(1u64)
+    let cfg = RaftConfig { node_id: 1u64, peer_ids: single_peers }
+    let node = RaftNode.new(cfg, 0)
+    assert node.quorum_size() == 1u64
+    assert node.role() == .Follower
+    assert node.status().quorum_size == 1u64
+
+    let e1 = node.step(.Tick { now_ms: 5000 })
+    assert node.is_leader()
+    assert node.current_term() == 1u64
+    assert node.leader_id() == .Some(1u64)
+    assert node.fence_epoch() == 1u64
+    assert node.status().last_log_index == 1u64
+    assert node.status().leader_committed_current_term
+    assert node.leader_id() == .Some(1u64)
+    let _ = e1
+
+    let e2 = node.step(.Propose { kind: "set", payload_json: "a=1" })
+    assert has_apply(e2)
+    assert node.commit_index() == 2u64
+    assert node.last_applied() == 0u64
+    node.mark_applied(2u64)
+    assert node.last_applied() == 2u64
+    assert node.fence_epoch() == 2u64
+    assert node.last_log_index() == 2u64
+    assert node.last_log_term() == 1u64
+
+    let e3 = node.step(.ReadIndex { req_id: 7u64 })
+    let read_ok = false
+    for e in e3 {
+        match e {
+            .ReadIndexReady { req_id, read_index } => {
+                assert req_id == 7u64
+                assert read_index == 2u64
+                read_ok = true
+            },
+            _ => {}
+        }
+    }
+    assert read_ok
+}
+
+test "prevote prevents partitioned node with bumped term from disrupting leader" {
+    // Healthy 3-node election of node 1
+    let n1 = RaftNode.new(cfg3(1u64), 0)
+    let n2 = RaftNode.new(cfg3(2u64), 0)
+    let n3 = RaftNode.new(cfg3(3u64), 0)
+
+    n1.step(.Tick { now_ms: 4000 })
+    n2.step(.Tick { now_ms: 4000 })
+    n3.step(.Tick { now_ms: 4000 })
+
+    // Node 1 starts a PreVote at 4000 (force by ticking well past deadline).
+    // Use a fresh tick if n1's deadline is beyond 4000.
+    let fx = n1.step(.Tick { now_ms: 9000 })
+    let pv_msgs = sends(fx)
+    let pv_req = RequestVoteReq {
+        term: n1.current_term() + 1u64,
+        candidate_id: 1u64,
+        last_log_index: n1.last_log_index(),
+        last_log_term: n1.last_log_term(),
+        pre_vote: true,
+    }
+    // Deliver PreVote to n2 and n3 (both have no leader contact)
+    let fx2 = n2.step(.Message { from: 1u64, msg: .RequestVote(pv_req.clone()) })
+    let fx3 = n3.step(.Message { from: 1u64, msg: .RequestVote(pv_req.clone()) })
+    let r2 = sends(fx2)
+    let r3 = sends(fx3)
+    let rep2 = RequestVoteResp { term: n2.current_term(), voter_id: 2u64, vote_granted: true, pre_vote: true }
+    // Real messages produced by voters have granted true; forward them.
+    // Ensure pre-vote did not bump voters' terms.
+    assert n2.current_term() == 0u64
+    assert n3.current_term() == 0u64
+    let _ = r2
+    let _ = r3
+
+    n1.step(.Message { from: 2u64, msg: .RequestVoteReply(rep2) })
+    // n1 now started a real election and bumped its term
+    assert n1.current_term() == 1u64
+    assert n1.role() == .Candidate
+    let real_req = RequestVoteReq {
+        term: 1u64,
+        candidate_id: 1u64,
+        last_log_index: n1.last_log_index(),
+        last_log_term: n1.last_log_term(),
+        pre_vote: false,
+    }
+    let fr2 = n2.step(.Message { from: 1u64, msg: .RequestVote(real_req.clone()) })
+    let fr3 = n3.step(.Message { from: 1u64, msg: .RequestVote(real_req.clone()) })
+    let _ = fr2
+    let _ = fr3
+    assert n2.current_term() == 1u64
+    assert n3.current_term() == 1u64
+    let real_rep = RequestVoteResp { term: 1u64, voter_id: 2u64, vote_granted: true, pre_vote: false }
+    n1.step(.Message { from: 2u64, msg: .RequestVoteReply(real_rep) })
+    assert n1.is_leader()
+    assert n1.current_term() == 1u64
+
+    // Healthy leader n1 receives a connected PreVote from node 3 with a huge
+    // prospective term. It must reject without bumping term or stepping down.
+    n1.step(.Tick { now_ms: 9200 })
+    let rogue_pre = RequestVoteReq {
+        term: 99u64,
+        candidate_id: 3u64,
+        last_log_index: 99u64,
+        last_log_term: 99u64,
+        pre_vote: true,
+    }
+    let fr = n1.step(.Message { from: 3u64, msg: .RequestVote(rogue_pre.clone()) })
+    let replies = sends(fr)
+    let rejected_ok = false
+    for pair in replies {
+        match pair.1 {
+            .RequestVoteReply(resp) => {
+                if resp.voter_id == 1u64 && resp.pre_vote {
+                    assert !resp.vote_granted
+                    assert resp.term == 1u64
+                    rejected_ok = true
+                }
+            },
+            _ => {}
+        }
+    }
+    assert rejected_ok
+    assert n1.current_term() == 1u64
+    assert n1.is_leader()
+
+    // Healthy follower n2 that recently heard from leader rejects PreVote too.
+    n2.step(.Tick { now_ms: 9300 })
+    let hb = AppendEntriesReq {
+        term: 1u64,
+        leader_id: 1u64,
+        prev_log_index: n1.last_log_index(),
+        prev_log_term: n1.last_log_term(),
+        entries: [],
+        leader_commit: n1.commit_index(),
+    }
+    let hb_entries: Vec<LogEntry> = []
+    let _ = hb_entries
+    // Deliver an empty heartbeat matching n2's log (n2 has the noop entry).
+    let hb2 = AppendEntriesReq {
+        term: 1u64,
+        leader_id: 1u64,
+        prev_log_index: 1u64,
+        prev_log_term: 1u64,
+        entries: [],
+        leader_commit: 1u64,
+    }
+    n2.step(.Message { from: 1u64, msg: .AppendEntries(hb2) })
+    let fr2 = n2.step(.Message { from: 3u64, msg: .RequestVote(rogue_pre.clone()) })
+    let replies2 = sends(fr2)
+    let follower_rejected = false
+    for pair in replies2 {
+        match pair.1 {
+            .RequestVoteReply(resp) => {
+                if resp.voter_id == 2u64 && resp.pre_vote {
+                    assert !resp.vote_granted
+                    assert resp.term == 1u64
+                    follower_rejected = true
+                }
+            },
+            _ => {}
+        }
+    }
+    assert follower_rejected
+    assert n2.current_term() == 1u64
+    let _ = pv_msgs
+    let _ = hb
+}
+
+test "leader completeness" {
+    let committed: Vec<LogEntry> = []
+    committed.push(test_entry(1u64, 1u64, "set", "a=1"))
+    committed.push(test_entry(2u64, 1u64, "set", "b=2"))
+    let hs = RaftHardState {
+        current_term: 1u64,
+        voted_for: .None,
+        snapshot_index: 0u64,
+        snapshot_term: 0u64,
+    }
+    let stale = RaftNode.restore(cfg3(1u64), hs.clone(), [], 0u64, 0)
+    let complete_probe = RaftNode.restore(cfg3(2u64), hs.clone(), committed, 2u64, 0)
+    let complete_voter = RaftNode.restore(cfg3(3u64), hs.clone(), committed, 2u64, 0)
+    // Advance `complete_probe` past the conservative restart holdoff so both denials
+    // below explicitly exercise log freshness checks rather than restart holdoff.
+    let _ = complete_probe.step(.Tick { now_ms: 9000 })
+
+    // A stale candidate's PreVote is denied by voters holding committed entries.
+    let stale_pre = RequestVoteReq {
+        term: 2u64,
+        candidate_id: 1u64,
+        last_log_index: 0u64,
+        last_log_term: 0u64,
+        pre_vote: true,
+    }
+    let fx = complete_probe.step(.Message { from: 1u64, msg: .RequestVote(stale_pre.clone()) })
+    let denied = false
+    for pair in sends(fx) {
+        match pair.1 {
+            .RequestVoteReply(resp) => {
+                assert !resp.vote_granted
+                denied = true
+            },
+            _ => {}
+        }
+    }
+    assert denied
+    assert complete_probe.current_term() == 1u64
+
+    // Also a real RequestVote from stale candidate is denied for log freshness.
+    let stale_real = RequestVoteReq {
+        term: 2u64,
+        candidate_id: 1u64,
+        last_log_index: 0u64,
+        last_log_term: 0u64,
+        pre_vote: false,
+    }
+    let fx_real = complete_probe.step(.Message { from: 1u64, msg: .RequestVote(stale_real) })
+    let denied_real = false
+    for pair in sends(fx_real) {
+        match pair.1 {
+            .RequestVoteReply(resp) => {
+                assert !resp.vote_granted
+                denied_real = true
+            },
+            _ => {}
+        }
+    }
+    assert denied_real
+    assert !stale.is_leader()
+    assert !complete_probe.is_leader()
+
+    // A candidate holding the committed log wins PreVote then real vote once restart holdoff expires.
+    let cand = RaftNode.restore(cfg3(2u64), hs.clone(), committed, 2u64, 0)
+    let fx2 = cand.step(.Tick { now_ms: 9000 })
+    let _ = complete_voter.step(.Tick { now_ms: 9000 })
+    let pv_req: Option<RaftMessage> = .None
+    let _ = fx2
+    let pv = RequestVoteReq {
+        term: cand.current_term() + 1u64,
+        candidate_id: 2u64,
+        last_log_index: cand.last_log_index(),
+        last_log_term: cand.last_log_term(),
+        pre_vote: true,
+    }
+    let fv = complete_voter.step(.Message { from: 2u64, msg: .RequestVote(pv) })
+    let granted = false
+    for pair in sends(fv) {
+        match pair.1 {
+            .RequestVoteReply(resp) => {
+                assert resp.vote_granted
+                granted = true
+            },
+            _ => {}
+        }
+    }
+    assert granted
+    cand.step(.Message {
+        from: 3u64,
+        msg: .RequestVoteReply(RequestVoteResp {
+            term: cand.current_term(),
+            voter_id: 3u64,
+            vote_granted: true,
+            pre_vote: true,
+        }),
+    })
+    // PreVote quorum moved candidate to real election at term 2.
+    assert cand.role() == .Candidate
+    assert cand.current_term() == 2u64
+    cand.step(.Message {
+        from: 3u64,
+        msg: .RequestVoteReply(RequestVoteResp {
+            term: 2u64,
+            voter_id: 3u64,
+            vote_granted: true,
+            pre_vote: false,
+        }),
+    })
+    assert cand.is_leader()
+    assert cand.current_term() == 2u64
+    // Leader Completeness: every committed entry is present in the new leader.
+    assert cand.term_at(1u64) == 1u64
+    assert cand.term_at(2u64) == 1u64
+    assert cand.last_log_term() == 2u64
+    assert cand.last_log_index() == 3u64
+    let _ = stale
+    let _ = complete_voter
+    let _ = pv_req
+}
+
+test "conflict rollback and log matching fast backup" {
+    let entries: Vec<LogEntry> = []
+    entries.push(test_entry(1u64, 1u64, "set", "a=1"))
+    entries.push(test_entry(2u64, 1u64, "set", "b=2"))
+    entries.push(test_entry(3u64, 1u64, "set", "c=3"))
+    let hs = RaftHardState {
+        current_term: 2u64,
+        voted_for: .None,
+        snapshot_index: 0u64,
+        snapshot_term: 0u64,
+    }
+    let follower = RaftNode.restore(cfg3(2u64), hs, entries, 0u64, 0)
+    let incoming: Vec<LogEntry> = []
+    incoming.push(test_entry(4u64, 2u64, "set", "d=4"))
+    let req = AppendEntriesReq {
+        term: 2u64,
+        leader_id: 1u64,
+        prev_log_index: 3u64,
+        prev_log_term: 2u64,
+        entries: incoming,
+        leader_commit: 0u64,
+    }
+    let fx = follower.step(.Message { from: 1u64, msg: .AppendEntries(req) })
+    let msgs = sends(fx)
+    let checked = false
+    for pair in msgs {
+        match pair.1 {
+            .AppendEntriesReply(resp) => {
+                assert !resp.success
+                assert resp.conflict_term == 1u64
+                assert resp.conflict_index == 1u64
+                checked = true
+            },
+            _ => {}
+        }
+    }
+    assert checked
+
+    // Now the corrected AppendEntries from prev index 2, term 1 rewrites suffix.
+    let correct: Vec<LogEntry> = []
+    correct.push(test_entry(3u64, 2u64, "set", "c=3"))
+    correct.push(test_entry(4u64, 2u64, "set", "d=4"))
+    let req2 = AppendEntriesReq {
+        term: 2u64,
+        leader_id: 1u64,
+        prev_log_index: 2u64,
+        prev_log_term: 1u64,
+        entries: correct,
+        leader_commit: 4u64,
+    }
+    let fx2 = follower.step(.Message { from: 1u64, msg: .AppendEntries(req2) })
+    let msgs2 = sends(fx2)
+    let ok = false
+    for pair in msgs2 {
+        match pair.1 {
+            .AppendEntriesReply(resp) => {
+                assert resp.success
+                assert resp.match_index == 4u64
+                ok = true
+            },
+            _ => {}
+        }
+    }
+    assert ok
+    assert follower.last_log_index() == 4u64
+    assert follower.last_log_term() == 2u64
+    assert follower.term_at(3u64) == 2u64
+    assert follower.term_at(2u64) == 1u64
+    assert follower.commit_index() == 4u64
+    assert follower.last_applied() == 0u64
+    follower.mark_applied(4u64)
+    assert follower.last_applied() == 4u64
+}
+
+test "snapshot install and log compaction" {
+    let entries: Vec<LogEntry> = []
+    entries.push(test_entry(1u64, 1u64, "set", "a=1"))
+    entries.push(test_entry(2u64, 1u64, "set", "b=2"))
+    entries.push(test_entry(3u64, 2u64, "set", "c=3"))
+    entries.push(test_entry(4u64, 2u64, "set", "d=4"))
+    entries.push(test_entry(5u64, 2u64, "set", "e=5"))
+    entries.push(test_entry(6u64, 2u64, "set", "f=6"))
+    let hs = RaftHardState {
+        current_term: 2u64,
+        voted_for: .None,
+        snapshot_index: 0u64,
+        snapshot_term: 0u64,
+    }
+    let node = RaftNode.restore(cfg3(2u64), hs, entries, 0u64, 0)
+    let req = InstallSnapshotReq {
+        term: 2u64,
+        leader_id: 1u64,
+        last_included_index: 5u64,
+        last_included_term: 2u64,
+        state_hash: "hash-5",
+        data_json: "snap-5",
+    }
+    let fx = node.step(.Message { from: 1u64, msg: .InstallSnapshot(req) })
+    let got_local = false
+    let got_persist = false
+    for e in fx {
+        match e {
+            .InstallSnapshotLocal { meta, data_json, retain_matching_suffix } => {
+                assert meta.last_included_index == 5u64
+                assert meta.last_included_term == 2u64
+                assert meta.state_hash == "hash-5"
+                assert data_json == "snap-5"
+                assert retain_matching_suffix
+                got_local = true
+            },
+            .PersistHardState(hs2) => {
+                if hs2.snapshot_index == 5u64 && hs2.snapshot_term == 2u64 {
+                    got_persist = true
+                }
+            },
+            _ => {}
+        }
+    }
+    assert got_local
+    assert got_persist
+    assert node.status().snapshot_index == 5u64
+    assert node.status().snapshot_term == 2u64
+    // Suffix entry 6 is retained because index 5 term matched.
+    assert node.log_len() == 1u64
+    assert node.last_log_index() == 6u64
+    assert node.last_log_term() == 2u64
+    assert node.commit_index() == 5u64
+    assert node.last_applied() == 0u64
+    node.mark_applied(5u64)
+    assert node.last_applied() == 5u64
+
+    // Compact log on leader: entries 1..=4 removed, last_log_index preserved.
+    let hs2 = RaftHardState {
+        current_term: 2u64,
+        voted_for: .None,
+        snapshot_index: 0u64,
+        snapshot_term: 0u64,
+    };
+    let entries2: Vec<LogEntry> = []
+    entries2.push(test_entry(1u64, 1u64, "set", "a=1"))
+    entries2.push(test_entry(2u64, 1u64, "set", "b=2"))
+    entries2.push(test_entry(3u64, 2u64, "set", "c=3"))
+    entries2.push(test_entry(4u64, 2u64, "set", "d=4"))
+    let leader = RaftNode.restore(cfg3(1u64), hs2, entries2, 4u64, 0)
+    let fxc = leader.step(.CompactLog {
+        snapshot_index: 3u64,
+        snapshot_term: 2u64,
+        state_hash: "hash-3",
+    })
+    let persisted = false
+    for e in fxc {
+        match e {
+            .PersistHardState(hs3) => {
+                if hs3.snapshot_index == 3u64 && hs3.snapshot_term == 2u64 {
+                    persisted = true
+                }
+            },
+            _ => {}
+        }
+    }
+    assert persisted
+    assert leader.status().snapshot_index == 3u64
+    assert leader.log_len() == 1u64
+    assert leader.last_log_index() == 4u64
+    assert leader.last_log_term() == 2u64
+    assert leader.term_at(3u64) == 2u64
+}
+
+test "read index requires fresh quorum lease and resolves pending round" {
+    let cfg = SimConfig {
+        seed: 77u64,
+        node_count: 3u64,
+        election_timeout_ms: 800u64,
+        heartbeat_ms: 200u64,
+        quorum_timeout_ms: 4000u64,
+        jitter_seed: 3u64,
+        min_delay_ms: 10,
+        max_delay_ms: 30,
+    }
+    let cluster = SimCluster.new(cfg)
+    cluster.run_for(4000, 50)
+    let leader = SimCluster.current_leader(cluster)
+    assert leader.is_some()
+    let lid = match leader { .Some(id) => id, .None => 0u64 }
+    assert SimCluster.propose(mut cluster, "set", "read=1")
+    cluster.run_for(500, 50)
+    let immediate = SimCluster.read_index(mut cluster, 1u64)
+    assert immediate.is_none()
+    cluster.run_for(300, 50)
+    let ri = cluster.read_results.lookup(1u64)
+    assert ri.is_some()
+    match ri {
+        .Some(idx) => assert idx >= 1u64,
+        .None => {}
+    }
+
+    // Isolate the leader from both followers: it keeps leadership until
+    // quorum_timeout, but its lease is stale so ReadIndex must wait for acks.
+    let ids = cluster.node_ids.clone()
+    for id in ids {
+        if id != lid {
+            // Asymmetric partition: leader heartbeats still reach followers, but
+            // their replies are dropped, so the leader lease goes stale.
+            SimCluster.partition_asymmetric(mut cluster, id)
+        }
+    }
+    cluster.run_for(1000, 100)
+    // Past election_timeout lease window, before quorum_timeout step-down.
+    let pending = SimCluster.read_index_on(mut cluster, lid, 2u64)
+    assert pending.is_none()
+    SimCluster.heal_all(mut cluster)
+    cluster.run_for(800, 50)
+    let resolved = cluster.read_results.lookup(2u64)
+    assert resolved.is_some()
+    assert SimCluster.role(cluster, lid) == .Leader
+    let _ = leader
+}
+
+test "quorum loss degrades minority and recovers to normal" (seed: u64) {
+    let cfg = SimConfig {
+        seed: seed + 9u64,
+        node_count: 3u64,
+        election_timeout_ms: 600u64,
+        heartbeat_ms: 100u64,
+        quorum_timeout_ms: 1500u64,
+        jitter_seed: seed + 5u64,
+        min_delay_ms: 10,
+        max_delay_ms: 30,
+    }
+    let cluster = SimCluster.new(cfg)
+    cluster.run_for(3000, 50)
+    let lid = match SimCluster.current_leader(cluster) {
+        .Some(id) => id,
+        .None => 0u64,
+    }
+    assert lid != 0u64
+    assert SimCluster.propose(mut cluster, "set", "stable=1")
+    cluster.run_for(300, 50)
+    let hash_before = SimCluster.state_hash(cluster, lid)
+    let commit_before = SimCluster.status(cluster, lid).commit_index
+    let log_before = SimCluster.status(cluster, lid).last_log_index
+
+    // Choose a survivor that is one of the two followers, isolate both others.
+    let ids = cluster.node_ids.clone()
+    let survivor_id: u64 = 0u64
+    for id in ids {
+        if id != lid {
+            survivor_id = id
+        }
+    }
+    let survivor = survivor_id
+    // Isolate every node except survivor.
+    let ids2 = cluster.node_ids.clone()
+    for id in ids2 {
+        if id != survivor {
+            SimCluster.partition_isolate(mut cluster, id)
+        }
+    }
+    cluster.run_for(2500, 50)
+    assert SimCluster.is_degraded_minority(cluster, survivor)
+    assert SimCluster.mode(cluster, survivor) == .DegradedMinority
+    // Survivor log is not corrupted and proposals are rejected.
+    let hash_after = SimCluster.state_hash(cluster, survivor)
+    assert SimCluster.status(cluster, survivor).commit_index == commit_before
+    assert SimCluster.status(cluster, survivor).last_log_index == log_before
+    assert SimCluster.propose_escalation_on(mut cluster, survivor, "inc-q", 1u64) == false
+    let hash_after_propose = SimCluster.state_hash(cluster, survivor)
+    assert hash_after == hash_after_propose
+    // Fail-operational critical alert dispatched in degraded mode.
+    assert cluster.notifier.critical_alerts_accepted >= 1u64
+
+    SimCluster.heal_all(mut cluster)
+    cluster.run_for(4000, 50)
+    assert SimCluster.mode(cluster, survivor) == .Normal
+    let new_leader = SimCluster.current_leader(cluster)
+    assert new_leader.is_some()
+    assert SimCluster.propose(mut cluster, "set", "recovered=1")
+    cluster.run_for(500, 50)
+    let leaders = SimCluster.status(cluster, survivor).commit_index
+    assert leaders > commit_before
+    let _ = hash_before
+}
+
+test "dst normal 3-node convergence across seeds" (seed: u64) {
+    let cfg = SimConfig {
+        seed: seed + 1u64,
+        node_count: 3u64,
+        election_timeout_ms: 600u64,
+        heartbeat_ms: 100u64,
+        quorum_timeout_ms: 3000u64,
+        jitter_seed: 17u64,
+        min_delay_ms: 10,
+        max_delay_ms: 40,
+    }
+    let cluster = SimCluster.new(cfg)
+    cluster.run_for(3000, 50)
+    let leader = SimCluster.current_leader(cluster)
+    assert leader.is_some()
+    let lid = match leader { .Some(id) => id, .None => 0u64 }
+    let n = 1u64 + (seed % 5u64)
+    let i = 0u64
+    while i < n {
+        let key = "k${i}"
+        let payload = "${key}=v${i}"
+        assert SimCluster.propose(mut cluster, "set", payload)
+        cluster.run_for(120, 30)
+        i = i + 1u64
+    }
+    cluster.run_for(1500, 50)
+    let expected = SimCluster.state_hash(cluster, lid)
+    let ids = cluster.node_ids.clone()
+    for id in ids {
+        assert SimCluster.state_hash(cluster, id) == expected
+        assert SimCluster.status(cluster, id).commit_index == SimCluster.status(cluster, lid).commit_index
+        assert SimCluster.role(cluster, id) == .Follower || id == lid
+    }
+    assert cluster.notifier.critical_alerts_accepted == 0u64
+}
+
+test "dst leader crash election and escalation completes without missing a step" (seed: u64) {
+    let cfg = SimConfig {
+        seed: seed + 23u64,
+        node_count: 3u64,
+        election_timeout_ms: 600u64,
+        heartbeat_ms: 100u64,
+        quorum_timeout_ms: 3000u64,
+        jitter_seed: seed + 21u64,
+        min_delay_ms: 10,
+        max_delay_ms: 35,
+    }
+    let cluster = SimCluster.new(cfg)
+    cluster.run_for(3000, 50)
+    let old_leader = match SimCluster.current_leader(cluster) {
+        .Some(id) => id,
+        .None => 0u64,
+    }
+    assert old_leader != 0u64
+    assert SimCluster.propose_escalation(mut cluster, "inc-1", 1u64)
+    cluster.run_for(500, 50)
+    let ids = cluster.node_ids.clone()
+    for id in ids {
+        let esc = SimCluster.applied_escalations(cluster, id)
+        assert esc.len() == 1u64
+        assert esc[0] == "inc-1:step:1"
+    }
+    SimCluster.crash_node(mut cluster, old_leader)
+    cluster.run_for(3000, 50)
+    let new_leader = match SimCluster.current_leader(cluster) {
+        .Some(id) => id,
+        .None => 0u64,
+    }
+    assert new_leader != 0u64
+    assert new_leader != old_leader
+    assert SimCluster.term(cluster, new_leader) > SimCluster.term(cluster, old_leader)
+    assert SimCluster.propose_escalation(mut cluster, "inc-1", 2u64)
+    cluster.run_for(500, 50)
+    assert SimCluster.propose_escalation(mut cluster, "inc-1", 3u64)
+    cluster.run_for(1000, 50)
+    let ids2 = cluster.node_ids.clone()
+    for id in ids2 {
+        if id != old_leader {
+            let esc = SimCluster.applied_escalations(cluster, id)
+            assert esc.len() == 3u64
+            assert esc[0] == "inc-1:step:1"
+            assert esc[1] == "inc-1:step:2"
+            assert esc[2] == "inc-1:step:3"
+        }
+    }
+    // Accepted escalation notifications are exact-once for all three steps.
+    let accepted_keys: Vec<str> = []
+    for a in cluster.notifier.attempts {
+        if a.accepted && a.kind == "escalation" {
+            if !accepted_keys.contains(a.key) {
+                accepted_keys.push(a.key.clone())
+            }
+        }
+    }
+    assert accepted_keys.len() == 3u64
+    // Restart crashed node and verify it catches up from persisted state.
+    SimCluster.restart_node(mut cluster, old_leader)
+    cluster.run_for(2000, 50)
+    let esc_old = SimCluster.applied_escalations(cluster, old_leader)
+    assert esc_old.len() == 3u64
+    let live_leader_hash = SimCluster.state_hash(cluster, new_leader)
+    assert SimCluster.state_hash(cluster, old_leader) == live_leader_hash
+}
+
+test "dst zombie leader stale term rejected and zero duplicate alerts after ack" (seed: u64) {
+    let cfg = SimConfig {
+        seed: seed + 31u64,
+        node_count: 3u64,
+        election_timeout_ms: 600u64,
+        heartbeat_ms: 100u64,
+        quorum_timeout_ms: 2000u64,
+        jitter_seed: seed + 29u64,
+        min_delay_ms: 10,
+        max_delay_ms: 30,
+    }
+    let cluster = SimCluster.new(cfg)
+    cluster.run_for(3000, 50)
+    let old_leader = match SimCluster.current_leader(cluster) {
+        .Some(id) => id,
+        .None => 0u64,
+    }
+    assert old_leader != 0u64
+    assert SimCluster.propose_escalation(mut cluster, "inc-z", 1u64)
+    cluster.run_for(500, 50)
+    let payload1 = escalation_payload("inc-z", 1u64)
+    let key1 = notification_key("escalation", payload1)
+    assert cluster.notifier.attempts.len() > 0u64
+    let accepted1 = false
+    for a in cluster.notifier.attempts {
+        if a.accepted && a.key == key1 {
+            assert a.term == 1u64
+            accepted1 = true
+        }
+    }
+    assert accepted1
+    SimCluster.ack_key(mut cluster, key1)
+    assert cluster.notifier.is_acked(key1)
+
+    // Partition old leader; remaining two elect a new leader at a higher term.
+    SimCluster.partition_isolate(mut cluster, old_leader)
+    cluster.run_for(2500, 50)
+    let new_leader = match SimCluster.current_leader(cluster) {
+        .Some(id) => id,
+        .None => 0u64,
+    }
+    assert new_leader != 0u64
+    assert new_leader != old_leader
+    assert SimCluster.term(cluster, new_leader) > SimCluster.term(cluster, old_leader)
+    // New leader commits a new escalation in the higher term.
+    assert SimCluster.propose_escalation(mut cluster, "inc-z", 2u64)
+    cluster.run_for(500, 50)
+    let payload2 = escalation_payload("inc-z", 2u64)
+    let key2 = notification_key("escalation", payload2)
+    let accepted2 = false
+    for a in cluster.notifier.attempts {
+        if a.accepted && a.key == key2 {
+            accepted2 = true
+        }
+    }
+    assert accepted2
+
+    // Zombie leader (still at old term) attempts to dispatch a fresh alert.
+    let zombie_new_key = notification_key("escalation", escalation_payload("inc-z", 99u64))
+    let zombie_accepted = SimCluster.attempt_dispatch(mut cluster, old_leader, zombie_new_key, "escalation")
+    assert !zombie_accepted
+    // And retrying the already-ACKed alert never duplicates.
+    let dup_accepted = SimCluster.attempt_dispatch(mut cluster, old_leader, key1, "escalation")
+    assert !dup_accepted
+    SimCluster.heal_all(mut cluster)
+    cluster.run_for(2000, 50)
+    let first_alert_accepted = 0u64
+    for a in cluster.notifier.attempts {
+        if a.accepted && a.key == key1 {
+            first_alert_accepted = first_alert_accepted + 1u64
+        }
+    }
+    assert first_alert_accepted == 1u64
+    assert cluster.notifier.is_acked(key1)
+    // Fencing ledger retains monotonic max term.
+    assert cluster.notifier.last_term() >= 2u64
+}
+
+test "dst snapshot compaction and isolated follower catch-up" (seed: u64) {
+    let cfg = SimConfig {
+        seed: seed + 41u64,
+        node_count: 3u64,
+        election_timeout_ms: 600u64,
+        heartbeat_ms: 100u64,
+        quorum_timeout_ms: 20000u64,
+        snapshot_threshold: 6u64,
+        jitter_seed: seed + 37u64,
+        min_delay_ms: 10,
+        max_delay_ms: 30,
+    }
+    let cluster = SimCluster.new(cfg)
+    cluster.run_for(3000, 50)
+    let leader = match SimCluster.current_leader(cluster) {
+        .Some(id) => id,
+        .None => 0u64,
+    }
+    assert leader != 0u64
+    // Isolate the highest non-leader id as the lagging follower.
+    let lagging: u64 = 0u64
+    let ids = cluster.node_ids.clone()
+    for id in ids {
+        if id != leader {
+            lagging = id
+        }
+    }
+    assert lagging != 0u64
+    SimCluster.partition_isolate(mut cluster, lagging)
+    let lag_hash = SimCluster.state_hash(cluster, lagging)
+
+    let i = 0u64
+    while i < 14u64 {
+        let key = "k${i}"
+        let payload = "${key}=v${i}"
+        assert SimCluster.propose(mut cluster, "set", payload)
+        cluster.run_for(80, 20)
+        i = i + 1u64
+    }
+    cluster.run_for(1000, 50)
+    assert cluster.compaction_count > 0u64
+    let leader_status = SimCluster.status(cluster, leader)
+    assert leader_status.snapshot_index > 0u64
+    assert leader_status.commit_index > leader_status.snapshot_index
+    assert SimCluster.state_hash(cluster, lagging) == lag_hash
+    assert cluster.snapshot_installs == 0u64
+
+    SimCluster.heal_all(mut cluster)
+    cluster.run_for(3000, 50)
+    assert cluster.snapshot_installs > 0u64
+    let expected = SimCluster.state_hash(cluster, leader)
+    let ids2 = cluster.node_ids.clone()
+    for id in ids2 {
+        assert SimCluster.state_hash(cluster, id) == expected
+        assert SimCluster.applied_index(cluster, id) == SimCluster.applied_index(cluster, leader)
+    }
+    assert SimCluster.kv_get(cluster, lagging, "k13") == .Some("v13")
+}
+
+test "dst deterministic trace hash self-check" {
+    let cfg = SimConfig {
+        seed: 99u64,
+        node_count: 3u64,
+        election_timeout_ms: 500u64,
+        heartbeat_ms: 100u64,
+        quorum_timeout_ms: 2500u64,
+        jitter_seed: 43u64,
+        min_delay_ms: 10,
+        max_delay_ms: 50,
+        drop_percent: 0u64,
+        duplicate_percent: 0u64,
+    }
+    let c1 = SimCluster.new(cfg.clone())
+    c1.run_for(2500, 50)
+    let l1 = match SimCluster.current_leader(c1) { .Some(id) => id, .None => 0u64 }
+    assert l1 != 0u64
+    SimCluster.propose_escalation(mut c1, "inc-det", 1u64)
+    c1.run_for(400, 50)
+    SimCluster.partition_isolate(mut c1, l1)
+    c1.run_for(1500, 50)
+    SimCluster.heal_all(mut c1)
+    c1.run_for(1500, 50)
+    let trace1 = c1.trace_hash
+
+    let c2 = SimCluster.new(cfg.clone())
+    c2.run_for(2500, 50)
+    let l2 = match SimCluster.current_leader(c2) { .Some(id) => id, .None => 0u64 }
+    assert l2 == l1
+    SimCluster.propose_escalation(mut c2, "inc-det", 1u64)
+    c2.run_for(400, 50)
+    SimCluster.partition_isolate(mut c2, l2)
+    c2.run_for(1500, 50)
+    SimCluster.heal_all(mut c2)
+    c2.run_for(1500, 50)
+    let trace2 = c2.trace_hash
+    assert trace1 == trace2
+}
+
+test "c2 last_applied advances only after mark_applied and reset re-emits" {
+    let single_peers: Vec<u64> = []
+    single_peers.push(1u64)
+    let cfg = RaftConfig { node_id: 1u64, peer_ids: single_peers }
+    let node = RaftNode.new(cfg, 0)
+    let e1 = node.step(.Tick { now_ms: 5000 })
+    assert node.is_leader()
+    assert node.commit_index() == 1u64
+    assert node.last_applied() == 0u64
+    assert has_apply(e1)
+    node.mark_applied(1u64)
+    assert node.last_applied() == 1u64
+
+    let e2 = node.step(.Propose { kind: "set", payload_json: "a=1" })
+    assert node.commit_index() == 2u64
+    assert node.last_applied() == 1u64
+    assert has_apply(e2)
+    // Simulate application failure: reset applying horizon and re-emit on next step.
+    node.reset_applying_to_applied()
+    let e3 = node.step(.Tick { now_ms: 5010 })
+    assert node.last_applied() == 1u64
+    assert has_apply(e3)
+    let _ = node.step(.Applied { up_to_index: 2u64 })
+    assert node.last_applied() == 2u64
+    assert node.last_applied() == node.commit_index()
+    assert node.entry_term(1u64) == .Some(1u64)
+    assert node.entry_term(2u64) == .Some(1u64)
+    assert node.entry_term(3u64) == .None
+}
+
+test "h4 obsolete snapshots rejected and conflicting suffix dropped" {
+    let entries: Vec<LogEntry> = []
+    entries.push(test_entry(1u64, 1u64, "set", "a=1"))
+    entries.push(test_entry(2u64, 1u64, "set", "b=2"))
+    entries.push(test_entry(3u64, 2u64, "set", "c=3"))
+    entries.push(test_entry(4u64, 2u64, "set", "d=4"))
+    let hs = RaftHardState {
+        current_term: 2u64,
+        voted_for: .None,
+        snapshot_index: 0u64,
+        snapshot_term: 0u64,
+    }
+    let node = RaftNode.restore(cfg3(2u64), hs.clone(), entries, 4u64, 0)
+    let req = InstallSnapshotReq {
+        term: 2u64,
+        leader_id: 1u64,
+        last_included_index: 4u64,
+        last_included_term: 2u64,
+        state_hash: "hash-4",
+        data_json: "snap-4",
+    }
+    let fx = node.step(.Message { from: 1u64, msg: .InstallSnapshot(req) })
+    let got_local = false
+    let got_reply = false
+    for e in fx {
+        match e {
+            .InstallSnapshotLocal { meta: _, data_json: _, retain_matching_suffix: _ } => {
+                got_local = true
+            },
+            .Send { to: _, msg } => {
+                match msg {
+                    .InstallSnapshotReply(resp) => {
+                        assert resp.term == 2u64
+                        assert resp.follower_id == 2u64
+                        assert resp.applied_index == 4u64
+                        got_reply = true
+                    },
+                    _ => {}
+                }
+            },
+            _ => {}
+        }
+    }
+    assert !got_local
+    assert got_reply
+    assert node.status().snapshot_index == 0u64
+    assert node.status().commit_index == 4u64
+    assert node.log_len() == 4u64
+    assert node.last_applied() == 4u64
+
+    // Snapshot index exceeds commit/applied; entry at that index has a different
+    // term so the existing suffix must be dropped instead of retained.
+    let old_entries: Vec<LogEntry> = []
+    old_entries.push(test_entry(1u64, 1u64, "set", "a=1"))
+    old_entries.push(test_entry(2u64, 1u64, "set", "b=2"))
+    old_entries.push(test_entry(3u64, 1u64, "set", "c-old"))
+    old_entries.push(test_entry(4u64, 1u64, "set", "d-old"))
+    let follower = RaftNode.restore(cfg3(2u64), hs, old_entries, 1u64, 0)
+    let req2 = InstallSnapshotReq {
+        term: 2u64,
+        leader_id: 1u64,
+        last_included_index: 3u64,
+        last_included_term: 2u64,
+        state_hash: "hash-3",
+        data_json: "snap-3",
+    }
+    let fx2 = follower.step(.Message { from: 1u64, msg: .InstallSnapshot(req2) })
+    let retained: bool = true
+    let got_local2 = false
+    for e in fx2 {
+        match e {
+            .InstallSnapshotLocal { meta, data_json: _, retain_matching_suffix } => {
+                assert meta.last_included_index == 3u64
+                assert meta.last_included_term == 2u64
+                retained = retain_matching_suffix
+                got_local2 = true
+            },
+            _ => {}
+        }
+    }
+    assert got_local2
+    assert !retained
+    assert follower.status().snapshot_index == 3u64
+    assert follower.status().snapshot_term == 2u64
+    assert follower.log_len() == 0u64
+    assert follower.commit_index() == 3u64
+    assert follower.last_applied() == 1u64
+    assert follower.entry_term(3u64) == .Some(2u64)
+    assert follower.entry_term(2u64) == .None
+    follower.mark_applied(3u64)
+    assert follower.last_applied() == 3u64
+}
+
+test "h5 non-member and spoofed rpc replies cannot win elections or leases" {
+    let cand = RaftNode.new(cfg3(1u64), 0)
+    let _ = cand.step(.Tick { now_ms: 5000 })
+    assert cand.role() == .PreCandidate
+    let f_non = cand.step(.Message {
+        from: 99u64,
+        msg: .RequestVoteReply(RequestVoteResp {
+            term: 0u64,
+            voter_id: 99u64,
+            vote_granted: true,
+            pre_vote: true,
+        }),
+    })
+    assert f_non.len() == 0u64
+    assert cand.role() == .PreCandidate
+    assert cand.current_term() == 0u64
+
+    let _ = cand.step(.Message {
+        from: 2u64,
+        msg: .RequestVoteReply(RequestVoteResp {
+            term: 0u64,
+            voter_id: 99u64,
+            vote_granted: true,
+            pre_vote: true,
+        }),
+    })
+    assert cand.role() == .PreCandidate
+    assert cand.current_term() == 0u64
+
+    let _ = cand.step(.Message {
+        from: 2u64,
+        msg: .RequestVoteReply(RequestVoteResp {
+            term: 0u64,
+            voter_id: 2u64,
+            vote_granted: true,
+            pre_vote: true,
+        }),
+    })
+    assert cand.role() == .Candidate
+    assert cand.current_term() == 1u64
+
+    let _ = cand.step(.Message {
+        from: 99u64,
+        msg: .RequestVoteReply(RequestVoteResp {
+            term: 1u64,
+            voter_id: 99u64,
+            vote_granted: true,
+            pre_vote: false,
+        }),
+    })
+    assert !cand.is_leader()
+    let _ = cand.step(.Message {
+        from: 2u64,
+        msg: .RequestVoteReply(RequestVoteResp {
+            term: 1u64,
+            voter_id: 3u64,
+            vote_granted: true,
+            pre_vote: false,
+        }),
+    })
+    assert !cand.is_leader()
+    let _ = cand.step(.Message {
+        from: 2u64,
+        msg: .RequestVoteReply(RequestVoteResp {
+            term: 1u64,
+            voter_id: 2u64,
+            vote_granted: true,
+            pre_vote: false,
+        }),
+    })
+    assert cand.is_leader()
+    assert cand.is_member(1u64)
+    assert cand.is_member(2u64)
+    assert !cand.is_member(99u64)
+
+    let leader = RaftNode.new(cfg3(1u64), 0)
+    let _ = leader.step(.Tick { now_ms: 5000 })
+    let _ = leader.step(.Message {
+        from: 2u64,
+        msg: .RequestVoteReply(RequestVoteResp { term: 0u64, voter_id: 2u64, vote_granted: true, pre_vote: true }),
+    })
+    let _ = leader.step(.Message {
+        from: 2u64,
+        msg: .RequestVoteReply(RequestVoteResp { term: 1u64, voter_id: 2u64, vote_granted: true, pre_vote: false }),
+    })
+    assert leader.is_leader()
+    let f_ignored = leader.step(.Message {
+        from: 99u64,
+        msg: .AppendEntriesReply(AppendEntriesResp {
+            term: 1u64,
+            follower_id: 99u64,
+            success: true,
+            match_index: 1u64,
+        }),
+    })
+    assert f_ignored.len() == 0u64
+    let _ = leader.step(.Message {
+        from: 2u64,
+        msg: .AppendEntriesReply(AppendEntriesResp {
+            term: 1u64,
+            follower_id: 3u64,
+            success: true,
+            match_index: 1u64,
+        }),
+    })
+    assert leader.commit_index() == 0u64
+}
+
+test "h6 read index waits for current term commit and fresh successful round ack" {
+    let leader = RaftNode.new(cfg3(1u64), 0)
+    let _ = leader.step(.Tick { now_ms: 5000 })
+    let _ = leader.step(.Message {
+        from: 2u64,
+        msg: .RequestVoteReply(RequestVoteResp { term: 0u64, voter_id: 2u64, vote_granted: true, pre_vote: true }),
+    })
+    let _ = leader.step(.Message {
+        from: 2u64,
+        msg: .RequestVoteReply(RequestVoteResp { term: 1u64, voter_id: 2u64, vote_granted: true, pre_vote: false }),
+    })
+    assert leader.is_leader()
+    assert !leader.leader_has_committed_current_term()
+    assert !leader.status().leader_committed_current_term
+
+    let fx = leader.step(.ReadIndex { req_id: 42u64 })
+    let ready_early = false
+    let round_seen: u64 = 0u64
+    for e in fx {
+        match e {
+            .ReadIndexReady { req_id: _, read_index: _ } => {
+                ready_early = true
+            },
+            .Send { to: _, msg } => {
+                match msg {
+                    .AppendEntries(req) => {
+                        if req.read_round > 0u64 {
+                            round_seen = req.read_round
+                        }
+                    },
+                    _ => {}
+                }
+            },
+            _ => {}
+        }
+    }
+    assert !ready_early
+    assert round_seen > 0u64
+
+    let fx_fail = leader.step(.Message {
+        from: 2u64,
+        msg: .AppendEntriesReply(AppendEntriesResp {
+            term: 1u64,
+            follower_id: 2u64,
+            success: false,
+            match_index: 0u64,
+            conflict_term: 0u64,
+            conflict_index: 1u64,
+            read_round: round_seen,
+        }),
+    })
+    let ready_after_fail = false
+    for e in fx_fail {
+        match e {
+            .ReadIndexReady { req_id: _, read_index: _ } => {
+                ready_after_fail = true
+            },
+            _ => {}
+        }
+    }
+    assert !ready_after_fail
+    assert leader.commit_index() == 0u64
+    assert !leader.leader_has_committed_current_term()
+
+    let fx_ok = leader.step(.Message {
+        from: 2u64,
+        msg: .AppendEntriesReply(AppendEntriesResp {
+            term: 1u64,
+            follower_id: 2u64,
+            success: true,
+            match_index: 1u64,
+            conflict_term: 0u64,
+            conflict_index: 0u64,
+            read_round: round_seen,
+        }),
+    })
+    let ready_ok = false
+    let read_idx: u64 = 0u64
+    for e in fx_ok {
+        match e {
+            .ReadIndexReady { req_id, read_index } => {
+                assert req_id == 42u64
+                read_idx = read_index
+                ready_ok = true
+            },
+            _ => {}
+        }
+    }
+    assert ready_ok
+    assert read_idx == 1u64
+    assert leader.leader_has_committed_current_term()
+    assert leader.status().leader_committed_current_term
+    assert leader.last_applied() == 0u64
+    leader.mark_applied(1u64)
+    assert leader.last_applied() == 1u64
+
+    // Age out the lease, then require a fresh round ack for the next read.
+    let _ = leader.step(.Tick { now_ms: 6200 })
+    let fx2 = leader.step(.ReadIndex { req_id: 43u64 })
+    let round2: u64 = 0u64
+    let ready2_early = false
+    for e in fx2 {
+        match e {
+            .ReadIndexReady { req_id: _, read_index: _ } => {
+                ready2_early = true
+            },
+            .Send { to: _, msg } => {
+                match msg {
+                    .AppendEntries(req) => {
+                        if req.read_round > round2 {
+                            round2 = req.read_round
+                        }
+                    },
+                    _ => {}
+                }
+            },
+            _ => {}
+        }
+    }
+    assert !ready2_early
+    assert round2 > round_seen
+    let fx2_fail = leader.step(.Message {
+        from: 2u64,
+        msg: .AppendEntriesReply(AppendEntriesResp {
+            term: 1u64,
+            follower_id: 2u64,
+            success: false,
+            match_index: 1u64,
+            conflict_term: 0u64,
+            conflict_index: 1u64,
+            read_round: round2,
+        }),
+    })
+    let ready2_fail = false
+    for e in fx2_fail {
+        match e {
+            .ReadIndexReady { req_id: _, read_index: _ } => {
+                ready2_fail = true
+            },
+            _ => {}
+        }
+    }
+    assert !ready2_fail
+    let fx2_ok = leader.step(.Message {
+        from: 2u64,
+        msg: .AppendEntriesReply(AppendEntriesResp {
+            term: 1u64,
+            follower_id: 2u64,
+            success: true,
+            match_index: 1u64,
+            conflict_term: 0u64,
+            conflict_index: 0u64,
+            read_round: round2,
+        }),
+    })
+    let ready2_ok = false
+    for e in fx2_ok {
+        match e {
+            .ReadIndexReady { req_id, read_index } => {
+                assert req_id == 43u64
+                assert read_index == 1u64
+                ready2_ok = true
+            },
+            _ => {}
+        }
+    }
+    assert ready2_ok
+}
+
+test "h6 failed append replies do not extend leader lease" {
+    let leader = RaftNode.new(cfg3(1u64), 0)
+    let _ = leader.step(.Tick { now_ms: 5000 })
+    let _ = leader.step(.Message {
+        from: 2u64,
+        msg: .RequestVoteReply(RequestVoteResp { term: 0u64, voter_id: 2u64, vote_granted: true, pre_vote: true }),
+    })
+    let _ = leader.step(.Message {
+        from: 2u64,
+        msg: .RequestVoteReply(RequestVoteResp { term: 1u64, voter_id: 2u64, vote_granted: true, pre_vote: false }),
+    })
+    assert leader.is_leader()
+    let _ = leader.step(.Tick { now_ms: 6000 })
+    let _ = leader.step(.Message {
+        from: 2u64,
+        msg: .AppendEntriesReply(AppendEntriesResp {
+            term: 1u64,
+            follower_id: 2u64,
+            success: false,
+            match_index: 0u64,
+            conflict_term: 0u64,
+            conflict_index: 1u64,
+        }),
+    })
+    // quorum_timeout_ms is 3000: without lease extension at 6000 the leader
+    // steps down at 8900; a failed reply must not keep it alive.
+    let _ = leader.step(.Tick { now_ms: 8900 })
+    assert !leader.is_leader()
+    assert leader.is_degraded_minority()
+    leader.set_fence_epoch(9u64)
+    assert leader.fence_epoch() == 9u64
+    leader.set_fence_epoch(2u64)
+    assert leader.fence_epoch() == 9u64
+}
+
+test "h6 delayed old-round append reply cannot extend lease or satisfy fresh read index" {
+    let leader = RaftNode.new(cfg3(1u64), 0)
+    let _ = leader.step(.Tick { now_ms: 5000 })
+    let _ = leader.step(.Message {
+        from: 2u64,
+        msg: .RequestVoteReply(RequestVoteResp { term: 0u64, voter_id: 2u64, vote_granted: true, pre_vote: true }),
+    })
+    let _ = leader.step(.Message {
+        from: 2u64,
+        msg: .RequestVoteReply(RequestVoteResp { term: 1u64, voter_id: 2u64, vote_granted: true, pre_vote: false }),
+    })
+    assert leader.is_leader()
+
+    let old_round: u64 = 0u64
+    let fx0 = leader.step(.Tick { now_ms: 5100 })
+    for e in fx0 {
+        match e {
+            .Send { to: _, msg } => {
+                match msg {
+                    .AppendEntries(req) => {
+                        if req.read_round > old_round {
+                            old_round = req.read_round
+                        }
+                    },
+                    _ => {}
+                }
+            },
+            _ => {}
+        }
+    }
+    assert old_round > 0u64
+
+    // Advance past election_timeout_ms without any fresh acknowledgement.
+    let _ = leader.step(.Tick { now_ms: 7000 })
+    let fx = leader.step(.ReadIndex { req_id: 42u64 })
+    let required_round: u64 = 0u64
+    let ready_immediate = false
+    for e in fx {
+        match e {
+            .ReadIndexReady { req_id: _, read_index: _ } => {
+                ready_immediate = true
+            },
+            .Send { to: _, msg } => {
+                match msg {
+                    .AppendEntries(req) => {
+                        if req.read_round > required_round {
+                            required_round = req.read_round
+                        }
+                    },
+                    _ => {}
+                }
+            },
+            _ => {}
+        }
+    }
+    assert !ready_immediate
+    assert required_round > old_round
+
+    // Delayed reply carrying the old round must not satisfy the fresh read.
+    let fx_old = leader.step(.Message {
+        from: 2u64,
+        msg: .AppendEntriesReply(AppendEntriesResp {
+            term: 1u64,
+            follower_id: 2u64,
+            success: true,
+            match_index: 1u64,
+            conflict_term: 0u64,
+            conflict_index: 0u64,
+            read_round: old_round,
+        }),
+    })
+    let ready_old = false
+    for e in fx_old {
+        match e {
+            .ReadIndexReady { req_id: _, read_index: _ } => {
+                ready_old = true
+            },
+            _ => {}
+        }
+    }
+    assert !ready_old
+    match leader.peer_last_ack_ms.lookup(2u64) {
+        .Some(ack_ms) => {
+            assert ack_ms == 5100
+            assert ack_ms < 7000
+        },
+        .None => assert false,
+    }
+
+    // Only a reply carrying the required round satisfies the pending read.
+    let fx_new = leader.step(.Message {
+        from: 2u64,
+        msg: .AppendEntriesReply(AppendEntriesResp {
+            term: 1u64,
+            follower_id: 2u64,
+            success: true,
+            match_index: 1u64,
+            conflict_term: 0u64,
+            conflict_index: 0u64,
+            read_round: required_round,
+        }),
+    })
+    let ready_new = false
+    for e in fx_new {
+        match e {
+            .ReadIndexReady { req_id, read_index } => {
+                assert req_id == 42u64
+                assert read_index == 1u64
+                ready_new = true
+            },
+            _ => {}
+        }
+    }
+    assert ready_new
+
+    // Separate leader: a delayed reply whose send time is old must not extend
+    // quorum lease to receipt time. Ack send time 5100 means quorum_timeout 3000
+    // expires at 8100, not 10000.
+    let stale_leader = RaftNode.new(cfg3(1u64), 0)
+    let _ = stale_leader.step(.Tick { now_ms: 5000 })
+    let _ = stale_leader.step(.Message {
+        from: 2u64,
+        msg: .RequestVoteReply(RequestVoteResp { term: 0u64, voter_id: 2u64, vote_granted: true, pre_vote: true }),
+    })
+    let _ = stale_leader.step(.Message {
+        from: 2u64,
+        msg: .RequestVoteReply(RequestVoteResp { term: 1u64, voter_id: 2u64, vote_granted: true, pre_vote: false }),
+    })
+    assert stale_leader.is_leader()
+    let stale_round: u64 = 0u64
+    let fxs = stale_leader.step(.Tick { now_ms: 5100 })
+    for e in fxs {
+        match e {
+            .Send { to: _, msg } => {
+                match msg {
+                    .AppendEntries(req) => {
+                        if req.read_round > stale_round {
+                            stale_round = req.read_round
+                        }
+                    },
+                    _ => {}
+                }
+            },
+            _ => {}
+        }
+    }
+    assert stale_round > 0u64
+    let _ = stale_leader.step(.Tick { now_ms: 7000 })
+    let _ = stale_leader.step(.Message {
+        from: 2u64,
+        msg: .AppendEntriesReply(AppendEntriesResp {
+            term: 1u64,
+            follower_id: 2u64,
+            success: true,
+            match_index: 1u64,
+            conflict_term: 0u64,
+            conflict_index: 0u64,
+            read_round: stale_round,
+        }),
+    })
+    match stale_leader.peer_last_ack_ms.lookup(2u64) {
+        .Some(ack_ms) => {
+            assert ack_ms == 5100
+            assert ack_ms < 7000
+        },
+        .None => assert false,
+    }
+    let _ = stale_leader.step(.Tick { now_ms: 8100 })
+    assert !stale_leader.is_leader()
+}
+
+test "delayed install snapshot reply cannot refresh quorum freshness" {
+    let leader = RaftNode.new(cfg3(1u64), 0)
+    let _ = leader.step(.Tick { now_ms: 5000 })
+    let _ = leader.step(.Message {
+        from: 2u64,
+        msg: .RequestVoteReply(RequestVoteResp {
+            term: 0u64,
+            voter_id: 2u64,
+            vote_granted: true,
+            pre_vote: true,
+        }),
+    })
+    let _ = leader.step(.Message {
+        from: 2u64,
+        msg: .RequestVoteReply(RequestVoteResp {
+            term: 1u64,
+            voter_id: 2u64,
+            vote_granted: true,
+            pre_vote: false,
+        }),
+    })
+    assert leader.is_leader()
+    let _ = leader.step(.Message {
+        from: 2u64,
+        msg: .AppendEntriesReply(AppendEntriesResp {
+            term: 1u64,
+            follower_id: 2u64,
+            success: true,
+            match_index: 1u64,
+            conflict_term: 0u64,
+            conflict_index: 0u64,
+            read_round: 0u64,
+        }),
+    })
+    match leader.peer_last_ack_ms.lookup(2u64) {
+        .Some(ack_ms) => assert ack_ms == 5000,
+        .None => assert false,
+    }
+    assert leader.last_quorum_contact_ms == 5000
+
+    // Newer unanswered heartbeat and snapshot attempts precede the delayed reply.
+    let _ = leader.step(.Tick { now_ms: 5200 })
+    let _ = leader.step(.SnapshotReady {
+        to: 2u64,
+        meta: SnapshotMeta {
+            last_included_index: 1u64,
+            last_included_term: 1u64,
+            state_hash: "snap-hash-1",
+        },
+        data_json: "snapshot-1",
+    })
+    let _ = leader.step(.Tick { now_ms: 6500 })
+    let _ = leader.step(.Message {
+        from: 2u64,
+        msg: .InstallSnapshotReply(InstallSnapshotResp {
+            term: 1u64,
+            follower_id: 2u64,
+            success: true,
+            match_index: 1u64,
+            applied_index: 1u64,
+        }),
+    })
+    assert leader.is_leader()
+    match leader.peer_last_ack_ms.lookup(2u64) {
+        .Some(ack_ms) => assert ack_ms == 5000,
+        .None => assert false,
+    }
+    assert leader.last_quorum_contact_ms == 5000
+
+    // Quorum freshness expired at 5000 + 3000 despite the delayed snapshot reply.
+    let _ = leader.step(.Tick { now_ms: 8000 })
+    assert !leader.is_leader()
+    assert leader.is_degraded_minority()
+}
+
+test "sim aborts rejected snapshot effect batch without persist or reply" {
+    let cfg = SimConfig {
+        seed: 19u64,
+        node_count: 3u64,
+        election_timeout_ms: 500u64,
+        heartbeat_ms: 100u64,
+        quorum_timeout_ms: 2500u64,
+        jitter_seed: 7u64,
+        min_delay_ms: 10,
+        max_delay_ms: 30,
+    }
+    let cluster = SimCluster.new(cfg)
+    let sends_before = cluster.network.total_sent
+    let req = InstallSnapshotReq {
+        term: 0u64,
+        leader_id: 1u64,
+        last_included_index: 5u64,
+        last_included_term: 1u64,
+        state_hash: "corrupted-state-hash",
+        data_json: "idx=5;hash=x;kv=a=1",
+    }
+    process_event(mut cluster, 2u64, .Message { from: 1u64, msg: .InstallSnapshot(req) })
+    // The effect batch must abort before PersistHardState and Send(InstallSnapshotReply).
+    assert cluster.network.total_sent == sends_before
+    assert SimCluster.applied_index(cluster, 2u64) == 0u64
+    assert SimCluster.status(cluster, 2u64).last_applied == 0u64
+    assert SimCluster.status(cluster, 2u64).snapshot_index == 0u64
+    match cluster.nodes.get_view(2u64) {
+        .Some(node) => {
+            assert node.hard_state.snapshot_index == 0u64
+            assert node.raft.commit_index() == 0u64
+            assert node.raft.last_applied() == 0u64
+            assert node.raft.applying_index == 0u64
+            assert node.raft.status().snapshot_index == 0u64
+        },
+        .None => assert false,
+    }
+
+    // Retrying the same corrupted snapshot must still be rejected: the
+    // in-memory Raft state rolled back to the last durable checkpoint.
+    let retry = InstallSnapshotReq {
+        term: 0u64,
+        leader_id: 1u64,
+        last_included_index: 5u64,
+        last_included_term: 1u64,
+        state_hash: "corrupted-state-hash",
+        data_json: "idx=5;hash=x;kv=a=1",
+    }
+    process_event(mut cluster, 2u64, .Message { from: 1u64, msg: .InstallSnapshot(retry) })
+    assert cluster.network.total_sent == sends_before
+    assert SimCluster.applied_index(cluster, 2u64) == 0u64
+    assert SimCluster.status(cluster, 2u64).last_applied == 0u64
+    assert SimCluster.status(cluster, 2u64).snapshot_index == 0u64
+    assert SimCluster.status(cluster, 2u64).commit_index == 0u64
+    match cluster.nodes.get_view(2u64) {
+        .Some(node) => {
+            assert node.hard_state.snapshot_index == 0u64
+            assert node.raft.commit_index() == 0u64
+            assert node.raft.last_applied() == 0u64
+            assert node.raft.applying_index == 0u64
+            assert node.raft.status().snapshot_index == 0u64
+        },
+        .None => assert false,
+    }
+}
+
+test "fresh_quorum_ack enforces election window and rejects stale or non-append replies" {
+    let leader = RaftNode.new(cfg3(1u64), 0)
+    assert !leader.status().fresh_quorum_ack
+
+    let _ = leader.step(.Tick { now_ms: 5000 })
+    let _ = leader.step(.Message {
+        from: 2u64,
+        msg: .RequestVoteReply(RequestVoteResp {
+            term: 0u64,
+            voter_id: 2u64,
+            vote_granted: true,
+            pre_vote: true,
+        }),
+    })
+    let _ = leader.step(.Message {
+        from: 2u64,
+        msg: .RequestVoteReply(RequestVoteResp {
+            term: 1u64,
+            voter_id: 2u64,
+            vote_granted: true,
+            pre_vote: false,
+        }),
+    })
+    assert leader.is_leader()
+    // Before current-term commit and peer ack, fresh_quorum_ack must be false.
+    assert !leader.status().fresh_quorum_ack
+
+    // Failed AppendEntriesReply and InstallSnapshotReply must not grant freshness,
+    // even if InstallSnapshotReply advances the commit index to the current-term entry.
+    let _ = leader.step(.Message {
+        from: 2u64,
+        msg: .AppendEntriesReply(AppendEntriesResp {
+            term: 1u64,
+            follower_id: 2u64,
+            success: false,
+            match_index: 0u64,
+            conflict_term: 0u64,
+            conflict_index: 1u64,
+            read_round: 0u64,
+        }),
+    })
+    let _ = leader.step(.Message {
+        from: 2u64,
+        msg: .InstallSnapshotReply(InstallSnapshotResp {
+            term: 1u64,
+            follower_id: 2u64,
+            success: true,
+            match_index: 1u64,
+            applied_index: 1u64,
+        }),
+    })
+    assert leader.leader_has_committed_current_term()
+    assert !leader.status().fresh_quorum_ack
+
+    // Fresh successful AppendEntriesReply commits the current-term entry and grants freshness.
+    let _ = leader.step(.Message {
+        from: 2u64,
+        msg: .AppendEntriesReply(AppendEntriesResp {
+            term: 1u64,
+            follower_id: 2u64,
+            success: true,
+            match_index: 1u64,
+            conflict_term: 0u64,
+            conflict_index: 0u64,
+            read_round: 0u64,
+        }),
+    })
+    assert leader.leader_has_committed_current_term()
+    assert leader.status().fresh_quorum_ack
+
+    // Still strictly inside election_timeout_ms (1000ms): ack_ms=5000, now=5999 -> fresh.
+    let _ = leader.step(.Tick { now_ms: 5999 })
+    assert leader.status().fresh_quorum_ack
+    assert !leader.status().quorum_lost
+
+    // Once election_timeout_ms elapses (now=6000), fresh_quorum_ack drops to false
+    // even though quorum_timeout_ms (3000ms) has not elapsed and quorum_lost is still false.
+    let _ = leader.step(.Tick { now_ms: 6000 })
+    let stale_status = leader.status()
+    assert stale_status.role == .Leader
+    assert !stale_status.quorum_lost
+    assert !stale_status.fresh_quorum_ack
+
+    // Delayed InstallSnapshotReply and failed AppendEntriesReply must not restore freshness.
+    let _ = leader.step(.Message {
+        from: 2u64,
+        msg: .InstallSnapshotReply(InstallSnapshotResp {
+            term: 1u64,
+            follower_id: 2u64,
+            success: true,
+            match_index: 1u64,
+            applied_index: 1u64,
+        }),
+    })
+    let _ = leader.step(.Message {
+        from: 2u64,
+        msg: .AppendEntriesReply(AppendEntriesResp {
+            term: 1u64,
+            follower_id: 2u64,
+            success: false,
+            match_index: 1u64,
+            conflict_term: 0u64,
+            conflict_index: 1u64,
+            read_round: 0u64,
+        }),
+    })
+    let after_noise = leader.status()
+    assert after_noise.role == .Leader
+    assert !after_noise.quorum_lost
+    assert !after_noise.fresh_quorum_ack
+}
+
+test "real RequestVote rejected without term bump while follower election lease is active" {
+    // Adversarial interleaving (#2): candidate 3 obtains a PreVote from follower 2 BEFORE
+    // leader 1's heartbeat arrives; then leader 1's heartbeat refreshes follower 2's election
+    // lease; then candidate 3's real RequestVote(term=2) arrives inside election_timeout_ms.
+    // Follower 2 MUST reject the real vote AND keep current_term == 1 until election_timeout_ms expires!
+    let follower = RaftNode.new(cfg3(2u64), 1_000)
+
+    // 1. Pre-vote from candidate 3 arrives before follower 2 has heard from any leader -> granted.
+    let pv_effs = follower.step(.Message {
+        from: 3u64,
+        msg: .RequestVote(RequestVoteReq {
+            term: 2u64,
+            candidate_id: 3u64,
+            last_log_index: 1u64,
+            last_log_term: 1u64,
+            pre_vote: true,
+        }),
+    })
+    let pv_granted = false
+    for e in pv_effs {
+        if e is .Send { to: 3u64, msg: .RequestVoteReply(rep) } {
+            pv_granted = rep.pre_vote && rep.vote_granted
+        }
+    }
+    assert pv_granted
+
+    // 2. Leader 1's heartbeat (term 1) arrives at t=1_100 and establishes follower 2's election lease.
+    let _ = follower.step(.Tick { now_ms: 1_100 })
+    let _ = follower.step(.Message {
+        from: 1u64,
+        msg: .AppendEntries(AppendEntriesReq {
+            term: 1u64,
+            leader_id: 1u64,
+            prev_log_index: 0u64,
+            prev_log_term: 0u64,
+            entries: [],
+            leader_commit: 0u64,
+            read_round: 1u64,
+        }),
+    })
+    assert follower.status().current_term == 1u64
+
+    // 3. At t=1_500 (still inside 1_000ms lease), candidate 3 sends real RequestVote(term=2).
+    // Follower 2 MUST reject AND MUST NOT adopt term 2!
+    let _ = follower.step(.Tick { now_ms: 1_500 })
+    let rv_effs = follower.step(.Message {
+        from: 3u64,
+        msg: .RequestVote(RequestVoteReq {
+            term: 2u64,
+            candidate_id: 3u64,
+            last_log_index: 1u64,
+            last_log_term: 1u64,
+            pre_vote: false,
+        }),
+    })
+    let rv_rejected = false
+    for e in rv_effs {
+        if e is .Send { to: 3u64, msg: .RequestVoteReply(rep) } {
+            rv_rejected = !rep.pre_vote && !rep.vote_granted && rep.term == 1u64
+        }
+    }
+    assert rv_rejected
+    assert follower.status().current_term == 1u64
+
+    // 4. Once election_timeout_ms elapses (t=2_150, >= 1_100 + 1_000), lease expires and real vote IS granted.
+    let _ = follower.step(.Tick { now_ms: 2_150 })
+    let rv2_effs = follower.step(.Message {
+        from: 3u64,
+        msg: .RequestVote(RequestVoteReq {
+            term: 2u64,
+            candidate_id: 3u64,
+            last_log_index: 1u64,
+            last_log_term: 1u64,
+            pre_vote: false,
+        }),
+    })
+    let rv2_granted = false
+    for e in rv2_effs {
+        if e is .Send { to: 3u64, msg: .RequestVoteReply(rep) } {
+            rv2_granted = !rep.pre_vote && rep.vote_granted && rep.term == 2u64
+        }
+    }
+    assert rv2_granted
+    assert follower.status().current_term == 2u64
+}
+
+test "delayed higher-term vote reply preserves election holdoff and restart enforces conservative holdoff" {
+    // Part A (#2): Delayed higher-term RequestVoteReply arrives while follower holds an active
+    // election lease from leader 1 -> adopting higher term MUST NOT clear `last_leader_heard_ms`,
+    // so a subsequent RequestVote inside `election_timeout_ms` is still rejected!
+    let follower = RaftNode.new(cfg3(2u64), 1_000)
+    let _ = follower.step(.Tick { now_ms: 1_100 })
+    let _ = follower.step(.Message {
+        from: 1u64,
+        msg: .AppendEntries(AppendEntriesReq {
+            term: 1u64,
+            leader_id: 1u64,
+            prev_log_index: 0u64,
+            prev_log_term: 0u64,
+            entries: [],
+            leader_commit: 0u64,
+            read_round: 1u64,
+        }),
+    })
+    assert follower.status().current_term == 1u64
+
+    // Delayed higher-term vote reply arrives at t=1_300 -> bumps term to 2, MUST keep holdoff!
+    let _ = follower.step(.Tick { now_ms: 1_300 })
+    let _ = follower.step(.Message {
+        from: 3u64,
+        msg: .RequestVoteReply(RequestVoteResp {
+            term: 2u64,
+            voter_id: 3u64,
+            vote_granted: false,
+            pre_vote: false,
+        }),
+    })
+    assert follower.status().current_term == 2u64
+
+    // Real RequestVote(term=2) at t=1_500 (still inside 1_000ms holdoff from t=1_100) -> MUST be rejected!
+    let _ = follower.step(.Tick { now_ms: 1_500 })
+    let rv_effs = follower.step(.Message {
+        from: 3u64,
+        msg: .RequestVote(RequestVoteReq {
+            term: 2u64,
+            candidate_id: 3u64,
+            last_log_index: 1u64,
+            last_log_term: 1u64,
+            pre_vote: false,
+        }),
+    })
+    let rejected_after_reply = false
+    for e in rv_effs {
+        if e is .Send { to: 3u64, msg: .RequestVoteReply(rep) } {
+            rejected_after_reply = !rep.pre_vote && !rep.vote_granted
+        }
+    }
+    assert rejected_after_reply
+
+    // Once holdoff expires at t=2_150 (>= 1_100 + 1_000), real vote IS granted.
+    let _ = follower.step(.Tick { now_ms: 2_150 })
+    let rv_ok_effs = follower.step(.Message {
+        from: 3u64,
+        msg: .RequestVote(RequestVoteReq {
+            term: 2u64,
+            candidate_id: 3u64,
+            last_log_index: 1u64,
+            last_log_term: 1u64,
+            pre_vote: false,
+        }),
+    })
+    let granted_after_expiry = false
+    for e in rv_ok_effs {
+        if e is .Send { to: 3u64, msg: .RequestVoteReply(rep) } {
+            granted_after_expiry = !rep.pre_vote && rep.vote_granted
+        }
+    }
+    assert granted_after_expiry
+
+    // Part B (#2): Restarted replica enforces conservative `election_timeout_ms` holdoff!
+    let hs = RaftHardState {
+        current_term: 1u64,
+        voted_for: .Some(1u64),
+        snapshot_index: 0u64,
+        snapshot_term: 0u64,
+    }
+    let restarted = RaftNode.restore(cfg3(2u64), hs, [], 0u64, 5_000)
+
+    // At t=5_500 (inside 1_000ms restart holdoff), real RequestVote(term=2) MUST be rejected without term bump!
+    let _ = restarted.step(.Tick { now_ms: 5_500 })
+    let rst_rej = restarted.step(.Message {
+        from: 3u64,
+        msg: .RequestVote(RequestVoteReq {
+            term: 2u64,
+            candidate_id: 3u64,
+            last_log_index: 1u64,
+            last_log_term: 1u64,
+            pre_vote: false,
+        }),
+    })
+    let restart_holdoff_blocked = false
+    for e in rst_rej {
+        if e is .Send { to: 3u64, msg: .RequestVoteReply(rep) } {
+            restart_holdoff_blocked = !rep.pre_vote && !rep.vote_granted && rep.term == 1u64
+        }
+    }
+    assert restart_holdoff_blocked
+    assert restarted.status().current_term == 1u64
+
+    // At t=6_050 (>= 5_000 + 1_000), restart holdoff expires and real vote IS granted!
+    let _ = restarted.step(.Tick { now_ms: 6_050 })
+    let rst_ok = restarted.step(.Message {
+        from: 3u64,
+        msg: .RequestVote(RequestVoteReq {
+            term: 2u64,
+            candidate_id: 3u64,
+            last_log_index: 1u64,
+            last_log_term: 1u64,
+            pre_vote: false,
+        }),
+    })
+    let restart_granted_after_expiry = false
+    for e in rst_ok {
+        if e is .Send { to: 3u64, msg: .RequestVoteReply(rep) } {
+            restart_granted_after_expiry = !rep.pre_vote && rep.vote_granted && rep.term == 2u64
+        }
+    }
+    assert restart_granted_after_expiry
+    assert restarted.status().current_term == 2u64
+}

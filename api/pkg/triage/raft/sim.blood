@@ -1,0 +1,1146 @@
+namespace triage.raft
+
+// ---------------------------------------------------------------------------
+// Deterministic RNG and hash helpers
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn sim_mix(x: u64) -> u64 {
+    let z = x + 0x9e3779b97f4a7c15u64
+    let z1 = (z ^ (z >> 30u64)) * 0xbf58476d1ce4e5b9u64
+    let z2 = (z1 ^ (z1 >> 27u64)) * 0x94d049bb133111ebu64
+    z2 ^ (z2 >> 31u64)
+}
+
+@overflow(wrap)
+priv fn sim_hash_bytes(seed: u64, s: str) -> u64 {
+    let h = seed
+    let i = 0u64
+    while i < s.len() {
+        h = (h ^ s.byte(i).to_u64()) * 0x100000001b3u64
+        i = i + 1u64
+    }
+    h
+}
+
+pub fn sim_trace_mix(seed: u64, label: str) -> u64 {
+    sim_mix(seed ^ sim_hash_bytes(0xcbf29ce484222325u64, label))
+}
+
+/// SplitMix64-backed deterministic RNG.
+pub struct SimRng {
+    state: u64,
+}
+
+pub fn SimRng.new(seed: u64) -> SimRng {
+    SimRng { state: sim_mix(seed ^ 0xa5a5a5a5a5a5a5a5u64) }
+}
+
+@overflow(wrap)
+pub fn SimRng.next_u64(mut rng: SimRng) -> u64 {
+    rng.state = rng.state + 0x9e3779b97f4a7c15u64
+    sim_mix(rng.state)
+}
+
+pub fn SimRng.next_below(mut rng: SimRng, bound: u64) -> u64 {
+    if bound == 0u64 {
+        return 0u64
+    }
+    rng.next_u64() % bound
+}
+
+pub fn SimRng.chance(mut rng: SimRng, percent: u64) -> bool {
+    if percent == 0u64 {
+        return false
+    }
+    if percent >= 100u64 {
+        return true
+    }
+    rng.next_below(100u64) < percent
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic network model
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct SimPacket {
+    pub seq: u64,
+    pub deliver_at_ms: i64,
+    pub from: u64,
+    pub to: u64,
+    pub msg: RaftMessage,
+}
+
+pub struct SimNetwork {
+    rng: SimRng,
+    pub min_delay_ms: i64,
+    pub max_delay_ms: i64,
+    pub drop_percent: u64,
+    pub duplicate_percent: u64,
+    isolated: Set<u64>,
+    asymmetric_from: Set<u64>,
+    down: Set<u64>,
+    packets: Vec<SimPacket>,
+    next_seq: u64,
+    pub total_sent: u64,
+    pub total_dropped: u64,
+    pub total_delivered: u64,
+    pub total_duplicated: u64,
+}
+
+pub fn SimNetwork.new(
+    seed: u64,
+    min_delay_ms: i64,
+    max_delay_ms: i64,
+    drop_percent: u64,
+    duplicate_percent: u64,
+) -> SimNetwork {
+    let lo = if min_delay_ms < 0 { 0 } else { min_delay_ms }
+    let hi = if max_delay_ms < lo { lo } else { max_delay_ms }
+    SimNetwork {
+        rng: SimRng.new(seed),
+        min_delay_ms: lo,
+        max_delay_ms: hi,
+        drop_percent: drop_percent,
+        duplicate_percent: duplicate_percent,
+        isolated: Set.new(),
+        asymmetric_from: Set.new(),
+        down: Set.new(),
+        packets: [],
+        next_seq: 1u64,
+        total_sent: 0u64,
+        total_dropped: 0u64,
+        total_delivered: 0u64,
+        total_duplicated: 0u64,
+    }
+}
+
+pub fn SimNetwork.isolate(mut net: SimNetwork, node_id: u64) {
+    let _ = net.isolated.insert(node_id)
+}
+
+pub fn SimNetwork.isolate_asymmetric(mut net: SimNetwork, node_id: u64) {
+    let _ = net.asymmetric_from.insert(node_id)
+}
+
+pub fn SimNetwork.heal_all(mut net: SimNetwork) {
+    net.isolated.clear()
+    net.asymmetric_from.clear()
+}
+
+pub fn SimNetwork.crash(mut net: SimNetwork, node_id: u64) {
+    let _ = net.down.insert(node_id)
+}
+
+pub fn SimNetwork.restart(mut net: SimNetwork, node_id: u64) {
+    let _ = net.down.remove(node_id)
+}
+
+pub fn SimNetwork.is_down(net: SimNetwork, node_id: u64) -> bool {
+    net.down.contains(node_id)
+}
+
+pub fn SimNetwork.is_isolated(net: SimNetwork, node_id: u64) -> bool {
+    net.isolated.contains(node_id)
+}
+
+priv fn net_blocked(net: SimNetwork, from: u64, to: u64) -> bool {
+    if net.down.contains(from) || net.down.contains(to) {
+        return true
+    }
+    if net.isolated.contains(from) || net.isolated.contains(to) {
+        return true
+    }
+    net.asymmetric_from.contains(from)
+}
+
+pub fn SimNetwork.send(mut net: SimNetwork, now_ms: i64, from: u64, to: u64, msg: RaftMessage) {
+    if from == to {
+        return
+    }
+    net.total_sent = net.total_sent + 1u64
+    if net_blocked(net, from, to) {
+        net.total_dropped = net.total_dropped + 1u64
+        return
+    }
+    if net.rng.chance(net.drop_percent) {
+        net.total_dropped = net.total_dropped + 1u64
+        return
+    }
+    schedule_packet(mut net, now_ms, from, to, msg)
+    if net.rng.chance(net.duplicate_percent) {
+        net.total_duplicated = net.total_duplicated + 1u64
+        schedule_packet(mut net, now_ms, from, to, msg)
+    }
+}
+
+priv fn schedule_packet(mut net: SimNetwork, now_ms: i64, from: u64, to: u64, msg: RaftMessage) {
+    let span = if net.max_delay_ms > net.min_delay_ms {
+        (net.max_delay_ms - net.min_delay_ms + 1).to_u64()
+    } else {
+        1u64
+    }
+    let delay = net.min_delay_ms + net.rng.next_below(span).to_i64()
+    let seq = net.next_seq
+    net.next_seq = net.next_seq + 1u64
+    net.packets.push(SimPacket {
+        seq: seq,
+        deliver_at_ms: now_ms + delay,
+        from: from,
+        to: to,
+        msg: msg.clone(),
+    })
+}
+
+pub fn SimNetwork.take_due(mut net: SimNetwork, now_ms: i64) -> Vec<SimPacket> {
+    let due: Vec<SimPacket> = []
+    let pending = std.mem.take(mut net.packets)
+    let remaining: Vec<SimPacket> = []
+    for p in move pending {
+        if p.deliver_at_ms <= now_ms {
+            if net_blocked(net, p.from, p.to) {
+                net.total_dropped = net.total_dropped + 1u64
+            } else {
+                net.total_delivered = net.total_delivered + 1u64
+                due.push(p)
+            }
+        } else {
+            remaining.push(p)
+        }
+    }
+    net.packets = remaining
+    due
+}
+
+// ---------------------------------------------------------------------------
+// Fencing notifier ledger
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct FencePoint {
+    pub term: u64,
+    pub epoch: u64,
+}
+
+@derive(Eq, Show)
+pub struct NotificationAttempt {
+    pub seq: u64,
+    pub key: str,
+    pub kind: str,
+    pub term: u64,
+    pub epoch: u64,
+    pub from_node: u64,
+    pub accepted: bool,
+    pub reason: str,
+}
+
+/// Simulated external notifier with monotonic term fencing and exact-once ACK
+/// suppression. Stale-term zombie dispatches are rejected.
+pub struct SimNotifier {
+    max_term: u64,
+    max_epoch: u64,
+    acked: Set<str>,
+    ledger: Map<str, FencePoint>,
+    pub attempts: Vec<NotificationAttempt>,
+    pub accepted: u64,
+    pub rejected: u64,
+    pub critical_alerts_accepted: u64,
+    pub critical_alerts_rejected: u64,
+    next_seq: u64,
+}
+
+pub fn SimNotifier.new() -> SimNotifier {
+    SimNotifier {
+        max_term: 0u64,
+        max_epoch: 0u64,
+        acked: Set.new(),
+        ledger: Map.new(),
+        attempts: [],
+        accepted: 0u64,
+        rejected: 0u64,
+        critical_alerts_accepted: 0u64,
+        critical_alerts_rejected: 0u64,
+        next_seq: 1u64,
+    }
+}
+
+priv fn record_attempt(
+    mut n: SimNotifier,
+    seq: u64,
+    key: str,
+    kind: str,
+    term: u64,
+    epoch: u64,
+    from_node: u64,
+    accepted: bool,
+    reason: str,
+) {
+    n.attempts.push(NotificationAttempt {
+        seq: seq,
+        key: key.clone(),
+        kind: kind.clone(),
+        term: term,
+        epoch: epoch,
+        from_node: from_node,
+        accepted: accepted,
+        reason: reason.clone(),
+    })
+}
+
+pub fn SimNotifier.dispatch(
+    mut n: SimNotifier,
+    key: str,
+    kind: str,
+    term: u64,
+    epoch: u64,
+    from_node: u64,
+) -> bool {
+    let seq = n.next_seq
+    n.next_seq = n.next_seq + 1u64
+    if n.acked.contains(key) {
+        n.rejected = n.rejected + 1u64
+        if kind == "critical_alert" {
+            n.critical_alerts_rejected = n.critical_alerts_rejected + 1u64
+        }
+        record_attempt(mut n, seq, key, kind, term, epoch, from_node, false, "already_acked")
+        return false
+    }
+    if term < n.max_term {
+        n.rejected = n.rejected + 1u64
+        if kind == "critical_alert" {
+            n.critical_alerts_rejected = n.critical_alerts_rejected + 1u64
+        }
+        record_attempt(mut n, seq, key, kind, term, epoch, from_node, false, "stale_term")
+        return false
+    }
+    match n.ledger.lookup(key) {
+        .Some(pt) => {
+            if term < pt.term || (term == pt.term && epoch < pt.epoch) {
+                n.rejected = n.rejected + 1u64
+                if kind == "critical_alert" {
+                    n.critical_alerts_rejected = n.critical_alerts_rejected + 1u64
+                }
+                record_attempt(mut n, seq, key, kind, term, epoch, from_node, false, "stale_fence")
+                return false
+            }
+            if term == pt.term && epoch == pt.epoch {
+                n.rejected = n.rejected + 1u64
+                if kind == "critical_alert" {
+                    n.critical_alerts_rejected = n.critical_alerts_rejected + 1u64
+                }
+                record_attempt(mut n, seq, key, kind, term, epoch, from_node, false, "duplicate")
+                return false
+            }
+        },
+        .None => {}
+    }
+    if term > n.max_term {
+        n.max_term = term
+        n.max_epoch = epoch
+    } else if term == n.max_term && epoch > n.max_epoch {
+        n.max_epoch = epoch
+    }
+    n.ledger.insert(key.clone(), FencePoint { term: term, epoch: epoch })
+    n.accepted = n.accepted + 1u64
+    if kind == "critical_alert" {
+        n.critical_alerts_accepted = n.critical_alerts_accepted + 1u64
+    }
+    record_attempt(mut n, seq, key, kind, term, epoch, from_node, true, "accepted")
+    true
+}
+
+pub fn SimNotifier.ack(mut n: SimNotifier, key: str) {
+    let _ = n.acked.insert(key.clone())
+}
+
+pub fn SimNotifier.is_acked(n: SimNotifier, key: str) -> bool {
+    n.acked.contains(key)
+}
+
+pub fn SimNotifier.accepted_count(n: SimNotifier) -> u64 {
+    n.accepted
+}
+
+pub fn SimNotifier.rejected_count(n: SimNotifier) -> u64 {
+    n.rejected
+}
+
+pub fn SimNotifier.last_term(n: SimNotifier) -> u64 {
+    n.max_term
+}
+
+pub fn SimNotifier.last_epoch(n: SimNotifier) -> u64 {
+    n.max_epoch
+}
+
+// ---------------------------------------------------------------------------
+// Key helpers for deterministic incident escalation tests
+// ---------------------------------------------------------------------------
+
+pub fn escalation_payload(incident_id: str, step: u64) -> str {
+    let s = incident_id.clone()
+    s.push(":step:")
+    s.push(std.text.show(step))
+    s
+}
+
+pub fn notification_key(kind: str, payload_json: str) -> str {
+    let s = kind.clone()
+    s.push(":")
+    s.push(payload_json)
+    s
+}
+
+// ---------------------------------------------------------------------------
+// Logical node state and deterministic cluster simulator
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show, std.Json)
+pub struct SimConfig {
+    pub seed: u64 = 1u64,
+    pub node_count: u64 = 3u64,
+    pub election_timeout_ms: u64 = 1500u64,
+    pub heartbeat_ms: u64 = 300u64,
+    pub quorum_timeout_ms: u64 = 5000u64,
+    pub max_entries_per_append: u64 = 64u64,
+    pub snapshot_threshold: u64 = 16u64,
+    pub jitter_seed: u64 = 7u64,
+    pub min_delay_ms: i64 = 20,
+    pub max_delay_ms: i64 = 80,
+    pub drop_percent: u64 = 0u64,
+    pub duplicate_percent: u64 = 0u64,
+}
+
+@derive(Eq, Show)
+pub struct QueuedEvent {
+    pub node_id: u64,
+    pub event: RaftEvent,
+}
+
+pub struct SimNode {
+    pub id: u64,
+    pub raft: RaftNode,
+    pub hard_state: RaftHardState,
+    pub persisted_entries: Vec<LogEntry>,
+    pub snapshot_meta: SnapshotMeta,
+    pub snapshot_data: str,
+    pub kv: Map<str, str>,
+    pub applied_index: u64,
+    pub applied_log: Vec<LogEntry>,
+    pub state_hash: str,
+    pub crashed: bool,
+    pub degraded_episode: u64,
+}
+
+pub struct SimCluster {
+    config: SimConfig,
+    pub now_ms: i64,
+    pub trace_hash: u64,
+    pub network: SimNetwork,
+    pub notifier: SimNotifier,
+    pub node_ids: Vec<u64>,
+    nodes: Map<u64, SimNode>,
+    configs: Map<u64, RaftConfig>,
+    queue: Vec<QueuedEvent>,
+    pub read_results: Map<u64, u64>,
+    pub steps_executed: u64,
+    pub compaction_count: u64,
+    pub snapshot_installs: u64,
+    pub rejected_proposals: u64,
+}
+
+@overflow(wrap)
+priv fn kv_hash(kv: Map<str, str>) -> str {
+    let keys = kv.keys()
+    keys.sort()
+    let h = 0xcbf29ce484222325u64
+    for k in keys {
+        h = sim_hash_bytes(h, k)
+        h = h ^ 0xffu64
+        match kv.lookup(k) {
+            .Some(v) => {
+                h = sim_hash_bytes(h, v)
+            },
+            .None => {}
+        }
+        h = h ^ 0x100u64
+    }
+    std.text.show(h)
+}
+
+priv fn encode_snapshot(node: SimNode, idx: u64) -> str {
+    let keys = node.kv.keys()
+    keys.sort()
+    let out: str = "idx="
+    out.push(std.text.show(idx))
+    out.push(";hash=")
+    out.push(node.state_hash)
+    out.push(";kv=")
+    let first = true
+    for k in keys {
+        if !first {
+            out.push(",")
+        }
+        first = false
+        out.push(k)
+        out.push("=")
+        match node.kv.lookup(k) {
+            .Some(v) => out.push(v),
+            .None => {}
+        }
+    }
+    out
+}
+
+priv fn decode_snapshot(data: str) -> Map<str, str> {
+    let kv = Map.new<str, str>()
+    let parts = data.split(";")
+    if parts.len() >= 3u64 {
+        let kvpart = parts[2].replace("kv=", "")
+        if kvpart.len() > 0u64 {
+            for pair in kvpart.split(",") {
+                let kvp = pair.split("=")
+                if kvp.len() >= 2u64 {
+                    kv.insert(kvp[0].clone(), kvp[1].clone())
+                }
+            }
+        }
+    }
+    kv
+}
+
+priv fn apply_entry(mut node: SimNode, e: LogEntry) {
+    if e.index <= node.applied_index {
+        return
+    }
+    if e.kind == "set" {
+        let parts = e.payload_json.split("=")
+        if parts.len() >= 2u64 {
+            node.kv.insert(parts[0].clone(), parts[1].clone())
+        }
+    } else if e.kind == "escalation" || e.kind == "alert" || e.kind == "page" {
+        let parts = e.payload_json.split(":step:")
+        let incident = parts[0].clone()
+        node.kv.insert(incident, e.payload_json.clone())
+    }
+    node.applied_index = e.index
+    if e.kind != "noop" {
+        node.applied_log.push(e.clone())
+    }
+    node.state_hash = kv_hash(node.kv)
+}
+
+priv fn rebuild_node(mut node: SimNode, config: RaftConfig, now_ms: i64, saved_applied: u64) {
+    if node.snapshot_meta.last_included_index > 0u64 {
+        node.kv = decode_snapshot(node.snapshot_data)
+        node.state_hash = kv_hash(node.kv)
+        node.applied_index = node.snapshot_meta.last_included_index
+    } else {
+        node.kv = Map.new()
+        node.state_hash = kv_hash(node.kv)
+        node.applied_index = 0u64
+    }
+    node.applied_log = []
+    let replay: Vec<LogEntry> = []
+    for e in node.persisted_entries {
+        if e.index > node.applied_index && e.index <= saved_applied {
+            replay.push(e.clone())
+        }
+    }
+    for e in replay {
+        apply_entry(mut node, e)
+    }
+    let entries = node.persisted_entries.clone()
+    let hard = node.hard_state.clone()
+    let saved_fence_epoch = node.raft.fence_epoch()
+    node.raft = RaftNode.restore(config, hard, entries, node.applied_index, now_ms)
+    node.raft.set_fence_epoch(saved_fence_epoch)
+    node.crashed = false
+}
+
+pub fn SimCluster.new(config: SimConfig) -> SimCluster {
+    let count = if config.node_count < 1u64 { 1u64 } else { config.node_count }
+    let node_ids: Vec<u64> = []
+    let i = 1u64
+    while i <= count {
+        node_ids.push(i)
+        i = i + 1u64
+    }
+    let cluster = SimCluster {
+        config: config.clone(),
+        now_ms: 0,
+        trace_hash: 0xcbf29ce484222325u64,
+        network: SimNetwork.new(
+            config.seed ^ 0x123456789abcdef0u64,
+            config.min_delay_ms,
+            config.max_delay_ms,
+            config.drop_percent,
+            config.duplicate_percent,
+        ),
+        notifier: SimNotifier.new(),
+        node_ids: node_ids.clone(),
+        nodes: Map.new(),
+        configs: Map.new(),
+        queue: [],
+        read_results: Map.new(),
+        steps_executed: 0u64,
+        compaction_count: 0u64,
+        snapshot_installs: 0u64,
+        rejected_proposals: 0u64,
+    }
+    for id in node_ids {
+        let node_cfg = RaftConfig {
+            node_id: id,
+            peer_ids: cluster.node_ids.clone(),
+            election_timeout_ms: config.election_timeout_ms,
+            heartbeat_ms: config.heartbeat_ms,
+            quorum_timeout_ms: config.quorum_timeout_ms,
+            max_entries_per_append: config.max_entries_per_append,
+            snapshot_threshold: config.snapshot_threshold,
+            jitter_seed: config.jitter_seed,
+        }
+        let raft = RaftNode.new(node_cfg, 0)
+        let empty_kv = Map.new<str, str>()
+        let empty_hash = kv_hash(empty_kv)
+        let node = SimNode {
+            id: id,
+            raft: raft,
+            hard_state: RaftHardState {
+                current_term: 0u64,
+                voted_for: .None,
+                snapshot_index: 0u64,
+                snapshot_term: 0u64,
+            },
+            persisted_entries: [],
+            snapshot_meta: SnapshotMeta {
+                last_included_index: 0u64,
+                last_included_term: 0u64,
+                state_hash: "",
+            },
+            snapshot_data: "",
+            kv: empty_kv,
+            applied_index: 0u64,
+            applied_log: [],
+            state_hash: empty_hash,
+            crashed: false,
+            degraded_episode: 0u64,
+        }
+        cluster.configs.insert(id, node_cfg)
+        cluster.nodes.insert(id, node)
+    }
+    cluster
+}
+
+priv fn mix_trace(mut cluster: SimCluster, label: str) {
+    cluster.trace_hash = sim_trace_mix(cluster.trace_hash, label)
+}
+
+priv fn trim_persisted(mut node: SimNode, snapshot_index: u64) {
+    if snapshot_index == 0u64 {
+        return
+    }
+    let old = std.mem.take(mut node.persisted_entries)
+    let kept: Vec<LogEntry> = []
+    for e in move old {
+        if e.index > snapshot_index {
+            kept.push(e)
+        }
+    }
+    node.persisted_entries = kept
+}
+
+priv fn process_effect(mut cluster: SimCluster, mut node: SimNode, move eff: RaftEffect) -> bool {
+    let node_id = node.id
+    match eff {
+        .Send { to, msg } => {
+            cluster.network.send(cluster.now_ms, node_id, to, msg)
+        },
+        .PersistHardState(hs) => {
+            let snapshot_index = hs.snapshot_index
+            node.hard_state = hs
+            trim_persisted(mut node, snapshot_index)
+        },
+        .PersistEntries { from_index, entries } => {
+            let old = std.mem.take(mut node.persisted_entries)
+            let kept: Vec<LogEntry> = []
+            for e in move old {
+                if e.index < from_index {
+                    kept.push(e)
+                }
+            }
+            for e in move entries {
+                if e.index >= from_index && e.index > node.hard_state.snapshot_index {
+                    kept.push(e)
+                }
+            }
+            node.persisted_entries = kept
+        },
+        .ApplyCommitted { entries } => {
+            for e in move entries {
+                let apply_it = e.index > node.applied_index
+                if apply_it {
+                    let e_idx = e.index
+                    let kind = e.kind.clone()
+                    let payload = e.payload_json.clone()
+                    apply_entry(mut node, e)
+                    node.raft.mark_applied(e_idx)
+                    mix_trace(mut cluster, "commit:${node_id}:${e_idx}:${kind}:${payload}")
+                    if node.raft.is_leader() && (kind == "escalation" || kind == "alert" || kind == "page") {
+                        let key = notification_key(kind, payload)
+                        let term = node.raft.current_term()
+                        let epoch = node.raft.fence_epoch()
+                        let accepted = cluster.notifier.dispatch(key, kind, term, epoch, node_id)
+                        mix_trace(mut cluster, "notify:${node_id}:${kind}:${payload}:${term}:${epoch}:${accepted}")
+                    }
+                }
+            }
+        },
+        .InstallSnapshotLocal { meta, data_json, retain_matching_suffix } => {
+            let idx = meta.last_included_index
+            let decoded = decode_snapshot(data_json)
+            let computed_hash = kv_hash(decoded)
+            if computed_hash != meta.state_hash {
+                mix_trace(mut cluster, "install_snapshot_rejected:${node_id}:${idx}")
+                // Roll the in-memory Raft node back to its durable state, as a
+                // crash/restart after the storage fault would.
+                let config = match cluster.configs.lookup(node_id) {
+                    .Some(c) => c,
+                    .None => RaftConfig { node_id: node_id, peer_ids: cluster.node_ids.clone() },
+                }
+                let saved_fence_epoch = node.raft.fence_epoch()
+                let hard = node.hard_state.clone()
+                let entries = node.persisted_entries.clone()
+                node.raft = RaftNode.restore(config, hard, entries, node.applied_index, cluster.now_ms)
+                node.raft.set_fence_epoch(saved_fence_epoch)
+                return false
+            } else {
+                node.kv = decoded
+                node.state_hash = computed_hash
+                node.applied_index = idx
+                let kept_log: Vec<LogEntry> = []
+                for e in node.applied_log {
+                    if e.index > idx {
+                        kept_log.push(e.clone())
+                    }
+                }
+                node.applied_log = kept_log
+                node.snapshot_meta = meta
+                node.snapshot_data = data_json
+                if retain_matching_suffix {
+                    trim_persisted(mut node, idx)
+                } else {
+                    node.persisted_entries = []
+                }
+                node.raft.mark_applied(idx)
+                cluster.snapshot_installs = cluster.snapshot_installs + 1u64
+                mix_trace(mut cluster, "install_snapshot:${node_id}:${idx}")
+            }
+        },
+        .RequestSnapshotForPeer { to, snapshot_index } => {
+            let meta = node.snapshot_meta.clone()
+            let data = node.snapshot_data.clone()
+            let req_idx = snapshot_index
+            mix_trace(mut cluster, "snapshot_requested:${node_id}:${to}:${req_idx}")
+            cluster.queue.push(QueuedEvent {
+                node_id: node_id,
+                event: .SnapshotReady { to: to, meta: meta, data_json: data },
+            })
+        },
+        .ModeChanged { mode, reason } => {
+            let mode_text = mode.as_str()
+            mix_trace(mut cluster, "mode:${node_id}:${mode_text}:${reason}")
+            if mode == .DegradedMinority {
+                node.degraded_episode = node.degraded_episode + 1u64
+                let ep = node.degraded_episode
+                let term = node.raft.current_term()
+                let epoch = node.raft.fence_epoch()
+                let key = "degraded_minority:${node_id}:${ep}"
+                let accepted = cluster.notifier.dispatch(key, "critical_alert", term, epoch, node_id)
+                mix_trace(mut cluster, "degraded_alert:${node_id}:${ep}:${accepted}")
+            }
+        },
+        .LeaderChanged { leader_id, term } => {
+            let leader_text = std.text.show(leader_id)
+            mix_trace(mut cluster, "leader:${node_id}:${leader_text}:${term}")
+        },
+        .ReadIndexReady { req_id, read_index } => {
+            cluster.read_results.insert(req_id, read_index)
+            mix_trace(mut cluster, "read:${node_id}:${req_id}:${read_index}")
+        },
+        .ProposalRejected { reason, leader_id } => {
+            cluster.rejected_proposals = cluster.rejected_proposals + 1u64
+            let leader_text = std.text.show(leader_id)
+            mix_trace(mut cluster, "rejected:${node_id}:${reason}:${leader_text}")
+        },
+    }
+    true
+}
+
+priv fn process_event(mut cluster: SimCluster, node_id: u64, ev: RaftEvent) {
+    if cluster.network.is_down(node_id) {
+        return
+    }
+    let maybe = cluster.nodes.remove(node_id)
+    let .Some(node) = maybe else {
+        return
+    }
+    let ev_text = std.text.show(ev)
+    mix_trace(mut cluster, "event:${node_id}:${ev_text}")
+    let effects = node.raft.step(ev)
+    for eff in move effects {
+        let eff_text = std.text.show(eff)
+        mix_trace(mut cluster, "effect:${node_id}:${eff_text}")
+        if !process_effect(mut cluster, mut node, move eff) {
+            break
+        }
+    }
+    cluster.nodes.insert(node_id, node)
+}
+
+priv fn pump_queue(mut cluster: SimCluster) {
+    let guard: u64 = 0u64
+    while cluster.queue.len() > 0u64 && guard < 100_000u64 {
+        let batch = std.mem.take(mut cluster.queue)
+        for item in move batch {
+            process_event(mut cluster, item.node_id, item.event)
+        }
+        guard = guard + 1u64
+    }
+}
+
+priv fn maybe_compact(mut cluster: SimCluster) {
+    let ids = cluster.node_ids.clone()
+    let threshold = cluster.config.snapshot_threshold
+    for id in ids {
+        if !cluster.network.is_down(id) {
+            let maybe = cluster.nodes.remove(id)
+            match maybe {
+                .Some(node) => {
+                    let applied = node.raft.last_applied()
+                    let snap = node.snapshot_meta.last_included_index
+                    let span = node.raft.last_log_index() - snap
+                    if applied > snap && span >= threshold && node.raft.commit_index() >= applied {
+                        let term = node.raft.term_at(applied)
+                        let hash = node.state_hash.clone()
+                        let data = encode_snapshot(node, applied)
+                        node.snapshot_meta = SnapshotMeta {
+                            last_included_index: applied,
+                            last_included_term: term,
+                            state_hash: hash.clone(),
+                        }
+                        node.snapshot_data = data
+                        cluster.nodes.insert(id, node)
+                        cluster.compaction_count = cluster.compaction_count + 1u64
+                        mix_trace(mut cluster, "compact:${id}:${applied}:${hash}")
+                        process_event(mut cluster, id, .CompactLog {
+                            snapshot_index: applied,
+                            snapshot_term: term,
+                            state_hash: hash,
+                        })
+                    } else {
+                        cluster.nodes.insert(id, node)
+                    }
+                },
+                .None => {}
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Driving the cluster
+// ---------------------------------------------------------------------------
+
+pub fn SimCluster.tick(mut cluster: SimCluster, dt_ms: i64) {
+    if dt_ms > 0 {
+        cluster.now_ms = cluster.now_ms + dt_ms
+    }
+    let due = cluster.network.take_due(cluster.now_ms)
+    for p in move due {
+        cluster.queue.push(QueuedEvent {
+            node_id: p.to,
+            event: .Message { from: p.from, msg: p.msg },
+        })
+    }
+    let ids = cluster.node_ids.clone()
+    for id in ids {
+        if !cluster.network.is_down(id) {
+            cluster.queue.push(QueuedEvent {
+                node_id: id,
+                event: .Tick { now_ms: cluster.now_ms },
+            })
+        }
+    }
+    pump_queue(mut cluster)
+    maybe_compact(mut cluster)
+    pump_queue(mut cluster)
+    cluster.steps_executed = cluster.steps_executed + 1u64
+}
+
+pub fn SimCluster.run_for(mut cluster: SimCluster, total_ms: i64, step_ms: i64) {
+    let step = if step_ms <= 0 { 1 } else { step_ms }
+    let elapsed: i64 = 0
+    while elapsed < total_ms {
+        let this_step = if elapsed + step > total_ms { total_ms - elapsed } else { step }
+        cluster.tick(this_step)
+        elapsed = elapsed + this_step
+    }
+}
+
+pub fn SimCluster.propose_on(
+    mut cluster: SimCluster,
+    node_id: u64,
+    kind: str,
+    payload_json: str,
+) -> bool {
+    if cluster.network.is_down(node_id) {
+        return false
+    }
+    let before = cluster.rejected_proposals
+    process_event(mut cluster, node_id, .Propose {
+        kind: kind.clone(),
+        payload_json: payload_json.clone(),
+    })
+    pump_queue(mut cluster)
+    cluster.rejected_proposals == before
+}
+
+pub fn SimCluster.propose(mut cluster: SimCluster, kind: str, payload_json: str) -> bool {
+    let leader = SimCluster.current_leader(cluster)
+    match leader {
+        .Some(id) => SimCluster.propose_on(mut cluster, id, kind, payload_json),
+        .None => false,
+    }
+}
+
+pub fn SimCluster.read_index_on(
+    mut cluster: SimCluster,
+    node_id: u64,
+    req_id: u64,
+) -> Option<u64> {
+    if cluster.network.is_down(node_id) {
+        return .None
+    }
+    process_event(mut cluster, node_id, .ReadIndex { req_id: req_id })
+    pump_queue(mut cluster)
+    cluster.read_results.lookup(req_id)
+}
+
+pub fn SimCluster.read_index(mut cluster: SimCluster, req_id: u64) -> Option<u64> {
+    match SimCluster.current_leader(cluster) {
+        .Some(id) => SimCluster.read_index_on(mut cluster, id, req_id),
+        .None => .None,
+    }
+}
+
+pub fn SimCluster.propose_escalation(mut cluster: SimCluster, incident_id: str, step: u64) -> bool {
+    let payload = escalation_payload(incident_id, step)
+    SimCluster.propose(mut cluster, "escalation", payload)
+}
+
+pub fn SimCluster.propose_escalation_on(
+    mut cluster: SimCluster,
+    node_id: u64,
+    incident_id: str,
+    step: u64,
+) -> bool {
+    let payload = escalation_payload(incident_id, step)
+    SimCluster.propose_on(mut cluster, node_id, "escalation", payload)
+}
+
+pub fn SimCluster.current_leader(cluster: SimCluster) -> Option<u64> {
+    for id in cluster.node_ids {
+        if !cluster.network.is_down(id) {
+            match cluster.nodes.get_view(id) {
+                .Some(node) => {
+                    if node.raft.is_leader() {
+                        return .Some(id)
+                    }
+                },
+                .None => {}
+            }
+        }
+    }
+    .None
+}
+
+pub fn SimCluster.leader_of(cluster: SimCluster, node_id: u64) -> Option<u64> {
+    match cluster.nodes.get_view(node_id) {
+        .Some(node) => node.raft.leader_id(),
+        .None => .None,
+    }
+}
+
+pub fn SimCluster.status(cluster: SimCluster, node_id: u64) -> RaftStatus {
+    match cluster.nodes.get_view(node_id) {
+        .Some(node) => node.raft.status(),
+        .None => RaftStatus {
+            node_id: node_id,
+            role: .Follower,
+            cluster_mode: .Normal,
+            current_term: 0u64,
+            leader_id: .None,
+            commit_index: 0u64,
+            last_applied: 0u64,
+            last_log_index: 0u64,
+            last_log_term: 0u64,
+            snapshot_index: 0u64,
+            snapshot_term: 0u64,
+            quorum_size: 1u64,
+            reachable_peers: 0u64,
+            quorum_lost: false,
+            fence_epoch: 0u64,
+            leader_committed_current_term: false,
+        },
+    }
+}
+
+pub fn SimCluster.role(cluster: SimCluster, node_id: u64) -> Role {
+    match cluster.nodes.get_view(node_id) {
+        .Some(node) => node.raft.status().role,
+        .None => .Follower,
+    }
+}
+
+pub fn SimCluster.mode(cluster: SimCluster, node_id: u64) -> ClusterMode {
+    match cluster.nodes.get_view(node_id) {
+        .Some(node) => node.raft.status().cluster_mode,
+        .None => .Normal,
+    }
+}
+
+pub fn SimCluster.term(cluster: SimCluster, node_id: u64) -> u64 {
+    match cluster.nodes.get_view(node_id) {
+        .Some(node) => node.raft.current_term(),
+        .None => 0u64,
+    }
+}
+
+pub fn SimCluster.is_degraded_minority(cluster: SimCluster, node_id: u64) -> bool {
+    match cluster.nodes.get_view(node_id) {
+        .Some(node) => node.raft.is_degraded_minority(),
+        .None => false,
+    }
+}
+
+pub fn SimCluster.state_hash(cluster: SimCluster, node_id: u64) -> str {
+    match cluster.nodes.get_view(node_id) {
+        .Some(node) => node.state_hash.clone(),
+        .None => "",
+    }
+}
+
+pub fn SimCluster.applied_index(cluster: SimCluster, node_id: u64) -> u64 {
+    match cluster.nodes.get_view(node_id) {
+        .Some(node) => node.applied_index,
+        .None => 0u64,
+    }
+}
+
+pub fn SimCluster.kv_get(cluster: SimCluster, node_id: u64, key: str) -> Option<str> {
+    match cluster.nodes.get_view(node_id) {
+        .Some(node) => node.kv.lookup(key),
+        .None => .None,
+    }
+}
+
+pub fn SimCluster.applied_escalations(cluster: SimCluster, node_id: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    match cluster.nodes.get_view(node_id) {
+        .Some(node) => {
+            for e in node.applied_log {
+                if e.kind == "escalation" {
+                    out.push(e.payload_json.clone())
+                }
+            }
+        },
+        .None => {}
+    }
+    out
+}
+
+pub fn SimCluster.is_crashed(cluster: SimCluster, node_id: u64) -> bool {
+    cluster.network.is_down(node_id)
+}
+
+pub fn SimCluster.attempt_dispatch(
+    mut cluster: SimCluster,
+    node_id: u64,
+    key: str,
+    kind: str,
+) -> bool {
+    let maybe = cluster.nodes.remove(node_id)
+    let .Some(node) = maybe else {
+        return false
+    }
+    let term = node.raft.current_term()
+    let epoch = node.raft.fence_epoch()
+    cluster.nodes.insert(node_id, node)
+    let accepted = cluster.notifier.dispatch(key, kind, term, epoch, node_id)
+    let acc_text = if accepted { "true" } else { "false" }
+    mix_trace(mut cluster, "dispatch:${node_id}:${kind}:${key}:${term}:${epoch}:${acc_text}")
+    accepted
+}
+
+pub fn SimCluster.ack_key(mut cluster: SimCluster, key: str) {
+    cluster.notifier.ack(key)
+    mix_trace(mut cluster, "ack:${key}")
+}
+
+pub fn SimCluster.partition_isolate(mut cluster: SimCluster, node_id: u64) {
+    cluster.network.isolate(node_id)
+    mix_trace(mut cluster, "isolate:${node_id}")
+}
+
+pub fn SimCluster.partition_asymmetric(mut cluster: SimCluster, node_id: u64) {
+    cluster.network.isolate_asymmetric(node_id)
+    mix_trace(mut cluster, "isolate_asym:${node_id}")
+}
+
+pub fn SimCluster.partition_all(mut cluster: SimCluster) {
+    let ids = cluster.node_ids.clone()
+    for id in ids {
+        cluster.network.isolate(id)
+    }
+    mix_trace(mut cluster, "isolate_all")
+}
+
+pub fn SimCluster.heal_all(mut cluster: SimCluster) {
+    cluster.network.heal_all()
+    mix_trace(mut cluster, "heal_all")
+}
+
+pub fn SimCluster.crash_node(mut cluster: SimCluster, node_id: u64) {
+    cluster.network.crash(node_id)
+    let maybe = cluster.nodes.remove(node_id)
+    let .Some(node) = maybe else {
+        return
+    }
+    node.crashed = true
+    cluster.nodes.insert(node_id, node)
+    mix_trace(mut cluster, "crash:${node_id}")
+}
+
+pub fn SimCluster.restart_node(mut cluster: SimCluster, node_id: u64) {
+    cluster.network.restart(node_id)
+    let maybe = cluster.nodes.remove(node_id)
+    let .Some(node) = maybe else {
+        return
+    }
+    let config = match cluster.configs.lookup(node_id) {
+        .Some(c) => c,
+        .None => RaftConfig { node_id: node_id, peer_ids: cluster.node_ids.clone() },
+    }
+    let saved_applied = node.applied_index
+    rebuild_node(mut node, config, cluster.now_ms, saved_applied)
+    cluster.nodes.insert(node_id, node)
+    mix_trace(mut cluster, "restart:${node_id}")
+}
+
+pub fn SimCluster.raft_log_len(cluster: SimCluster, node_id: u64) -> u64 {
+    match cluster.nodes.get_view(node_id) {
+        .Some(node) => node.raft.log_len(),
+        .None => 0u64,
+    }
+}

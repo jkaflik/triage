@@ -107,6 +107,81 @@ priv const R_SOURCE_MONITORS_PREVIEW: u32 = 134u32
 priv const R_INCIDENTS_CLICKHOUSE: u32 = 135u32
 priv const R_CLICKHOUSE_SCHEMA: u32 = 136u32
 
+priv const R_READYZ: u32 = 137u32
+priv const R_RAFT_VOTE: u32 = 138u32
+priv const R_RAFT_APPEND: u32 = 139u32
+priv const R_RAFT_SNAPSHOT: u32 = 140u32
+priv const R_RAFT_STATUS: u32 = 141u32
+priv const R_RAFT_FORWARD: u32 = 142u32
+priv const R_RAFT_RECONCILE_MINORITY: u32 = 143u32
+
+/// Deferred post-commit actions released ONLY after the exact `(index, term)` Raft
+/// proposal is committed by quorum and durably applied to SQLite (C1).
+pub struct PendingRaftCommit {
+    pub index: u64,
+    pub term: u64,
+    pub sse_events: Vec<LiveEvent> = [],
+    pub trigger_escalations: bool = false,
+    pub trigger_cancels: bool = false,
+    pub trigger_mqtt_reload: bool = false,
+    pub cluster_ctx: ClusterRequestContext = ClusterRequestContext {
+        enabled: true,
+        is_leader: true,
+        role: "leader",
+        cluster_mode: "normal",
+        leader_id: .None,
+        leader_url: "",
+        degraded_minority: false,
+        auth_token: "",
+        node_id: 0u64,
+    },
+    pub cors: str = "",
+    pub operation_id: str = "",
+    pub idem_owner: str = "",
+    pub idem_key: Option<str> = .None,
+    pub req_hash: str = "",
+    pub external_intent: Option<(str, str, str, str, ExternalOpEffect)> = .None,
+    pub mcp_rpc_id: Option<str> = .None,
+}
+
+@derive(Eq, Show, std.Json)
+struct NoRaftLeaderBody {
+    pub error: str,
+    pub cluster_mode: str,
+    pub message: str,
+}
+
+@derive(Eq, Show, std.Json)
+struct ReadyBody {
+    pub status: str,
+    pub role: str,
+    pub cluster_mode: str,
+    pub term: u64,
+}
+
+priv fn apply_cluster_headers(resp: http.Response, ctx: ClusterRequestContext) -> http.Response {
+    if !ctx.enabled {
+        return resp.clone()
+    }
+    let r = resp.clone()
+        .with_header("X-Triage-Raft-Role", ctx.role.clone())
+        .with_header("X-Triage-Cluster-Mode", ctx.cluster_mode.clone())
+    if ctx.leader_id is .Some(lid) {
+        r.with_header("X-Triage-Leader", "${lid}")
+    } else {
+        r
+    }
+}
+
+priv fn no_raft_leader_response(ctx: ClusterRequestContext, cors: str) -> http.Response {
+    let payload = std.json.encode(NoRaftLeaderBody {
+        error: "no_raft_leader",
+        cluster_mode: ctx.cluster_mode.clone(),
+        message: "Cluster has no active Raft leader; writes paused to prevent split-brain",
+    })
+    apply_cluster_headers(json_response(503u16, payload, cors), ctx)
+}
+
 priv fn json_response(status: u16, body: str, cors_origin: str = "") -> http.Response {
     let r = http.Response.text(status, body.clone())
         .with_content_type("application/json; charset=utf-8")
@@ -212,17 +287,16 @@ priv fn first_header(req: http.Request, names: [str]) -> Option<str> {
     .None
 }
 
-/// Authenticates a request via static Bearer token, hashed OAuth 2.1 access token in SQLite,
-/// native OIDC JWT (verified via audited Go sidecar `/v1/oidc/verify`), OIDC proxy headers, or anonymous dev mode.
-priv fn auth_request_with_runtime(
+/// Authenticates a request from explicit Bearer and OIDC proxy headers (shared by direct
+/// HTTP requests and leader-re-authenticated `/internal/raft/forward` requests: H5).
+priv fn auth_request_from_headers(
     runtime: view std.sync.Mutex<Runtime>,
-    req: http.Request,
+    bearer: Option<str>,
+    proxy_user: Option<str>,
+    proxy_email: Option<str>,
+    proxy_groups: Option<str>,
     now_ms: i64,
 ) -> Principal needs { std.sys.Fs, http.Client } fails { AuthError } {
-    let bearer = req.bearer()
-    let proxy_user = first_header(req, ["X-Auth-Request-User", "X-Forwarded-User"])
-    let proxy_email = first_header(req, ["X-Auth-Request-Email", "X-Forwarded-Email"])
-    let proxy_groups = first_header(req, ["X-Auth-Request-Groups", "X-Forwarded-Groups"])
 
     let (auth_cfg, relay_auth, oauth_principal) = runtime.with { mut rt =>
         let cfg = rt.config.auth.clone()
@@ -312,12 +386,57 @@ priv fn auth_request_with_runtime(
     fail .Unauthenticated
 }
 
+/// Authenticates a request via static Bearer token, hashed OAuth 2.1 access token in SQLite,
+/// native OIDC JWT (verified via audited Go sidecar `/v1/oidc/verify`), OIDC proxy headers, or anonymous dev mode.
+priv fn auth_request_with_runtime(
+    runtime: view std.sync.Mutex<Runtime>,
+    req: http.Request,
+    now_ms: i64,
+) -> Principal needs { std.sys.Fs, http.Client } fails { AuthError } {
+    let bearer = req.bearer()
+    let proxy_user = first_header(req, ["X-Auth-Request-User", "X-Forwarded-User"])
+    let proxy_email = first_header(req, ["X-Auth-Request-Email", "X-Forwarded-Email"])
+    let proxy_groups = first_header(req, ["X-Auth-Request-Groups", "X-Forwarded-Groups"])
+    auth_request_from_headers(runtime, bearer, proxy_user, proxy_email, proxy_groups, now_ms)?
+}
+
 /// Registers all HTTP routes for `TriageExchange` using Blood's `{param}` path syntax.
 pub fn register_triage_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    register_triage_routes_with_cluster(mut b, false)?
+}
+
+priv fn add_maybe_worker(
+    mut b: http.RouterBuilder,
+    method: http.Method,
+    path: str,
+    route_id: u32,
+    offload_worker: bool,
+) fails { http.RouteConflict } {
+    if offload_worker {
+        b.add_with_plan(method, path, route_id, http.BodyPlan.Worker { max_bytes: .Some(2_097_152u64) })?
+    } else {
+        b.add(method, path, route_id)?
+    }
+}
+
+pub fn register_triage_routes_with_cluster(
+    mut b: http.RouterBuilder,
+    cluster_offload: bool,
+) fails { http.RouteConflict } {
     b.add(.Get, "/healthz", R_HEALTHZ)?
+    b.add(.Get, "/readyz", R_READYZ)?
+    // H5: Only expose internal Raft peer RPC routes when cluster mode is enabled!
+    if cluster_offload {
+        b.add(.Post, "/internal/raft/vote", R_RAFT_VOTE)?
+        b.add(.Post, "/internal/raft/append", R_RAFT_APPEND)?
+        b.add(.Post, "/internal/raft/snapshot", R_RAFT_SNAPSHOT)?
+        b.add(.Get, "/internal/raft/status", R_RAFT_STATUS)?
+        add_maybe_worker(mut b, .Post, "/internal/raft/forward", R_RAFT_FORWARD, true)?
+        add_maybe_worker(mut b, .Post, "/internal/raft/reconcile-minority", R_RAFT_RECONCILE_MINORITY, true)?
+    }
     b.add(.Get, "/metrics", R_METRICS)?
     b.add(.Get, "/events", R_EVENTS)?
-    b.add(.Post, "/mcp", R_MCP)?
+    add_maybe_worker(mut b, .Post, "/mcp", R_MCP, cluster_offload)?
     b.add(.Get, "/api/operations", R_OPERATIONS)?
     b.add(.Get, "/api/audit", R_AUDIT)?
     b.add(.Get, "/api/auth/config", R_AUTH_CONFIG)?
@@ -348,9 +467,9 @@ pub fn register_triage_routes(mut b: http.RouterBuilder) fails { http.RouteConfl
         R_OPS_CLICKHOUSE_TEST,
         http.BodyPlan.Worker { max_bytes: .Some(8192u64) },
     )?
-    b.add(.Post, "/api/ops/{operation_id}", R_GENERIC_OP)?
+    add_maybe_worker(mut b, .Post, "/api/ops/{operation_id}", R_GENERIC_OP, cluster_offload)?
     b.add(.Get, "/api/profile", R_PROFILE_GET)?
-    b.add(.Put, "/api/profile", R_PROFILE_UPDATE)?
+    add_maybe_worker(mut b, .Put, "/api/profile", R_PROFILE_UPDATE, cluster_offload)?
     b.add(.Get, "/api/profiles", R_PROFILES_LIST)?
 
     b.add(.Get, "/api/incidents", R_INCIDENTS_LIST)?
@@ -362,38 +481,38 @@ pub fn register_triage_routes(mut b: http.RouterBuilder) fails { http.RouteConfl
         R_INCIDENTS_CLICKHOUSE,
         http.BodyPlan.Worker { max_bytes: .Some(256u64) },
     )?
-    b.add(.Post, "/api/incidents/{id}/ack", R_INCIDENTS_ACK)?
-    b.add(.Post, "/api/incidents/{id}/false-alarm", R_INCIDENTS_FALSE_ALARM)?
-    b.add(.Post, "/api/incidents/{id}/escalate", R_INCIDENTS_ESCALATE)?
-    b.add(.Post, "/api/incidents/{id}/resolve", R_INCIDENTS_RESOLVE)?
-    b.add(.Post, "/api/incidents/{id}/notes", R_INCIDENTS_NOTES)?
+    add_maybe_worker(mut b, .Post, "/api/incidents/{id}/ack", R_INCIDENTS_ACK, cluster_offload)?
+    add_maybe_worker(mut b, .Post, "/api/incidents/{id}/false-alarm", R_INCIDENTS_FALSE_ALARM, cluster_offload)?
+    add_maybe_worker(mut b, .Post, "/api/incidents/{id}/escalate", R_INCIDENTS_ESCALATE, cluster_offload)?
+    add_maybe_worker(mut b, .Post, "/api/incidents/{id}/resolve", R_INCIDENTS_RESOLVE, cluster_offload)?
+    add_maybe_worker(mut b, .Post, "/api/incidents/{id}/notes", R_INCIDENTS_NOTES, cluster_offload)?
 
     b.add(.Get, "/api/devices", R_DEVICES_LIST)?
-    b.add(.Post, "/api/devices", R_DEVICES_REGISTER)?
-    b.add(.Delete, "/api/devices/{id}", R_DEVICES_DELETE)?
-    b.add(.Post, "/api/devices/{id}/test-push", R_DEVICES_TEST_PUSH)?
+    add_maybe_worker(mut b, .Post, "/api/devices", R_DEVICES_REGISTER, cluster_offload)?
+    add_maybe_worker(mut b, .Delete, "/api/devices/{id}", R_DEVICES_DELETE, cluster_offload)?
+    add_maybe_worker(mut b, .Post, "/api/devices/{id}/test-push", R_DEVICES_TEST_PUSH, cluster_offload)?
 
     b.add(.Get, "/api/contacts", R_CONTACTS_LIST)?
-    b.add(.Post, "/api/contacts", R_CONTACTS_CREATE)?
-    b.add(.Put, "/api/contacts/{id}", R_CONTACTS_UPDATE)?
-    b.add(.Delete, "/api/contacts/{id}", R_CONTACTS_DELETE)?
+    add_maybe_worker(mut b, .Post, "/api/contacts", R_CONTACTS_CREATE, cluster_offload)?
+    add_maybe_worker(mut b, .Put, "/api/contacts/{id}", R_CONTACTS_UPDATE, cluster_offload)?
+    add_maybe_worker(mut b, .Delete, "/api/contacts/{id}", R_CONTACTS_DELETE, cluster_offload)?
     b.add(.Get, "/api/contact-groups", R_GROUPS_LIST)?
-    b.add(.Post, "/api/contact-groups", R_GROUPS_CREATE)?
+    add_maybe_worker(mut b, .Post, "/api/contact-groups", R_GROUPS_CREATE, cluster_offload)?
 
     b.add(.Get, "/api/templates", R_TEMPLATES_LIST)?
-    b.add(.Post, "/api/templates", R_TEMPLATES_CREATE)?
-    b.add(.Put, "/api/templates/{id}", R_TEMPLATES_UPDATE)?
-    b.add(.Delete, "/api/templates/{id}", R_TEMPLATES_DELETE)?
+    add_maybe_worker(mut b, .Post, "/api/templates", R_TEMPLATES_CREATE, cluster_offload)?
+    add_maybe_worker(mut b, .Put, "/api/templates/{id}", R_TEMPLATES_UPDATE, cluster_offload)?
+    add_maybe_worker(mut b, .Delete, "/api/templates/{id}", R_TEMPLATES_DELETE, cluster_offload)?
 
     b.add(.Get, "/api/escalation-paths", R_PATHS_LIST)?
-    b.add(.Post, "/api/escalation-paths", R_PATHS_CREATE)?
-    b.add(.Put, "/api/escalation-paths/{id}", R_PATHS_UPDATE)?
-    b.add(.Delete, "/api/escalation-paths/{id}", R_PATHS_DELETE)?
+    add_maybe_worker(mut b, .Post, "/api/escalation-paths", R_PATHS_CREATE, cluster_offload)?
+    add_maybe_worker(mut b, .Put, "/api/escalation-paths/{id}", R_PATHS_UPDATE, cluster_offload)?
+    add_maybe_worker(mut b, .Delete, "/api/escalation-paths/{id}", R_PATHS_DELETE, cluster_offload)?
 
     b.add(.Get, "/api/routing-rules", R_RULES_LIST)?
-    b.add(.Post, "/api/routing-rules", R_RULES_CREATE)?
-    b.add(.Put, "/api/routing-rules/{id}", R_RULES_UPDATE)?
-    b.add(.Delete, "/api/routing-rules/{id}", R_RULES_DELETE)?
+    add_maybe_worker(mut b, .Post, "/api/routing-rules", R_RULES_CREATE, cluster_offload)?
+    add_maybe_worker(mut b, .Put, "/api/routing-rules/{id}", R_RULES_UPDATE, cluster_offload)?
+    add_maybe_worker(mut b, .Delete, "/api/routing-rules/{id}", R_RULES_DELETE, cluster_offload)?
 
     b.add(.Get, "/api/sources", R_SOURCES_LIST)?
     b.add(.Get, "/api/sources/status", R_SOURCES_STATUS)?
@@ -410,10 +529,10 @@ pub fn register_triage_routes(mut b: http.RouterBuilder) fails { http.RouteConfl
         http.BodyPlan.Worker { max_bytes: .Some(32768u64) },
     )?
     b.add(.Get, "/api/sources/{source_type}/{source_id}/monitors", R_SOURCE_MONITORS_LIST)?
-    b.add(.Post, "/api/sources/{source_type}/{source_id}/monitors", R_SOURCE_MONITORS_CREATE)?
+    add_maybe_worker(mut b, .Post, "/api/sources/{source_type}/{source_id}/monitors", R_SOURCE_MONITORS_CREATE, cluster_offload)?
     b.add(.Get, "/api/sources/{source_type}/{source_id}/monitors/{id}", R_SOURCE_MONITORS_GET)?
-    b.add(.Put, "/api/sources/{source_type}/{source_id}/monitors/{id}", R_SOURCE_MONITORS_UPDATE)?
-    b.add(.Delete, "/api/sources/{source_type}/{source_id}/monitors/{id}", R_SOURCE_MONITORS_DELETE)?
+    add_maybe_worker(mut b, .Put, "/api/sources/{source_type}/{source_id}/monitors/{id}", R_SOURCE_MONITORS_UPDATE, cluster_offload)?
+    add_maybe_worker(mut b, .Delete, "/api/sources/{source_type}/{source_id}/monitors/{id}", R_SOURCE_MONITORS_DELETE, cluster_offload)?
     b.add_with_plan(
         .Post,
         "/api/sources/frigate/mqtt/discover",
@@ -433,33 +552,33 @@ pub fn register_triage_routes(mut b: http.RouterBuilder) fails { http.RouteConfl
         http.BodyPlan.Worker { max_bytes: .Some(4096u64) },
     )?
     b.add(.Get, "/api/sources/{source_type}/{source_id}/config", R_SOURCES_CFG_GET)?
-    b.add(.Put, "/api/sources/{source_type}/{source_id}/config", R_SOURCES_CFG_PUT)?
-    b.add(.Delete, "/api/sources/{source_type}/{source_id}/config", R_SOURCES_CFG_DELETE)?
+    add_maybe_worker(mut b, .Put, "/api/sources/{source_type}/{source_id}/config", R_SOURCES_CFG_PUT, cluster_offload)?
+    add_maybe_worker(mut b, .Delete, "/api/sources/{source_type}/{source_id}/config", R_SOURCES_CFG_DELETE, cluster_offload)?
     b.add(.Get, "/api/destinations", R_DESTINATIONS_LIST)?
-    b.add(.Post, "/api/destinations", R_DESTINATIONS_CREATE)?
-    b.add(.Put, "/api/destinations/{id}", R_DESTINATIONS_UPDATE)?
-    b.add(.Delete, "/api/destinations/{id}", R_DESTINATIONS_DELETE)?
-    b.add(.Post, "/api/destinations/{id}/test", R_DESTINATIONS_TEST)?
+    add_maybe_worker(mut b, .Post, "/api/destinations", R_DESTINATIONS_CREATE, cluster_offload)?
+    add_maybe_worker(mut b, .Put, "/api/destinations/{id}", R_DESTINATIONS_UPDATE, cluster_offload)?
+    add_maybe_worker(mut b, .Delete, "/api/destinations/{id}", R_DESTINATIONS_DELETE, cluster_offload)?
+    add_maybe_worker(mut b, .Post, "/api/destinations/{id}/test", R_DESTINATIONS_TEST, cluster_offload)?
     b.add(.Get, "/api/channels/hardware-sms/status", R_SMS_STATUS)?
-    b.add(.Post, "/api/channels/hardware-sms/test", R_SMS_TEST)?
+    add_maybe_worker(mut b, .Post, "/api/channels/hardware-sms/test", R_SMS_TEST, cluster_offload)?
 
-    b.add(.Post, "/api/test-incidents/start", R_SIM_START)?
-    b.add(.Post, "/api/test-incidents/{id}/signals", R_SIM_INJECT)?
-    b.add(.Post, "/api/test-incidents/tick", R_SIM_TICK)?
+    add_maybe_worker(mut b, .Post, "/api/test-incidents/start", R_SIM_START, cluster_offload)?
+    add_maybe_worker(mut b, .Post, "/api/test-incidents/{id}/signals", R_SIM_INJECT, cluster_offload)?
+    add_maybe_worker(mut b, .Post, "/api/test-incidents/tick", R_SIM_TICK, cluster_offload)?
 
     // MCP OAuth 2.1 Discovery & Dynamic Client Registration (RFC 9728, RFC 8414, RFC 7591)
     b.add(.Get, "/.well-known/oauth-protected-resource", R_OAUTH_PR_META)?
     b.add(.Get, "/.well-known/oauth-authorization-server", R_OAUTH_AS_META)?
-    b.add(.Post, "/oauth/register", R_OAUTH_REGISTER)?
-    b.add(.Get, "/oauth/authorize", R_OAUTH_AUTHORIZE)?
-    b.add(.Post, "/oauth/authorize", R_OAUTH_AUTHORIZE_POST)?
-    b.add(.Post, "/oauth/token", R_OAUTH_TOKEN)?
+    add_maybe_worker(mut b, .Post, "/oauth/register", R_OAUTH_REGISTER, cluster_offload)?
+    add_maybe_worker(mut b, .Get, "/oauth/authorize", R_OAUTH_AUTHORIZE, cluster_offload)?
+    add_maybe_worker(mut b, .Post, "/oauth/authorize", R_OAUTH_AUTHORIZE_POST, cluster_offload)?
+    add_maybe_worker(mut b, .Post, "/oauth/token", R_OAUTH_TOKEN, cluster_offload)?
 
     // Source webhooks & local authenticated media endpoints
-    b.add(.Post, "/webhooks/alertmanager", R_WH_ALERTMANAGER)?
-    b.add(.Post, "/webhooks/frigate", R_WH_FRIGATE)?
-    b.add(.Post, "/webhooks/sms-inbound", R_WH_SMS_INBOUND)?
-    b.add(.Post, "/webhooks/mqtt-frame", R_WH_MQTT_FRAME)?
+    add_maybe_worker(mut b, .Post, "/webhooks/alertmanager", R_WH_ALERTMANAGER, cluster_offload)?
+    add_maybe_worker(mut b, .Post, "/webhooks/frigate", R_WH_FRIGATE, cluster_offload)?
+    add_maybe_worker(mut b, .Post, "/webhooks/sms-inbound", R_WH_SMS_INBOUND, cluster_offload)?
+    add_maybe_worker(mut b, .Post, "/webhooks/mqtt-frame", R_WH_MQTT_FRAME, cluster_offload)?
     b.add_with_plan(
         .Get,
         "/sources/frigate/cameras",
@@ -1434,6 +1553,696 @@ pub fn execute_clickhouse_incident_context(
     clickhouse_context_outcome(prep, cors)
 }
 
+/// Processes an Alertmanager webhook body on the leader (or single-node):
+/// - Standalone mode: ingests signals, runs due escalations outside mutex, commits.
+/// - HA cluster mode (C1): stages deterministic `TxnPlan`s into Raft WITHOUT mutating
+///   local SQLite, WITHOUT flushing SSE, and WITHOUT dispatching pages until quorum commits!
+fn process_alertmanager_body(
+    runtime: view std.sync.Mutex<Runtime>,
+    body: str,
+    cors: str,
+    now_ms: i64,
+) -> (u16, str, Option<PendingRaftCommit>) needs { http.Client, http.SseHub, RaftOutboundQueue, std.sys.Fs } {
+    let hook = try { std.json.decode<AlertmanagerWebhook>(body)? } catch {
+        std.json.Bad { .. } => return (400u16, "{\"error\":\"invalid_webhook\",\"message\":\"Invalid Alertmanager v4 webhook JSON\"}", .None),
+    }
+    let sigs = parse_alertmanager_webhook(hook, "default", now_ms)
+    let cluster_ctx = runtime.with { mut rt => rt.cluster_context() }
+    if cluster_ctx.enabled {
+        let (disabled, count, failed, last_prop, pending_sse): (bool, u64, bool, Option<(u64, u64)>, Vec<LiveEvent>) = runtime.with { mut rt =>
+            if !rt.can_accept_mutations() {
+                return (false, 0u64, true, .None, [])
+            }
+            if !is_source_enabled(mut rt.store, "alertmanager", "default") {
+                return (true, 0u64, false, .None, [])
+            }
+            let n: u64 = 0u64
+            let had_err = false
+            let prop: Option<(u64, u64)> = .None
+            let sse: Vec<LiveEvent> = []
+            for sig in sigs {
+                let staged: Option<(IngestOutcome, Option<triage.store.TxnPlan>, Vec<LiveEvent>)> = try {
+                    Option.Some(rt.stage_signal_for_raft(sig, now_ms, false, 1u32)?)
+                } catch {
+                    triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => .None,
+                }
+                match staged {
+                    .Some((_, plan_opt, evs)) => {
+                        if plan_opt is .Some(plan) {
+                            match rt.propose_raft_plan_tracked(plan, now_ms) {
+                                .Some(p) => {
+                                    prop = .Some(p)
+                                    for ev in evs {
+                                        sse.push(ev.clone())
+                                    }
+                                    n = n + 1u64
+                                },
+                                .None => {
+                                    had_err = true
+                                    break
+                                },
+                            }
+                        } else {
+                            n = n + 1u64
+                        }
+                    },
+                    .None => {
+                        had_err = true
+                    },
+                }
+            }
+            (false, n, had_err, prop, sse)
+        }
+        enqueue_raft_outbound_from_runtime(runtime)
+        if disabled {
+            return (403u16, "{\"error\":\"source_disabled\",\"message\":\"Alertmanager source is disabled\"}", .None)
+        }
+        if failed {
+            return (503u16, "{\"error\":\"raft_commit_failed\",\"message\":\"Failed proposing alertmanager signal to Raft quorum\"}", .None)
+        }
+        let pending_commit: Option<PendingRaftCommit> = match last_prop {
+            .Some((idx, term)) => .Some(PendingRaftCommit {
+                index: idx,
+                term,
+                sse_events: pending_sse,
+                trigger_escalations: true,
+                trigger_cancels: false,
+                trigger_mqtt_reload: false,
+                cluster_ctx,
+                cors: cors.clone(),
+            }),
+            .None => .None,
+        }
+        return (202u16, "{\"accepted\":${count}}", pending_commit)
+    }
+
+    let (disabled, count, failed, batches, events) = runtime.with { mut rt =>
+        if !is_source_enabled(mut rt.store, "alertmanager", "default") {
+            let empty: Vec<PlannedRunBatch> = []
+            return (true, 0u64, false, empty, rt.drain_sse())
+        }
+        let n: u64 = 0u64
+        let had_err = false
+        for sig in sigs {
+            let ok = try {
+                let _ = rt.ingest_signal(sig, now_ms, false, 1u32)?
+                n = n + 1u64
+                true
+            } catch {
+                triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => false,
+            }
+            if !ok {
+                had_err = true
+            }
+        }
+        let batches: Vec<PlannedRunBatch> = try {
+            rt.plan_due_escalations(now_ms)?
+        } catch {
+            triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => [],
+        }
+        (false, n, had_err, batches, rt.drain_sse())
+    }
+    flush_sse_events(events)
+    let results = execute_planned_dispatches(batches)
+    let events2 = runtime.with { mut rt =>
+        let _ = try { rt.commit_planned_dispatches(results, now_ms)? } catch {
+            triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => 0u64,
+        }
+        rt.drain_sse()
+    }
+    flush_sse_events(events2)
+    if disabled {
+        return (403u16, "{\"error\":\"source_disabled\",\"message\":\"Alertmanager source is disabled\"}", .None)
+    }
+    if failed {
+        return (500u16, "{\"error\":\"store_error\",\"message\":\"Failed persisting alertmanager signal\"}", .None)
+    }
+    (202u16, "{\"accepted\":${count}}", .None)
+}
+
+/// Processes a Frigate webhook body on the leader (or single-node) with commit-before-visibility in HA mode (C1).
+fn process_frigate_body(
+    runtime: view std.sync.Mutex<Runtime>,
+    body: str,
+    cors: str,
+    now_ms: i64,
+) -> (u16, str, Option<PendingRaftCommit>) needs { http.Client, http.SseHub, RaftOutboundQueue, std.sys.Fs } {
+    let ev_opt: Option<FrigateMqttEvent> = match parse_frigate_mqtt_event(body) {
+        .Some(e) => .Some(e),
+        .None => try { .Some(std.json.decode<FrigateMqttEvent>(body)?) } catch {
+            std.json.Bad { .. } => .None,
+        },
+    }
+    let .Some(ev) = ev_opt else {
+        return (400u16, "{\"error\":\"invalid_webhook\",\"message\":\"Invalid Frigate event JSON\"}", .None)
+    }
+    let cluster_ctx = runtime.with { mut rt => rt.cluster_context() }
+    if cluster_ctx.enabled {
+        let (disabled, accepted, failed, last_prop, pending_sse): (bool, bool, bool, Option<(u64, u64)>, Vec<LiveEvent>) = runtime.with { mut rt =>
+            if !rt.can_accept_mutations() {
+                return (false, false, true, .None, [])
+            }
+            let (enabled, fcfg) = load_frigate_config(mut rt.store, "default")
+            if !enabled {
+                return (true, false, false, .None, [])
+            }
+            let alarm_cache: Option<AlarmPanelCache> = match try { rt.store.get_source_state("frigate", "default", "alarm_panel")? } catch {
+                triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => .None,
+            } {
+                .Some(s) => try { .Some(std.json.decode<AlarmPanelCache>(s.state_json)?) } catch { std.json.Bad { .. } => .None },
+                .None => .None,
+            }
+            match normalize_frigate_event(ev, fcfg, alarm_cache, "default", now_ms) {
+                .Some(sig) => {
+                    let staged: Option<(IngestOutcome, Option<triage.store.TxnPlan>, Vec<LiveEvent>)> = try {
+                        Option.Some(rt.stage_signal_for_raft(sig, now_ms, false, 1u32)?)
+                    } catch {
+                        triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => .None,
+                    }
+                    match staged {
+                        .Some((_, plan_opt, evs)) => match plan_opt {
+                            .Some(plan) => match rt.propose_raft_plan_tracked(plan, now_ms) {
+                                .Some(p) => (false, true, false, .Some(p), evs),
+                                .None => (false, false, true, .None, []),
+                            },
+                            .None => (false, true, false, .None, []),
+                        },
+                        .None => (false, false, true, .None, []),
+                    }
+                },
+                .None => (false, false, false, .None, []),
+            }
+        }
+        enqueue_raft_outbound_from_runtime(runtime)
+        if disabled {
+            return (403u16, "{\"error\":\"source_disabled\",\"message\":\"Frigate source is disabled\"}", .None)
+        }
+        if failed {
+            return (503u16, "{\"error\":\"raft_commit_failed\",\"message\":\"Failed proposing Frigate event to Raft quorum\"}", .None)
+        }
+        let pending_commit: Option<PendingRaftCommit> = match last_prop {
+            .Some((idx, term)) => .Some(PendingRaftCommit {
+                index: idx,
+                term,
+                sse_events: pending_sse,
+                trigger_escalations: true,
+                trigger_cancels: false,
+                trigger_mqtt_reload: false,
+                cluster_ctx,
+                cors: cors.clone(),
+            }),
+            .None => .None,
+        }
+        return (202u16, "{\"accepted\":${accepted}}", pending_commit)
+    }
+
+    let (disabled, accepted, failed, batches, events) = runtime.with { mut rt =>
+        let (enabled, fcfg) = load_frigate_config(mut rt.store, "default")
+        if !enabled {
+            let empty: Vec<PlannedRunBatch> = []
+            return (true, false, false, empty, rt.drain_sse())
+        }
+        let alarm_cache: Option<AlarmPanelCache> = match try { rt.store.get_source_state("frigate", "default", "alarm_panel")? } catch {
+            triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => .None,
+        } {
+            .Some(s) => try { .Some(std.json.decode<AlarmPanelCache>(s.state_json)?) } catch { std.json.Bad { .. } => .None },
+            .None => .None,
+        }
+        match normalize_frigate_event(ev, fcfg, alarm_cache, "default", now_ms) {
+            .Some(sig) => {
+                let ok = try {
+                    let _ = rt.ingest_signal(sig, now_ms, false, 1u32)?
+                    true
+                } catch {
+                    triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => false,
+                }
+                let batches: Vec<PlannedRunBatch> = if ok {
+                    try { rt.plan_due_escalations(now_ms)? } catch {
+                        triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => [],
+                    }
+                } else {
+                    []
+                }
+                (false, ok, !ok, batches, rt.drain_sse())
+            },
+            .None => {
+                let empty: Vec<PlannedRunBatch> = []
+                (false, false, false, empty, rt.drain_sse())
+            },
+        }
+    }
+    flush_sse_events(events)
+    let results = execute_planned_dispatches(batches)
+    let events2 = runtime.with { mut rt =>
+        let _ = try { rt.commit_planned_dispatches(results, now_ms)? } catch {
+            triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => 0u64,
+        }
+        rt.drain_sse()
+    }
+    flush_sse_events(events2)
+    if disabled {
+        return (403u16, "{\"error\":\"source_disabled\",\"message\":\"Frigate source is disabled\"}", .None)
+    }
+    if failed {
+        return (500u16, "{\"error\":\"store_error\",\"message\":\"Failed persisting Frigate event\"}", .None)
+    }
+    (202u16, "{\"accepted\":${accepted}}", .None)
+}
+
+fn process_sms_inbound_body(
+    runtime: view std.sync.Mutex<Runtime>,
+    body: str,
+    cors: str,
+    now_ms: i64,
+) -> (u16, str, Option<PendingRaftCommit>) needs { http.Client, http.SseHub, RaftOutboundQueue, std.sys.Fs } {
+    let sms = try { std.json.decode<InboundSmsInput>(body)? } catch {
+        std.json.Bad { .. } => return (400u16, "{\"error\":\"invalid_input\",\"message\":\"Invalid inbound SMS JSON\"}", .None),
+    }
+    let cluster_ctx = runtime.with { mut rt => rt.cluster_context() }
+    let (prev_idx, op_res, events, after_idx, cur_term) = runtime.with { mut rt =>
+        let p = match rt.raft_status() { .Some(st) => st.last_log_index, .None => 0u64 }
+        let r = handle_inbound_sms(mut rt, sms, now_ms)
+        let (a, t) = match rt.raft_status() { .Some(st) => (st.last_log_index, st.current_term), .None => (0u64, 0u64) }
+        (p, r, rt.drain_sse(), a, t)
+    }
+    if cluster_ctx.enabled && after_idx > prev_idx {
+        enqueue_raft_outbound_from_runtime(runtime)
+        return (op_res.status, op_res.body_json, .Some(PendingRaftCommit {
+            index: after_idx,
+            term: cur_term,
+            sse_events: events,
+            trigger_escalations: false,
+            trigger_cancels: false,
+            trigger_mqtt_reload: false,
+            cluster_ctx,
+            cors: cors.clone(),
+        }))
+    }
+    flush_sse_events(events)
+    (op_res.status, op_res.body_json, .None)
+}
+
+/// Processes ALL eligible critical non-test signals in a batch during DEGRADED-MINORITY (H7).
+/// Distinguishes storage errors (HTTP 500) from genuine deduplication (HTTP 202) and
+/// reports accurate attempted/succeeded/failed counts.
+fn handle_minority_signals_response(
+    runtime: view std.sync.Mutex<Runtime>,
+    sigs: Vec<triage.core.Signal>,
+    ctx: ClusterRequestContext,
+    cors: str,
+    now_ms: i64,
+) -> http.Response needs { http.Client, http.SseHub, std.sys.Fs } {
+    let eligible: Vec<triage.core.Signal> = []
+    for s in sigs {
+        if is_minority_emergency_signal(s.clone()) {
+            eligible.push(s.clone())
+        }
+    }
+    if eligible.is_empty() {
+        return no_raft_leader_response(ctx, cors)
+    }
+    let total_attempted = 0u64
+    let total_succeeded = 0u64
+    let total_failed = 0u64
+    let dedup_count = 0u64
+    let last_emergency_id = ""
+
+    for sig in eligible {
+        let plan_res: Option<MinorityPlanOutcome> = runtime.with { mut rt =>
+            try {
+                Option.Some(rt.plan_minority_emergency_checked(sig.clone(), now_ms)?)
+            } catch {
+                triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => .None,
+            }
+        }
+        match plan_res {
+            .None => {
+                return apply_cluster_headers(json_response(
+                    500u16,
+                    "{\"error\":\"store_error\",\"message\":\"Failed planning degraded-minority emergency dispatch\"}",
+                    cors,
+                ), ctx)
+            },
+            .Some(.NotEligible) => {},
+            .Some(.Duplicate) => {
+                dedup_count = dedup_count + 1u64
+            },
+            .Some(.Planned(plan)) => {
+                last_emergency_id = plan.record.id.clone()
+                let executed = execute_minority_plan(plan)
+                let (att, succ, fail_c, persist_ok, events) = runtime.with { mut rt =>
+                    let (a, s, f, pok) = rt.commit_minority_emergency_counts(executed, now_ms)
+                    (a, s, f, pok, rt.drain_sse())
+                }
+                flush_sse_events(events)
+                if !persist_ok {
+                    return apply_cluster_headers(json_response(
+                        500u16,
+                        "{\"error\":\"store_error\",\"message\":\"Failed persisting minority emergency record\"}",
+                        cors,
+                    ), ctx)
+                }
+                total_attempted = total_attempted + att
+                total_succeeded = total_succeeded + succ
+                total_failed = total_failed + fail_c
+            },
+        }
+    }
+
+    if total_succeeded > 0u64 {
+        let payload = std.json.encode(MinorityEmergencyResponse {
+            status: "minority_emergency_dispatched",
+            cluster_mode: "degraded_minority",
+            emergency_id: last_emergency_id,
+            dispatches: total_attempted,
+            succeeded: total_succeeded,
+            failed: total_failed,
+        })
+        return apply_cluster_headers(json_response(202u16, payload, cors), ctx)
+    }
+    if dedup_count > 0u64 && total_failed == 0u64 {
+        let payload = std.json.encode(MinorityEmergencyResponse {
+            status: "minority_emergency_deduplicated",
+            cluster_mode: "degraded_minority",
+            emergency_id: last_emergency_id,
+            dispatches: 0u64,
+            succeeded: 0u64,
+            failed: 0u64,
+        })
+        return apply_cluster_headers(json_response(202u16, payload, cors), ctx)
+    }
+    let payload = std.json.encode(MinorityEmergencyResponse {
+        status: "minority_emergency_failed",
+        cluster_mode: "degraded_minority",
+        emergency_id: last_emergency_id,
+        dispatches: total_attempted,
+        succeeded: 0u64,
+        failed: total_failed,
+    })
+    apply_cluster_headers(json_response(503u16, payload, cors), ctx)
+}
+
+/// Handles `/internal/raft/forward` on the Raft leader.
+/// H5: ALWAYS re-authenticates the forwarded client credentials (`client_bearer`, proxy headers,
+/// or `webhook_bearer`) locally on the leader — never trusts self-asserted scopes from a peer!
+/// L2: Preserves `X-Idempotency-Replayed` metadata.
+/// C1: Returns `Option<PendingRaftCommit>` so `TriageClusterWorker` waits for durable apply before replying!
+fn handle_internal_raft_forward(
+    runtime: view std.sync.Mutex<Runtime>,
+    req_body: str,
+    cors: str,
+    now_ms: i64,
+) -> (u16, str, bool, Option<PendingRaftCommit>) needs { http.Client, http.SseHub, RaftOutboundQueue, std.sys.Fs, std.sys.Random } {
+    let req = try { std.json.decode<RaftForwardRequest>(req_body)? } catch {
+        std.json.Bad { .. } => return (400u16, "{\"error\":\"invalid_input\",\"message\":\"Invalid Raft forward JSON\"}", false, .None),
+    }
+    let ctx = runtime.with { mut rt => rt.cluster_context() }
+    let can_write = runtime.with { mut rt => rt.can_accept_mutations() }
+    if !ctx.enabled || !ctx.is_leader || !can_write {
+        let payload = std.json.encode(NoRaftLeaderBody {
+            error: "not_leader",
+            cluster_mode: ctx.cluster_mode.clone(),
+            message: "Node is not the active Raft leader",
+        })
+        return (503u16, payload, false, .None)
+    }
+    match req.kind {
+        "operation" => {
+            let principal = try {
+                auth_request_from_headers(
+                    runtime,
+                    req.client_bearer.clone(),
+                    req.proxy_user.clone(),
+                    req.proxy_email.clone(),
+                    req.proxy_groups.clone(),
+                    now_ms,
+                )?
+            } catch {
+                AuthError.Unauthenticated => return (401u16, "{\"error\":\"unauthenticated\",\"message\":\"Valid Bearer token or OIDC authentication required\"}", false, .None),
+                AuthError.Forbidden => return (403u16, "{\"error\":\"forbidden\",\"message\":\"Authenticated identity has no permitted Triage scopes\"}", false, .None),
+            }
+            let staged = runtime.with { mut rt =>
+                execute_operation_staged(
+                    mut rt,
+                    principal,
+                    req.op_id.clone(),
+                    req.payload_json.clone(),
+                    req.idempotency_key.clone(),
+                    now_ms,
+                )
+            }
+            match staged {
+                .Immediate(res) => (res.status, res.body_json, res.replayed, .None),
+                .Proposed { proposed_index, proposed_term, operation_id, idem_owner, idem_key, req_hash, result, sse_events, trigger_cancels, trigger_escalations, trigger_mqtt_reload } => {
+                    enqueue_raft_outbound_from_runtime(runtime)
+                    (result.status, result.body_json, result.replayed, .Some(PendingRaftCommit {
+                        index: proposed_index,
+                        term: proposed_term,
+                        sse_events,
+                        trigger_escalations,
+                        trigger_cancels,
+                        trigger_mqtt_reload,
+                        cluster_ctx: ctx,
+                        cors: cors.clone(),
+                        operation_id,
+                        idem_owner,
+                        idem_key,
+                        req_hash,
+                        external_intent: .None,
+                    }))
+                },
+                .ExternalIntent { proposed_index, proposed_term, operation_id, actor, scope, target_id, idem_owner, idem_key, req_hash, effect } => {
+                    enqueue_raft_outbound_from_runtime(runtime)
+                    (202u16, "{\"status\":\"dispatched\"}", false, .Some(PendingRaftCommit {
+                        index: proposed_index,
+                        term: proposed_term,
+                        sse_events: [],
+                        trigger_escalations: false,
+                        trigger_cancels: false,
+                        trigger_mqtt_reload: false,
+                        cluster_ctx: ctx,
+                        cors: cors.clone(),
+                        operation_id: operation_id.clone(),
+                        idem_owner,
+                        idem_key,
+                        req_hash,
+                        external_intent: .Some((operation_id, actor, scope, target_id, effect)),
+                    }))
+                },
+            }
+        },
+        "mcp" => {
+            let principal = try {
+                auth_request_from_headers(
+                    runtime,
+                    req.client_bearer.clone(),
+                    req.proxy_user.clone(),
+                    req.proxy_email.clone(),
+                    req.proxy_groups.clone(),
+                    now_ms,
+                )?
+            } catch {
+                AuthError.Unauthenticated => return (401u16, "{\"error\":\"unauthenticated\",\"message\":\"Valid Bearer token or OIDC authentication required\"}", false, .None),
+                AuthError.Forbidden => return (403u16, "{\"error\":\"forbidden\",\"message\":\"Authenticated identity has no permitted Triage scopes\"}", false, .None),
+            }
+            let mcp_out = runtime.with { mut rt =>
+                handle_mcp_request_staged(mut rt, principal, req.payload_json.clone(), req.idempotency_key.clone(), now_ms)
+            }
+            match mcp_out {
+                .Immediate { status, body_json } => {
+                    let events = runtime.with { mut rt => rt.drain_sse() }
+                    flush_sse_events(events)
+                    (status, body_json, false, .None)
+                },
+                .Staged { rpc_id_raw, staged } => match staged {
+                    .Immediate(op_res) => {
+                        let (st, rb) = format_mcp_tool_call_response(rpc_id_raw, op_res)
+                        (st, rb, false, .None)
+                    },
+                    .Proposed { proposed_index, proposed_term, operation_id, idem_owner, idem_key, req_hash, result, sse_events, trigger_cancels, trigger_escalations, trigger_mqtt_reload } => {
+                        enqueue_raft_outbound_from_runtime(runtime)
+                        let (st, rb) = format_mcp_tool_call_response(rpc_id_raw.clone(), result)
+                        (st, rb, false, .Some(PendingRaftCommit {
+                            index: proposed_index,
+                            term: proposed_term,
+                            sse_events,
+                            trigger_escalations,
+                            trigger_cancels,
+                            trigger_mqtt_reload,
+                            cluster_ctx: ctx,
+                            cors: cors.clone(),
+                            operation_id,
+                            idem_owner,
+                            idem_key,
+                            req_hash,
+                            mcp_rpc_id: .Some(rpc_id_raw),
+                        }))
+                    },
+                    .ExternalIntent { proposed_index, proposed_term, operation_id, actor, scope, target_id, idem_owner, idem_key, req_hash, effect } => {
+                        enqueue_raft_outbound_from_runtime(runtime)
+                        (200u16, "", false, .Some(PendingRaftCommit {
+                            index: proposed_index,
+                            term: proposed_term,
+                            cluster_ctx: ctx,
+                            cors: cors.clone(),
+                            operation_id: operation_id.clone(),
+                            idem_owner,
+                            idem_key,
+                            req_hash,
+                            external_intent: .Some((operation_id, actor, scope, target_id, effect)),
+                            mcp_rpc_id: .Some(rpc_id_raw),
+                        }))
+                    },
+                },
+            }
+        },
+        "webhook_alertmanager" | "webhook_frigate" | "webhook_sms" => {
+            let auth_cfg = runtime.with { mut rt => rt.config.auth.clone() }
+            let wh_ok = try {
+                verify_webhook_token(auth_cfg, req.webhook_bearer.clone())?
+                true
+            } catch {
+                AuthError.Unauthenticated | AuthError.Forbidden => false,
+            }
+            if !wh_ok {
+                return (401u16, "{\"error\":\"unauthenticated\",\"message\":\"Valid webhook Bearer token required\"}", false, .None)
+            }
+            let (st, rb, pending) = match req.kind {
+                "webhook_alertmanager" => process_alertmanager_body(runtime, req.payload_json.clone(), cors, now_ms),
+                "webhook_frigate" => process_frigate_body(runtime, req.payload_json.clone(), cors, now_ms),
+                _ => process_sms_inbound_body(runtime, req.payload_json.clone(), cors, now_ms),
+            }
+            (st, rb, false, pending)
+        },
+        "oauth_register" => {
+            let (st, rb, prop_opt): (u16, str, Option<(u64, u64)>) = runtime.with { mut rt =>
+                let (s, b, plan_opt) = handle_oauth_register_staged(mut rt, req.payload_json.clone(), now_ms)
+                match plan_opt {
+                    .Some(plan) => match rt.propose_raft_plan_tracked(plan, now_ms) {
+                        .Some(p) => (s, b, .Some(p)),
+                        .None => (503u16, "{\"error\":\"raft_commit_failed\",\"message\":\"Failed proposing OAuth client registration\"}", .None),
+                    },
+                    .None => (s, b, .None),
+                }
+            }
+            match prop_opt {
+                .Some((idx, term)) => {
+                    enqueue_raft_outbound_from_runtime(runtime)
+                    (st, rb, false, .Some(PendingRaftCommit {
+                        index: idx,
+                        term,
+                        sse_events: [],
+                        trigger_escalations: false,
+                        trigger_cancels: false,
+                        trigger_mqtt_reload: false,
+                        cluster_ctx: ctx,
+                        cors: cors.clone(),
+                    }))
+                },
+                .None => (st, rb, false, .None),
+            }
+        },
+        "oauth_authorize_prompt" => {
+            let principal = try {
+                auth_request_from_headers(
+                    runtime,
+                    req.client_bearer.clone(),
+                    req.proxy_user.clone(),
+                    req.proxy_email.clone(),
+                    req.proxy_groups.clone(),
+                    now_ms,
+                )?
+            } catch {
+                AuthError.Unauthenticated => return (401u16, "{\"error\":\"unauthenticated\",\"message\":\"Valid Bearer token or OIDC authentication required\"}", false, .None),
+                AuthError.Forbidden => return (403u16, "{\"error\":\"forbidden\",\"message\":\"Authenticated identity has no permitted Triage scopes\"}", false, .None),
+            }
+            let (st, rb) = runtime.with { mut rt => handle_oauth_authorize_prompt(mut rt, principal, req.payload_json.clone(), now_ms) }
+            (st, rb, false, .None)
+        },
+        "oauth_authorize_decision" => {
+            let principal = try {
+                auth_request_from_headers(
+                    runtime,
+                    req.client_bearer.clone(),
+                    req.proxy_user.clone(),
+                    req.proxy_email.clone(),
+                    req.proxy_groups.clone(),
+                    now_ms,
+                )?
+            } catch {
+                AuthError.Unauthenticated => return (401u16, "{\"error\":\"unauthenticated\",\"message\":\"Valid Bearer token or OIDC authentication required\"}", false, .None),
+                AuthError.Forbidden => return (403u16, "{\"error\":\"forbidden\",\"message\":\"Authenticated identity has no permitted Triage scopes\"}", false, .None),
+            }
+            let wants_json = req.op_id == "json"
+            let (st, loc_opt, rb, prop_opt): (u16, Option<str>, str, Option<(u64, u64)>) = runtime.with { mut rt =>
+                let (s, loc, b, plan_opt) = handle_oauth_authorize_decision_staged(mut rt, principal, req.content_type.clone(), req.payload_json.clone(), now_ms)
+                match plan_opt {
+                    .Some(plan) => match rt.propose_raft_plan_tracked(plan, now_ms) {
+                        .Some(p) => (s, loc, b, .Some(p)),
+                        .None => (503u16, .None, "{\"error\":\"raft_commit_failed\",\"message\":\"Failed proposing OAuth authorization code\"}", .None),
+                    },
+                    .None => (s, loc, b, .None),
+                }
+            }
+            let pending: Option<PendingRaftCommit> = match prop_opt {
+                .Some((idx, term)) => {
+                    enqueue_raft_outbound_from_runtime(runtime)
+                    .Some(PendingRaftCommit {
+                        index: idx,
+                        term,
+                        sse_events: [],
+                        trigger_escalations: false,
+                        trigger_cancels: false,
+                        trigger_mqtt_reload: false,
+                        cluster_ctx: ctx,
+                        cors: cors.clone(),
+                    })
+                },
+                .None => .None,
+            }
+            match loc_opt {
+                .Some(loc) => {
+                    if wants_json {
+                        (200u16, std.json.encode(OAuthAuthorizeRedirect { redirect_to: loc }), false, pending)
+                    } else {
+                        (st, loc, false, pending)
+                    }
+                },
+                .None => (st, rb, false, pending),
+            }
+        },
+        "oauth_token" => {
+            let (st, rb, prop_opt): (u16, str, Option<(u64, u64)>) = runtime.with { mut rt =>
+                let (s, b, plan_opt) = handle_oauth_token_staged(mut rt, req.content_type.clone(), req.payload_json.clone(), now_ms)
+                match plan_opt {
+                    .Some(plan) => match rt.propose_raft_plan_tracked(plan, now_ms) {
+                        .Some(p) => (s, b, .Some(p)),
+                        .None => (503u16, "{\"error\":\"raft_commit_failed\",\"message\":\"Failed proposing OAuth access token\"}", .None),
+                    },
+                    .None => (s, b, .None),
+                }
+            }
+            match prop_opt {
+                .Some((idx, term)) => {
+                    enqueue_raft_outbound_from_runtime(runtime)
+                    (st, rb, false, .Some(PendingRaftCommit {
+                        index: idx,
+                        term,
+                        sse_events: [],
+                        trigger_escalations: false,
+                        trigger_cancels: false,
+                        trigger_mqtt_reload: false,
+                        cluster_ctx: ctx,
+                        cors: cors.clone(),
+                    }))
+                },
+                .None => (st, rb, false, .None),
+            }
+        },
+        _ => (400u16, "{\"error\":\"invalid_forward_kind\",\"message\":\"Unsupported forward kind\"}", false, .None),
+    }
+}
+
 priv fn build_promql_pending_job(
     runtime: view std.sync.Mutex<Runtime>,
     inc_id: str,
@@ -1581,153 +2390,979 @@ pub layer TriageDiscoveryWorker(
     }
 }
 
+/// Cooperative single-flight proposal serialization gate on the Raft leader (#1, #4).
+/// Serializes mutating cluster proposals across `stage -> propose -> wait_for_raft_applied`
+/// WITHOUT holding `Mutex<Runtime>` during the Raft commit wait, so concurrent commands
+/// (e.g. identical Idempotency-Keys, ACK vs resolve, or concurrent OAuth code exchanges)
+/// ALWAYS stage against the previously committed & applied state.
+pub shareable service ProposalGate {
+    fn acquire() -> bool
+    fn try_acquire() -> bool
+    fn release()
+}
+
+priv fn proposal_gate_ch_new() -> std.sync.Channel<bool> {
+    let ch = std.sync.Channel.new<bool>(1u64)
+    let _ = std.sync.Channel.try_send(ch, true)
+    ch
+}
+
+priv fn proposal_gate_ch_drop(move ch: std.sync.Channel<bool>) {
+    std.sync.Channel.close(ch)
+    std.sync.Channel.release(move ch)
+}
+
+pub layer ProposalGate.Live: ProposalGate {
+    let ch: std.sync.Channel<bool> = proposal_gate_ch_new()
+    defer proposal_gate_ch_drop(move ch)
+
+    fn acquire() -> bool {
+        try {
+            let _ = std.sync.Channel.recv(ch)?
+            true
+        } catch {
+            std.sync.ChannelClosed => false,
+        }
+    }
+
+    fn try_acquire() -> bool {
+        match std.sync.Channel.try_recv(ch) {
+            .Ok(_) => true,
+            .Err(_) => false,
+        }
+    }
+
+    fn release() {
+        let _ = std.sync.Channel.try_send(ch, true)
+    }
+}
+
+pub layer ProposalGate.Noop: ProposalGate {
+    fn acquire() -> bool { true }
+    fn try_acquire() -> bool { true }
+    fn release() {}
+}
+
+priv fn release_shared_runtime(move rt: std.sync.Shared<std.sync.Mutex<Runtime>>) needs { std.sys.Fs } {
+    std.sync.Shared.release_mutex_with(move rt, |move r| {
+        Runtime.close(move r)
+    })
+}
+
+/// Processes a multi-signal Alertmanager webhook sequentially in cluster mode (#1),
+/// awaiting durable Raft apply between signals so later signals in the same batch
+/// ALWAYS observe the committed incident state from earlier signals.
+priv fn process_alertmanager_cluster_sequential(
+    mtx: view std.sync.Mutex<Runtime>,
+    body: str,
+    cors: str,
+    now_ms: i64,
+) -> Option<http.Response> needs { http.Client, http.SseHub, RaftOutboundQueue, BgIoQueue, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } {
+    let ctx = mtx.with { mut rt => rt.cluster_context() }
+    if !ctx.enabled || !ctx.is_leader {
+        return .None
+    }
+    let hook = try { std.json.decode<AlertmanagerWebhook>(body)? } catch {
+        std.json.Bad { .. } => return .Some(apply_cluster_headers(
+            json_response(400u16, "{\"error\":\"invalid_webhook\",\"message\":\"Invalid Alertmanager v4 webhook JSON\"}", cors),
+            ctx,
+        )),
+    }
+    let sigs = parse_alertmanager_webhook(hook, "default", now_ms)
+    if sigs.len() <= 1u64 {
+        return .None
+    }
+    let (can_w, enabled) = mtx.with { mut rt =>
+        (rt.can_accept_mutations(), is_source_enabled(mut rt.store, "alertmanager", "default"))
+    }
+    if !can_w {
+        return .Some(no_raft_leader_response(ctx, cors))
+    }
+    if !enabled {
+        return .Some(apply_cluster_headers(
+            json_response(403u16, "{\"error\":\"source_disabled\",\"message\":\"Alertmanager source is disabled\"}", cors),
+            ctx,
+        ))
+    }
+    let accepted = 0u64
+    let any_committed = false
+    for sig in sigs {
+        let (ok, prop_opt, sse_evs): (bool, Option<(u64, u64)>, Vec<LiveEvent>) = mtx.with { mut rt =>
+            if !rt.can_accept_mutations() {
+                return (false, .None, [])
+            }
+            let staged: Option<(IngestOutcome, Option<triage.store.TxnPlan>, Vec<LiveEvent>)> = try {
+                Option.Some(rt.stage_signal_for_raft(sig, now_ms, false, 1u32)?)
+            } catch {
+                triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => .None,
+            }
+            match staged {
+                .Some((_, .Some(plan), evs)) => match rt.propose_raft_plan_tracked(plan, now_ms) {
+                    .Some(p) => (true, .Some(p), evs),
+                    .None => (false, .None, []),
+                },
+                .Some((_, .None, _)) => (true, .None, []),
+                .None => (false, .None, []),
+            }
+        }
+        if !ok {
+            let cur_ctx = mtx.with { mut rt => rt.cluster_context() }
+            return .Some(apply_cluster_headers(json_response(
+                503u16,
+                "{\"error\":\"raft_commit_failed\",\"message\":\"Write was not committed by Raft quorum\"}",
+                cors,
+            ), cur_ctx))
+        }
+        if prop_opt is .Some((idx, term)) {
+            enqueue_raft_outbound_from_runtime(mtx)
+            match wait_for_raft_applied(mtx, idx, term, 2_000u64) {
+                .Applied => {
+                    flush_sse_events(sse_evs)
+                    any_committed = true
+                },
+                .LostLeadership | .Timeout | .StorageFault => {
+                    let cur_ctx = mtx.with { mut rt => rt.cluster_context() }
+                    return .Some(apply_cluster_headers(json_response(
+                        503u16,
+                        "{\"error\":\"raft_commit_failed\",\"message\":\"Write was not committed by Raft quorum\"}",
+                        cors,
+                    ), cur_ctx))
+                },
+            }
+        }
+        accepted = accepted + 1u64
+    }
+    if any_committed {
+        let esc_now = current_wall_ms()
+        let batches = mtx.with { mut rt =>
+            try { rt.plan_due_escalations(esc_now)? } catch {
+                triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => [],
+            }
+        }
+        if !batches.is_empty() {
+            if !BgIoQueue.enqueue(.Escalations(batches.clone())) {
+                let _ = mtx.with { mut rt => rt.release_planned_batch_reservations(batches); true }
+            }
+        }
+    }
+    let final_ctx = mtx.with { mut rt => rt.cluster_context() }
+    .Some(apply_cluster_headers(json_response(202u16, "{\"accepted\":${accepted}}", cors), final_ctx))
+}
+
+/// Combined off-reactor HTTP worker used in production (`main.blood`).
+/// Handles discovery/media probes AND (when `cluster.enabled == true`) all mutating API,
+/// MCP, webhook, OAuth, and `/internal/raft/forward` requests off the HTTP reactor,
+/// serialized through `ProposalGate` so concurrent proposals never race on pre-apply state (#1/#4).
+pub layer TriageClusterWorker(
+    move runtime: std.sync.Shared<std.sync.Mutex<Runtime>>,
+    cors: str,
+    mqtt_allowed_hosts: Vec<str>,
+    frigate_allowed_hosts: Vec<str>,
+    prometheus_allowed_hosts: Vec<str>,
+): http.WorkerHandler needs { http.Client, http.SseHub, RaftOutboundQueue, BgIoQueue, ProposalGate, FrigateMediaState, PrometheusQueryState, std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    defer release_shared_runtime(move runtime)
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        if meta.route_id == R_FRIGATE_MQTT_DISCOVER {
+            return execute_frigate_mqtt_discover_body(req_body_str(req), cors, mqtt_allowed_hosts)
+        }
+        if meta.route_id == R_OPS_CLICKHOUSE_TEST {
+            return std.sync.Shared.with(runtime, |mtx| execute_clickhouse_test_body(mtx, req_body_str(req), cors))
+        }
+        if meta.route_id == R_CLICKHOUSE_SCHEMA {
+            let source_id = req.param(0u64) ?? ""
+            let database_raw = query_param_str(req, "database") ?? ""
+            let database_override = percent_decode_form(database_raw)
+            return std.sync.Shared.with(runtime, |mtx| execute_clickhouse_schema(mtx, source_id, database_override, cors))
+        }
+        if meta.route_id == R_SOURCE_MONITORS_PREVIEW {
+            let source_type = req.param(0u64) ?? ""
+            let source_id = req.param(1u64) ?? ""
+            return std.sync.Shared.with(runtime, |mtx| {
+                execute_monitor_preview_body(mtx, source_type, source_id, req_body_str(req), cors)
+            })
+        }
+        if meta.route_id == R_INCIDENTS_CLICKHOUSE {
+            let inc_id = req.param(0u64) ?? ""
+            let refresh_raw = query_param_str(req, "refresh") ?? ""
+            return std.sync.Shared.with(runtime, |mtx| {
+                execute_clickhouse_incident_context(mtx, inc_id, refresh_raw, cors)
+            })
+        }
+        if meta.route_id == R_FRIGATE_DISCOVER || meta.route_id == R_OPS_FRIGATE_DISCOVER {
+            return execute_frigate_discover_body(req_body_str(req), cors, frigate_allowed_hosts)
+        }
+        if meta.route_id == R_ALERTMANAGER_PROM_TEST || meta.route_id == R_OPS_ALERTMANAGER_PROM_TEST {
+            return execute_prometheus_test_body_concurrent(req_body_str(req), cors, prometheus_allowed_hosts)
+        }
+        if meta.route_id == R_ALERTMANAGER_PROMQL {
+            let .Some(job) = PrometheusQueryState.take_job(meta.request_id) else {
+                return .Reply(
+                    json_response(404u16, "{\"error\":\"not_found\",\"message\":\"Incident query context expired\"}", cors)
+                        .with_header("Cache-Control", "no-store")
+                )
+            }
+            let result = execute_promql_incident_job_concurrent(job, prometheus_allowed_hosts, current_wall_ms())
+            return .Reply(
+                json_response(200u16, std.json.encode(result), cors)
+                    .with_header("Cache-Control", "no-store")
+            )
+        }
+        if meta.route_id == R_FRIGATE_CAMERAS || meta.route_id == R_OPS_FRIGATE_CAMERAS {
+            return execute_frigate_cameras_worker(cors)
+        }
+        if meta.route_id == R_FRIGATE_CAM_SNAPSHOT || meta.route_id == R_FRIGATE_EVENT_SNAPSHOT {
+            let p0 = req.param(0u64) ?? ""
+            return execute_frigate_snapshot_worker(meta.route_id, p0, cors)
+        }
+        let acquired = ProposalGate.acquire()
+        if !acquired {
+            return .Reply(json_response(503u16, "{\"error\":\"server_shutting_down\",\"message\":\"Cluster worker shutting down\"}", cors))
+        }
+        defer ProposalGate.release()
+        std.sync.Shared.with(runtime, |mtx| {
+            // #3: Never stage a new state-dependent proposal while an earlier leader proposal
+            // from a timed-out caller is still unresolved (`last_applied < last_log_index`)!
+            if !wait_for_leader_log_caught_up(mtx, 1_500u64) {
+                let ctx = mtx.with { mut rt => rt.cluster_context() }
+                return .Reply(apply_cluster_headers(json_response(
+                    503u16,
+                    "{\"error\":\"raft_proposal_backlog\",\"message\":\"Leader is still committing a prior Raft proposal; retry shortly\"}",
+                    cors,
+                ), ctx))
+            }
+            // #1: Handle multi-signal Alertmanager webhooks sequentially on BOTH direct
+            // `R_WH_ALERTMANAGER` AND follower-forwarded `R_RAFT_FORWARD` (`kind == "webhook_alertmanager"`).
+            if meta.route_id == R_WH_ALERTMANAGER {
+                let auth_cfg = mtx.with { mut rt => rt.config.auth.clone() }
+                let wh_ok = try {
+                    verify_webhook_token(auth_cfg, req.bearer())?
+                    true
+                } catch {
+                    AuthError.Unauthenticated | AuthError.Forbidden => false,
+                }
+                if wh_ok {
+                    if process_alertmanager_cluster_sequential(mtx, req_body_str(req), cors, current_wall_ms()) is .Some(resp) {
+                        return .Reply(resp)
+                    }
+                }
+            }
+            if meta.route_id == R_RAFT_FORWARD {
+                let fwd_raw = req_body_str(req)
+                let fwd_opt: Option<RaftForwardRequest> = try { Option.Some(std.json.decode<RaftForwardRequest>(fwd_raw)?) } catch {
+                    std.json.Bad { .. } => .None,
+                }
+                if fwd_opt is .Some(fwd) && fwd.kind == "webhook_alertmanager" {
+                    let sender_id: u64 = match req.header("X-Triage-Node-Id") {
+                        .Some(raw) => try { std.num.parse_u64(raw.trim())? } catch { std.Malformed { .. } | std.Overflow => 0u64 },
+                        .None => 0u64,
+                    }
+                    let (peer_ok, wh_ok) = mtx.with { mut rt =>
+                        let p_ok = rt.config.cluster.enabled
+                            && rt.is_cluster_member(sender_id)
+                            && verify_cluster_peer_auth(rt.config.cluster.clone(), sender_id, req.bearer())
+                        let w_ok = try {
+                            verify_webhook_token(rt.config.auth.clone(), fwd.webhook_bearer.clone())?
+                            true
+                        } catch {
+                            AuthError.Unauthenticated | AuthError.Forbidden => false,
+                        }
+                        (p_ok, w_ok)
+                    }
+                    if peer_ok && wh_ok {
+                        if process_alertmanager_cluster_sequential(mtx, fwd.payload_json, cors, current_wall_ms()) is .Some(resp) {
+                            return .Reply(resp)
+                        }
+                    }
+                }
+            }
+            let pending: Option<PendingRaftCommit> = .None
+            let outcome = handle_triage_http_request(mtx, meta, mut req, body, mut pending)
+            match pending {
+                .Some(p) => {
+                    enqueue_raft_outbound_from_runtime(mtx)
+                    match wait_for_raft_applied_outcome(mtx, p.index, p.term, 2_000u64) {
+                        .Applied(.DuplicateIdempotency) => {
+                            // #3: Propagate actual idempotent replay/conflict instead of precomputed success!
+                            let (st, rb, replayed, ctx): (u16, str, bool, ClusterRequestContext) = mtx.with { mut rt =>
+                                let c = rt.cluster_context()
+                                if p.idem_key.clone() is .Some(ikey) && !p.operation_id.is_empty() {
+                                    let rec_opt = try { rt.store.get_idempotency(p.idem_owner.clone(), p.operation_id.clone(), ikey.clone())? } catch {
+                                        triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => .None,
+                                    }
+                                    if rec_opt is .Some(rec) {
+                                        if !p.req_hash.is_empty() && rec.request_hash != p.req_hash {
+                                            return (409u16, "{\"error\":\"idempotency_conflict\",\"message\":\"Idempotency key already used with a different payload\"}", false, c)
+                                        }
+                                        return (rec.status_code.to_u16(), rec.response_json, true, c)
+                                    }
+                                }
+                                (409u16, "{\"error\":\"idempotency_conflict\",\"message\":\"Duplicate idempotent request\"}", false, c)
+                            }
+                            let (final_st, final_rb) = match p.mcp_rpc_id.clone() {
+                                .Some(rpc_id) => format_mcp_tool_call_response(rpc_id, OperationResult {
+                                    status: st,
+                                    body_json: rb,
+                                    replayed,
+                                }),
+                                .None => (st, rb),
+                            }
+                            let resp = apply_cluster_headers(json_response(final_st, final_rb, p.cors), ctx)
+                            if replayed {
+                                .Reply(resp.with_header("X-Idempotency-Replayed", "true"))
+                            } else {
+                                .Reply(resp)
+                            }
+                        },
+                        .Applied(.OAuthCodeConsumed) => {
+                            // #3/#4: Never return HTTP 200 with an uninserted OAuth access token!
+                            let ctx = mtx.with { mut rt => rt.cluster_context() }
+                            .Reply(
+                                apply_cluster_headers(
+                                    json_response(400u16, "{\"error\":\"invalid_grant\",\"error_description\":\"Authorization code already consumed\"}", p.cors),
+                                    ctx,
+                                )
+                                    .with_header("Cache-Control", "no-store")
+                                    .with_header("Pragma", "no-cache")
+                            )
+                        },
+                        .Applied(.Applied) | .Applied(.Skipped) => {
+                            // #1/#5: External side-effect commands execute OFF-LOCK ONLY AFTER intent commits,
+                            // then durably replicate their final outcome + updated idempotency record via Raft!
+                            if p.external_intent is .Some((ext_op_id, ext_actor, ext_scope, ext_target_id, ext_effect)) {
+                                let ext_now = current_wall_ms()
+                                let ev_id = mtx.with { mut rt => rt.next_id("ev", ext_now) }
+                                let (ext_res, ev_opt, del_dev_opt, disp_opt) = execute_external_op_effect(move ext_effect, move ev_id, ext_now)
+                                let (out_prop, ctx): (Option<(u64, u64)>, ClusterRequestContext) = mtx.with { mut rt =>
+                                    if disp_opt is .Some(d) {
+                                        push_bounded_dispatch(mut rt.recent_dispatches, d)
+                                    }
+                                    let out_str = if ext_res.status < 400u16 { "ok" } else { "error_${ext_res.status}" }
+                                    let inc_evs: Vec<triage.core.IncidentEvent> = match ev_opt {
+                                        .Some(e) => [e],
+                                        .None => [],
+                                    }
+                                    let upd_idem: Option<triage.store.IdempotencyRecord> = match p.idem_key.clone() {
+                                        .Some(ikey) => .Some(triage.store.IdempotencyRecord {
+                                            key: ikey,
+                                            operation_id: ext_op_id.clone(),
+                                            actor: p.idem_owner.clone(),
+                                            request_hash: p.req_hash.clone(),
+                                            response_json: ext_res.body_json.clone(),
+                                            status_code: ext_res.status.to_i64(),
+                                            created_at_ms: ext_now,
+                                        }),
+                                        .None => .None,
+                                    }
+                                    let out_plan = triage.store.TxnPlan {
+                                        kind: "${ext_op_id}_outcome",
+                                        incident_events: inc_evs,
+                                        delete_entity: if del_dev_opt.is_some() { .Some("device") } else { .None },
+                                        delete_id: del_dev_opt,
+                                        update_idempotency: upd_idem,
+                                        audit: .Some(triage.store.AuditEntry {
+                                            id: rt.next_id("aud", ext_now),
+                                            operation_id: ext_op_id,
+                                            actor: ext_actor,
+                                            scope: ext_scope,
+                                            target_id: ext_target_id,
+                                            idempotency_key: p.idem_key.clone(),
+                                            outcome: out_str,
+                                            detail_json: "{}",
+                                            created_at_ms: ext_now,
+                                        }),
+                                        replicated_now_ms: ext_now,
+                                        ..triage.store.TxnPlan {}
+                                    }
+                                    (rt.propose_raft_plan_tracked(out_plan, ext_now), rt.cluster_context())
+                                }
+                                let outcome_committed = match out_prop {
+                                    .Some((oidx, oterm)) => {
+                                        enqueue_raft_outbound_from_runtime(mtx)
+                                        match wait_for_raft_applied_outcome(mtx, oidx, oterm, 2_000u64) {
+                                            .Applied(_) => true,
+                                            .LostLeadership | .Timeout | .StorageFault => false,
+                                        }
+                                    },
+                                    .None => false,
+                                }
+                                if !outcome_committed {
+                                    let uncertain_res = err_result(
+                                        503u16,
+                                        "external_outcome_uncertain",
+                                        "External operation executed after intent commit, but durable outcome replication failed",
+                                    )
+                                    let (ust, urb) = match p.mcp_rpc_id.clone() {
+                                        .Some(rpc_id) => format_mcp_tool_call_response(rpc_id, uncertain_res),
+                                        .None => (uncertain_res.status, uncertain_res.body_json),
+                                    }
+                                    let cur_ctx = mtx.with { mut rt => rt.cluster_context() }
+                                    return .Reply(apply_cluster_headers(json_response(ust, urb, p.cors), cur_ctx))
+                                }
+                                let (fst, frb) = match p.mcp_rpc_id.clone() {
+                                    .Some(rpc_id) => format_mcp_tool_call_response(rpc_id, ext_res),
+                                    .None => (ext_res.status, ext_res.body_json),
+                                }
+                                return .Reply(apply_cluster_headers(json_response(fst, frb, p.cors), ctx))
+                            }
+                            flush_sse_events(p.sse_events)
+                            if p.trigger_mqtt_reload {
+                                let _ = mtx.with { mut rt => rt.mqtt_config_dirty = true; true }
+                            }
+                            if p.trigger_escalations {
+                                let esc_now = current_wall_ms()
+                                let batches = mtx.with { mut rt =>
+                                    try { rt.plan_due_escalations(esc_now)? } catch {
+                                        triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => [],
+                                    }
+                                }
+                                if !batches.is_empty() {
+                                    if !BgIoQueue.enqueue(.Escalations(batches.clone())) {
+                                        let _ = mtx.with { mut rt => rt.release_planned_batch_reservations(batches); true }
+                                    }
+                                }
+                            }
+                            if p.trigger_cancels {
+                                let can_now = current_wall_ms()
+                                let cancels = mtx.with { mut rt =>
+                                    try { rt.plan_pending_cancels(can_now)? } catch {
+                                        triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => [],
+                                    }
+                                }
+                                if !cancels.is_empty() {
+                                    if !BgIoQueue.enqueue(.FalseAlarmCancels(cancels.clone())) {
+                                        let _ = mtx.with { mut rt => rt.release_planned_cancel_reservations(cancels); true }
+                                    }
+                                }
+                            }
+                            outcome
+                        },
+                        .LostLeadership | .Timeout | .StorageFault => {
+                            let ctx = mtx.with { mut rt => rt.cluster_context() }
+                            .Reply(apply_cluster_headers(json_response(
+                                503u16,
+                                "{\"error\":\"raft_commit_failed\",\"message\":\"Write was not committed by Raft quorum\"}",
+                                p.cors,
+                            ), ctx))
+                        },
+                    }
+                },
+                .None => outcome,
+            }
+        })
+    }
+}
+
+priv fn triage_check_head(
+    runtime: view std.sync.Mutex<Runtime>,
+    meta: http.RequestMeta,
+    req: http.Request,
+) -> http.ExchangeHeadVerdict needs { http.Client, PrometheusQueryState, std.sys.Fs, std.sys.Clock } {
+    let is_worker_config = meta.route_id == R_FRIGATE_MQTT_DISCOVER
+        || meta.route_id == R_FRIGATE_DISCOVER
+        || meta.route_id == R_OPS_FRIGATE_DISCOVER
+        || meta.route_id == R_ALERTMANAGER_PROM_TEST
+        || meta.route_id == R_OPS_ALERTMANAGER_PROM_TEST
+        || meta.route_id == R_OPS_CLICKHOUSE_TEST
+        || meta.route_id == R_SOURCE_MONITORS_PREVIEW
+    let is_worker_config_read = meta.route_id == R_CLICKHOUSE_SCHEMA
+    let is_worker_media = meta.route_id == R_FRIGATE_CAMERAS
+        || meta.route_id == R_OPS_FRIGATE_CAMERAS
+        || meta.route_id == R_FRIGATE_CAM_SNAPSHOT
+        || meta.route_id == R_FRIGATE_EVENT_SNAPSHOT
+        || meta.route_id == R_ALERTMANAGER_PROMQL
+        || meta.route_id == R_INCIDENTS_CLICKHOUSE
+    if is_worker_config || is_worker_config_read || is_worker_media {
+        let now_ms = current_wall_ms()
+        let cors = runtime.with { mut rt => rt.config.auth.cors_allowed_origin.clone() }
+        let principal = try { auth_request_with_runtime(runtime, req, now_ms)? } catch {
+            AuthError.Unauthenticated => return .Reply(
+                json_response(401u16, "{\"error\":\"unauthenticated\",\"message\":\"Valid Bearer token or OIDC authentication required\"}", cors)
+                    .with_header("Cache-Control", "no-store")
+            ),
+            AuthError.Forbidden => return .Reply(
+                json_response(403u16, "{\"error\":\"forbidden\",\"message\":\"Authenticated identity has no permitted Triage scopes\"}", cors)
+                    .with_header("Cache-Control", "no-store")
+            ),
+        }
+        if is_worker_config && !principal.has_scope(.ConfigWrite) {
+            return .Reply(
+                json_response(403u16, "{\"error\":\"forbidden\",\"message\":\"Missing config:write scope\"}", cors)
+                    .with_header("Cache-Control", "no-store")
+            )
+        }
+        if is_worker_config_read && !principal.has_scope(.ConfigRead) {
+            return .Reply(
+                json_response(403u16, "{\"error\":\"forbidden\",\"message\":\"Missing config:read scope\"}", cors)
+                    .with_header("Cache-Control", "no-store")
+            )
+        }
+        if is_worker_media && !principal.has_scope(.IncidentsRead) {
+            return .Reply(
+                json_response(403u16, "{\"error\":\"forbidden\",\"message\":\"Missing incidents:read scope\"}", cors)
+                    .with_header("Cache-Control", "no-store")
+            )
+        }
+        if meta.route_id == R_ALERTMANAGER_PROMQL {
+            let inc_id = req.param(0u64) ?? ""
+            let range_key = query_param_str(req, "range") ?? "1h"
+            let (st, reply_json, job_opt) = build_promql_pending_job(runtime, inc_id, range_key, now_ms)
+            let .Some(job) = job_opt else {
+                return .Reply(json_response(st, reply_json, cors).with_header("Cache-Control", "no-store"))
+            }
+            if !PrometheusQueryState.put_job(meta.request_id, job, now_ms) {
+                return .Reply(
+                    json_response(503u16, "{\"error\":\"overloaded\",\"message\":\"PromQL query queue is full; retry shortly\"}", cors)
+                        .with_header("Cache-Control", "no-store")
+                        .with_header("Retry-After", "1")
+                )
+            }
+        }
+    }
+    .Proceed
+}
+
+priv fn triage_on_send(
+    runtime: view std.sync.Mutex<Runtime>,
+    meta: http.RequestMeta,
+    mut head: http.ResponseHead,
+) {
+    if meta.route_id == R_FRIGATE_CAM_STREAM {
+        let (cors, is_piped) = runtime.with { mut rt =>
+            let c = rt.config.auth.cors_allowed_origin.clone()
+            let p = rt.piped_conns.contains(meta.conn_id)
+            if p {
+                rt.piped_conns.remove(meta.conn_id)
+            }
+            (c, p)
+        }
+        if !is_piped {
+            let _ = try { head.headers.set("Cache-Control", "no-store")?; true } catch { http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => false }
+            let _ = try { head.headers.set("X-Accel-Buffering", "no")?; true } catch { http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => false }
+            let _ = try { head.headers.set("X-Content-Type-Options", "nosniff")?; true } catch { http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => false }
+            return
+        }
+
+        let upstream_ct = head.headers.get("content-type") ?? ""
+        let valid_media = head.status == 200u16 && is_allowed_media_content_type(upstream_ct)
+        let clean = http.ClientHeaders.new()
+        if valid_media {
+            let _ = try { clean.set("Content-Type", upstream_ct)?; true } catch { http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => false }
+        } else {
+            head.status = 502u16
+            let _ = runtime.with { mut rt =>
+                rt.blocked_pipe_conns.insert(meta.conn_id)
+                true
+            }
+            let _ = try { clean.set("Content-Type", "application/json; charset=utf-8")?; true } catch { http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => false }
+        }
+        let _ = try { clean.set("Cache-Control", "no-store")?; true } catch { http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => false }
+        let _ = try { clean.set("X-Accel-Buffering", "no")?; true } catch { http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => false }
+        let _ = try { clean.set("X-Content-Type-Options", "nosniff")?; true } catch { http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => false }
+        if !cors.trim().is_empty() {
+            let _ = try { clean.set("Access-Control-Allow-Origin", cors.trim())?; true } catch { http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => false }
+        }
+        head.headers = clean
+    }
+}
+
+priv fn triage_pipe_chunk(
+    runtime: view std.sync.Mutex<Runtime>,
+    meta: http.RequestMeta,
+    _flight: http.FlightId,
+    chunk: [u8],
+    done: bool,
+    mut out: std.bytes.Bytes,
+) -> http.PullStep {
+    let is_blocked = runtime.with { mut rt =>
+        let b = rt.blocked_pipe_conns.contains(meta.conn_id)
+        if b {
+            rt.blocked_pipe_conns.remove(meta.conn_id)
+        }
+        b
+    }
+    if is_blocked {
+        out.push_bytes(std.bytes.of_str("{\"error\":\"media_unavailable\",\"message\":\"Camera upstream returned an unsupported response\"}"))
+        return .Done
+    }
+    if chunk.len() > 0u64 {
+        out.push_bytes(chunk)
+    }
+    if done { .Done } else { .More }
+}
+
 pub layer TriageExchange(runtime: view std.sync.Mutex<Runtime>): http.Exchange needs { http.SseHub, http.Client, PrometheusQueryState, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-        register_triage_routes(mut b)?
+        let cluster_on = runtime.with { mut rt => rt.config.cluster.enabled }
+        if cluster_on {
+            register_triage_routes_with_cluster(mut b, true)?
+        } else {
+            register_triage_routes(mut b)?
+        }
     }
 
     fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
-        let is_worker_config = meta.route_id == R_FRIGATE_MQTT_DISCOVER
-            || meta.route_id == R_FRIGATE_DISCOVER
-            || meta.route_id == R_OPS_FRIGATE_DISCOVER
-            || meta.route_id == R_ALERTMANAGER_PROM_TEST
-            || meta.route_id == R_OPS_ALERTMANAGER_PROM_TEST
-            || meta.route_id == R_OPS_CLICKHOUSE_TEST
-            || meta.route_id == R_SOURCE_MONITORS_PREVIEW
-        let is_worker_config_read = meta.route_id == R_CLICKHOUSE_SCHEMA
-        let is_worker_media = meta.route_id == R_FRIGATE_CAMERAS
-            || meta.route_id == R_OPS_FRIGATE_CAMERAS
-            || meta.route_id == R_FRIGATE_CAM_SNAPSHOT
-            || meta.route_id == R_FRIGATE_EVENT_SNAPSHOT
-            || meta.route_id == R_ALERTMANAGER_PROMQL
-            || meta.route_id == R_INCIDENTS_CLICKHOUSE
-        if is_worker_config || is_worker_config_read || is_worker_media {
-            let now_ms = current_wall_ms()
-            let cors = runtime.with { mut rt => rt.config.auth.cors_allowed_origin.clone() }
-            let principal = try { auth_request_with_runtime(runtime, req, now_ms)? } catch {
-                AuthError.Unauthenticated => return .Reply(
-                    json_response(401u16, "{\"error\":\"unauthenticated\",\"message\":\"Valid Bearer token or OIDC authentication required\"}", cors)
-                        .with_header("Cache-Control", "no-store")
-                ),
-                AuthError.Forbidden => return .Reply(
-                    json_response(403u16, "{\"error\":\"forbidden\",\"message\":\"Authenticated identity has no permitted Triage scopes\"}", cors)
-                        .with_header("Cache-Control", "no-store")
-                ),
-            }
-            if is_worker_config && !principal.has_scope(.ConfigWrite) {
-                return .Reply(
-                    json_response(403u16, "{\"error\":\"forbidden\",\"message\":\"Missing config:write scope\"}", cors)
-                        .with_header("Cache-Control", "no-store")
-                )
-            }
-            if is_worker_config_read && !principal.has_scope(.ConfigRead) {
-                return .Reply(
-                    json_response(403u16, "{\"error\":\"forbidden\",\"message\":\"Missing config:read scope\"}", cors)
-                        .with_header("Cache-Control", "no-store")
-                )
-            }
-            if is_worker_media && !principal.has_scope(.IncidentsRead) {
-                return .Reply(
-                    json_response(403u16, "{\"error\":\"forbidden\",\"message\":\"Missing incidents:read scope\"}", cors)
-                        .with_header("Cache-Control", "no-store")
-                )
-            }
-            if meta.route_id == R_ALERTMANAGER_PROMQL {
-                let inc_id = req.param(0u64) ?? ""
-                let range_key = query_param_str(req, "range") ?? "1h"
-                let (st, reply_json, job_opt) = build_promql_pending_job(runtime, inc_id, range_key, now_ms)
-                let .Some(job) = job_opt else {
-                    return .Reply(json_response(st, reply_json, cors).with_header("Cache-Control", "no-store"))
-                }
-                if !PrometheusQueryState.put_job(meta.request_id, job, now_ms) {
-                    return .Reply(
-                        json_response(503u16, "{\"error\":\"overloaded\",\"message\":\"PromQL query queue is full; retry shortly\"}", cors)
-                            .with_header("Cache-Control", "no-store")
-                            .with_header("Retry-After", "1")
-                    )
-                }
-            }
-        }
-        .Proceed
+        triage_check_head(runtime, meta, req)
     }
 
     fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) {
-        if meta.route_id == R_FRIGATE_CAM_STREAM {
-            let (cors, is_piped) = runtime.with { mut rt =>
-                let c = rt.config.auth.cors_allowed_origin.clone()
-                let p = rt.piped_conns.contains(meta.conn_id)
-                if p {
-                    rt.piped_conns.remove(meta.conn_id)
-                }
-                (c, p)
-            }
-            if !is_piped {
-                // Local Triage reply (401/403/400/503 or non-pipe test fallback): preserve genuine status.
-                let _ = try { head.headers.set("Cache-Control", "no-store")?; true } catch { http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => false }
-                let _ = try { head.headers.set("X-Accel-Buffering", "no")?; true } catch { http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => false }
-                let _ = try { head.headers.set("X-Content-Type-Options", "nosniff")?; true } catch { http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => false }
-                return
-            }
+        triage_on_send(runtime, meta, mut head)
+    }
 
-            // H4: Piped upstream stream response — enforce strict header allowlist and status/content-type scrubbing.
-            // Never forward upstream 401/403 (which would sign out Triage clients), 3xx redirects, Set-Cookie,
-            // Location, WWW-Authenticate, or arbitrary non-media content types under the Triage origin.
-            let upstream_ct = head.headers.get("content-type") ?? ""
-            let valid_media = head.status == 200u16 && is_allowed_media_content_type(upstream_ct)
-            let clean = http.ClientHeaders.new()
-            if valid_media {
-                let _ = try { clean.set("Content-Type", upstream_ct)?; true } catch { http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => false }
+    fn pipe_chunk(meta: http.RequestMeta, flight: http.FlightId, chunk: [u8], done: bool, mut out: std.bytes.Bytes) -> http.PullStep {
+        triage_pipe_chunk(runtime, meta, flight, chunk, done, mut out)
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        provide {
+            RaftOutboundQueue.Noop,
+        } {
+            let pending: Option<PendingRaftCommit> = .None
+            handle_triage_http_request(runtime, meta, mut req, body, mut pending)
+        }
+    }
+
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        let _ = runtime.with { mut rt =>
+            rt.piped_conns.remove(meta.conn_id)
+            rt.blocked_pipe_conns.remove(meta.conn_id)
+            true
+        }
+        if meta.route_id == R_EVENTS {
+            http.SseHub.unsubscribe_all(meta.conn_id)
+        }
+        if meta.route_id == R_ALERTMANAGER_PROMQL {
+            PrometheusQueryState.drop_job(meta.request_id)
+        }
+    }
+}
+
+/// Production HTTP `Exchange` layer wired to the live `RaftOutboundQueue`.
+pub layer TriageClusterExchange(runtime: view std.sync.Shared<std.sync.Mutex<Runtime>>): http.Exchange needs { http.SseHub, http.Client, RaftOutboundQueue, PrometheusQueryState, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let cluster_on = std.sync.Shared.with_mutex(runtime, |mut rt| rt.config.cluster.enabled)
+        if cluster_on {
+            register_triage_routes_with_cluster(mut b, true)?
+        } else {
+            register_triage_routes(mut b)?
+        }
+    }
+
+    fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        std.sync.Shared.with(runtime, |mtx| triage_check_head(mtx, meta, req))
+    }
+
+    fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) {
+        std.sync.Shared.with(runtime, |mtx| triage_on_send(mtx, meta, mut head))
+    }
+
+    fn pipe_chunk(meta: http.RequestMeta, flight: http.FlightId, chunk: [u8], done: bool, mut out: std.bytes.Bytes) -> http.PullStep {
+        std.sync.Shared.with(runtime, |mtx| triage_pipe_chunk(mtx, meta, flight, chunk, done, mut out))
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        std.sync.Shared.with(runtime, |mtx| {
+            let pending: Option<PendingRaftCommit> = .None
+            handle_triage_http_request(mtx, meta, mut req, body, mut pending)
+        })
+    }
+
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        let _ = std.sync.Shared.with_mutex(runtime, |mut rt| {
+            rt.piped_conns.remove(meta.conn_id)
+            rt.blocked_pipe_conns.remove(meta.conn_id)
+            true
+        })
+        if meta.route_id == R_EVENTS {
+            http.SseHub.unsubscribe_all(meta.conn_id)
+        }
+        if meta.route_id == R_ALERTMANAGER_PROMQL {
+            PrometheusQueryState.drop_job(meta.request_id)
+        }
+    }
+}
+
+priv fn handle_raft_internal_http_routes(
+    runtime: view std.sync.Mutex<Runtime>,
+    meta: http.RequestMeta,
+    mut req: http.Request,
+    cors: str,
+    now_ms: i64,
+    mut pending_commit: Option<PendingRaftCommit>,
+) -> http.Outcome needs { http.SseHub, http.Client, RaftOutboundQueue, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+        if meta.route_id == R_RAFT_VOTE
+            || meta.route_id == R_RAFT_APPEND
+            || meta.route_id == R_RAFT_SNAPSHOT
+            || meta.route_id == R_RAFT_STATUS
+            || meta.route_id == R_RAFT_FORWARD
+            || meta.route_id == R_RAFT_RECONCILE_MINORITY
+        {
+            let cluster_enabled = runtime.with { mut rt => rt.config.cluster.enabled }
+            if !cluster_enabled {
+                return .Reply(json_response(404u16, "{\"error\":\"not_found\",\"message\":\"Cluster mode is disabled\"}", cors))
+            }
+            let auth_ok = runtime.with { mut rt =>
+                if rt.config.cluster.peer_tokens.is_empty() {
+                    verify_cluster_auth(rt.config.cluster.auth_token.clone(), req.bearer())
+                } else if meta.route_id == R_RAFT_STATUS {
+                    if verify_cluster_auth(rt.config.cluster.auth_token.clone(), req.bearer()) {
+                        true
+                    } else {
+                        let matched = false
+                        for p in rt.config.cluster.peers {
+                            if verify_cluster_peer_auth(rt.config.cluster, p.id, req.bearer()) {
+                                matched = true
+                                break
+                            }
+                        }
+                        matched
+                    }
+                } else {
+                    let sid: u64 = match req.header("X-Triage-Node-Id") {
+                        .Some(raw) => try { std.num.parse_u64(raw.trim())? } catch { std.Malformed { .. } | std.Overflow => 0u64 },
+                        .None => 0u64,
+                    }
+                    verify_cluster_peer_auth(rt.config.cluster.clone(), sid, req.bearer())
+                }
+            }
+            if !auth_ok {
+                return .Reply(json_response(
+                    401u16,
+                    "{\"error\":\"unauthenticated\",\"message\":\"Valid cluster Bearer token required\"}",
+                    cors,
+                ))
+            }
+            if meta.route_id == R_RAFT_STATUS {
+                let (body, ctx) = runtime.with { mut rt =>
+                    let unreconciled: u64 = try {
+                        rt.store.list_unreconciled_minority_emergencies()?.len()
+                    } catch {
+                        triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => 0u64,
+                    }
+                    let peers = rt.cluster.config.peers.clone()
+                    let enabled = rt.config.cluster.enabled
+                    let resp = match rt.raft_status() {
+                        .Some(st) => RaftStatusResponse {
+                            node_id: st.node_id,
+                            role: st.role,
+                            cluster_mode: st.cluster_mode,
+                            current_term: st.current_term,
+                            leader_id: st.leader_id,
+                            commit_index: st.commit_index,
+                            last_applied: st.last_applied,
+                            last_log_index: st.last_log_index,
+                            last_log_term: st.last_log_term,
+                            snapshot_index: st.snapshot_index,
+                            snapshot_term: st.snapshot_term,
+                            quorum_size: st.quorum_size,
+                            reachable_peers: st.reachable_peers,
+                            quorum_lost: st.quorum_lost,
+                            fence_epoch: st.fence_epoch,
+                            peers: peers.clone(),
+                            unreconciled_minority: unreconciled,
+                            enabled,
+                        },
+                        .None => RaftStatusResponse {
+                            node_id: rt.config.cluster.node_id,
+                            role: .Follower,
+                            cluster_mode: .Normal,
+                            current_term: 0u64,
+                            leader_id: .None,
+                            commit_index: 0u64,
+                            last_applied: 0u64,
+                            last_log_index: 0u64,
+                            last_log_term: 0u64,
+                            snapshot_index: 0u64,
+                            snapshot_term: 0u64,
+                            quorum_size: 0u64,
+                            reachable_peers: 0u64,
+                            quorum_lost: false,
+                            fence_epoch: 0u64,
+                            peers: peers.clone(),
+                            unreconciled_minority: unreconciled,
+                            enabled,
+                        },
+                    }
+                    (std.json.encode(resp), rt.cluster_context())
+                }
+                return .Reply(apply_cluster_headers(json_response(200u16, body, cors), ctx))
+            }
+            if meta.route_id == R_RAFT_FORWARD {
+                let sender_id: u64 = match req.header("X-Triage-Node-Id") {
+                    .Some(raw) => try { std.num.parse_u64(raw.trim())? } catch { std.Malformed { .. } | std.Overflow => 0u64 },
+                    .None => 0u64,
+                }
+                let member_ok = runtime.with { mut rt =>
+                    rt.is_cluster_member(sender_id)
+                        && verify_cluster_peer_auth(rt.config.cluster.clone(), sender_id, req.bearer())
+                }
+                if !member_ok {
+                    return .Reply(json_response(
+                        403u16,
+                        "{\"error\":\"forbidden\",\"message\":\"Unknown or missing cluster member X-Triage-Node-Id\"}",
+                        cors,
+                    ))
+                }
+                let body = req_body_str(req)
+                let (st, resp_body, replayed, pending) = handle_internal_raft_forward(runtime, body, cors, now_ms)
+                pending_commit = pending
+                let ctx = runtime.with { mut rt => rt.cluster_context() }
+                let resp = apply_cluster_headers(json_response(st, resp_body, cors), ctx)
+                if replayed {
+                    return .Reply(resp.with_header("X-Idempotency-Replayed", "true"))
+                }
+                return .Reply(resp)
+            }
+            if meta.route_id == R_RAFT_RECONCILE_MINORITY {
+                let sender_id: u64 = match req.header("X-Triage-Node-Id") {
+                    .Some(raw) => try { std.num.parse_u64(raw.trim())? } catch { std.Malformed { .. } | std.Overflow => 0u64 },
+                    .None => 0u64,
+                }
+                let member_ok = runtime.with { mut rt =>
+                    rt.is_cluster_member(sender_id)
+                        && verify_cluster_peer_auth(rt.config.cluster.clone(), sender_id, req.bearer())
+                }
+                if !member_ok {
+                    return .Reply(json_response(
+                        403u16,
+                        "{\"error\":\"forbidden\",\"message\":\"Unknown or missing cluster member X-Triage-Node-Id\"}",
+                        cors,
+                    ))
+                }
+                let body = req_body_str(req)
+                let rec_req = try { std.json.decode<MinorityReconcileRequest>(body)? } catch {
+                    std.json.Bad { .. } => return .Reply(json_response(
+                        400u16,
+                        "{\"error\":\"invalid_input\",\"message\":\"Invalid minority reconciliation JSON\"}",
+                        cors,
+                    )),
+                }
+                let rec_count = rec_req.records.len()
+                let (ctx, can_write, proposed_count, last_prop): (ClusterRequestContext, bool, u64, Option<(u64, u64)>) = runtime.with { mut rt =>
+                    let c = rt.cluster_context()
+                    if !rt.can_accept_mutations() {
+                        return (c, false, 0u64, .None)
+                    }
+                    let lp = rt.propose_minority_reconciliation_batch(rec_req.records, now_ms)
+                    let cnt = if lp.is_some() { rec_count } else { 0u64 }
+                    (c, true, cnt, lp)
+                }
+                if !can_write {
+                    return .Reply(no_raft_leader_response(ctx, cors))
+                }
+                if last_prop is .Some((idx, term)) {
+                    enqueue_raft_outbound_from_runtime(runtime)
+                    pending_commit = .Some(PendingRaftCommit {
+                        index: idx,
+                        term,
+                        sse_events: [],
+                        trigger_escalations: false,
+                        trigger_cancels: false,
+                        trigger_mqtt_reload: false,
+                        cluster_ctx: ctx.clone(),
+                        cors: cors.clone(),
+                    })
+                }
+                return .Reply(apply_cluster_headers(
+                    json_response(200u16, "{\"reconciled\":${proposed_count}}", cors),
+                    ctx,
+                ))
+            }
+            let body = req_body_str(req)
+            let msg = try { std.json.decode<triage.raft.RaftMessage>(body)? } catch {
+                std.json.Bad { .. } => return .Reply(json_response(
+                    400u16,
+                    "{\"error\":\"invalid_input\",\"message\":\"Invalid Raft RPC JSON\"}",
+                    cors,
+                )),
+            }
+            // H5 + #11: Enforce strict request-only RPC direction on peer endpoints
+            // (reply variants are NEVER accepted as inbound POST requests).
+            let variant_ok: bool = if meta.route_id == R_RAFT_VOTE {
+                match msg.clone() {
+                    .RequestVote(_) => true,
+                    _ => false,
+                }
+            } else if meta.route_id == R_RAFT_APPEND {
+                match msg.clone() {
+                    .AppendEntries(_) => true,
+                    _ => false,
+                }
+            } else if meta.route_id == R_RAFT_SNAPSHOT {
+                match msg.clone() {
+                    .InstallSnapshot(_) => true,
+                    _ => false,
+                }
             } else {
-                head.status = 502u16
-                let _ = runtime.with { mut rt =>
-                    rt.blocked_pipe_conns.insert(meta.conn_id)
-                    true
+                false
+            }
+            if !variant_ok {
+                return .Reply(json_response(
+                    400u16,
+                    "{\"error\":\"invalid_rpc_variant\",\"message\":\"Raft RPC message variant does not match endpoint\"}",
+                    cors,
+                ))
+            }
+            // H5 + #11: Bind sender identity strictly to X-Triage-Node-Id, membership list,
+            // and (when configured) per-peer authentication token!
+            let header_from: u64 = match req.header("X-Triage-Node-Id") {
+                .Some(raw) => try { std.num.parse_u64(raw.trim())? } catch {
+                    std.Malformed { .. } | std.Overflow => 0u64,
+                },
+                .None => 0u64,
+            }
+            let derived_from: u64 = match msg.clone() {
+                .RequestVote(r) => r.candidate_id,
+                .RequestVoteReply(r) => r.voter_id,
+                .AppendEntries(r) => r.leader_id,
+                .AppendEntriesReply(r) => r.follower_id,
+                .InstallSnapshot(r) => r.leader_id,
+                .InstallSnapshotReply(r) => r.follower_id,
+            }
+            let from_ok = header_from > 0u64
+                && header_from == derived_from
+                && runtime.with { mut rt =>
+                    rt.is_cluster_member(header_from)
+                        && verify_cluster_peer_auth(rt.config.cluster.clone(), header_from, req.bearer())
                 }
-                let _ = try { clean.set("Content-Type", "application/json; charset=utf-8")?; true } catch { http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => false }
+            if !from_ok {
+                return .Reply(json_response(
+                    403u16,
+                    "{\"error\":\"forbidden\",\"message\":\"Raft RPC sender does not match authenticated cluster member\"}",
+                    cors,
+                ))
             }
-            let _ = try { clean.set("Cache-Control", "no-store")?; true } catch { http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => false }
-            let _ = try { clean.set("X-Accel-Buffering", "no")?; true } catch { http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => false }
-            let _ = try { clean.set("X-Content-Type-Options", "nosniff")?; true } catch { http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => false }
-            if !cors.trim().is_empty() {
-                let _ = try { clean.set("Access-Control-Allow-Origin", cors.trim())?; true } catch { http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => false }
+            let raft_now_ms = current_raft_mono_ms()
+            let (reply, more_out, ctx, has_fault) = runtime.with { mut rt =>
+                let rep = rt.handle_raft_rpc(header_from, msg, raft_now_ms)
+                let out = rt.take_pending_outbound()
+                (rep, out, rt.cluster_context(), rt.cluster.storage_fault.is_some())
             }
-            head.headers = clean
-        }
-    }
-
-    fn pipe_chunk(meta: http.RequestMeta, _flight: http.FlightId, chunk: [u8], done: bool, mut out: std.bytes.Bytes) -> http.PullStep {
-        let is_blocked = runtime.with { mut rt =>
-            let b = rt.blocked_pipe_conns.contains(meta.conn_id)
-            if b {
-                rt.blocked_pipe_conns.remove(meta.conn_id)
+            // #15: Check storage_fault BEFORE enqueueing any outbound RPCs!
+            if has_fault {
+                return .Reply(apply_cluster_headers(json_response(
+                    500u16,
+                    "{\"error\":\"storage_fault\",\"message\":\"Raft durable persistence failed\"}",
+                    cors,
+                ), ctx))
             }
-            b
+            if !more_out.is_empty() {
+                RaftOutboundQueue.enqueue(more_out)
+            }
+            let resp_body = std.json.encode(reply)
+            return .Reply(apply_cluster_headers(json_response(200u16, resp_body, cors), ctx))
         }
-        if is_blocked {
-            out.push_bytes(std.bytes.of_str("{\"error\":\"media_unavailable\",\"message\":\"Camera upstream returned an unsupported response\"}"))
-            return .Done
-        }
-        if chunk.len() > 0u64 {
-            out.push_bytes(chunk)
-        }
-        if done { .Done } else { .More }
-    }
+        .Reply(json_response(404u16, "{\"error\":\"not_found\",\"message\":\"Unknown route\"}", cors))
+}
 
-    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
-        let cors = runtime.with { mut rt => rt.config.auth.cors_allowed_origin.clone() }
-        if meta.route_id == R_OPTIONS_PREFLIGHT || meta.route_id == R_OPTIONS_EVENTS || meta.route_id == R_OPTIONS_SOURCES {
-            return .Reply(json_response(204u16, "", cors))
-        }
-
-        if meta.route_id == R_HEALTHZ {
-            return .Reply(json_response(200u16, "{\"status\":\"ok\",\"service\":\"triage-server\",\"version\":\"${triage.core.version()}\"}", cors))
-        }
-
-        if meta.route_id == R_METRICS {
-            let prom = runtime.with { mut rt => rt.metrics.render_prometheus() }
-            return .Reply(http.Response.text(200u16, move prom).with_content_type("text/plain; version=0.0.4; charset=utf-8"))
-        }
-
+priv fn handle_unauth_auth_oauth_http_routes(
+    runtime: view std.sync.Mutex<Runtime>,
+    meta: http.RequestMeta,
+    mut req: http.Request,
+    cors: str,
+    now_ms: i64,
+    mut pending_commit: Option<PendingRaftCommit>,
+) -> http.Outcome needs { http.SseHub, http.Client, RaftOutboundQueue, std.sys.Fs, std.sys.Clock, std.sys.Random } {
         if meta.route_id == R_AUTH_CONFIG {
             let oidc_pub = runtime.with { mut rt => rt.config.auth.public_oidc() }
             return .Reply(json_response(200u16, std.json.encode(oidc_pub), cors))
@@ -1815,8 +3450,6 @@ pub layer TriageExchange(runtime: view std.sync.Mutex<Runtime>): http.Exchange n
             )
         }
 
-        let now_ms = current_wall_ms()
-
         // Unauthenticated OAuth 2.1 discovery, dynamic client registration, and PKCE token exchange
         if meta.route_id == R_OAUTH_PR_META {
             let base = runtime.with { mut rt => rt.config.public_base_url.clone() }
@@ -1828,20 +3461,117 @@ pub layer TriageExchange(runtime: view std.sync.Mutex<Runtime>): http.Exchange n
         }
         if meta.route_id == R_OAUTH_REGISTER {
             let body = req_body_str(req)
-            let (st, resp_body) = runtime.with { mut rt => handle_oauth_register(mut rt, body, now_ms) }
-            return .Reply(json_response(st, resp_body, cors))
+            let ctx = runtime.with { mut rt => rt.cluster_context() }
+            if ctx.enabled && !ctx.is_leader {
+                if !ctx.degraded_minority && ctx.leader_id is .Some(_) && !ctx.leader_url.is_empty() {
+                    let fwd = RaftForwardRequest {
+                        kind: "oauth_register",
+                        payload_json: body.clone(),
+                        ..RaftForwardRequest {}
+                    }
+                    match send_raft_forward(ctx.leader_url.clone(), ctx.auth_token.clone(), ctx.node_id, fwd) {
+                        .Some(fresp) => return .Reply(apply_cluster_headers(json_response(fresp.status, fresp.body_json, cors), ctx)),
+                        .None => return .Reply(apply_cluster_headers(json_response(
+                            502u16,
+                            "{\"error\":\"leader_unreachable\",\"message\":\"Failed to forward request to Raft leader\"}",
+                            cors,
+                        ), ctx)),
+                    }
+                }
+                return .Reply(no_raft_leader_response(ctx, cors))
+            }
+            let (st, resp_body, prop_opt): (u16, str, Option<(u64, u64)>) = runtime.with { mut rt =>
+                let (s, b, plan_opt) = handle_oauth_register_staged(mut rt, body, now_ms)
+                match plan_opt {
+                    .Some(plan) => match rt.propose_raft_plan_tracked(plan, now_ms) {
+                        .Some(p) => (s, b, .Some(p)),
+                        .None => (503u16, "{\"error\":\"raft_commit_failed\",\"message\":\"Failed proposing OAuth client registration\"}", .None),
+                    },
+                    .None => (s, b, .None),
+                }
+            }
+            if prop_opt is .Some((idx, term)) {
+                enqueue_raft_outbound_from_runtime(runtime)
+                pending_commit = .Some(PendingRaftCommit {
+                    index: idx,
+                    term,
+                    sse_events: [],
+                    trigger_escalations: false,
+                    trigger_cancels: false,
+                    trigger_mqtt_reload: false,
+                    cluster_ctx: ctx.clone(),
+                    cors: cors.clone(),
+                })
+            }
+            return .Reply(apply_cluster_headers(json_response(st, resp_body, cors), ctx))
         }
         if meta.route_id == R_OAUTH_TOKEN {
             let ct = req.header("Content-Type")
             let body = req_body_str(req)
-            let (st, resp_body) = runtime.with { mut rt => handle_oauth_token(mut rt, ct, body, now_ms) }
+            let ctx = runtime.with { mut rt => rt.cluster_context() }
+            if ctx.enabled && !ctx.is_leader {
+                if !ctx.degraded_minority && ctx.leader_id is .Some(_) && !ctx.leader_url.is_empty() {
+                    let fwd = RaftForwardRequest {
+                        kind: "oauth_token",
+                        payload_json: body.clone(),
+                        content_type: ct.clone(),
+                        ..RaftForwardRequest {}
+                    }
+                    match send_raft_forward(ctx.leader_url.clone(), ctx.auth_token.clone(), ctx.node_id, fwd) {
+                        .Some(fresp) => return .Reply(
+                            apply_cluster_headers(json_response(fresp.status, fresp.body_json, cors), ctx)
+                                .with_header("Cache-Control", "no-store")
+                                .with_header("Pragma", "no-cache")
+                        ),
+                        .None => return .Reply(apply_cluster_headers(json_response(
+                            502u16,
+                            "{\"error\":\"leader_unreachable\",\"message\":\"Failed to forward request to Raft leader\"}",
+                            cors,
+                        ), ctx)),
+                    }
+                }
+                return .Reply(no_raft_leader_response(ctx, cors))
+            }
+            let (st, resp_body, prop_opt): (u16, str, Option<(u64, u64)>) = runtime.with { mut rt =>
+                let (s, b, plan_opt) = handle_oauth_token_staged(mut rt, ct, body, now_ms)
+                match plan_opt {
+                    .Some(plan) => match rt.propose_raft_plan_tracked(plan, now_ms) {
+                        .Some(p) => (s, b, .Some(p)),
+                        .None => (503u16, "{\"error\":\"raft_commit_failed\",\"message\":\"Failed proposing OAuth access token\"}", .None),
+                    },
+                    .None => (s, b, .None),
+                }
+            }
+            if prop_opt is .Some((idx, term)) {
+                enqueue_raft_outbound_from_runtime(runtime)
+                pending_commit = .Some(PendingRaftCommit {
+                    index: idx,
+                    term,
+                    sse_events: [],
+                    trigger_escalations: false,
+                    trigger_cancels: false,
+                    trigger_mqtt_reload: false,
+                    cluster_ctx: ctx.clone(),
+                    cors: cors.clone(),
+                })
+            }
             return .Reply(
-                json_response(st, resp_body, cors)
+                apply_cluster_headers(json_response(st, resp_body, cors), ctx)
                     .with_header("Cache-Control", "no-store")
                     .with_header("Pragma", "no-cache")
             )
         }
+        .Reply(json_response(404u16, "{\"error\":\"not_found\",\"message\":\"Unknown route\"}", cors))
+}
 
+priv fn handle_webhook_http_routes(
+    runtime: view std.sync.Mutex<Runtime>,
+    meta: http.RequestMeta,
+    mut req: http.Request,
+    cors: str,
+    now_ms: i64,
+    mut pending_commit: Option<PendingRaftCommit>,
+) -> http.Outcome needs { http.SseHub, http.Client, RaftOutboundQueue, std.sys.Fs, std.sys.Clock } {
         // Source webhooks (Alertmanager, Frigate, local 2-way SMS, MQTT bridge):
         // STRICTLY authenticated via dedicated webhook Bearer secret (fail-closed 401).
         if meta.route_id == R_WH_ALERTMANAGER
@@ -1867,156 +3597,269 @@ pub layer TriageExchange(runtime: view std.sync.Mutex<Runtime>): http.Exchange n
                 std.json.Bad { .. } => return .Reply(json_response(400u16, "{\"error\":\"invalid_webhook\",\"message\":\"Invalid Alertmanager v4 webhook JSON\"}", cors)),
             }
             let sigs = parse_alertmanager_webhook(hook, "default", now_ms)
-            let (disabled, count, failed, events) = runtime.with { mut rt =>
-                if !is_source_enabled(mut rt.store, "alertmanager", "default") {
-                    return (true, 0u64, false, rt.drain_sse())
-                }
-                let n: u64 = 0u64
-                let had_err = false
-                for sig in sigs {
-                    let ok = try {
-                        let _ = rt.ingest_signal(sig, now_ms, false, 1u32)?
-                        let _ = rt.run_due_escalations(now_ms)?
-                        n = n + 1u64
-                        true
-                    } catch {
-                        triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => false,
+            let ctx = runtime.with { mut rt => rt.cluster_context() }
+            if ctx.enabled && !ctx.is_leader {
+                if ctx.degraded_minority {
+                    let am_enabled = runtime.with { mut rt => is_source_enabled(mut rt.store, "alertmanager", "default") }
+                    if !am_enabled {
+                        return .Reply(apply_cluster_headers(json_response(403u16, "{\"error\":\"source_disabled\",\"message\":\"Alertmanager source is disabled\"}", cors), ctx))
                     }
-                    if !ok {
-                        had_err = true
+                    return .Reply(handle_minority_signals_response(runtime, sigs, ctx, cors, now_ms))
+                }
+                if ctx.leader_id is .Some(_) && !ctx.leader_url.is_empty() {
+                    let fwd = RaftForwardRequest {
+                        kind: "webhook_alertmanager",
+                        payload_json: body.clone(),
+                        webhook_bearer: req.bearer(),
+                        ..RaftForwardRequest {}
+                    }
+                    match send_raft_forward(ctx.leader_url.clone(), ctx.auth_token.clone(), ctx.node_id, fwd) {
+                        .Some(fresp) => return .Reply(apply_cluster_headers(json_response(fresp.status, fresp.body_json, cors), ctx)),
+                        .None => return .Reply(apply_cluster_headers(json_response(
+                            502u16,
+                            "{\"error\":\"leader_unreachable\",\"message\":\"Failed to forward request to Raft leader\"}",
+                            cors,
+                        ), ctx)),
                     }
                 }
-                (false, n, had_err, rt.drain_sse())
+                return .Reply(no_raft_leader_response(ctx, cors))
             }
-            flush_sse_events(events)
-            if disabled {
-                return .Reply(json_response(403u16, "{\"error\":\"source_disabled\",\"message\":\"Alertmanager source is disabled\"}", cors))
-            }
-            if failed {
-                return .Reply(json_response(500u16, "{\"error\":\"store_error\",\"message\":\"Failed persisting alertmanager signal\"}", cors))
-            }
-            return .Reply(json_response(202u16, "{\"accepted\":${count}}", cors))
+            let (st, resp_body, pending) = process_alertmanager_body(runtime, body, cors, now_ms)
+            pending_commit = pending
+            return .Reply(apply_cluster_headers(json_response(st, resp_body, cors), ctx))
         }
 
         if meta.route_id == R_WH_FRIGATE {
             let body = req_body_str(req)
-            let ev_opt: Option<FrigateMqttEvent> = match parse_frigate_mqtt_event(body) {
-                .Some(e) => .Some(e),
-                .None => try { .Some(std.json.decode<FrigateMqttEvent>(body)?) } catch {
-                    std.json.Bad { .. } => .None,
-                },
-            }
-            let .Some(ev) = ev_opt else {
-                return .Reply(json_response(400u16, "{\"error\":\"invalid_webhook\",\"message\":\"Invalid Frigate event JSON\"}", cors))
-            }
-            let (disabled, accepted, failed, events) = runtime.with { mut rt =>
-                let (enabled, fcfg) = load_frigate_config(mut rt.store, "default")
-                if !enabled {
-                    return (true, false, false, rt.drain_sse())
-                }
-                let alarm_cache: Option<AlarmPanelCache> = match try { rt.store.get_source_state("frigate", "default", "alarm_panel")? } catch {
-                    triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => .None,
-                } {
-                    .Some(s) => try { .Some(std.json.decode<AlarmPanelCache>(s.state_json)?) } catch { std.json.Bad { .. } => .None },
-                    .None => .None,
-                }
-                match normalize_frigate_event(ev, fcfg, alarm_cache, "default", now_ms) {
-                    .Some(sig) => {
-                        let ok = try {
-                            let _ = rt.ingest_signal(sig, now_ms, false, 1u32)?
-                            let _ = rt.run_due_escalations(now_ms)?
-                            true
-                        } catch {
-                            triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => false,
+            let ctx = runtime.with { mut rt => rt.cluster_context() }
+            if ctx.enabled && !ctx.is_leader {
+                if ctx.degraded_minority {
+                    let ev_opt: Option<FrigateMqttEvent> = match parse_frigate_mqtt_event(body) {
+                        .Some(e) => .Some(e),
+                        .None => try { .Some(std.json.decode<FrigateMqttEvent>(body)?) } catch {
+                            std.json.Bad { .. } => .None,
+                        },
+                    }
+                    let (f_disabled, sig_opt): (bool, Option<triage.core.Signal>) = runtime.with { mut rt =>
+                        let .Some(ev) = ev_opt else { return (false, .None) }
+                        let (enabled, fcfg) = load_frigate_config(mut rt.store, "default")
+                        if !enabled {
+                            return (true, .None)
                         }
-                        (false, ok, !ok, rt.drain_sse())
-                    },
-                    .None => (false, false, false, rt.drain_sse()),
+                        let alarm_cache: Option<AlarmPanelCache> = match try { rt.store.get_source_state("frigate", "default", "alarm_panel")? } catch {
+                            triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => .None,
+                        } {
+                            .Some(s) => try { .Some(std.json.decode<AlarmPanelCache>(s.state_json)?) } catch { std.json.Bad { .. } => .None },
+                            .None => .None,
+                        }
+                        (false, normalize_frigate_event(ev, fcfg, alarm_cache, "default", now_ms))
+                    }
+                    if f_disabled {
+                        return .Reply(apply_cluster_headers(json_response(403u16, "{\"error\":\"source_disabled\",\"message\":\"Frigate source is disabled\"}", cors), ctx))
+                    }
+                    match sig_opt {
+                        .Some(sig) if is_minority_emergency_signal(sig.clone()) => {
+                            return .Reply(handle_minority_signals_response(runtime, [sig], ctx, cors, now_ms))
+                        },
+                        _ => return .Reply(no_raft_leader_response(ctx, cors)),
+                    }
                 }
+                if ctx.leader_id is .Some(_) && !ctx.leader_url.is_empty() {
+                    let fwd = RaftForwardRequest {
+                        kind: "webhook_frigate",
+                        payload_json: body.clone(),
+                        webhook_bearer: req.bearer(),
+                        ..RaftForwardRequest {}
+                    }
+                    match send_raft_forward(ctx.leader_url.clone(), ctx.auth_token.clone(), ctx.node_id, fwd) {
+                        .Some(fresp) => return .Reply(apply_cluster_headers(json_response(fresp.status, fresp.body_json, cors), ctx)),
+                        .None => return .Reply(apply_cluster_headers(json_response(
+                            502u16,
+                            "{\"error\":\"leader_unreachable\",\"message\":\"Failed to forward request to Raft leader\"}",
+                            cors,
+                        ), ctx)),
+                    }
+                }
+                return .Reply(no_raft_leader_response(ctx, cors))
             }
-            flush_sse_events(events)
-            if disabled {
-                return .Reply(json_response(403u16, "{\"error\":\"source_disabled\",\"message\":\"Frigate source is disabled\"}", cors))
-            }
-            if failed {
-                return .Reply(json_response(500u16, "{\"error\":\"store_error\",\"message\":\"Failed persisting Frigate event\"}", cors))
-            }
-            return .Reply(json_response(202u16, "{\"accepted\":${accepted}}", cors))
+            let (st, resp_body, pending) = process_frigate_body(runtime, body, cors, now_ms)
+            pending_commit = pending
+            return .Reply(apply_cluster_headers(json_response(st, resp_body, cors), ctx))
         }
 
         if meta.route_id == R_WH_SMS_INBOUND {
             let body = req_body_str(req)
-            let sms = try { std.json.decode<InboundSmsInput>(body)? } catch {
-                std.json.Bad { .. } => return .Reply(json_response(400u16, "{\"error\":\"invalid_input\",\"message\":\"Invalid inbound SMS JSON\"}", cors)),
+            let ctx = runtime.with { mut rt => rt.cluster_context() }
+            if ctx.enabled && !ctx.is_leader {
+                if !ctx.degraded_minority && ctx.leader_id is .Some(_) && !ctx.leader_url.is_empty() {
+                    let fwd = RaftForwardRequest {
+                        kind: "webhook_sms",
+                        payload_json: body.clone(),
+                        webhook_bearer: req.bearer(),
+                        ..RaftForwardRequest {}
+                    }
+                    match send_raft_forward(ctx.leader_url.clone(), ctx.auth_token.clone(), ctx.node_id, fwd) {
+                        .Some(fresp) => return .Reply(apply_cluster_headers(json_response(fresp.status, fresp.body_json, cors), ctx)),
+                        .None => return .Reply(apply_cluster_headers(json_response(
+                            502u16,
+                            "{\"error\":\"leader_unreachable\",\"message\":\"Failed to forward request to Raft leader\"}",
+                            cors,
+                        ), ctx)),
+                    }
+                }
+                return .Reply(no_raft_leader_response(ctx, cors))
             }
-            let (op_res, events) = runtime.with { mut rt =>
-                let r = handle_inbound_sms(mut rt, sms, now_ms)
-                (r, rt.drain_sse())
-            }
-            flush_sse_events(events)
-            return .Reply(json_response(op_res.status, op_res.body_json, cors))
+            let (st, resp_body, pending) = process_sms_inbound_body(runtime, body, cors, now_ms)
+            pending_commit = pending
+            return .Reply(apply_cluster_headers(json_response(st, resp_body, cors), ctx))
         }
 
         if meta.route_id == R_WH_MQTT_FRAME {
+            let (ctx, can_write) = runtime.with { mut rt => (rt.cluster_context(), rt.can_accept_mutations()) }
+            if ctx.enabled && !can_write {
+                return .Reply(no_raft_leader_response(ctx, cors))
+            }
             let raw = req.body_bytes()
-            let (ok, ack_bytes, events) = runtime.with { mut rt =>
+            let (prev_idx, ok, ack_bytes, events, after_idx, cur_term) = runtime.with { mut rt =>
+                let p = match rt.raft_status() { .Some(st) => st.last_log_index, .None => 0u64 }
                 let (h_ok, ack) = handle_mqtt_wire_frame(mut rt, raw, now_ms)
                 let _ = mqtt_handshake_frames("triage-server", .None, .None)
-                (h_ok, ack, rt.drain_sse())
+                let (a, t) = match rt.raft_status() { .Some(st2) => (st2.last_log_index, st2.current_term), .None => (0u64, 0u64) }
+                (p, h_ok, ack, rt.drain_sse(), a, t)
             }
-            flush_sse_events(events)
             if !ok {
                 return .Reply(json_response(400u16, "{\"error\":\"invalid_mqtt_frame\"}", cors))
             }
+            if ctx.enabled && after_idx > prev_idx {
+                enqueue_raft_outbound_from_runtime(runtime)
+                pending_commit = .Some(PendingRaftCommit {
+                    index: after_idx,
+                    term: cur_term,
+                    sse_events: events,
+                    trigger_escalations: true,
+                    trigger_cancels: false,
+                    trigger_mqtt_reload: false,
+                    cluster_ctx: ctx,
+                    cors: cors.clone(),
+                })
+            } else {
+                flush_sse_events(events)
+            }
             return .Reply(http.Response.bytes(200u16, ack_bytes).with_content_type("application/octet-stream"))
         }
+        .Reply(json_response(404u16, "{\"error\":\"not_found\",\"message\":\"Unknown route\"}", cors))
+}
 
-        // Browser navigation to GET /oauth/authorize (no Authorization header, Accept includes text/html):
-        // Redirect to the Web SPA consent route (`/#/oauth/authorize?...`), which handles OIDC sign-in
-        // (preserving the hash query across the IdP redirect) and renders the explicit consent screen.
-        if meta.route_id == R_OAUTH_AUTHORIZE && is_browser_html_authorize_request(req) {
-            let q = sanitize_location_query(std.text.from_utf8_lossy(req.query()))
-            let target = if q.is_empty() { "/#/oauth/authorize" } else { "/#/oauth/authorize?${q}" }
-            return .Reply(
-                http.Response.empty(302u16)
-                    .with_header("Location", target)
-                    .with_header("Cache-Control", "no-store")
-                    .with_header("Vary", "Accept, Authorization")
-            )
-        }
-
-        // Authenticate all protected endpoints
-        let principal = try { auth_request_with_runtime(runtime, req, now_ms)? } catch {
-            AuthError.Unauthenticated => {
-                let resp = json_response(401u16, "{\"error\":\"unauthenticated\",\"message\":\"Valid Bearer token or OIDC authentication required\"}", cors)
-                if meta.route_id == R_MCP {
-                    let base = runtime.with { mut rt => rt.config.public_base_url.clone() }
-                    return .Reply(resp.with_header("WWW-Authenticate", mcp_www_authenticate_header(base)))
-                }
-                return .Reply(resp)
-            },
-            AuthError.Forbidden => return .Reply(json_response(403u16, "{\"error\":\"forbidden\",\"message\":\"Authenticated identity has no permitted Triage scopes\"}", cors)),
-        }
-
+priv fn handle_protected_special_http_routes(
+    runtime: view std.sync.Mutex<Runtime>,
+    meta: http.RequestMeta,
+    mut req: http.Request,
+    principal: Principal,
+    cors: str,
+    now_ms: i64,
+    mut pending_commit: Option<PendingRaftCommit>,
+) -> http.Outcome needs { http.SseHub, http.Client, RaftOutboundQueue, PrometheusQueryState, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll } {
         if meta.route_id == R_OAUTH_AUTHORIZE {
             let q = std.text.from_utf8_lossy(req.query())
+            let ctx = runtime.with { mut rt => rt.cluster_context() }
+            if ctx.enabled && !ctx.is_leader {
+                if !ctx.degraded_minority && ctx.leader_id is .Some(_) && !ctx.leader_url.is_empty() {
+                    let fwd = RaftForwardRequest {
+                        kind: "oauth_authorize_prompt",
+                        payload_json: q.clone(),
+                        client_bearer: req.bearer(),
+                        proxy_user: first_header(req, ["X-Auth-Request-User", "X-Forwarded-User"]),
+                        proxy_email: first_header(req, ["X-Auth-Request-Email", "X-Forwarded-Email"]),
+                        proxy_groups: first_header(req, ["X-Auth-Request-Groups", "X-Forwarded-Groups"]),
+                        ..RaftForwardRequest {}
+                    }
+                    match send_raft_forward(ctx.leader_url.clone(), ctx.auth_token.clone(), ctx.node_id, fwd) {
+                        .Some(fresp) => return .Reply(
+                            apply_cluster_headers(json_response(fresp.status, fresp.body_json, cors), ctx)
+                                .with_header("Cache-Control", "no-store")
+                                .with_header("Vary", "Accept, Authorization")
+                        ),
+                        .None => return .Reply(apply_cluster_headers(json_response(
+                            502u16,
+                            "{\"error\":\"leader_unreachable\",\"message\":\"Failed to forward request to Raft leader\"}",
+                            cors,
+                        ), ctx)),
+                    }
+                }
+                return .Reply(no_raft_leader_response(ctx, cors))
+            }
             let (st, body) = runtime.with { mut rt => handle_oauth_authorize_prompt(mut rt, principal, q, now_ms) }
-            return .Reply(json_response(st, body, cors).with_header("Cache-Control", "no-store").with_header("Vary", "Accept, Authorization"))
+            return .Reply(apply_cluster_headers(json_response(st, body, cors), ctx).with_header("Cache-Control", "no-store").with_header("Vary", "Accept, Authorization"))
         }
 
         if meta.route_id == R_OAUTH_AUTHORIZE_POST {
             let ct = req.header("Content-Type")
             let body = req_body_str(req)
             let wants_json = prefers_json_response(req)
-            let (st, loc_opt, resp_body) = runtime.with { mut rt => handle_oauth_authorize_decision(mut rt, principal, ct, body, now_ms) }
+            let ctx = runtime.with { mut rt => rt.cluster_context() }
+            if ctx.enabled && !ctx.is_leader {
+                if !ctx.degraded_minority && ctx.leader_id is .Some(_) && !ctx.leader_url.is_empty() {
+                    let fwd = RaftForwardRequest {
+                        kind: "oauth_authorize_decision",
+                        op_id: if wants_json { "json" } else { "redirect" },
+                        payload_json: body.clone(),
+                        content_type: ct.clone(),
+                        client_bearer: req.bearer(),
+                        proxy_user: first_header(req, ["X-Auth-Request-User", "X-Forwarded-User"]),
+                        proxy_email: first_header(req, ["X-Auth-Request-Email", "X-Forwarded-Email"]),
+                        proxy_groups: first_header(req, ["X-Auth-Request-Groups", "X-Forwarded-Groups"]),
+                        ..RaftForwardRequest {}
+                    }
+                    match send_raft_forward(ctx.leader_url.clone(), ctx.auth_token.clone(), ctx.node_id, fwd) {
+                        .Some(fresp) => {
+                            if !wants_json && fresp.status == 302u16 {
+                                return .Reply(apply_cluster_headers(
+                                    http.Response.empty(302u16).with_header("Location", fresp.body_json).with_header("Cache-Control", "no-store"),
+                                    ctx,
+                                ))
+                            }
+                            return .Reply(apply_cluster_headers(json_response(fresp.status, fresp.body_json, cors).with_header("Cache-Control", "no-store"), ctx))
+                        },
+                        .None => return .Reply(apply_cluster_headers(json_response(
+                            502u16,
+                            "{\"error\":\"leader_unreachable\",\"message\":\"Failed to forward request to Raft leader\"}",
+                            cors,
+                        ), ctx)),
+                    }
+                }
+                return .Reply(no_raft_leader_response(ctx, cors))
+            }
+            let (st, loc_opt, resp_body, prop_opt): (u16, Option<str>, str, Option<(u64, u64)>) = runtime.with { mut rt =>
+                let (s, loc, b, plan_opt) = handle_oauth_authorize_decision_staged(mut rt, principal, ct, body, now_ms)
+                match plan_opt {
+                    .Some(plan) => match rt.propose_raft_plan_tracked(plan, now_ms) {
+                        .Some(p) => (s, loc, b, .Some(p)),
+                        .None => (503u16, .None, "{\"error\":\"raft_commit_failed\",\"message\":\"Failed proposing OAuth authorization code\"}", .None),
+                    },
+                    .None => (s, loc, b, .None),
+                }
+            }
+            if prop_opt is .Some((idx, term)) {
+                enqueue_raft_outbound_from_runtime(runtime)
+                pending_commit = .Some(PendingRaftCommit {
+                    index: idx,
+                    term,
+                    sse_events: [],
+                    trigger_escalations: false,
+                    trigger_cancels: false,
+                    trigger_mqtt_reload: false,
+                    cluster_ctx: ctx.clone(),
+                    cors: cors.clone(),
+                })
+            }
             if loc_opt is .Some(loc) {
                 if wants_json {
                     let payload = std.json.encode(OAuthAuthorizeRedirect { redirect_to: loc })
-                    return .Reply(json_response(200u16, payload, cors).with_header("Cache-Control", "no-store").with_header("Vary", "Accept"))
+                    return .Reply(apply_cluster_headers(json_response(200u16, payload, cors).with_header("Cache-Control", "no-store").with_header("Vary", "Accept"), ctx))
                 }
-                return .Reply(http.Response.empty(st).with_header("Location", loc).with_header("Cache-Control", "no-store"))
+                return .Reply(apply_cluster_headers(http.Response.empty(st).with_header("Location", loc).with_header("Cache-Control", "no-store"), ctx))
             }
-            return .Reply(json_response(st, resp_body, cors).with_header("Cache-Control", "no-store"))
+            return .Reply(apply_cluster_headers(json_response(st, resp_body, cors).with_header("Cache-Control", "no-store"), ctx))
         }
 
         if meta.route_id == R_FRIGATE_MQTT_DISCOVER {
@@ -2248,7 +4091,18 @@ pub layer TriageExchange(runtime: view std.sync.Mutex<Runtime>): http.Exchange n
             }
             return .Reply(base_resp)
         }
+        .Reply(json_response(404u16, "{\"error\":\"not_found\",\"message\":\"Unknown route\"}", cors))
+}
 
+priv fn handle_protected_mcp_and_ops_http_routes(
+    runtime: view std.sync.Mutex<Runtime>,
+    meta: http.RequestMeta,
+    mut req: http.Request,
+    principal: Principal,
+    cors: str,
+    now_ms: i64,
+    mut pending_commit: Option<PendingRaftCommit>,
+) -> http.Outcome needs { http.SseHub, http.Client, RaftOutboundQueue, std.sys.Fs, std.sys.Clock } {
         if meta.route_id == R_AUTH_ME {
             let is_admin = principal.has_scope(.Admin)
             let (eligible, watchdog_pub, profile_opt): (Vec<EligibleContact>, Option<WatchdogPublicConfig>, Option<UserProfile>) = runtime.with { mut rt =>
@@ -2335,13 +4189,95 @@ pub layer TriageExchange(runtime: view std.sync.Mutex<Runtime>): http.Exchange n
 
         if meta.route_id == R_MCP {
             let body_text = req_body_str(req)
-            let (status, resp_body, events) = runtime.with { mut rt =>
-                let (st, rb) = handle_mcp_request(mut rt, principal, body_text, idem_key, now_ms)
-                let evs = rt.drain_sse()
-                (st, rb, evs)
+            let (ctx, can_write) = runtime.with { mut rt => (rt.cluster_context(), rt.can_accept_mutations()) }
+            // H9: Forward MCP `tools/call` on followers to the Raft leader with original client auth headers!
+            let is_mcp_call = body_text.contains("\"tools/call\"")
+            if ctx.enabled && is_mcp_call && (!ctx.is_leader || !can_write) {
+                if ctx.degraded_minority {
+                    return .Reply(no_raft_leader_response(ctx, cors))
+                }
+                if ctx.leader_id is .Some(_) && !ctx.leader_url.is_empty() {
+                    let fwd = RaftForwardRequest {
+                        kind: "mcp",
+                        payload_json: body_text.clone(),
+                        client_bearer: req.bearer(),
+                        proxy_user: first_header(req, ["X-Auth-Request-User", "X-Forwarded-User"]),
+                        proxy_email: first_header(req, ["X-Auth-Request-Email", "X-Forwarded-Email"]),
+                        proxy_groups: first_header(req, ["X-Auth-Request-Groups", "X-Forwarded-Groups"]),
+                        idempotency_key: idem_key.clone(),
+                        ..RaftForwardRequest {}
+                    }
+                    match send_raft_forward(ctx.leader_url.clone(), ctx.auth_token.clone(), ctx.node_id, fwd) {
+                        .Some(fresp) => return .Reply(apply_cluster_headers(json_response(fresp.status, fresp.body_json, cors), ctx)),
+                        .None => return .Reply(apply_cluster_headers(json_response(
+                            502u16,
+                            "{\"error\":\"leader_unreachable\",\"message\":\"Failed to forward MCP call to Raft leader\"}",
+                            cors,
+                        ), ctx)),
+                    }
+                }
+                return .Reply(no_raft_leader_response(ctx, cors))
             }
-            flush_sse_events(events)
-            return .Reply(json_response(status, resp_body, cors))
+            if !ctx.enabled {
+                let (status, body_json) = runtime.with { mut rt =>
+                    handle_mcp_request(mut rt, principal, body_text, idem_key, now_ms)
+                }
+                let events = runtime.with { mut rt => rt.drain_sse() }
+                flush_sse_events(events)
+                return .Reply(json_response(status, body_json, cors))
+            }
+            let mcp_out = runtime.with { mut rt =>
+                handle_mcp_request_staged(mut rt, principal, body_text, idem_key, now_ms)
+            }
+            match mcp_out {
+                .Immediate { status, body_json } => {
+                    let events = runtime.with { mut rt => rt.drain_sse() }
+                    flush_sse_events(events)
+                    return .Reply(apply_cluster_headers(json_response(status, body_json, cors), ctx))
+                },
+                .Staged { rpc_id_raw, staged } => match staged {
+                    .Immediate(op_res) => {
+                        let (st, rb) = format_mcp_tool_call_response(rpc_id_raw, op_res)
+                        return .Reply(apply_cluster_headers(json_response(st, rb, cors), ctx))
+                    },
+                    .Proposed { proposed_index, proposed_term, operation_id, idem_owner, idem_key, req_hash, result, sse_events, trigger_cancels, trigger_escalations, trigger_mqtt_reload } => {
+                        enqueue_raft_outbound_from_runtime(runtime)
+                        pending_commit = .Some(PendingRaftCommit {
+                            index: proposed_index,
+                            term: proposed_term,
+                            sse_events,
+                            trigger_escalations,
+                            trigger_cancels,
+                            trigger_mqtt_reload,
+                            cluster_ctx: ctx.clone(),
+                            cors: cors.clone(),
+                            operation_id,
+                            idem_owner,
+                            idem_key,
+                            req_hash,
+                            mcp_rpc_id: .Some(rpc_id_raw.clone()),
+                        })
+                        let (st, rb) = format_mcp_tool_call_response(rpc_id_raw, result)
+                        return .Reply(apply_cluster_headers(json_response(st, rb, cors), ctx))
+                    },
+                    .ExternalIntent { proposed_index, proposed_term, operation_id, actor, scope, target_id, idem_owner, idem_key, req_hash, effect } => {
+                        enqueue_raft_outbound_from_runtime(runtime)
+                        pending_commit = .Some(PendingRaftCommit {
+                            index: proposed_index,
+                            term: proposed_term,
+                            cluster_ctx: ctx.clone(),
+                            cors: cors.clone(),
+                            operation_id: operation_id.clone(),
+                            idem_owner,
+                            idem_key,
+                            req_hash,
+                            external_intent: .Some((operation_id, actor, scope, target_id, effect)),
+                            mcp_rpc_id: .Some(rpc_id_raw),
+                        })
+                        return .Reply(apply_cluster_headers(json_response(200u16, "", cors), ctx))
+                    },
+                },
+            }
         }
 
         // Map REST route to canonical OperationRegistry operation_id + JSON payload
@@ -2446,32 +4382,213 @@ pub layer TriageExchange(runtime: view std.sync.Mutex<Runtime>): http.Exchange n
             _ => return .Reply(json_response(404u16, "{\"error\":\"not_found\",\"message\":\"Route not found\"}")),
         }
 
-        let (op_res, events) = runtime.with { mut rt =>
-            let r = execute_operation(mut rt, principal, op_id, payload, idem_key, now_ms)
-            let evs = rt.drain_sse()
-            (r, evs)
+        let is_command = match find_operation(op_id.clone()) {
+            .Some(sp) => sp.is_command,
+            .None => false,
         }
-        flush_sse_events(events)
-        let resp = json_response(op_res.status, op_res.body_json, cors)
+        let cluster_ctx = runtime.with { mut rt => rt.cluster_context() }
+        let can_write = runtime.with { mut rt => rt.can_accept_mutations() }
+        if cluster_ctx.enabled && is_command && (!cluster_ctx.is_leader || !can_write) {
+            if cluster_ctx.degraded_minority {
+                return .Reply(no_raft_leader_response(cluster_ctx, cors))
+            }
+            if cluster_ctx.leader_id is .Some(_) && !cluster_ctx.leader_url.is_empty() {
+                let fwd = RaftForwardRequest {
+                    kind: "operation",
+                    op_id: op_id.clone(),
+                    payload_json: payload.clone(),
+                    client_bearer: req.bearer(),
+                    proxy_user: first_header(req, ["X-Auth-Request-User", "X-Forwarded-User"]),
+                    proxy_email: first_header(req, ["X-Auth-Request-Email", "X-Forwarded-Email"]),
+                    proxy_groups: first_header(req, ["X-Auth-Request-Groups", "X-Forwarded-Groups"]),
+                    idempotency_key: idem_key.clone(),
+                    ..RaftForwardRequest {}
+                }
+                match send_raft_forward(
+                    cluster_ctx.leader_url.clone(),
+                    cluster_ctx.auth_token.clone(),
+                    cluster_ctx.node_id,
+                    fwd,
+                ) {
+                    .Some(fresp) => {
+                        let resp = apply_cluster_headers(json_response(fresp.status, fresp.body_json, cors), cluster_ctx)
+                        if fresp.idempotency_replayed {
+                            return .Reply(resp.with_header("X-Idempotency-Replayed", "true"))
+                        }
+                        return .Reply(resp)
+                    },
+                    .None => {
+                        return .Reply(apply_cluster_headers(json_response(
+                            502u16,
+                            "{\"error\":\"leader_unreachable\",\"message\":\"Failed to forward write to Raft leader\"}",
+                            cors,
+                        ), cluster_ctx))
+                    },
+                }
+            }
+            return .Reply(no_raft_leader_response(cluster_ctx, cors))
+        }
+
+        let (op_res, events, staged_commit): (OperationResult, Vec<LiveEvent>, Option<PendingRaftCommit>) = runtime.with { mut rt =>
+            match execute_operation_staged(mut rt, principal, op_id, payload, idem_key, now_ms) {
+                .Immediate(r) => (r, rt.drain_sse(), .None),
+                .Proposed { proposed_index, proposed_term, operation_id, idem_owner, idem_key, req_hash, result, sse_events, trigger_cancels, trigger_escalations, trigger_mqtt_reload } => {
+                    let p = PendingRaftCommit {
+                        index: proposed_index,
+                        term: proposed_term,
+                        sse_events,
+                        trigger_escalations,
+                        trigger_cancels,
+                        trigger_mqtt_reload,
+                        cluster_ctx: rt.cluster_context(),
+                        cors: cors.clone(),
+                        operation_id,
+                        idem_owner,
+                        idem_key,
+                        req_hash,
+                        external_intent: .None,
+                    }
+                    (result, [], .Some(p))
+                },
+                .ExternalIntent { proposed_index, proposed_term, operation_id, actor, scope, target_id, idem_owner, idem_key, req_hash, effect } => {
+                    let p = PendingRaftCommit {
+                        index: proposed_index,
+                        term: proposed_term,
+                        sse_events: [],
+                        trigger_escalations: false,
+                        trigger_cancels: false,
+                        trigger_mqtt_reload: false,
+                        cluster_ctx: rt.cluster_context(),
+                        cors: cors.clone(),
+                        operation_id: operation_id.clone(),
+                        idem_owner,
+                        idem_key,
+                        req_hash,
+                        external_intent: .Some((operation_id, actor, scope, target_id, effect)),
+                    }
+                    (OperationResult { status: 202u16, body_json: "{\"status\":\"dispatched\"}", replayed: false }, [], .Some(p))
+                },
+            }
+        }
+        if staged_commit is .Some(p) {
+            enqueue_raft_outbound_from_runtime(runtime)
+            pending_commit = .Some(p)
+        } else {
+            flush_sse_events(events)
+        }
+        let base_resp = json_response(op_res.status, op_res.body_json, cors)
+        let resp = if cluster_ctx.enabled {
+            apply_cluster_headers(base_resp, cluster_ctx)
+        } else {
+            base_resp
+        }
         if op_res.replayed {
             return .Reply(resp.with_header("X-Idempotency-Replayed", "true"))
         }
         .Reply(resp)
-    }
+}
 
-    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
-        let _ = runtime.with { mut rt =>
-            rt.piped_conns.remove(meta.conn_id)
-            rt.blocked_pipe_conns.remove(meta.conn_id)
-            true
+priv fn handle_triage_http_request(
+    runtime: view std.sync.Mutex<Runtime>,
+    meta: http.RequestMeta,
+    mut req: http.Request,
+    _body: http.CompletedBody,
+    mut pending_commit: Option<PendingRaftCommit>,
+) -> http.Outcome needs { http.SseHub, http.Client, RaftOutboundQueue, PrometheusQueryState, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll } {
+        let cors = runtime.with { mut rt => rt.config.auth.cors_allowed_origin.clone() }
+        let now_ms = current_wall_ms()
+        if meta.route_id == R_OPTIONS_PREFLIGHT || meta.route_id == R_OPTIONS_EVENTS || meta.route_id == R_OPTIONS_SOURCES {
+            return .Reply(json_response(204u16, "", cors))
         }
-        if meta.route_id == R_EVENTS {
-            http.SseHub.unsubscribe_all(meta.conn_id)
+        if meta.route_id == R_HEALTHZ {
+            return .Reply(json_response(200u16, "{\"status\":\"ok\",\"service\":\"triage-server\",\"version\":\"${triage.core.version()}\"}", cors))
         }
-        if meta.route_id == R_ALERTMANAGER_PROMQL {
-            PrometheusQueryState.drop_job(meta.request_id)
+        if meta.route_id == R_READYZ {
+            let (ready, role, cluster_mode, term): (bool, str, str, u64) = runtime.with { mut rt =>
+                (rt.is_ready(), rt.raft_role_str(), rt.raft_cluster_mode_str(), rt.raft_term_epoch().0)
+            }
+            let status_str = if ready { "ready" } else { "not_ready" }
+            let body = std.json.encode(ReadyBody {
+                status: status_str,
+                role,
+                cluster_mode,
+                term,
+            })
+            return .Reply(json_response(if ready { 200u16 } else { 503u16 }, body, cors))
         }
-    }
+        if meta.route_id == R_RAFT_VOTE
+            || meta.route_id == R_RAFT_APPEND
+            || meta.route_id == R_RAFT_SNAPSHOT
+            || meta.route_id == R_RAFT_STATUS
+            || meta.route_id == R_RAFT_FORWARD
+            || meta.route_id == R_RAFT_RECONCILE_MINORITY
+        {
+            return handle_raft_internal_http_routes(runtime, meta, mut req, cors, now_ms, mut pending_commit)
+        }
+        if meta.route_id == R_METRICS {
+            let prom = runtime.with { mut rt => rt.metrics.render_prometheus() }
+            return .Reply(http.Response.text(200u16, move prom).with_content_type("text/plain; version=0.0.4; charset=utf-8"))
+        }
+        if meta.route_id == R_AUTH_CONFIG
+            || meta.route_id == R_AUTH_OIDC_EXCHANGE
+            || meta.route_id == R_AUTH_OIDC_REFRESH
+            || meta.route_id == R_OAUTH_PR_META
+            || meta.route_id == R_OAUTH_AS_META
+            || meta.route_id == R_OAUTH_REGISTER
+            || meta.route_id == R_OAUTH_TOKEN
+        {
+            return handle_unauth_auth_oauth_http_routes(runtime, meta, mut req, cors, now_ms, mut pending_commit)
+        }
+        if meta.route_id == R_WH_ALERTMANAGER
+            || meta.route_id == R_WH_FRIGATE
+            || meta.route_id == R_WH_SMS_INBOUND
+            || meta.route_id == R_WH_MQTT_FRAME
+        {
+            return handle_webhook_http_routes(runtime, meta, mut req, cors, now_ms, mut pending_commit)
+        }
+        if meta.route_id == R_OAUTH_AUTHORIZE && is_browser_html_authorize_request(req) {
+            let q = sanitize_location_query(std.text.from_utf8_lossy(req.query()))
+            let target = if q.is_empty() { "/#/oauth/authorize" } else { "/#/oauth/authorize?${q}" }
+            return .Reply(
+                http.Response.empty(302u16)
+                    .with_header("Location", target)
+                    .with_header("Cache-Control", "no-store")
+                    .with_header("Vary", "Accept, Authorization")
+            )
+        }
+        let principal = try { auth_request_with_runtime(runtime, req, now_ms)? } catch {
+            AuthError.Unauthenticated => {
+                let resp = json_response(401u16, "{\"error\":\"unauthenticated\",\"message\":\"Valid Bearer token or OIDC authentication required\"}", cors)
+                if meta.route_id == R_MCP {
+                    let base = runtime.with { mut rt => rt.config.public_base_url.clone() }
+                    return .Reply(resp.with_header("WWW-Authenticate", mcp_www_authenticate_header(base)))
+                }
+                return .Reply(resp)
+            },
+            AuthError.Forbidden => return .Reply(json_response(403u16, "{\"error\":\"forbidden\",\"message\":\"Authenticated identity has no permitted Triage scopes\"}", cors)),
+        }
+        if meta.route_id == R_OAUTH_AUTHORIZE
+            || meta.route_id == R_OAUTH_AUTHORIZE_POST
+            || meta.route_id == R_FRIGATE_MQTT_DISCOVER
+            || meta.route_id == R_FRIGATE_CAM_INFO
+            || meta.route_id == R_FRIGATE_DISCOVER
+            || meta.route_id == R_OPS_FRIGATE_DISCOVER
+            || meta.route_id == R_ALERTMANAGER_PROM_TEST
+            || meta.route_id == R_OPS_ALERTMANAGER_PROM_TEST
+            || meta.route_id == R_OPS_CLICKHOUSE_TEST
+            || meta.route_id == R_CLICKHOUSE_SCHEMA
+            || meta.route_id == R_SOURCE_MONITORS_PREVIEW
+            || meta.route_id == R_INCIDENTS_CLICKHOUSE
+            || meta.route_id == R_ALERTMANAGER_PROMQL
+            || meta.route_id == R_FRIGATE_CAMERAS
+            || meta.route_id == R_OPS_FRIGATE_CAMERAS
+            || meta.route_id == R_FRIGATE_EVENT_SNAPSHOT
+            || meta.route_id == R_FRIGATE_CAM_SNAPSHOT
+            || meta.route_id == R_FRIGATE_CAM_STREAM
+        {
+            return handle_protected_special_http_routes(runtime, meta, mut req, principal, cors, now_ms, mut pending_commit)
+        }
+        handle_protected_mcp_and_ops_http_routes(runtime, meta, mut req, principal, cors, now_ms, mut pending_commit)
 }
 
 /// Applies one drained native MQTT worker message to the runtime.
@@ -2488,6 +4605,8 @@ pub fn handle_mqtt_worker_msg(mut rt: Runtime, msg: MqttWorkerMsg, now_ms: i64) 
             rt.frigate_available = "unknown"
             rt.frigate_session_profile = .None
             rt.pending_mqtt_acks.clear()
+            rt.pending_mqtt_commit_acks.clear()
+            rt.queued_mqtt_msgs.clear()
         },
         .Disconnected { session_id, config_gen } => {
             if config_gen == rt.mqtt_config_gen && rt.mqtt_session_id == session_id {
@@ -2495,6 +4614,8 @@ pub fn handle_mqtt_worker_msg(mut rt: Runtime, msg: MqttWorkerMsg, now_ms: i64) 
                 rt.frigate_available = "unknown"
                 rt.frigate_session_profile = .None
                 rt.pending_mqtt_acks.clear()
+                rt.pending_mqtt_commit_acks.clear()
+                rt.queued_mqtt_msgs.clear()
             }
         },
         .Heartbeat { session_id, config_gen } => {
@@ -2504,10 +4625,33 @@ pub fn handle_mqtt_worker_msg(mut rt: Runtime, msg: MqttWorkerMsg, now_ms: i64) 
         },
         .Frame { session_id, config_gen, raw, qos1_packet_id } => {
             if config_gen == rt.mqtt_config_gen && rt.mqtt_connected && rt.mqtt_session_id == session_id {
+                // H9/#2: In HA cluster mode, only the active leader processes MQTT frames,
+                // and QoS1 PUBACKs are deferred until Raft durably commits & applies!
+                if rt.config.cluster.enabled && !rt.can_accept_mutations() {
+                    return
+                }
+                let prev_idx: u64 = match rt.raft_status() {
+                    .Some(st) => st.last_log_index,
+                    .None => 0u64,
+                }
                 let (ok, _) = handle_mqtt_wire_frame(mut rt, raw, now_ms)
+                let (after_idx, cur_term): (u64, u64) = match rt.raft_status() {
+                    .Some(st2) => (st2.last_log_index, st2.current_term),
+                    .None => (0u64, 0u64),
+                }
                 if ok && config_gen == rt.mqtt_config_gen && rt.mqtt_connected && rt.mqtt_session_id == session_id {
                     if qos1_packet_id is .Some(pid) {
-                        rt.pending_mqtt_acks.push(MqttAck { session_id, packet_id: pid })
+                        if rt.config.cluster.enabled && after_idx > prev_idx {
+                            rt.pending_mqtt_commit_acks.push(PendingMqttCommitAck {
+                                index: after_idx,
+                                term: cur_term,
+                                session_id,
+                                config_gen,
+                                ack: MqttAck { session_id, packet_id: pid },
+                            })
+                        } else {
+                            rt.pending_mqtt_acks.push(MqttAck { session_id, packet_id: pid })
+                        }
                     }
                 }
             }
@@ -2520,13 +4664,26 @@ pub fn handle_mqtt_worker_msg(mut rt: Runtime, msg: MqttWorkerMsg, now_ms: i64) 
 /// late queued messages from the superseded session can never repopulate the cache.
 pub fn refresh_mqtt_runtime_config(mut rt: Runtime, now_ms: i64) -> Option<MqttClientConfig> needs { std.sys.Fs } {
     let (f_enabled, f_cfg) = load_frigate_config(mut rt.store, "default")
-    let resolved = resolve_mqtt_client_config(rt.config, f_enabled, f_cfg)
+    let raw_resolved = resolve_mqtt_client_config(rt.config, f_enabled, f_cfg)
+    // #3: In HA cluster mode, ONLY the active Raft leader connects to the MQTT broker!
+    // Followers and stepped-down leaders immediately resolve `broker = ""` so they cleanly
+    // disconnect and never consume or stall QoS1 frames before leader promotion.
+    let resolved = if rt.config.cluster.enabled && !rt.can_accept_mutations() {
+        MqttClientConfig {
+            broker: "",
+            ..raw_resolved
+        }
+    } else {
+        raw_resolved
+    }
     let broker_changed = rt.active_mqtt_broker != resolved.broker
     let prefix_changed = rt.active_mqtt_topic_prefix != resolved.topic_prefix
     if broker_changed || prefix_changed {
         rt.mqtt_config_gen = rt.mqtt_config_gen + 1u64
         rt.mqtt_connected = false
         rt.pending_mqtt_acks.clear()
+        rt.pending_mqtt_commit_acks.clear()
+        rt.queued_mqtt_msgs.clear()
         rt.frigate_available = "unknown"
         rt.frigate_session_profile = .None
         let _ = persist_frigate_profile_state(mut rt, "${resolved.topic_prefix}/profile/state", "unknown", now_ms)
@@ -2539,22 +4696,383 @@ pub fn refresh_mqtt_runtime_config(mut rt: Runtime, now_ms: i64) -> Option<MqttC
     })
 }
 
-/// Periodic escalation, native MQTT frame drain, crash-recovery, source monitor polling, and Dead Man's Switch heartbeat ticker.
+/// Off-reactor background I/O job executed by forked worker tasks so `TriageTicker`
+/// never blocks the HTTP server reactor on APNs, SMS, Watchdog, or follower reconciliation HTTP calls.
+pub enum BgIoJob {
+    Escalations(Vec<PlannedRunBatch>),
+    FalseAlarmCancels(Vec<PlannedCancelItem>),
+    MinorityReconcile {
+        leader_url: str,
+        auth_token: str,
+        node_id: u64,
+        records: Vec<triage.store.MinorityEmergencyRecord>,
+    },
+    WatchdogHeartbeat(WatchdogHeartbeatDispatch),
+}
+
+pub shareable service BgIoQueue default BgIoQueue.Noop {
+    fn enqueue(job: BgIoJob) -> bool;
+    fn recv() -> Option<BgIoJob>;
+    fn close();
+}
+
+pub layer BgIoQueue.Noop: BgIoQueue {
+    fn enqueue(_job: BgIoJob) -> bool { false }
+    fn recv() -> Option<BgIoJob> { .None }
+    fn close() {}
+}
+
+priv fn bg_io_ch_new() -> std.sync.Channel<BgIoJob> {
+    std.sync.Channel.new<BgIoJob>(128u64)
+}
+
+priv fn bg_io_ch_drop(move ch: std.sync.Channel<BgIoJob>) {
+    std.sync.Channel.release(move ch)
+}
+
+pub layer BgIoQueue.Live: BgIoQueue {
+    let ch: std.sync.Channel<BgIoJob> = bg_io_ch_new()
+    defer bg_io_ch_drop(move ch)
+
+    fn enqueue(job: BgIoJob) -> bool {
+        match std.sync.Channel.try_send(ch, job.clone()) {
+            .Ok(_) => true,
+            .Err(.Full { item: _ }) | .Err(.Closed { item: _ }) => false,
+        }
+    }
+
+    fn recv() -> Option<BgIoJob> {
+        try { Option.Some(std.sync.Channel.recv(ch)?) } catch {
+            std.sync.ChannelClosed => .None,
+        }
+    }
+
+    fn close() {
+        std.sync.Channel.close(ch)
+    }
+}
+
+pub fn run_bg_io_worker(
+    runtime: view std.sync.Shared<std.sync.Mutex<Runtime>>,
+) needs { http.Client, http.SseHub, RaftOutboundQueue, BgIoQueue, std.sys.Fs, std.sys.Clock } {
+    loop {
+        let .Some(job) = BgIoQueue.recv() else { break }
+        match job {
+            .Escalations(batches) => {
+                if batches.is_empty() {
+                    continue
+                }
+                // #4: Revalidate leadership, current term, and live incident/run state
+                // IMMEDIATELY BEFORE EACH INDIVIDUAL APNs/SMS SEND (not just once per batch!).
+                let run_results: Vec<PlannedRunResult> = []
+                for batch in batches {
+                    let batch_results: Vec<PlannedDispatchResult> = []
+                    let stale_encountered = false
+                    for d in batch.dispatches {
+                        if stale_encountered {
+                            let _ = std.sync.Shared.with_mutex(runtime, |mut rt| {
+                                let _ = try {
+                                    let _ = rt.store.release_effect_reservation_with_gen(d.idempotency_key.clone(), d.fence_term, d.fence_epoch, d.reservation_gen)?
+                                    true
+                                } catch {
+                                    triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => false,
+                                }
+                                true
+                            })
+                            continue
+                        }
+                        let item_ok: bool = std.sync.Shared.with_mutex(runtime, |mut rt| {
+                            if rt.config.cluster.enabled {
+                                // #2: Sample monotonic clock INSIDE the mutex so a delayed worker
+                                // cannot validate leadership against a stale pre-lock timestamp!
+                                let mono_before = current_raft_mono_ms()
+                                rt.raft_tick(mono_before)
+                                if !rt.can_run_escalations() || rt.raft_term_epoch().0 != batch.planned_term {
+                                    let _ = try {
+                                        let _ = rt.store.release_effect_reservation_with_gen(d.idempotency_key.clone(), d.fence_term, d.fence_epoch, d.reservation_gen)?
+                                        true
+                                    } catch {
+                                        triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => false,
+                                    }
+                                    return false
+                                }
+                            }
+                            let inc_opt = try { rt.store.get_incident(batch.inc.id.clone())? } catch {
+                                triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => .None,
+                            }
+                            let run_opt = try { rt.store.get_escalation_run_for_incident(batch.inc.id.clone())? } catch {
+                                triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => .None,
+                            }
+                            let live_ok: bool = match (inc_opt, run_opt) {
+                                (.Some(live_inc), .Some(live_run)) => {
+                                    live_inc.status == .New
+                                        && live_run.id == batch.run.id
+                                        && (live_run.status == .Active || live_run.status == .PendingGrace)
+                                        && live_run.current_step_index == batch.run.current_step_index
+                                        && live_run.next_step_due_at_ms == batch.run.next_step_due_at_ms
+                                },
+                                _ => false,
+                            }
+                            if !live_ok {
+                                let _ = try {
+                                    let _ = rt.store.release_effect_reservation_with_gen(d.idempotency_key.clone(), d.fence_term, d.fence_epoch, d.reservation_gen)?
+                                    true
+                                } catch {
+                                    triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => false,
+                                }
+                            }
+                            live_ok
+                        })
+                        if !item_ok {
+                            stale_encountered = true
+                            continue
+                        }
+                        let single_res = execute_planned_dispatch_list([d.clone()])
+                        for sr in single_res {
+                            batch_results.push(sr.clone())
+                        }
+                    }
+                    if !stale_encountered || !batch_results.is_empty() {
+                        run_results.push(PlannedRunResult {
+                            batch: batch.clone(),
+                            dispatch_results: batch_results,
+                        })
+                    }
+                }
+                if run_results.is_empty() {
+                    continue
+                }
+                let now_ms = current_wall_ms()
+                let (events, more_outbound) = std.sync.Shared.with_mutex(runtime, |mut rt| {
+                    let _ = try { rt.commit_planned_dispatches(run_results, now_ms)? } catch {
+                        triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => 0u64,
+                    }
+                    (rt.drain_sse(), rt.take_pending_outbound())
+                })
+                if !more_outbound.is_empty() {
+                    RaftOutboundQueue.enqueue(more_outbound)
+                }
+                flush_sse_events(events)
+            },
+            .FalseAlarmCancels(items) => {
+                if items.is_empty() {
+                    continue
+                }
+                // #4: Revalidate leadership, term, and live FALSE_ALARM state IMMEDIATELY BEFORE
+                // EACH INDIVIDUAL cancel SMS I/O!
+                let cancel_results: Vec<PlannedCancelResult> = []
+                for item in items {
+                    let item_ok: bool = std.sync.Shared.with_mutex(runtime, |mut rt| {
+                        if rt.config.cluster.enabled {
+                            // #2: Sample monotonic clock INSIDE the mutex!
+                            let mono_before = current_raft_mono_ms()
+                            rt.raft_tick(mono_before)
+                            if !rt.can_run_escalations() || rt.raft_term_epoch().0 != item.fence_term {
+                                let _ = try {
+                                    let _ = rt.store.release_effect_reservation_with_gen(item.idempotency_key.clone(), item.fence_term, item.fence_epoch, item.reservation_gen)?
+                                    true
+                                } catch {
+                                    triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => false,
+                                }
+                                return false
+                            }
+                        }
+                        let inc_opt = try { rt.store.get_incident(item.incident_id.clone())? } catch {
+                            triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => .None,
+                        }
+                        let live_ok: bool = match inc_opt {
+                            .Some(live_inc) => live_inc.status == .FalseAlarm,
+                            .None => false,
+                        }
+                        if !live_ok {
+                            let _ = try {
+                                let _ = rt.store.release_effect_reservation_with_gen(item.idempotency_key.clone(), item.fence_term, item.fence_epoch, item.reservation_gen)?
+                                true
+                            } catch {
+                                triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => false,
+                            }
+                        }
+                        live_ok
+                    })
+                    if !item_ok {
+                        continue
+                    }
+                    let single_res = execute_planned_cancels([item.clone()])
+                    for cr in single_res {
+                        cancel_results.push(cr.clone())
+                    }
+                }
+                if cancel_results.is_empty() {
+                    continue
+                }
+                let now_ms = current_wall_ms()
+                let (events, more_outbound) = std.sync.Shared.with_mutex(runtime, |mut rt| {
+                    let _ = try { rt.commit_planned_cancels(cancel_results, now_ms)? } catch {
+                        triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => 0u64,
+                    }
+                    (rt.drain_sse(), rt.take_pending_outbound())
+                })
+                if !more_outbound.is_empty() {
+                    RaftOutboundQueue.enqueue(more_outbound)
+                }
+                flush_sse_events(events)
+            },
+            .MinorityReconcile { leader_url, auth_token, node_id, records } => {
+                // H8: Follower submits local unreconciled minority emergency records to the leader
+                // so the leader commits canonical reconciliation TxnPlans through Raft!
+                let _ = send_minority_reconcile_to_leader(leader_url, auth_token, node_id, records)
+            },
+            .WatchdogHeartbeat(dispatch) => {
+                let _ = send_watchdog_heartbeat(dispatch)
+            },
+        }
+    }
+}
+
+priv fn process_ticker_monitor_queue(mut rt: Runtime, can_propose: bool, now_ms: i64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let pending_mon = std.mem.take(mut rt.queued_monitor_results)
+    let remaining_mon: Vec<MonitorPollResult> = []
+    let defer_mon = !can_propose
+    let proposed = false
+    for res in pending_mon {
+        if !rt.can_run_escalations() || rt.monitors_config_dirty || res.config_ver != rt.monitors_config_ver {
+            continue
+        }
+        if defer_mon {
+            remaining_mon.push(res.clone())
+            continue
+        }
+        if !rt.raft_log_caught_up() {
+            defer_mon = true
+            remaining_mon.push(res.clone())
+            continue
+        }
+        match rt.stage_monitor_poll_result_for_raft(res.clone()) {
+            .Some((plan, sse_evs, sig_cnt, created_cnt)) => {
+                match rt.propose_raft_plan_tracked(plan, now_ms) {
+                    .Some((pidx, pterm)) => {
+                        rt.pending_monitor_commit_events.push(PendingMonitorCommitEvent {
+                            index: pidx,
+                            term: pterm,
+                            sse_events: sse_evs,
+                            signals_count: sig_cnt,
+                            created_count: created_cnt,
+                        })
+                        proposed = true
+                        defer_mon = true
+                    },
+                    .None => {
+                        if rt.can_run_escalations() && res.config_ver == rt.monitors_config_ver {
+                            remaining_mon.push(res.clone())
+                        }
+                        defer_mon = true
+                    },
+                }
+            },
+            .None => {},
+        }
+    }
+    rt.queued_monitor_results = remaining_mon
+    proposed
+}
+
+priv fn process_ticker_mqtt_queue(mut rt: Runtime, can_propose: bool, now_ms: i64) -> bool needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    let pending_msgs = std.mem.take(mut rt.queued_mqtt_msgs)
+    let remaining_msgs: Vec<MqttWorkerMsg> = []
+    let defer_rest = false
+    let proposed = false
+    for msg in pending_msgs {
+        if defer_rest {
+            remaining_msgs.push(msg.clone())
+            continue
+        }
+        if rt.config.cluster.enabled {
+            let is_frame = match msg {
+                .Frame { .. } => true,
+                _ => false,
+            }
+            if is_frame && (!can_propose || !rt.raft_log_caught_up()) {
+                defer_rest = true
+                remaining_msgs.push(msg.clone())
+                continue
+            }
+        }
+        let before_last_log: u64 = if rt.config.cluster.enabled {
+            match rt.raft_status() {
+                .Some(st) => st.last_log_index,
+                .None => 0u64,
+            }
+        } else {
+            0u64
+        }
+        handle_mqtt_worker_msg(mut rt, msg.clone(), now_ms)
+        if rt.config.cluster.enabled {
+            let after_last_log: u64 = match rt.raft_status() {
+                .Some(st) => st.last_log_index,
+                .None => 0u64,
+            }
+            if after_last_log > before_last_log {
+                proposed = true
+                defer_rest = true
+            }
+        }
+    }
+    rt.queued_mqtt_msgs = remaining_msgs
+    proposed
+}
+
+/// Periodic escalation, native MQTT frame drain, source monitor polling, crash-recovery, Raft tick, and Dead Man's Switch heartbeat ticker.
+/// Strictly non-blocking on the HTTP reactor:
+/// - C3 & H6: Advances Raft monotonic clock FIRST before planning any leader work!
+/// - H2: Releases effect reservations immediately if BgIoQueue is full!
+/// - H3: False-alarm cancels are planned under lock and executed off-reactor via BgIoQueue!
+/// - H8: Recovered followers submit local minority emergency records to the leader off-reactor!
 pub layer TriageTicker(
-    runtime: view std.sync.Mutex<Runtime>,
+    runtime: view std.sync.Shared<std.sync.Mutex<Runtime>>,
     mqtt_rx: view std.sync.Channel<MqttWorkerMsg>,
     mqtt_ack_tx: view std.sync.Channel<MqttAck>,
     mqtt_cfg_box: view std.sync.Mutex<MqttClientConfig>,
     mon_rx: view std.sync.Channel<MonitorPollResult>,
     mon_cfg_box: view std.sync.Mutex<MonitorPollerSnapshot>,
-): http.Ticker needs { http.SseHub, http.Client, FrigateMediaState, std.sys.Fs, std.sys.Clock } {
+): http.Ticker needs { http.SseHub, http.Client, RaftOutboundQueue, BgIoQueue, ProposalGate, FrigateMediaState, std.sys.Fs, std.sys.Clock } {
     fn on_tick(_mono_ms: u64) -> http.TickAction {
         let now_ms = current_wall_ms()
+        let mono_ms = current_raft_mono_ms()
+        // #3: Only drain `mqtt_rx` / `mon_rx` when their local queues are empty so bounded
+        // backpressure stays in the channel and ZERO frames are silently dropped!
+        let (can_drain_mqtt, can_drain_mon) = std.sync.Shared.with_mutex(runtime, |mut rt| {
+            (rt.queued_mqtt_msgs.is_empty(), rt.queued_monitor_results.is_empty())
+        })
         let inbound_mqtt: Vec<MqttWorkerMsg> = []
-        let _ = std.sync.Channel.drain(mqtt_rx, mut inbound_mqtt)
+        if can_drain_mqtt {
+            let _ = std.sync.Channel.drain(mqtt_rx, mut inbound_mqtt)
+        }
         let inbound_mon: Vec<MonitorPollResult> = []
-        let _ = std.sync.Channel.drain(mon_rx, mut inbound_mon)
-        let (events, send_keepalive, hb_info, acks_to_send, mqtt_update, media_update, mon_update) = runtime.with { mut rt =>
+        if can_drain_mon {
+            let _ = std.sync.Channel.drain(mon_rx, mut inbound_mon)
+        }
+        // Serialize ticker Raft proposals against HTTP/MCP workers without blocking the reactor.
+        let ticker_gate = ProposalGate.try_acquire()
+        let (events, send_keepalive, hb_info, acks_to_send, mqtt_update, media_update, mon_update, batches, cancels, follower_reconcile, outbound) = std.sync.Shared.with_mutex(runtime, |mut rt| {
+            // C3 & H6: Advance Raft monotonic clock FIRST so a resumed former leader detects
+            // expired leadership BEFORE planning any escalations or cancels!
+            rt.raft_tick(mono_ms)
+
+            // #3: Automatically activate MQTT persistent session on leader promotion and
+            // scheduled monitor polling ONLY while the strict leader lease holds (`can_run_escalations()`).
+            if rt.config.cluster.enabled {
+                let should_mqtt = rt.can_accept_mutations()
+                if should_mqtt != rt.mqtt_leader_active {
+                    rt.mqtt_leader_active = should_mqtt
+                    rt.mqtt_config_dirty = true
+                }
+                let should_monitors = rt.can_run_escalations()
+                if should_monitors != rt.monitors_leader_active {
+                    rt.monitors_leader_active = should_monitors
+                    rt.mark_monitors_dirty()
+                }
+            }
+
             // Process pending config reloads FIRST so any broker/prefix change bumps `mqtt_config_gen`
             // and invalidates the previous session BEFORE queued frames are evaluated!
             let (mqtt_update, media_update): (Option<MqttClientConfig>, Option<(bool, FrigateAdapterConfig)>) = if rt.mqtt_config_dirty {
@@ -2579,24 +5097,145 @@ pub layer TriageTicker(
             } else {
                 .None
             }
-            for res in inbound_mon {
-                let _ = rt.apply_monitor_poll_result(res)
+            // #2: Release deferred native MQTT QoS1 PUBACKs ONLY after their Raft entry
+            // `(index, term)` has been durably committed & applied (and session/config still match)!
+            if rt.config.cluster.enabled && !rt.pending_mqtt_commit_acks.is_empty() {
+                let pending_c = std.mem.take(mut rt.pending_mqtt_commit_acks)
+                let still_pending: Vec<PendingMqttCommitAck> = []
+                let st_opt = rt.raft_status()
+                for pa in pending_c {
+                    if !rt.mqtt_connected || pa.config_gen != rt.mqtt_config_gen || pa.session_id != rt.mqtt_session_id {
+                        continue
+                    }
+                    if rt.cluster.recent_waiter_outcomes.lookup(pa.index) is .Some((applied_term, _)) {
+                        if applied_term == pa.term {
+                            rt.pending_mqtt_acks.push(pa.ack)
+                        }
+                        continue
+                    }
+                    let keep = match st_opt {
+                        .Some(st) => st.role == .Leader && st.current_term == pa.term && st.last_applied < pa.index,
+                        .None => false,
+                    }
+                    if keep {
+                        still_pending.push(pa.clone())
+                    }
+                }
+                rt.pending_mqtt_commit_acks = still_pending
             }
-            for msg in inbound_mqtt {
-                handle_mqtt_worker_msg(mut rt, msg, now_ms)
+            // Release deferred monitor SSE events & ingestion metrics ONLY after the exact
+            // `(index, term)` Raft entry applies with `.Applied` outcome!
+            if rt.config.cluster.enabled && !rt.pending_monitor_commit_events.is_empty() {
+                let pending_m = std.mem.take(mut rt.pending_monitor_commit_events)
+                let still_pending_m: Vec<PendingMonitorCommitEvent> = []
+                let st_opt = rt.raft_status()
+                for pm in pending_m {
+                    if rt.cluster.recent_waiter_outcomes.lookup(pm.index) is .Some((applied_term, outcome)) {
+                        if applied_term == pm.term && outcome == .Applied {
+                            for ev in pm.sse_events {
+                                rt.pending_sse.push(ev.clone())
+                                rt.metrics.sse_events_published.inc()
+                            }
+                            for _ in 0..pm.signals_count {
+                                rt.metrics.signals_ingested.inc()
+                            }
+                            for _ in 0..pm.created_count {
+                                rt.metrics.incidents_created.inc()
+                            }
+                        }
+                        continue
+                    }
+                    let keep = match st_opt {
+                        .Some(st) => st.role == .Leader && st.current_term == pm.term && st.last_applied < pm.index,
+                        .None => false,
+                    }
+                    if keep {
+                        still_pending_m.push(pm.clone())
+                    }
+                }
+                rt.pending_monitor_commit_events = still_pending_m
+            }
+            // Apply or fairly schedule monitor & MQTT queues:
+            // - Standalone mode: apply directly.
+            // - Cluster mode: alternate monitor vs MQTT priority when both have queued work so
+            //   neither can starve the other, and only propose when `ProposalGate` was acquired
+            //   and `last_applied >= last_log_index`!
+            if !rt.config.cluster.enabled {
+                for res in inbound_mon {
+                    let _ = rt.apply_monitor_poll_result(res)
+                }
+                for msg in inbound_mqtt {
+                    rt.queued_mqtt_msgs.push(msg.clone())
+                }
+                let _ = process_ticker_mqtt_queue(mut rt, true, now_ms)
+            } else {
+                for res in inbound_mon {
+                    rt.queued_monitor_results.push(res.clone())
+                }
+                for msg in inbound_mqtt {
+                    rt.queued_mqtt_msgs.push(msg.clone())
+                }
+                let (mon_proposed, mqtt_proposed) = if rt.ticker_prefer_monitors {
+                    let mp = process_ticker_monitor_queue(mut rt, ticker_gate, now_ms)
+                    let qp = process_ticker_mqtt_queue(mut rt, ticker_gate, now_ms)
+                    (mp, qp)
+                } else {
+                    let qp = process_ticker_mqtt_queue(mut rt, ticker_gate, now_ms)
+                    let mp = process_ticker_monitor_queue(mut rt, ticker_gate, now_ms)
+                    (mp, qp)
+                }
+                // Rotate priority ONLY after a queue actually proposes a Raft entry so
+                // gate contention or log catch-up pauses cannot bias fairness.
+                if mon_proposed && !mqtt_proposed {
+                    rt.ticker_prefer_monitors = false
+                } else if mqtt_proposed && !mon_proposed {
+                    rt.ticker_prefer_monitors = true
+                }
             }
             let acks_out: Vec<MqttAck> = if rt.mqtt_connected {
                 std.mem.take(mut rt.pending_mqtt_acks)
             } else {
                 rt.pending_mqtt_acks.clear()
+                rt.pending_mqtt_commit_acks.clear()
                 []
             }
-            let _ = try { rt.run_due_escalations(now_ms)? } catch {
-                triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => 0u64,
+            // Phase 1: plan due escalations & false-alarm cancels ONLY if leader with committed current term.
+            let planned_batches: Vec<PlannedRunBatch> = try {
+                rt.plan_due_escalations(now_ms)?
+            } catch {
+                triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => [],
             }
-            let _ = try { rt.reconcile_pending_cancels(now_ms)? } catch {
-                triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => 0u64,
+            let planned_cancels: Vec<PlannedCancelItem> = try {
+                rt.plan_pending_cancels(now_ms)?
+            } catch {
+                triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => [],
             }
+            // H8: Reconcile minority emergency records on leader, or prepare follower submission to leader.
+            let f_reconcile: Option<(str, str, u64, Vec<triage.store.MinorityEmergencyRecord>)> = if rt.config.cluster.enabled && !rt.is_degraded_minority() {
+                if rt.can_accept_mutations() {
+                    let _ = try { rt.reconcile_minority_emergencies(now_ms)? } catch {
+                        triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => 0u64,
+                    }
+                    .None
+                } else {
+                    let ctx = rt.cluster_context()
+                    if !ctx.leader_url.is_empty() {
+                        let pending_min = try { rt.store.list_unreconciled_minority_emergencies()? } catch {
+                            triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => [],
+                        }
+                        if !pending_min.is_empty() {
+                            .Some((ctx.leader_url, ctx.auth_token, ctx.node_id, pending_min))
+                        } else {
+                            .None
+                        }
+                    } else {
+                        .None
+                    }
+                }
+            } else {
+                .None
+            }
+            let outbound_rpcs = rt.take_pending_outbound()
             let should_keepalive = (now_ms - rt.last_sse_keepalive_ms) >= 15_000
             if should_keepalive {
                 rt.last_sse_keepalive_ms = now_ms
@@ -2605,6 +5244,10 @@ pub layer TriageTicker(
             let hb: Option<WatchdogHeartbeatDispatch> = if should_hb {
                 rt.last_heartbeat_ms = now_ms
                 let sync_tokens = collect_watchdog_apns_tokens(mut rt.store)
+                let hb_role = rt.raft_role_str()
+                let hb_mode = rt.raft_cluster_mode_str()
+                let hb_ql = rt.is_degraded_minority()
+                let hb_term = rt.raft_term_epoch().0
                 .Some(WatchdogHeartbeatDispatch {
                     watchdog_url: rt.config.watchdog_url.clone(),
                     watchdog_token: rt.config.watchdog_token.clone(),
@@ -2614,11 +5257,18 @@ pub layer TriageTicker(
                     active_incidents: rt.metrics.active_incidents.get(),
                     apns_device_tokens: sync_tokens,
                     now_ms,
+                    cluster_mode: hb_mode,
+                    quorum_lost: hb_ql,
+                    raft_role: hb_role,
+                    raft_term: hb_term,
                 })
             } else {
                 .None
             }
-            (rt.drain_sse(), should_keepalive, hb, acks_out, mqtt_update, media_update, mon_update)
+            (rt.drain_sse(), should_keepalive, hb, acks_out, mqtt_update, media_update, mon_update, planned_batches, planned_cancels, f_reconcile, outbound_rpcs)
+        })
+        if ticker_gate {
+            ProposalGate.release()
         }
         if media_update is .Some((f_en, f_cfg)) {
             FrigateMediaState.update(f_en, f_cfg)
@@ -2642,6 +5292,9 @@ pub layer TriageTicker(
                 true
             }
         }
+        if !outbound.is_empty() {
+            RaftOutboundQueue.enqueue(outbound)
+        }
         if !acks_to_send.is_empty() {
             let unsent: Vec<MqttAck> = []
             for ack in acks_to_send {
@@ -2652,7 +5305,7 @@ pub layer TriageTicker(
                 }
             }
             if !unsent.is_empty() {
-                let _ = runtime.with { mut rt =>
+                let _ = std.sync.Shared.with_mutex(runtime, |mut rt| {
                     if rt.mqtt_connected {
                         for u in unsent {
                             if u.session_id == rt.mqtt_session_id {
@@ -2661,8 +5314,35 @@ pub layer TriageTicker(
                         }
                     }
                     true
-                }
+                })
             }
+        }
+        if !batches.is_empty() {
+            if !BgIoQueue.enqueue(.Escalations(batches.clone())) {
+                let _ = std.sync.Shared.with_mutex(runtime, |mut rt| {
+                    rt.release_planned_batch_reservations(batches)
+                    true
+                })
+            }
+        }
+        if !cancels.is_empty() {
+            if !BgIoQueue.enqueue(.FalseAlarmCancels(cancels.clone())) {
+                let _ = std.sync.Shared.with_mutex(runtime, |mut rt| {
+                    rt.release_planned_cancel_reservations(cancels)
+                    true
+                })
+            }
+        }
+        if follower_reconcile is .Some((lurl, atok, nid, recs)) {
+            let _ = BgIoQueue.enqueue(.MinorityReconcile {
+                leader_url: lurl,
+                auth_token: atok,
+                node_id: nid,
+                records: recs,
+            })
+        }
+        if hb_info is .Some(dispatch) {
+            let _ = BgIoQueue.enqueue(.WatchdogHeartbeat(dispatch))
         }
         flush_sse_events(events)
         if send_keepalive && http.SseHub.subscriber_count("events") > 0u64 {
@@ -2671,9 +5351,6 @@ pub layer TriageTicker(
                 id: "",
                 data: "{}",
             })
-        }
-        if hb_info is .Some(dispatch) {
-            let _ = send_watchdog_heartbeat(dispatch)
         }
         .Continue
     }

@@ -1,0 +1,208 @@
+namespace triage.raft
+
+/// Semantic version of the pure Raft consensus package.
+pub fn version() -> str {
+    "0.1.0"
+}
+
+/// Raft node role. PreCandidate represents the PreVote phase before a term bump.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum Role {
+    Follower,
+    PreCandidate,
+    Candidate,
+    Leader,
+}
+
+pub fn Role.as_str(r: Role) -> str {
+    match r {
+        .Follower => "follower",
+        .PreCandidate => "pre_candidate",
+        .Candidate => "candidate",
+        .Leader => "leader",
+    }
+}
+
+pub fn Role.as_metric_i64(r: Role) -> i64 {
+    match r {
+        .Follower => 0,
+        .PreCandidate => 1,
+        .Candidate => 2,
+        .Leader => 3,
+    }
+}
+
+/// Cluster availability mode. DegradedMinority is the fail-operational state
+/// entered when the node has not observed quorum contact within quorum_timeout_ms.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum ClusterMode {
+    Normal,
+    DegradedMinority,
+}
+
+pub fn ClusterMode.as_str(m: ClusterMode) -> str {
+    match m {
+        .Normal => "normal",
+        .DegradedMinority => "degraded_minority",
+    }
+}
+
+/// Configuration for one Raft node. peer_ids may contain all cluster member IDs
+/// (including self) or only remote peers; membership is deduplicated and self is
+/// always included when computing cluster size and quorum.
+@derive(Eq, Show, std.Json)
+pub struct RaftConfig {
+    pub node_id: u64,
+    pub peer_ids: Vec<u64>,
+    pub election_timeout_ms: u64 = 1500u64,
+    pub heartbeat_ms: u64 = 300u64,
+    pub quorum_timeout_ms: u64 = 5000u64,
+    pub max_entries_per_append: u64 = 64u64,
+    pub snapshot_threshold: u64 = 500u64,
+    pub jitter_seed: u64 = 1u64,
+}
+
+/// Replicated log entry. `kind` and `payload_json` are opaque to Raft.
+@derive(Eq, Show, std.Json)
+pub struct LogEntry {
+    pub index: u64,
+    pub term: u64,
+    pub kind: str,
+    pub payload_json: str,
+}
+
+/// Metadata describing the latest compacted snapshot.
+@derive(Eq, Show, std.Json)
+pub struct SnapshotMeta {
+    pub last_included_index: u64 = 0u64,
+    pub last_included_term: u64 = 0u64,
+    pub state_hash: str = "",
+}
+
+/// Durable Raft metadata. Must be persisted before responding to RPCs.
+@derive(Eq, Show, std.Json)
+pub struct RaftHardState {
+    pub current_term: u64 = 0u64,
+    pub voted_for: Option<u64> = .None,
+    pub snapshot_index: u64 = 0u64,
+    pub snapshot_term: u64 = 0u64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RequestVoteReq {
+    pub term: u64,
+    pub candidate_id: u64,
+    pub last_log_index: u64,
+    pub last_log_term: u64,
+    pub pre_vote: bool = false,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RequestVoteResp {
+    pub term: u64,
+    pub voter_id: u64,
+    pub vote_granted: bool,
+    pub pre_vote: bool = false,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AppendEntriesReq {
+    pub term: u64,
+    pub leader_id: u64,
+    pub prev_log_index: u64,
+    pub prev_log_term: u64,
+    pub entries: Vec<LogEntry>,
+    pub leader_commit: u64,
+    pub read_round: u64 = 0u64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AppendEntriesResp {
+    pub term: u64,
+    pub follower_id: u64,
+    pub success: bool,
+    pub match_index: u64,
+    pub conflict_term: u64 = 0u64,
+    pub conflict_index: u64 = 0u64,
+    pub read_round: u64 = 0u64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct InstallSnapshotReq {
+    pub term: u64,
+    pub leader_id: u64,
+    pub last_included_index: u64,
+    pub last_included_term: u64,
+    pub state_hash: str = "",
+    pub data_json: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct InstallSnapshotResp {
+    pub term: u64,
+    pub follower_id: u64,
+    pub success: bool,
+    pub match_index: u64,
+    pub applied_index: u64 = 0u64,
+}
+
+@derive(Eq, Show, std.Json)
+pub enum RaftMessage {
+    RequestVote(RequestVoteReq),
+    RequestVoteReply(RequestVoteResp),
+    AppendEntries(AppendEntriesReq),
+    AppendEntriesReply(AppendEntriesResp),
+    InstallSnapshot(InstallSnapshotReq),
+    InstallSnapshotReply(InstallSnapshotResp),
+}
+
+/// Externally-triggered events fed into a Raft node.
+@derive(Eq, Show)
+pub enum RaftEvent {
+    Tick { now_ms: i64 },
+    Propose { kind: str, payload_json: str },
+    Message { from: u64, msg: RaftMessage },
+    ReadIndex { req_id: u64 },
+    ReadIndexRequest { req_id: u64, now_ms: i64 },
+    Applied { up_to_index: u64 },
+    CompactLog { snapshot_index: u64, snapshot_term: u64, state_hash: str },
+    SnapshotReady { to: u64, meta: SnapshotMeta, data_json: str },
+}
+
+/// Side effects emitted by a Raft node. The caller delivers messages, persists
+/// state, applies committed entries, and coordinates snapshots.
+@derive(Eq, Show)
+pub enum RaftEffect {
+    Send { to: u64, msg: RaftMessage },
+    PersistHardState(RaftHardState),
+    PersistEntries { from_index: u64, entries: Vec<LogEntry> },
+    ApplyCommitted { entries: Vec<LogEntry> },
+    InstallSnapshotLocal { meta: SnapshotMeta, data_json: str, retain_matching_suffix: bool },
+    RequestSnapshotForPeer { to: u64, snapshot_index: u64 },
+    ModeChanged { mode: ClusterMode, reason: str },
+    LeaderChanged { leader_id: Option<u64>, term: u64 },
+    ReadIndexReady { req_id: u64, read_index: u64 },
+    ProposalRejected { reason: str, leader_id: Option<u64> },
+}
+
+/// Observable status snapshot for metrics and health endpoints.
+@derive(Eq, Show, std.Json)
+pub struct RaftStatus {
+    pub node_id: u64,
+    pub role: Role,
+    pub cluster_mode: ClusterMode,
+    pub current_term: u64,
+    pub leader_id: Option<u64>,
+    pub commit_index: u64,
+    pub last_applied: u64,
+    pub last_log_index: u64,
+    pub last_log_term: u64,
+    pub snapshot_index: u64,
+    pub snapshot_term: u64,
+    pub quorum_size: u64,
+    pub reachable_peers: u64,
+    pub quorum_lost: bool,
+    pub fence_epoch: u64,
+    pub leader_committed_current_term: bool = false,
+    pub fresh_quorum_ack: bool = false,
+}
