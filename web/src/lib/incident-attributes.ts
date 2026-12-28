@@ -42,7 +42,11 @@ const TECHNICAL_KEYS = new Set<string>([
   "endpoint",
   "generator_url",
   "active_frigate_events",
+  "active_frigate_camera_events",
   "frigate_event_id",
+  "last_late_suppress",
+  "seen_labels",
+  "seen_sub_labels",
   "has_snapshot",
   "has_clip",
 ]);

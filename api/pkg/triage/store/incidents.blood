@@ -173,13 +173,13 @@ priv fn insert_idempotency_tx(mut tx: bsqlite.Database, rec: IdempotencyRecord) 
     )?
 }
 
-/// Atomically persists an incident mutation together with its timeline event,
+/// Atomically persists an incident mutation together with an optional timeline event,
 /// optional escalation run update (automatically superseding any prior active run for the same incident),
 /// optional idempotency record, and audit entry.
-pub fn Store.commit_incident_transition(
+pub fn Store.commit_incident_state(
     mut store: Store,
     inc: triage.core.Incident,
-    event: triage.core.IncidentEvent,
+    event: Option<triage.core.IncidentEvent>,
     escalation_run: Option<triage.core.EscalationRun>,
     idempotency: Option<IdempotencyRecord>,
     audit: Option<AuditEntry>,
@@ -187,7 +187,9 @@ pub fn Store.commit_incident_transition(
     try {
         store.db.transaction_immediate { mut tx =>
             upsert_incident_tx(mut tx, inc)?
-            insert_event_tx(mut tx, event)?
+            if event is .Some(ev) {
+                insert_event_tx(mut tx, ev)?
+            }
             if escalation_run is .Some(run) {
                 // Enforce at most one active/pending escalation run per incident
                 let _ = tx.exec_params(
@@ -206,6 +208,20 @@ pub fn Store.commit_incident_transition(
     } catch {
         e => fail Error.Db(bsqlite.error_text(e)),
     }
+}
+
+/// Atomically persists an incident mutation together with its timeline event,
+/// optional escalation run update (automatically superseding any prior active run for the same incident),
+/// optional idempotency record, and audit entry.
+pub fn Store.commit_incident_transition(
+    mut store: Store,
+    inc: triage.core.Incident,
+    event: triage.core.IncidentEvent,
+    escalation_run: Option<triage.core.EscalationRun>,
+    idempotency: Option<IdempotencyRecord>,
+    audit: Option<AuditEntry>,
+) needs { std.sys.Fs } fails { Error } {
+    store.commit_incident_state(inc, .Some(event.clone()), escalation_run, idempotency, audit)?
 }
 
 pub fn Store.save_incident(mut store: Store, inc: triage.core.Incident) needs { std.sys.Fs } fails { Error } {

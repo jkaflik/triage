@@ -383,7 +383,7 @@ export class DemoServer {
   private events: IncidentEvent[] = [];
   private attempts: DeliveryAttempt[] = [];
   private audit: AuditEntry[] = [];
-  private activeFrigateEvents = new Map<string, Set<string>>();
+  private activeFrigateEvents = new Map<string, Map<string, string>>();
   private replies = new Map<string, { fingerprint: string; answer: Answer }>();
   private dispatches: DispatchedNotification[] = [];
   private contacts = new Map(fixtures.contacts.map((c) => [c.id, c]));
@@ -576,29 +576,43 @@ export class DemoServer {
     return true;
   }
 
+  private isCameraActive(incidentId: string, camera: string): boolean {
+    if (!camera) return false;
+    const events = this.activeFrigateEvents.get(incidentId);
+    if (!events) return false;
+    for (const cam of events.values()) {
+      if (cam === camera) return true;
+    }
+    return false;
+  }
+
   private markFrigateEventActive(incidentId: string, sig: Signal) {
     if (sig.source_type !== "frigate" || (sig.kind !== "Trigger" && sig.kind !== "Update")) return;
     const eventId = sig.attributes?.frigate_event_id?.trim();
     if (!eventId) return;
+    const camera = sig.attributes?.camera?.trim() ?? "";
     let events = this.activeFrigateEvents.get(incidentId);
     if (!events) {
-      events = new Set();
+      events = new Map();
       this.activeFrigateEvents.set(incidentId, events);
     }
-    events.add(eventId);
+    events.set(eventId, camera);
   }
 
-  /** Removes the cleared detection and reports whether other detections remain active. */
-  private clearFrigateEvent(incidentId: string, sig: Signal): boolean {
-    if (sig.source_type !== "frigate") return false;
+  /** Removes the cleared detection and reports whether other detections (and same camera) remain active. */
+  private clearFrigateEvent(incidentId: string, sig: Signal): { otherActive: boolean; sameCameraActive: boolean } {
+    if (sig.source_type !== "frigate") return { otherActive: false, sameCameraActive: false };
     const events = this.activeFrigateEvents.get(incidentId);
-    if (!events) return false;
+    if (!events) return { otherActive: false, sameCameraActive: false };
     const eventId = sig.attributes?.frigate_event_id?.trim();
+    const camera = sig.attributes?.camera?.trim() ?? "";
     if (eventId) events.delete(eventId);
     else events.clear();
-    if (events.size > 0) return true;
+    if (events.size > 0) {
+      return { otherActive: true, sameCameraActive: this.isCameraActive(incidentId, camera) };
+    }
     this.activeFrigateEvents.delete(incidentId);
-    return false;
+    return { otherActive: false, sameCameraActive: false };
   }
 
   private applySignal(
@@ -617,12 +631,69 @@ export class DemoServer {
     };
     let type: string;
     let message: string;
+    let recordEvent = true;
     if (sig.kind === "Trigger" || sig.kind === "Update") {
-      type = sig.kind === "Trigger" ? "signal_trigger" : "signal_update";
-      message = sig.title;
+      const sigCam = sig.attributes?.camera?.trim() ?? "";
+      const cameraWasActive = this.isCameraActive(inc.id, sigCam);
+      const addedCamera = sig.source_type === "frigate" && Boolean(sigCam) && !cameraWasActive;
+      const resumed = inc.activity_state === "Quiet";
+      const sevUp = severityRank(sig.severity) > severityRank(inc.severity);
+      const prevZones = new Set((inc.attributes.zones ?? "").split(",").map((s) => s.trim()).filter(Boolean));
+      const addedZones = (sig.attributes?.zones ?? "")
+        .split(",")
+        .map((s) => s.trim())
+        .filter((z) => z && !prevZones.has(z));
+      const seenSubs = new Set(
+        (inc.attributes.seen_sub_labels ?? inc.attributes.sub_label ?? "")
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean),
+      );
+      const sigSub = sig.attributes?.sub_label?.trim() ?? "";
+      const subChanged = Boolean(sigSub) && !seenSubs.has(sigSub);
+      if (sigSub) {
+        seenSubs.add(sigSub);
+        next.attributes.seen_sub_labels = [...seenSubs].join(",");
+      }
+      const seenLabels = new Set(
+        (inc.attributes.seen_labels ?? inc.attributes.label ?? "")
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean),
+      );
+      const sigLabel = sig.attributes?.label?.trim() ?? "";
+      const labelChanged = Boolean(sigLabel) && !seenLabels.has(sigLabel);
+      if (sigLabel) {
+        seenLabels.add(sigLabel);
+        next.attributes.seen_labels = [...seenLabels].join(",");
+      }
+      const textChanged =
+        sig.source_type !== "frigate" &&
+        ((Boolean(sig.title.trim()) && sig.title !== inc.title) || (Boolean(sig.summary?.trim()) && sig.summary !== inc.summary));
+
+      recordEvent = resumed || addedCamera || sevUp || subChanged || addedZones.length > 0 || labelChanged || textChanged;
+      if (resumed) {
+        type = "signal_activity_resumed";
+        message = sig.title;
+      } else if (sevUp) {
+        type = "signal_severity_escalated";
+        message = `Severity raised to ${sig.severity.toLowerCase()}`;
+      } else if (addedCamera) {
+        type = "signal_camera_detected";
+        message = sig.title || `Activity detected on ${sigCam}`;
+      } else if (subChanged) {
+        type = "signal_recognition_updated";
+        message = `Recognized ${sigSub}`;
+      } else if (addedZones.length > 0) {
+        type = "signal_zones_updated";
+        message = addedZones.join(", ");
+      } else {
+        type = sig.kind === "Trigger" ? "signal_trigger" : "signal_update";
+        message = sig.title;
+      }
       next.activity_state = "Live";
       next.summary = sig.summary || inc.summary;
-      if (severityRank(sig.severity) > severityRank(inc.severity)) next.severity = sig.severity;
+      if (sevUp) next.severity = sig.severity;
       this.markFrigateEventActive(inc.id, sig);
       const upgrade = route(next.severity, next.attributes);
       const current = inc.routing_rule_id ? this.rules.get(inc.routing_rule_id) : undefined;
@@ -631,6 +702,7 @@ export class DemoServer {
         upgrade.escalation_path_id !== inc.escalation_path_id &&
         (!current || upgrade.priority < current.priority)
       ) {
+        recordEvent = true;
         next.routing_rule_id = upgrade.id;
         next.escalation_path_id = upgrade.escalation_path_id;
         next.requires_ack = next.requires_ack || Boolean(upgrade.requires_ack);
@@ -639,11 +711,13 @@ export class DemoServer {
         if (path) this.startRun(next, path, now);
       }
     } else if (sig.kind === "Clear") {
-      const otherActive = this.clearFrigateEvent(inc.id, sig);
+      const { otherActive, sameCameraActive } = this.clearFrigateEvent(inc.id, sig);
       if (otherActive) {
         next.activity_state = "Live";
         type = "signal_clear_partial";
-        message = "Detection ended; another detection remains active";
+        const cam = sig.attributes?.camera?.trim();
+        message = cam ? `${cam} went quiet` : "A correlated detection ended";
+        recordEvent = !sameCameraActive;
       } else {
         next.activity_state = "Quiet";
         type = "signal_clear_quiet";
@@ -665,6 +739,9 @@ export class DemoServer {
       message = "Suppressed within grace window";
       Object.assign(next, { status: "AutoSuppressed", activity_state: "Quiet", closed_at_ms: now, closed_by: "source:suppress" });
     } else {
+      const supKey = sig.attributes?.sub_label?.trim() || sig.title.trim() || "suppress";
+      recordEvent = inc.attributes.last_late_suppress !== supKey;
+      next.attributes.last_late_suppress = supKey;
       type = "signal_suppress_late";
       message = "Suppression arrived outside grace window; incident stays open";
     }
@@ -673,7 +750,9 @@ export class DemoServer {
       this.stopRun(inc.id, "Cancelled", now);
       this.activeFrigateEvents.delete(inc.id);
     }
-    this.record(inc.id, type, `source:${sig.source_type}`, message, now, sig);
+    if (recordEvent) {
+      this.record(inc.id, type, `source:${sig.source_type}`, message, now, sig);
+    }
     this.emit("incident.updated", next);
     return next;
   }

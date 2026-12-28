@@ -416,46 +416,50 @@ pub fn normalize_frigate_event(
         return .None
     }
 
-    // Check known-person sub_label -> emit SUPPRESS so grace window suppresses false positive
-    if det.sub_label is .Some(sl) {
-        if config.known_sub_labels.contains(sl) {
-            return .Some(triage.core.Signal {
-                source_type: "frigate",
-                source_id: source_id.clone(),
-                correlation_key: corr_key,
-                kind: .Suppress,
-                severity: .Info,
-                title: "Known person recognized (${sl})",
-                summary: "Recognized ${sl} on ${det.camera}",
-                attributes: attrs,
-                evidence_refs: refs,
-                occurred_at_ms: now_ms,
-                is_test: false,
-            })
+    // Tracked `end` events MUST always normalize to CLEAR (never SUPPRESS), even if a known person
+    // sub_label or disarmed profile is present, so active multi-camera detections always terminate cleanly.
+    if event.r#type != "end" {
+        // Check known-person sub_label -> emit SUPPRESS so grace window suppresses false positive
+        if det.sub_label is .Some(sl) {
+            if config.known_sub_labels.contains(sl) {
+                return .Some(triage.core.Signal {
+                    source_type: "frigate",
+                    source_id: source_id.clone(),
+                    correlation_key: corr_key,
+                    kind: .Suppress,
+                    severity: .Info,
+                    title: "Known person recognized (${sl})",
+                    summary: "Recognized ${sl} on ${det.camera}",
+                    attributes: attrs,
+                    evidence_refs: refs,
+                    occurred_at_ms: now_ms,
+                    is_test: false,
+                })
+            }
         }
-    }
 
-    // Check Frigate profile / alarm panel fail-safe armed state
-    if config.require_alarm_armed {
-        let armed = if config.disarmed_profiles.is_empty() {
-            is_alarm_armed_fail_safe(alarm_cache, now_ms, config.alarm_cache_max_stale_ms)
-        } else {
-            is_frigate_armed_fail_safe(alarm_cache, config.disarmed_profiles, now_ms, config.alarm_cache_max_stale_ms)
-        }
-        if !armed {
-            return .Some(triage.core.Signal {
-                source_type: "frigate",
-                source_id: source_id.clone(),
-                correlation_key: corr_key,
-                kind: .Suppress,
-                severity: .Info,
-                title: "Frigate disarmed",
-                summary: "Detection on ${det.camera} suppressed because Frigate profile is disarmed",
-                attributes: attrs,
-                evidence_refs: refs,
-                occurred_at_ms: now_ms,
-                is_test: false,
-            })
+        // Check Frigate profile / alarm panel fail-safe armed state
+        if config.require_alarm_armed {
+            let armed = if config.disarmed_profiles.is_empty() {
+                is_alarm_armed_fail_safe(alarm_cache, now_ms, config.alarm_cache_max_stale_ms)
+            } else {
+                is_frigate_armed_fail_safe(alarm_cache, config.disarmed_profiles, now_ms, config.alarm_cache_max_stale_ms)
+            }
+            if !armed {
+                return .Some(triage.core.Signal {
+                    source_type: "frigate",
+                    source_id: source_id.clone(),
+                    correlation_key: corr_key,
+                    kind: .Suppress,
+                    severity: .Info,
+                    title: "Frigate disarmed",
+                    summary: "Detection on ${det.camera} suppressed because Frigate profile is disarmed",
+                    attributes: attrs,
+                    evidence_refs: refs,
+                    occurred_at_ms: now_ms,
+                    is_test: false,
+                })
+            }
         }
     }
 

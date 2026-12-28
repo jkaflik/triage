@@ -1752,7 +1752,35 @@ private func makeStore(_ server: FakeServer) throws -> IncidentStore {
         #expect(TimelineSection.style(step).title == "Step 2: SMS failed")
         let alarm = IncidentEvent(id: "2", incidentID: "i", eventType: "incident_false_alarm", actor: "owner", message: "Marked as false alarm by owner: Courier", createdAtMs: 0)
         #expect(TimelineSection.style(alarm).detail == "Courier")
+        let camJoined = IncidentEvent(id: "3", incidentID: "i", eventType: "signal_camera_detected", actor: "source:frigate", message: "Person detected on driveway", payloadJSON: #"{"attributes":{"camera":"driveway"}}"#, createdAtMs: 1000)
+        #expect(TimelineSection.style(camJoined).title == "Also detected on driveway")
+        // Legacy partial clear with raw detection ID still renders cleanly by camera
+        let legacyClear = IncidentEvent(id: "4", incidentID: "i", eventType: "signal_clear_partial", actor: "source:frigate", message: "Detection 179844-abc ended; other correlated detections remain active", payloadJSON: #"{"attributes":{"camera":"front_door"}}"#, createdAtMs: 2000)
+        #expect(TimelineSection.style(legacyClear).title == "front_door went quiet")
+        let silence = IncidentEvent(id: "5", incidentID: "i", eventType: "alertmanager_silence_created", actor: "owner", message: "Created Alertmanager silence sil-abc for 7200s", createdAtMs: 3000)
+        #expect(TimelineSection.style(silence).title.contains("Silenced in Alertmanager for "))
+        #expect(!TimelineSection.style(silence).title.contains("sil-abc"))
         #expect(TimelineSection.actor("source:frigate") == "Frigate" && TimelineSection.actor("owner") == "owner")
+    }
+
+    @Test func groupsConsecutiveRoutineSignalUpdates() {
+        let events = [
+            IncidentEvent(id: "1", incidentID: "i", eventType: "incident_created", actor: "source:frigate", message: "Person", createdAtMs: 1000),
+            IncidentEvent(id: "2", incidentID: "i", eventType: "signal_update", actor: "source:frigate", message: "Person", payloadJSON: #"{"attributes":{"camera":"cam1"}}"#, createdAtMs: 2000),
+            IncidentEvent(id: "3", incidentID: "i", eventType: "signal_update", actor: "source:frigate", message: "Person", payloadJSON: #"{"attributes":{"camera":"cam2"}}"#, createdAtMs: 3000),
+            IncidentEvent(id: "4", incidentID: "i", eventType: "signal_clear_partial", actor: "source:frigate", message: "cam1 went quiet", payloadJSON: #"{"attributes":{"camera":"cam1"}}"#, createdAtMs: 4000),
+            IncidentEvent(id: "5", incidentID: "i", eventType: "signal_clear_quiet", actor: "source:frigate", message: "Quiet", createdAtMs: 5000),
+        ]
+        let rows = TimelineSection.groupedRows(from: events)
+        #expect(rows.count == 4)
+        if case .group(_, let kind, let actor, let cameras, let grouped) = rows[1] {
+            #expect(kind == .updates)
+            #expect(actor == "source:frigate")
+            #expect(cameras == ["cam1", "cam2"])
+            #expect(grouped.count == 2)
+        } else {
+            Issue.record("Expected consecutive signal_update events to collapse into a group")
+        }
     }
 
     @Test func resolvesPeopleForTimelineRows() {

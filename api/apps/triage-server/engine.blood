@@ -220,6 +220,7 @@ pub fn Runtime.ingest_signal(
             }
             let updated_inc = outcome.incident.clone()
             let updated_run: Option<triage.core.EscalationRun> = .None
+            let upgraded_escalation = false
 
             // Check dynamic escalation upgrade on UPDATE/TRIGGER signals
             if (sig.kind == .Update || sig.kind == .Trigger) && !updated_inc.status.is_terminal() {
@@ -244,6 +245,7 @@ pub fn Runtime.ingest_signal(
                         cur_prio,
                         next_d,
                     ) {
+                        upgraded_escalation = true
                         // Upgrade reconciles requires_ack conservatively (never weakens ACK requirement)
                         updated_inc = triage.core.Incident {
                             routing_rule_id: .Some(next_d.rule_id.clone()),
@@ -272,16 +274,20 @@ pub fn Runtime.ingest_signal(
                 }
             }
 
-            let ev = triage.core.IncidentEvent {
-                id: rt.next_id("ev", now_ms),
-                incident_id: updated_inc.id.clone(),
-                event_type: outcome.event_type,
-                actor: "source:${sig.source_type}",
-                message: outcome.event_message,
-                payload_json: std.json.encode(sig),
-                created_at_ms: now_ms,
+            let maybe_ev: Option<triage.core.IncidentEvent> = if outcome.record_event || upgraded_escalation {
+                .Some(triage.core.IncidentEvent {
+                    id: rt.next_id("ev", now_ms),
+                    incident_id: updated_inc.id.clone(),
+                    event_type: outcome.event_type,
+                    actor: "source:${sig.source_type}",
+                    message: outcome.event_message,
+                    payload_json: std.json.encode(sig),
+                    created_at_ms: now_ms,
+                })
+            } else {
+                .None
             }
-            rt.store.commit_incident_transition(updated_inc, ev, updated_run, .None, .None)?
+            rt.store.commit_incident_state(updated_inc, maybe_ev, updated_run, .None, .None)?
             if !existing.status.is_terminal() && updated_inc.status.is_terminal() {
                 rt.metrics.active_incidents.dec()
             }

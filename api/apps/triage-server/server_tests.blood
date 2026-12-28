@@ -3239,6 +3239,229 @@ test "Frigate overlapping multi-camera end tracking (H3), has_snapshot upgrade (
     }
 }
 
+test "Timeline records meaningful multi-camera milestones, per-camera quiet, and suppresses routine update spam" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-timeline-clean-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+        let rt = Runtime.open(test_config(db_path))?
+        defer { Runtime.close(move rt) }
+        let fcfg = FrigateAdapterConfig {
+            correlation_scope: "perimeter",
+            min_score: 0.65,
+            tracked_labels: ["person"],
+            required_zones: [],
+            require_alarm_armed: false,
+        }
+        let t0: i64 = 1_798_500_000_000
+
+        // 1. Camera 1 detects person -> incident_created
+        let ev1 = FrigateMqttEvent {
+            r#type: "new",
+            after: FrigateDetection { id: "evt-front-1", camera: "cam_front", label: "person", top_score: 0.88, entered_zones: ["porch"], has_snapshot: false },
+        }
+        let .Some(s1) = normalize_frigate_event(ev1, fcfg, .None, "default", t0) else { assert false; return }
+        let .Created(inc) = rt.ingest_signal(s1, t0, false, 1u32)? else { assert false; return }
+
+        // 2. Three routine updates on camera 1 (score jitter + snapshot becomes ready) -> NO timeline spam
+        let scores: Vec<f64> = [0.89, 0.91, 0.93]
+        for i in 0u64..scores.len() {
+            let upd = FrigateMqttEvent {
+                r#type: "update",
+                after: FrigateDetection { id: "evt-front-1", camera: "cam_front", label: "person", top_score: scores[i], entered_zones: ["porch"], has_snapshot: true },
+            }
+            let .Some(su) = normalize_frigate_event(upd, fcfg, .None, "default", t0 + (i.to_i64() + 1) * 1_000) else { assert false; return }
+            let .Updated(_) = rt.ingest_signal(su, t0 + (i.to_i64() + 1) * 1_000, false, 1u32)? else { assert false; return }
+        }
+
+        // 3. Overlapping second detection on the SAME camera (cam_front) -> still active, NO duplicate camera_detected
+        let ev1b = FrigateMqttEvent {
+            r#type: "new",
+            after: FrigateDetection { id: "evt-front-2", camera: "cam_front", label: "person", top_score: 0.90, entered_zones: ["porch"], has_snapshot: true },
+        }
+        let .Some(s1b) = normalize_frigate_event(ev1b, fcfg, .None, "default", t0 + 4_000) else { assert false; return }
+        let .Updated(_) = rt.ingest_signal(s1b, t0 + 4_000, false, 1u32)? else { assert false; return }
+
+        // 4. Second camera joins -> signal_camera_detected
+        let ev2 = FrigateMqttEvent {
+            r#type: "new",
+            after: FrigateDetection { id: "evt-side-1", camera: "cam_side", label: "person", top_score: 0.92, entered_zones: ["porch"], has_snapshot: true },
+        }
+        let .Some(s2) = normalize_frigate_event(ev2, fcfg, .None, "default", t0 + 6_000) else { assert false; return }
+        let .Updated(_) = rt.ingest_signal(s2, t0 + 6_000, false, 1u32)? else { assert false; return }
+
+        // Routine update on cam_side -> silent
+        let ev2u = FrigateMqttEvent {
+            r#type: "update",
+            after: FrigateDetection { id: "evt-side-1", camera: "cam_side", label: "person", top_score: 0.94, entered_zones: ["porch"], has_snapshot: true },
+        }
+        let .Some(s2u) = normalize_frigate_event(ev2u, fcfg, .None, "default", t0 + 7_000) else { assert false; return }
+        let .Updated(_) = rt.ingest_signal(s2u, t0 + 7_000, false, 1u32)? else { assert false; return }
+
+        // 5. First overlapping detection on cam_front ends while evt-front-2 is STILL active on cam_front -> silent!
+        let ev1_end = FrigateMqttEvent {
+            r#type: "end",
+            after: FrigateDetection { id: "evt-front-1", camera: "cam_front", label: "person", top_score: 0.93, entered_zones: ["porch"], has_snapshot: true },
+        }
+        let .Some(s1e) = normalize_frigate_event(ev1_end, fcfg, .None, "default", t0 + 9_000) else { assert false; return }
+        let .Updated(_) = rt.ingest_signal(s1e, t0 + 9_000, false, 1u32)? else { assert false; return }
+
+        // 6. Second detection on cam_front ends while cam_side is still active -> clean Option B "cam_front went quiet"!
+        let ev1b_end = FrigateMqttEvent {
+            r#type: "end",
+            after: FrigateDetection { id: "evt-front-2", camera: "cam_front", label: "person", top_score: 0.90, entered_zones: ["porch"], has_snapshot: true },
+        }
+        let .Some(s1be) = normalize_frigate_event(ev1b_end, fcfg, .None, "default", t0 + 10_000) else { assert false; return }
+        let .Updated(_) = rt.ingest_signal(s1be, t0 + 10_000, false, 1u32)? else { assert false; return }
+
+        // 7. Three duplicate late SUPPRESS signals after grace window -> only ONE signal_suppress_late row!
+        for j in 0..3 {
+            let late_attrs: Map<str, str> = Map.new()
+            late_attrs.insert("sub_label", "Jan")
+            let sup = triage.core.Signal {
+                source_type: "frigate",
+                source_id: "default",
+                correlation_key: "frigate:perimeter",
+                kind: .Suppress,
+                severity: .Info,
+                title: "Known person recognized (Jan)",
+                summary: "Recognized Jan on cam_side",
+                attributes: late_attrs,
+                occurred_at_ms: t0 + 11_000 + j.to_i64() * 1_000,
+            }
+            let .Updated(_) = rt.ingest_signal(sup, t0 + 11_000 + j.to_i64() * 1_000, false, 1u32)? else { assert false; return }
+        }
+
+        // 8. Final camera ends -> signal_clear_quiet
+        let ev2_end = FrigateMqttEvent {
+            r#type: "end",
+            after: FrigateDetection { id: "evt-side-1", camera: "cam_side", label: "person", top_score: 0.94, entered_zones: ["porch"], has_snapshot: true },
+        }
+        let .Some(s2e) = normalize_frigate_event(ev2_end, fcfg, .None, "default", t0 + 15_000) else { assert false; return }
+        let .Updated(final_inc) = rt.ingest_signal(s2e, t0 + 15_000, false, 1u32)? else { assert false; return }
+
+        // State stayed 100% accurate across all 13 signals!
+        assert final_inc.signal_count == 13u64
+        assert final_inc.activity_state == .Quiet
+        assert final_inc.attributes.lookup("cameras") == .Some("cam_front,cam_side")
+        assert final_inc.attributes.lookup("active_frigate_events") == .Some("")
+        assert final_inc.attributes.lookup("active_frigate_camera_events") == .Some("")
+        assert final_inc.evidence_refs.len() >= 4u64
+
+        // Timeline has ONLY 5 crisp milestones instead of 13 noisy rows!
+        let events = rt.store.list_incident_events(inc.id)?
+        assert events.len() == 5u64
+        assert events[0].event_type == "incident_created"
+        assert events[1].event_type == "signal_camera_detected"
+        assert events[2].event_type == "signal_clear_partial"
+        assert events[2].message == "cam_front went quiet"
+        assert !events[2].message.contains("evt-front")
+        assert events[3].event_type == "signal_suppress_late"
+        assert events[4].event_type == "signal_clear_quiet"
+
+        // 9. Resumption after Quiet -> signal_activity_resumed (not shadowed by added_camera!)
+        let ev_resume = FrigateMqttEvent {
+            r#type: "new",
+            after: FrigateDetection { id: "evt-front-3", camera: "cam_front", label: "person", top_score: 0.90, entered_zones: ["porch"], has_snapshot: true },
+        }
+        let .Some(s_res) = normalize_frigate_event(ev_resume, fcfg, .None, "default", t0 + 20_000) else { assert false; return }
+        let .Updated(inc_res) = rt.ingest_signal(s_res, t0 + 20_000, false, 1u32)? else { assert false; return }
+        assert inc_res.activity_state == .Live
+        let events_after_res = rt.store.list_incident_events(inc.id)?
+        assert events_after_res.len() == 6u64
+        assert events_after_res[5].event_type == "signal_activity_resumed"
+
+        // 10. Interleaved updates from two cameras with different stable labels MUST NOT flood timeline!
+        let fcfg_multi = FrigateAdapterConfig {
+            correlation_scope: "perimeter",
+            min_score: 0.65,
+            tracked_labels: ["person", "car"],
+            required_zones: [],
+            require_alarm_armed: false,
+        }
+        let ev_car_new = FrigateMqttEvent {
+            r#type: "new",
+            after: FrigateDetection { id: "evt-drive-1", camera: "cam_drive", label: "car", top_score: 0.91, entered_zones: ["porch"], has_snapshot: true },
+        }
+        let .Some(s_car) = normalize_frigate_event(ev_car_new, fcfg_multi, .None, "default", t0 + 21_000) else { assert false; return }
+        let .Updated(_) = rt.ingest_signal(s_car, t0 + 21_000, false, 1u32)? else { assert false; return }
+        let count_before_interleave = rt.store.list_incident_events(inc.id)?.len()
+        // Alternate unchanged updates between person (cam_front) and car (cam_drive)
+        for k in 0..3 {
+            let u_p = FrigateMqttEvent {
+                r#type: "update",
+                after: FrigateDetection { id: "evt-front-3", camera: "cam_front", label: "person", top_score: 0.91, entered_zones: ["porch"], has_snapshot: true },
+            }
+            let u_c = FrigateMqttEvent {
+                r#type: "update",
+                after: FrigateDetection { id: "evt-drive-1", camera: "cam_drive", label: "car", top_score: 0.92, entered_zones: ["porch"], has_snapshot: true },
+            }
+            let .Some(sp) = normalize_frigate_event(u_p, fcfg_multi, .None, "default", t0 + 22_000 + k.to_i64() * 2_000) else { assert false; return }
+            let .Some(sc) = normalize_frigate_event(u_c, fcfg_multi, .None, "default", t0 + 23_000 + k.to_i64() * 2_000) else { assert false; return }
+            let .Updated(_) = rt.ingest_signal(sp, t0 + 22_000 + k.to_i64() * 2_000, false, 1u32)? else { assert false; return }
+            let .Updated(_) = rt.ingest_signal(sc, t0 + 23_000 + k.to_i64() * 2_000, false, 1u32)? else { assert false; return }
+        }
+        assert rt.store.list_incident_events(inc.id)?.len() == count_before_interleave
+
+        // 11. Normalized Frigate recognized detection (known sub_label after grace) MUST still CLEAR on `end`!
+        let fcfg_rec = FrigateAdapterConfig {
+            correlation_scope: "rec_scope",
+            min_score: 0.65,
+            tracked_labels: ["person"],
+            required_zones: [],
+            known_sub_labels: ["Jan"],
+            require_alarm_armed: false,
+        }
+        let rec_new = FrigateMqttEvent {
+            r#type: "new",
+            after: FrigateDetection { id: "evt-rec-1", camera: "cam_a", label: "person", top_score: 0.72, entered_zones: ["porch"], has_snapshot: true },
+        }
+        let .Some(sr1) = normalize_frigate_event(rec_new, fcfg_rec, .None, "default", t0 + 40_000) else { assert false; return }
+        let .Created(rec_inc) = rt.ingest_signal(sr1, t0 + 40_000, false, 1u32)? else { assert false; return }
+        assert rec_inc.severity == .High
+
+        // Simultaneous camera join + severity upgrade (High -> Critical) preserves severity escalation milestone!
+        let rec_sev_cam = FrigateMqttEvent {
+            r#type: "new",
+            after: FrigateDetection { id: "evt-rec-2", camera: "cam_b", label: "person", top_score: 0.92, entered_zones: ["porch"], has_snapshot: true },
+        }
+        let .Some(sr_sc) = normalize_frigate_event(rec_sev_cam, fcfg_rec, .None, "default", t0 + 41_000) else { assert false; return }
+        let .Updated(rec_inc2) = rt.ingest_signal(sr_sc, t0 + 41_000, false, 1u32)? else { assert false; return }
+        assert rec_inc2.severity == .Critical
+        let rec_evs_1 = rt.store.list_incident_events(rec_inc.id)?
+        assert rec_evs_1[rec_evs_1.len() - 1u64].event_type == "signal_severity_escalated"
+
+        // Late recognition update emits Suppress (recorded once), then `end` WITH sub_label MUST emit Clear!
+        let rec_upd = FrigateMqttEvent {
+            r#type: "update",
+            after: FrigateDetection { id: "evt-rec-1", camera: "cam_a", label: "person", sub_label: .Some("Jan"), top_score: 0.90, entered_zones: ["porch"], has_snapshot: true },
+        }
+        let .Some(sru) = normalize_frigate_event(rec_upd, fcfg_rec, .None, "default", t0 + 42_000) else { assert false; return }
+        assert sru.kind == .Suppress
+        let .Updated(_) = rt.ingest_signal(sru, t0 + 42_000, false, 1u32)? else { assert false; return }
+
+        let rec_end_1 = FrigateMqttEvent {
+            r#type: "end",
+            after: FrigateDetection { id: "evt-rec-1", camera: "cam_a", label: "person", sub_label: .Some("Jan"), top_score: 0.90, entered_zones: ["porch"], has_snapshot: true },
+        }
+        let .Some(sre1) = normalize_frigate_event(rec_end_1, fcfg_rec, .None, "default", t0 + 43_000) else { assert false; return }
+        assert sre1.kind == .Clear
+        let .Updated(rec_after_e1) = rt.ingest_signal(sre1, t0 + 43_000, false, 1u32)? else { assert false; return }
+        assert rec_after_e1.activity_state == .Live
+        assert rec_after_e1.attributes.lookup("active_frigate_events") == .Some("evt-rec-2")
+
+        let rec_end_2 = FrigateMqttEvent {
+            r#type: "end",
+            after: FrigateDetection { id: "evt-rec-2", camera: "cam_b", label: "person", sub_label: .Some("Jan"), top_score: 0.92, entered_zones: ["porch"], has_snapshot: true },
+        }
+        let .Some(sre2) = normalize_frigate_event(rec_end_2, fcfg_rec, .None, "default", t0 + 44_000) else { assert false; return }
+        assert sre2.kind == .Clear
+        let .Updated(rec_final) = rt.ingest_signal(sre2, t0 + 44_000, false, 1u32)? else { assert false; return }
+        assert rec_final.activity_state == .Quiet
+        assert rec_final.attributes.lookup("active_frigate_events") == .Some("")
+    }
+}
+
 priv layer TestStopTicker(stop_flag: view std.sync.Mutex<bool>): http.Ticker {
     fn on_tick(_mono_ms: u64) -> http.TickAction {
         let should_stop = stop_flag.with { mut b => b }

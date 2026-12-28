@@ -2,13 +2,18 @@ import { cn } from "cn";
 import {
   ArrowUpRightIcon,
   BellOffIcon,
+  CameraIcon,
   CheckIcon,
+  ChevronDownIcon,
+  ChevronRightIcon,
   CircleDotIcon,
   FastForwardIcon,
+  MapPinIcon,
   MessageCircleIcon,
   RadioIcon,
   SirenIcon,
   Undo2Icon,
+  UserCheckIcon,
   XIcon,
   type LucideIcon,
 } from "lucide-react";
@@ -17,12 +22,14 @@ import { ACTOR_TOKEN, ActorMention, interpolateActor } from "@/components/actor"
 import { CHANNEL_ICON, TimeAgo } from "@/components/incident-badges";
 import { Badge } from "@/components/ui/badge";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
-import { channelLabel, day, deliveryLabel, duration, sentence, time } from "@/lib/format";
-import { useI18n, type I18nContextValue } from "@/lib/i18n";
+import { channelLabel, day, deliveryLabel, duration, sentence, severityLabel, time } from "@/lib/format";
+import { translatePlural, useI18n, type I18nContextValue } from "@/lib/i18n";
 import { useDirectory } from "@/lib/queries";
-import type { ChannelKind, DeliveryAttempt, IncidentEvent } from "@/lib/types";
+import type { ChannelKind, DeliveryAttempt, IncidentEvent, Severity } from "@/lib/types";
 
-interface Entry {
+type CollapsibleKind = "updates" | "suppress_late";
+
+export interface TimelineEntry {
   id: string;
   at: number;
   icon: LucideIcon;
@@ -31,7 +38,24 @@ interface Entry {
   body?: string;
   quote?: string;
   deliveries?: DeliveryAttempt[];
+  collapseKind?: CollapsibleKind;
+  collapseActor?: string;
+  camera?: string;
 }
+
+export type TimelineNode =
+  | { kind: "entry"; entry: TimelineEntry }
+  | {
+      kind: "group";
+      id: string;
+      at: number;
+      startAt: number;
+      endAt: number;
+      collapseKind: CollapsibleKind;
+      actor: string;
+      cameras: string[];
+      items: TimelineEntry[];
+    };
 
 function parse(json: string): Record<string, unknown> {
   try {
@@ -41,29 +65,127 @@ function parse(json: string): Record<string, unknown> {
   }
 }
 
+function payloadAttributes(payload: Record<string, unknown>): Record<string, string> {
+  const raw = payload.attributes;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (typeof v === "string") out[k] = v;
+  }
+  return out;
+}
+
+function cameraFromEvent(event: IncidentEvent, payload: Record<string, unknown>): string | undefined {
+  const attrs = payloadAttributes(payload);
+  const cam = attrs.camera?.trim();
+  if (cam) return cam;
+  const m = /^([A-Za-z0-9_-]+)\s+went quiet$/i.exec(event.message.trim());
+  return m?.[1];
+}
+
+function severityFromEvent(event: IncidentEvent, payload: Record<string, unknown>): Severity | undefined {
+  const raw = typeof payload.severity === "string" ? payload.severity : /to\s+(info|warning|high|critical)$/i.exec(event.message.trim())?.[1];
+  if (!raw) return undefined;
+  const lower = raw.toLowerCase();
+  if (lower === "info") return "Info";
+  if (lower === "warning") return "Warning";
+  if (lower === "high") return "High";
+  if (lower === "critical") return "Critical";
+  return undefined;
+}
+
 const CHANNEL_BY_NAME: Record<string, ChannelKind> = { ios_push: "IosPush", ios_critical: "IosCritical", hardware_sms: "HardwareSms" };
 
-function describe(event: IncidentEvent, i18n: I18nContextValue): Omit<Entry, "id" | "at"> {
+function describe(event: IncidentEvent, i18n: I18nContextValue): Omit<TimelineEntry, "id" | "at"> {
   const { locale, t } = i18n;
   const actor = <ActorMention actor={event.actor} />;
   const payload = parse(event.payload_json);
+  const attrs = payloadAttributes(payload);
+  const camera = cameraFromEvent(event, payload);
   // "Resolved by someone: the reason" keeps the reason only in the message.
   const reason = event.message.includes(": ") ? event.message.slice(event.message.indexOf(": ") + 2) : undefined;
-  const summary = typeof payload.summary === "string" && payload.summary ? payload.summary : undefined;
+  const rawSummary = typeof payload.summary === "string" && payload.summary.trim() ? payload.summary.trim() : undefined;
+  const summary =
+    rawSummary && rawSummary.toLowerCase() !== event.message.trim().toLowerCase() ? rawSummary : undefined;
+
   switch (event.event_type) {
     case "incident_created":
-      return { icon: SirenIcon, tone: "critical", text: interpolateActor(t("timeline.opened", { actor: ACTOR_TOKEN }), actor), body: summary };
+      return { icon: SirenIcon, tone: "critical", text: interpolateActor(t("timeline.opened", { actor: ACTOR_TOKEN }), actor), body: rawSummary, camera };
+    case "signal_camera_detected":
+      return {
+        icon: CameraIcon,
+        text: camera
+          ? interpolateActor(t("timeline.cameraDetected", { actor: ACTOR_TOKEN, camera }), actor)
+          : interpolateActor(t("timeline.reportedAgain", { actor: ACTOR_TOKEN, message: event.message }), actor),
+        camera,
+      };
+    case "signal_activity_resumed":
+      return {
+        icon: RadioIcon,
+        text: interpolateActor(t("timeline.activityResumed", { actor: ACTOR_TOKEN }), actor),
+        body: event.message || rawSummary,
+        camera,
+      };
+    case "signal_severity_escalated": {
+      const sev = severityFromEvent(event, payload);
+      return {
+        icon: ArrowUpRightIcon,
+        tone: "critical",
+        text: interpolateActor(
+          t("timeline.severityEscalated", { actor: ACTOR_TOKEN, severity: sev ? severityLabel(sev, locale) : event.message }),
+          actor,
+        ),
+        camera,
+      };
+    }
+    case "signal_recognition_updated": {
+      const label = attrs.sub_label?.trim() || event.message.replace(/^Recognized\s+/i, "").trim();
+      return {
+        icon: UserCheckIcon,
+        text: interpolateActor(t("timeline.recognitionUpdated", { actor: ACTOR_TOKEN, label }), actor),
+        camera,
+      };
+    }
+    case "signal_zones_updated": {
+      const zones = event.message.trim() || attrs.zones?.trim() || "";
+      return {
+        icon: MapPinIcon,
+        text: interpolateActor(t("timeline.zonesUpdated", { actor: ACTOR_TOKEN, zones }), actor),
+        camera,
+      };
+    }
     case "signal_trigger":
     case "signal_update":
-      return { icon: RadioIcon, text: interpolateActor(t("timeline.reportedAgain", { actor: ACTOR_TOKEN, message: event.message }), actor), body: summary };
+      return {
+        icon: RadioIcon,
+        text: interpolateActor(t("timeline.reportedAgain", { actor: ACTOR_TOKEN, message: event.message }), actor),
+        body: summary,
+        collapseKind: "updates",
+        collapseActor: event.actor,
+        camera,
+      };
+    case "signal_clear_partial":
+      return {
+        icon: CircleDotIcon,
+        text: camera
+          ? t("timeline.cameraWentQuiet", { camera })
+          : interpolateActor(t("timeline.partialClear", { actor: ACTOR_TOKEN }), actor),
+        camera,
+      };
     case "signal_clear_quiet":
-      return { icon: CircleDotIcon, text: interpolateActor(t("timeline.wentQuiet", { actor: ACTOR_TOKEN }), actor) };
+      return { icon: CircleDotIcon, text: interpolateActor(t("timeline.wentQuiet", { actor: ACTOR_TOKEN }), actor), camera };
     case "signal_clear_resolved":
-      return { icon: CheckIcon, tone: "ok", text: interpolateActor(t("timeline.clearedResolved", { actor: ACTOR_TOKEN }), actor) };
+      return { icon: CheckIcon, tone: "ok", text: interpolateActor(t("timeline.clearedResolved", { actor: ACTOR_TOKEN }), actor), camera };
     case "signal_suppress_late":
-      return { icon: BellOffIcon, text: interpolateActor(t("timeline.suppressLate", { actor: ACTOR_TOKEN }), actor) };
+      return {
+        icon: BellOffIcon,
+        text: interpolateActor(t("timeline.suppressLate", { actor: ACTOR_TOKEN }), actor),
+        collapseKind: "suppress_late",
+        collapseActor: event.actor,
+        camera,
+      };
     case "auto_suppressed":
-      return { icon: BellOffIcon, text: interpolateActor(t("timeline.autoSuppressed", { actor: ACTOR_TOKEN }), actor) };
+      return { icon: BellOffIcon, text: interpolateActor(t("timeline.autoSuppressed", { actor: ACTOR_TOKEN }), actor), camera };
     case "incident_acked":
       return { icon: CheckIcon, tone: "acked", text: interpolateActor(t("timeline.acknowledged", { actor: ACTOR_TOKEN }), actor) };
     case "incident_resolved":
@@ -106,6 +228,61 @@ function describe(event: IncidentEvent, i18n: I18nContextValue): Omit<Entry, "id
   }
 }
 
+/**
+ * Folds consecutive routine signal updates (or repeated late suppressions) from the same source
+ * into a single compact expandable timeline row. Always operates on chronological (oldest-first)
+ * entries so grouping is identical regardless of display order.
+ */
+export function groupTimelineEntries(chronological: TimelineEntry[], order: "newest" | "oldest"): TimelineNode[] {
+  const nodes: TimelineNode[] = [];
+  let run: TimelineEntry[] = [];
+
+  const flushRun = () => {
+    if (run.length === 0) return;
+    if (run.length === 1) {
+      nodes.push({ kind: "entry", entry: run[0] });
+    } else {
+      const first = run[0];
+      const last = run[run.length - 1];
+      const cameras: string[] = [];
+      for (const item of run) {
+        if (item.camera && !cameras.includes(item.camera)) cameras.push(item.camera);
+      }
+      nodes.push({
+        kind: "group",
+        id: `group:${first.id}:${last.id}`,
+        at: order === "newest" ? last.at : first.at,
+        startAt: first.at,
+        endAt: last.at,
+        collapseKind: first.collapseKind!,
+        actor: first.collapseActor ?? "",
+        cameras,
+        items: order === "newest" ? [...run].reverse() : [...run],
+      });
+    }
+    run = [];
+  };
+
+  for (const entry of chronological) {
+    const canFold = Boolean(entry.collapseKind && (!entry.deliveries || entry.deliveries.length === 0));
+    if (!canFold) {
+      flushRun();
+      nodes.push({ kind: "entry", entry });
+      continue;
+    }
+    const prev = run[0];
+    if (prev && prev.collapseKind === entry.collapseKind && prev.collapseActor === entry.collapseActor) {
+      run.push(entry);
+    } else {
+      flushRun();
+      run = [entry];
+    }
+  }
+  flushRun();
+
+  return order === "newest" ? nodes.reverse() : nodes;
+}
+
 function Deliveries({ attempts, name }: { attempts: DeliveryAttempt[]; name: (id: string) => string }) {
   const { locale, t } = useI18n();
   const texts = [...new Set(attempts.map((a) => a.rendered_text))];
@@ -134,9 +311,19 @@ function Deliveries({ attempts, name }: { attempts: DeliveryAttempt[]; name: (id
 
 export function Timeline({ events, attempts, composer }: { events: IncidentEvent[]; attempts: DeliveryAttempt[]; composer?: ReactNode }) {
   const [order, setOrder] = useState<"newest" | "oldest">("newest");
+  const [expanded, setExpanded] = useState<Set<string>>(() => new Set());
   const { contactName } = useDirectory();
   const i18n = useI18n();
   const { locale, t } = i18n;
+
+  const toggleGroup = (id: string) => {
+    setExpanded((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
 
   // A step's event and its deliveries share a timestamp, so they read as one entry.
   const claimed = new Set<string>();
@@ -148,7 +335,7 @@ export function Timeline({ events, attempts, composer }: { events: IncidentEvent
     for (const a of own) claimed.add(a.id);
     return own;
   };
-  const entries: Entry[] = events.map((e) => ({ id: e.id, at: e.created_at_ms, ...describe(e, i18n), deliveries: sentBy(e) }));
+  const entries: TimelineEntry[] = events.map((e) => ({ id: e.id, at: e.created_at_ms, ...describe(e, i18n), deliveries: sentBy(e) }));
   for (const a of attempts) {
     if (!claimed.has(a.id)) {
       entries.push({
@@ -162,7 +349,7 @@ export function Timeline({ events, attempts, composer }: { events: IncidentEvent
   }
   const sequence = (id: string) => Number(id.slice(id.lastIndexOf("_") + 1)) || 0;
   entries.sort((a, b) => a.at - b.at || sequence(a.id) - sequence(b.id));
-  if (order === "newest") entries.reverse();
+  const nodes = groupTimelineEntries(entries, order);
 
   return (
     <section className="flex min-w-0 flex-col gap-4">
@@ -175,14 +362,79 @@ export function Timeline({ events, attempts, composer }: { events: IncidentEvent
       </div>
       {composer}
       <ol className="flex flex-col">
-        {entries.map((e, i) => {
-          const previous = entries[i - 1];
+        {nodes.map((node, i) => {
+          const previous = nodes[i - 1];
+          const prevAt = previous ? (previous.kind === "entry" ? previous.entry.at : previous.at) : undefined;
+
+          if (node.kind === "group") {
+            const isOpen = expanded.has(node.id);
+            const GroupIcon = node.collapseKind === "suppress_late" ? BellOffIcon : RadioIcon;
+            const actorEl = <ActorMention actor={node.actor} />;
+            const summaryTemplate =
+              node.collapseKind === "suppress_late"
+                ? translatePlural(
+                    locale,
+                    node.items.length,
+                    { one: "timeline.suppressGroupOne", few: "timeline.suppressGroupFew", many: "timeline.suppressGroupMany" },
+                    { actor: ACTOR_TOKEN },
+                  )
+                : translatePlural(
+                    locale,
+                    node.items.length,
+                    { one: "timeline.updatesGroupOne", few: "timeline.updatesGroupFew", many: "timeline.updatesGroupMany" },
+                    { actor: ACTOR_TOKEN },
+                  );
+            const startLabel = time(node.startAt, locale);
+            const endLabel = time(node.endAt, locale);
+            const timeLabel = startLabel === endLabel ? startLabel : `${startLabel}–${endLabel}`;
+
+            return (
+              <li key={node.id} className="group relative grid grid-cols-[1.75rem_minmax(0,1fr)] gap-x-3 pb-5 last:pb-0 sm:grid-cols-[5.25rem_1.75rem_minmax(0,1fr)]">
+                <span aria-hidden="true" className="absolute top-7 bottom-0 left-[0.84rem] w-px bg-border group-last:hidden sm:left-[calc(5.25rem+0.75rem+0.84rem)]" />
+                <span className="hidden pt-1 text-right text-xs/5 whitespace-nowrap text-muted-foreground sm:block">
+                  {time(node.at, locale)}
+                  {(prevAt === undefined || day(prevAt, locale) !== day(node.at, locale)) && <span className="block">{day(node.at, locale)}</span>}
+                </span>
+                <span className="relative grid size-7 place-items-center rounded-full bg-secondary/75 text-muted-foreground [&_svg]:size-3.5">
+                  <GroupIcon aria-hidden="true" />
+                </span>
+                <div className="flex min-w-0 flex-col gap-2 pt-0.5 text-sm/5">
+                  <button
+                    type="button"
+                    onClick={() => toggleGroup(node.id)}
+                    aria-expanded={isOpen}
+                    className="inline-flex w-fit max-w-full cursor-pointer items-center gap-1.5 rounded-lg border bg-card/70 px-2.5 py-1 text-left text-xs/5 text-muted-foreground transition-colors hover:bg-accent/50 hover:text-foreground"
+                  >
+                    {isOpen ? <ChevronDownIcon className="size-3.5 shrink-0" aria-hidden="true" /> : <ChevronRightIcon className="size-3.5 shrink-0" aria-hidden="true" />}
+                    <span className="truncate">
+                      {interpolateActor(summaryTemplate, actorEl)}
+                      {node.cameras.length > 0 && <span className="text-muted-foreground"> · {node.cameras.join(", ")}</span>}
+                    </span>
+                    <span className="ml-1 shrink-0 font-mono text-[11px] text-muted-foreground/80">{timeLabel}</span>
+                  </button>
+                  {isOpen && (
+                    <ul className="flex flex-col gap-2 rounded-lg border bg-card/40 px-3 py-2.5 text-xs/5">
+                      {node.items.map((item) => (
+                        <li key={item.id} className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                          <span className="shrink-0 font-mono text-[11px] text-muted-foreground">{time(item.at, locale)}</span>
+                          <span className="min-w-0 text-foreground">{item.text}</span>
+                          {item.body && <span className="w-full pl-[3.6rem] text-muted-foreground">{item.body}</span>}
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              </li>
+            );
+          }
+
+          const e = node.entry;
           return (
             <li key={e.id} className="group relative grid grid-cols-[1.75rem_minmax(0,1fr)] gap-x-3 pb-5 last:pb-0 sm:grid-cols-[5.25rem_1.75rem_minmax(0,1fr)]">
               <span aria-hidden="true" className="absolute top-7 bottom-0 left-[0.84rem] w-px bg-border group-last:hidden sm:left-[calc(5.25rem+0.75rem+0.84rem)]" />
               <span className="hidden pt-1 text-right text-xs/5 whitespace-nowrap text-muted-foreground sm:block">
                 {time(e.at, locale)}
-                {(!previous || day(previous.at, locale) !== day(e.at, locale)) && <span className="block">{day(e.at, locale)}</span>}
+                {(prevAt === undefined || day(prevAt, locale) !== day(e.at, locale)) && <span className="block">{day(e.at, locale)}</span>}
               </span>
               <span
                 className={cn(

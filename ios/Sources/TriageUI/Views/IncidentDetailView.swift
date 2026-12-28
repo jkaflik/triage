@@ -408,17 +408,44 @@ struct DeliverySection: View {
 // MARK: - Timeline
 
 struct TimelineSection: View {
+    enum CollapseKind: Equatable {
+        case updates
+        case suppressLate
+    }
+
+    enum Row: Identifiable {
+        case event(IncidentEvent)
+        case group(id: String, kind: CollapseKind, actor: String, cameras: [String], events: [IncidentEvent])
+
+        var id: String {
+            switch self {
+            case .event(let e): e.id
+            case .group(let id, _, _, _, _): id
+            }
+        }
+    }
+
     let events: [IncidentEvent]
     var profiles: [UserProfile] = []
+    @ViewState private var expandedGroups: Set<String> = []
 
     var body: some View {
+        let rows = Self.groupedRows(from: events)
         VStack(alignment: .leading, spacing: 14) {
             SectionTitle(L("Timeline"))
-            if events.isEmpty {
+            if rows.isEmpty {
                 Text(L("Nothing recorded yet.")).font(.subheadline).foregroundStyle(TriageTheme.textSecondary)
             }
             VStack(alignment: .leading, spacing: 0) {
-                ForEach(events) { event in row(event, isLast: event.id == events.last?.id) }
+                ForEach(rows) { item in
+                    let isLast = item.id == rows.last?.id
+                    switch item {
+                    case .event(let event):
+                        row(event, isLast: isLast)
+                    case .group(let id, let kind, let actor, let cameras, let items):
+                        groupRow(id: id, kind: kind, actor: actor, cameras: cameras, events: items, isLast: isLast)
+                    }
+                }
             }
         }
     }
@@ -454,6 +481,128 @@ struct TimelineSection: View {
         .accessibilityElement(children: .combine)
     }
 
+    private func groupRow(
+        id: String, kind: CollapseKind, actor: String, cameras: [String], events: [IncidentEvent], isLast: Bool
+    ) -> some View {
+        let isExpanded = expandedGroups.contains(id)
+        let symbol = kind == .suppressLate ? "bell.slash" : "dot.radiowaves.left.and.right"
+        let actorName = Self.actor(actor)
+        let label = kind == .suppressLate
+            ? L("\(events.count) repeated late suppressions")
+            : L("\(events.count) routine updates")
+        let cameraSuffix = cameras.isEmpty ? "" : " · \(cameras.joined(separator: ", "))"
+
+        return HStack(alignment: .top, spacing: 12) {
+            Image(systemName: symbol)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(TriageTheme.slate)
+                .frame(width: 28, height: 28)
+                .background(TriageTheme.slate.opacity(0.1), in: .circle)
+
+            VStack(alignment: .leading, spacing: 8) {
+                Button {
+                    withAnimation(.snappy) {
+                        if isExpanded { expandedGroups.remove(id) } else { expandedGroups.insert(id) }
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(TriageTheme.textSecondary)
+                        Text("\(label)\(cameraSuffix)")
+                            .font(.footnote.weight(.medium))
+                            .foregroundStyle(TriageTheme.textSecondary)
+                            .lineLimit(2)
+                        Spacer(minLength: 4)
+                        Text(actorName)
+                            .font(.caption)
+                            .foregroundStyle(TriageTheme.textSecondary)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .background(TriageTheme.surfaceRaised, in: .rect(cornerRadius: 10, style: .continuous))
+                }
+                .buttonStyle(.plain)
+
+                if isExpanded {
+                    VStack(alignment: .leading, spacing: 8) {
+                        ForEach(events) { ev in
+                            let evStyle = Self.style(ev)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(evStyle.detail ?? evStyle.title)
+                                    .font(.caption)
+                                    .foregroundStyle(TriageTheme.text)
+                                Text(ev.createdAt.formatted(date: .omitted, time: .standard))
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(TriageTheme.textSecondary)
+                            }
+                        }
+                    }
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(TriageTheme.surfaceRaised.opacity(0.6), in: .rect(cornerRadius: 10, style: .continuous))
+                }
+            }
+            .padding(.top, 1)
+            .padding(.bottom, isLast ? 0 : 20)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(alignment: .topLeading) {
+            if !isLast { TriageTheme.border.frame(width: 1.5).padding(.top, 32).padding(.leading, 13.25).padding(.bottom, 4) }
+        }
+    }
+
+    static func groupedRows(from events: [IncidentEvent]) -> [Row] {
+        var rows: [Row] = []
+        var run: [IncidentEvent] = []
+        var runKind: CollapseKind?
+        var runActor = ""
+
+        func flush() {
+            guard !run.isEmpty else { return }
+            if run.count == 1, let only = run.first {
+                rows.append(.event(only))
+            } else if let kind = runKind, let first = run.first, let last = run.last {
+                var cameras: [String] = []
+                for ev in run {
+                    if let cam = camera(from: ev), !cameras.contains(cam) {
+                        cameras.append(cam)
+                    }
+                }
+                rows.append(.group(id: "group:\(first.id):\(last.id)", kind: kind, actor: runActor, cameras: cameras, events: run))
+            }
+            run.removeAll(keepingCapacity: true)
+            runKind = nil
+            runActor = ""
+        }
+
+        for event in events {
+            guard let kind = collapseKind(for: event) else {
+                flush()
+                rows.append(.event(event))
+                continue
+            }
+            if runKind == kind && runActor == event.actor {
+                run.append(event)
+            } else {
+                flush()
+                run = [event]
+                runKind = kind
+                runActor = event.actor
+            }
+        }
+        flush()
+        return rows
+    }
+
+    private static func collapseKind(for event: IncidentEvent) -> CollapseKind? {
+        switch event.eventType {
+        case "signal_update", "signal_trigger": .updates
+        case "signal_suppress_late": .suppressLate
+        default: nil
+        }
+    }
+
     /// Whether an actor is a person rather than an automatic system or alert source.
     static func isHumanActor(_ raw: String) -> Bool {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -471,15 +620,111 @@ struct TimelineSection: View {
     }
 
     static func style(_ event: IncidentEvent) -> (title: String, detail: String?, symbol: String, tint: Color) {
+        let payload = signalPayload(from: event)
+        let cam = camera(from: event, payload: payload)
         switch event.eventType {
-        case "incident_created": (L("Incident opened"), event.message, "bell.badge.fill", TriageTheme.accentText)
-        case "incident_acked": (L("Acknowledged [event]"), nil, "checkmark", TriageTheme.caution)
-        case "incident_resolved": (L("Resolved [event]"), note(event), "checkmark.circle.fill", TriageTheme.positive)
-        case "incident_false_alarm": (L("Marked as false alarm"), note(event), "bell.slash.fill", TriageTheme.slate)
-        case "operator_note": (L("Note"), event.message, "text.bubble.fill", TriageTheme.slate)
-        case "escalation_step_executed": (stepTitle(event), nil, "arrow.up.forward", TriageTheme.orange)
-        case "false_alarm_cancels_dispatched": (L("Responders told to stand down"), nil, "arrow.uturn.backward", TriageTheme.slate)
-        default: (event.message.isEmpty ? event.eventType : event.message, nil, "circle.fill", TriageTheme.slate)
+        case "incident_created":
+            return (L("Incident opened"), event.message, "bell.badge.fill", TriageTheme.accentText)
+        case "signal_camera_detected":
+            let title = cam.map { L("Also detected on \($0)") } ?? L("Reported again")
+            return (title, nil, "video.fill", TriageTheme.slate)
+        case "signal_activity_resumed":
+            return (L("Activity resumed"), event.message.isEmpty ? nil : event.message, "dot.radiowaves.left.and.right", TriageTheme.slate)
+        case "signal_severity_escalated":
+            let sevLabel = severityLabel(from: event, payload: payload)
+            return (sevLabel.map { L("Severity raised to \($0)") } ?? event.message, nil, "arrow.up.circle.fill", TriageTheme.accentText)
+        case "signal_recognition_updated":
+            let label = payload?.attributes?["sub_label"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let shown = (label?.isEmpty == false ? label : nil) ?? event.message.replacingOccurrences(of: "Recognized ", with: "")
+            return (L("Recognized \(shown)"), nil, "person.crop.circle.badge.checkmark", TriageTheme.slate)
+        case "signal_zones_updated":
+            let zones = event.message.trimmingCharacters(in: .whitespacesAndNewlines)
+            return (L("Entered \(zones)"), nil, "mappin.and.ellipse", TriageTheme.slate)
+        case "signal_trigger", "signal_update":
+            let detail = event.message.trimmingCharacters(in: .whitespacesAndNewlines)
+            return (L("Reported again"), detail.isEmpty ? nil : detail, "dot.radiowaves.left.and.right", TriageTheme.slate)
+        case "signal_clear_partial":
+            let title = cam.map { L("\($0) went quiet") } ?? L("One detection ended")
+            return (title, nil, "moon.fill", TriageTheme.slate)
+        case "signal_clear_quiet":
+            return (L("Source went quiet"), nil, "moon.fill", TriageTheme.slate)
+        case "signal_clear_resolved":
+            return (L("Cleared and resolved"), nil, "checkmark.circle.fill", TriageTheme.positive)
+        case "signal_suppress_late":
+            return (L("Suppression arrived too late"), nil, "bell.slash", TriageTheme.slate)
+        case "auto_suppressed":
+            return (L("Suppressed automatically"), nil, "bell.slash.fill", TriageTheme.slate)
+        case "incident_acked":
+            return (L("Acknowledged [event]"), nil, "checkmark", TriageTheme.caution)
+        case "incident_resolved":
+            return (L("Resolved [event]"), note(event), "checkmark.circle.fill", TriageTheme.positive)
+        case "incident_false_alarm":
+            return (L("Marked as false alarm"), note(event), "bell.slash.fill", TriageTheme.slate)
+        case "operator_note":
+            return (L("Note"), event.message, "text.bubble.fill", TriageTheme.slate)
+        case "escalation_step_executed":
+            return (stepTitle(event), nil, "arrow.up.forward", TriageTheme.orange)
+        case "false_alarm_cancels_dispatched":
+            return (L("Responders told to stand down"), nil, "arrow.uturn.backward", TriageTheme.slate)
+        case "alertmanager_silence_created":
+            return (silenceTitle(event), nil, "bell.slash", TriageTheme.slate)
+        default:
+            return (event.message.isEmpty ? event.eventType : event.message, nil, "circle.fill", TriageTheme.slate)
+        }
+    }
+
+    private static func silenceTitle(_ event: IncidentEvent) -> String {
+        if let range = event.message.range(of: #"for (\d+)s"#, options: .regularExpression) {
+            let digits = event.message[range].filter(\.isNumber)
+            if let seconds = Int(digits), seconds > 0 {
+                let formatted = formatSilenceDuration(seconds)
+                return L("Silenced in Alertmanager for \(formatted)")
+            }
+        }
+        return L("Silenced in Alertmanager")
+    }
+
+    private static func formatSilenceDuration(_ seconds: Int) -> String {
+        let formatter = DateComponentsFormatter()
+        formatter.unitsStyle = .abbreviated
+        formatter.maximumUnitCount = 2
+        formatter.allowedUnits = [.day, .hour, .minute, .second]
+        return formatter.string(from: TimeInterval(seconds)) ?? "\(seconds)s"
+    }
+
+    private struct SignalPayload: Decodable {
+        let severity: String?
+        let attributes: [String: String]?
+    }
+
+    private static func signalPayload(from event: IncidentEvent) -> SignalPayload? {
+        guard !event.payloadJSON.isEmpty, let data = event.payloadJSON.data(using: .utf8) else { return nil }
+        return try? JSONDecoder().decode(SignalPayload.self, from: data)
+    }
+
+    private static func camera(from event: IncidentEvent, payload: SignalPayload? = nil) -> String? {
+        let resolved = payload ?? signalPayload(from: event)
+        if let cam = resolved?.attributes?["camera"]?.trimmingCharacters(in: .whitespacesAndNewlines), !cam.isEmpty {
+            return cam
+        }
+        let suffix = " went quiet"
+        let trimmed = event.message.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasSuffix(suffix) {
+            let candidate = String(trimmed.dropLast(suffix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !candidate.isEmpty && !candidate.contains(" ") { return candidate }
+        }
+        return nil
+    }
+
+    private static func severityLabel(from event: IncidentEvent, payload: SignalPayload?) -> String? {
+        let raw = payload?.severity?.lowercased()
+            ?? event.message.split(separator: " ").last.map { String($0).lowercased() }
+        switch raw {
+        case "info": return L("Info")
+        case "warning": return L("Warning")
+        case "high": return L("High")
+        case "critical": return L("Critical")
+        default: return nil
         }
     }
 

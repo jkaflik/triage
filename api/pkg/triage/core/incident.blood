@@ -73,6 +73,7 @@ pub struct TransitionOutcome {
     pub changed: bool,
     pub event_type: str,
     pub event_message: str,
+    pub record_event: bool = true,
     pub callback: Option<SourceCallbackKind> = .None,
     pub cancel_notifications: bool = false,
 }
@@ -284,11 +285,29 @@ pub fn create_incident_from_signal(
         _ => .None,
     }
     let init_attrs = sig.attributes.clone()
+    if sig.attributes.lookup("label") is .Some(lbl) {
+        let clean_lbl = lbl.trim()
+        if !clean_lbl.is_empty() {
+            init_attrs.insert("seen_labels", clean_lbl)
+        }
+    }
+    if sig.attributes.lookup("sub_label") is .Some(sl) {
+        let clean_sl = sl.trim()
+        if !clean_sl.is_empty() {
+            init_attrs.insert("seen_sub_labels", clean_sl)
+        }
+    }
     if sig.source_type == "frigate" && sig.kind != .Clear {
         if sig.attributes.lookup("frigate_event_id") is .Some(eid) {
             let clean_eid = eid.trim()
             if !clean_eid.is_empty() {
-                init_attrs.insert("active_frigate_events", clean_eid)
+                init_attrs.insert("active_frigate_events", clean_eid.clone())
+                if sig.attributes.lookup("camera") is .Some(cam) {
+                    let clean_cam = cam.trim()
+                    if !clean_cam.is_empty() {
+                        init_attrs.insert("active_frigate_camera_events", "${clean_cam}:${clean_eid}")
+                    }
+                }
             }
         }
     }
@@ -340,6 +359,80 @@ priv fn append_csv_unique(mut out: Vec<str>, raw: str) {
             out.push(item)
         }
     }
+}
+
+priv fn csv_contains(raw: str, needle: str) -> bool {
+    let target = needle.trim()
+    if target.is_empty() {
+        return false
+    }
+    for part in raw.split(",") {
+        if part.trim() == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn csv_added_items(base_csv: str, incoming_csv: str) -> Vec<str> {
+    let added: Vec<str> = []
+    for part in incoming_csv.split(",") {
+        let item = part.trim()
+        if item.is_empty() {
+            continue
+        }
+        if !csv_contains(base_csv, item) {
+            append_csv_unique(mut added, item)
+        }
+    }
+    added
+}
+
+priv fn active_camera_has_detection(cam_events_csv: str, camera: str) -> bool {
+    let target = camera.trim()
+    if target.is_empty() {
+        return false
+    }
+    let prefix = "${target}:"
+    for part in cam_events_csv.split(",") {
+        if part.trim().starts_with(prefix) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn remove_frigate_camera_event(cam_events_csv: str, eid: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let suffix = ":${eid.trim()}"
+    for part in cam_events_csv.split(",") {
+        let item = part.trim()
+        if item.is_empty() {
+            continue
+        }
+        if item == eid.trim() || item.ends_with(suffix) {
+            continue
+        }
+        append_csv_unique(mut out, item)
+    }
+    out
+}
+
+priv fn all_ids_have_camera_mapping(ids: [str], cam_events: [str]) -> bool {
+    for id in ids {
+        let suffix = ":${id.trim()}"
+        let mapped = for entry in cam_events {
+            if entry.trim().ends_with(suffix) {
+                break true
+            }
+        } else {
+            false
+        }
+        if !mapped {
+            return false
+        }
+    }
+    true
 }
 
 priv fn merge_attributes(base: Map<str, str>, incoming: Map<str, str>) -> Map<str, str> {
@@ -457,8 +550,22 @@ pub fn apply_signal(inc: Incident, sig: Signal, now_ms: i64) -> TransitionOutcom
                     }
                 }
             }
-            // Track active Frigate detection IDs so ending one camera never clears/resolves
-            // an incident while another correlated detection is still active (H3).
+            // Track active Frigate detection IDs and per-camera active detections so ending one camera
+            // never clears an incident while another correlated detection is still active, and so routine
+            // score/box updates do not spam the timeline while camera/zone changes do.
+            let inc_cam = match inc.attributes.lookup("camera") {
+                .Some(v) => v.trim(),
+                .None => "",
+            }
+            let inc_cams_csv = match inc.attributes.lookup("cameras") {
+                .Some(v) => v,
+                .None => inc_cam.clone(),
+            }
+            let sig_cam = match sig.attributes.lookup("camera") {
+                .Some(v) => v.trim(),
+                .None => "",
+            }
+            let added_camera = false
             if inc.source_type == "frigate" {
                 let active_ids: Vec<str> = []
                 if inc.attributes.lookup("active_frigate_events") is .Some(cur) {
@@ -470,8 +577,114 @@ pub fn apply_signal(inc: Incident, sig: Signal, now_ms: i64) -> TransitionOutcom
                 if !active_ids.is_empty() {
                     merged_attrs.insert("active_frigate_events", std.text.join(active_ids, ","))
                 }
+
+                let camera_was_active = match inc.attributes.lookup("active_frigate_camera_events") {
+                    .Some(cur_ce) => active_camera_has_detection(cur_ce, sig_cam),
+                    .None => inc.activity_state == .Live && csv_contains(inc_cams_csv, sig_cam),
+                }
+                added_camera = !sig_cam.is_empty() && !camera_was_active
+
+                let cam_events: Vec<str> = []
+                if inc.attributes.lookup("active_frigate_camera_events") is .Some(cur_ce) {
+                    append_csv_unique(mut cam_events, cur_ce)
+                }
+                if !sig_cam.is_empty() {
+                    if sig.attributes.lookup("frigate_event_id") is .Some(eid) {
+                        let clean_eid = eid.trim()
+                        if !clean_eid.is_empty() {
+                            append_csv_unique(mut cam_events, "${sig_cam}:${clean_eid}")
+                        }
+                    }
+                }
+                if !cam_events.is_empty() {
+                    merged_attrs.insert("active_frigate_camera_events", std.text.join(cam_events, ","))
+                }
             }
-            let ev_type = if sig.kind == .Trigger { "signal_trigger" } else { "signal_update" }
+
+            let inc_zones_csv = match inc.attributes.lookup("zones") {
+                .Some(v) => v,
+                .None => "",
+            }
+            let sig_zones_csv = match sig.attributes.lookup("zones") {
+                .Some(v) => v,
+                .None => "",
+            }
+            let added_zones = csv_added_items(inc_zones_csv, sig_zones_csv)
+
+            let inc_seen_subs = match inc.attributes.lookup("seen_sub_labels") {
+                .Some(v) => v,
+                .None => match inc.attributes.lookup("sub_label") {
+                    .Some(v) => v,
+                    .None => "",
+                },
+            }
+            let sig_sub = match sig.attributes.lookup("sub_label") {
+                .Some(v) => v.trim(),
+                .None => "",
+            }
+            let sub_label_changed = !sig_sub.is_empty() && !csv_contains(inc_seen_subs, sig_sub)
+            if !sig_sub.is_empty() {
+                let subs: Vec<str> = []
+                append_csv_unique(mut subs, inc_seen_subs)
+                append_csv_unique(mut subs, sig_sub)
+                merged_attrs.insert("seen_sub_labels", std.text.join(subs, ","))
+            }
+
+            let inc_seen_labels = match inc.attributes.lookup("seen_labels") {
+                .Some(v) => v,
+                .None => match inc.attributes.lookup("label") {
+                    .Some(v) => v,
+                    .None => "",
+                },
+            }
+            let sig_label = match sig.attributes.lookup("label") {
+                .Some(v) => v.trim(),
+                .None => "",
+            }
+            let label_changed = !sig_label.is_empty() && !csv_contains(inc_seen_labels, sig_label)
+            if !sig_label.is_empty() {
+                let lbls: Vec<str> = []
+                append_csv_unique(mut lbls, inc_seen_labels)
+                append_csv_unique(mut lbls, sig_label)
+                merged_attrs.insert("seen_labels", std.text.join(lbls, ","))
+            }
+
+            let resumed = inc.activity_state == .Quiet
+            let sev_up = sig.severity.rank() > inc.severity.rank()
+            let text_changed = inc.source_type != "frigate"
+                && ((!sig.title.trim().is_empty() && sig.title != inc.title)
+                    || (!sig.summary.trim().is_empty() && sig.summary != inc.summary))
+
+            let record_event = resumed
+                || added_camera
+                || sev_up
+                || sub_label_changed
+                || !added_zones.is_empty()
+                || label_changed
+                || text_changed
+
+            // Prioritize Quiet -> Live resumption and severity escalations above routine camera joins
+            // so neither milestone is silently shadowed.
+            let (ev_type, ev_msg) = if resumed {
+                ("signal_activity_resumed", sig.title.clone())
+            } else if sev_up {
+                ("signal_severity_escalated", "Severity raised to ${sig.severity.as_str()}")
+            } else if added_camera {
+                let msg = if !sig.title.trim().is_empty() {
+                    sig.title.clone()
+                } else {
+                    "Activity detected on ${sig_cam}"
+                }
+                ("signal_camera_detected", msg)
+            } else if sub_label_changed {
+                ("signal_recognition_updated", "Recognized ${sig_sub}")
+            } else if !added_zones.is_empty() {
+                ("signal_zones_updated", std.text.join(added_zones, ", "))
+            } else {
+                let fallback_type = if sig.kind == .Trigger { "signal_trigger" } else { "signal_update" }
+                (fallback_type, sig.title.clone())
+            }
+
             let next = Incident {
                 summary: next_summary,
                 severity: next_sev,
@@ -487,7 +700,8 @@ pub fn apply_signal(inc: Incident, sig: Signal, now_ms: i64) -> TransitionOutcom
                 incident: next,
                 changed: true,
                 event_type: ev_type,
-                event_message: sig.title.clone(),
+                event_message: ev_msg,
+                record_event,
             }
         },
         .Clear => {
@@ -520,6 +734,25 @@ pub fn apply_signal(inc: Incident, sig: Signal, now_ms: i64) -> TransitionOutcom
                             }
                             if !remaining.is_empty() {
                                 merged_attrs.insert("active_frigate_events", std.text.join(remaining, ","))
+                                let sig_cam = match sig.attributes.lookup("camera") {
+                                    .Some(v) => v.trim(),
+                                    .None => "",
+                                }
+                                let should_record_partial = match inc.attributes.lookup("active_frigate_camera_events") {
+                                    .Some(cur_ce) => {
+                                        let next_ce = remove_frigate_camera_event(cur_ce, eid)
+                                        let next_ce_csv = std.text.join(next_ce, ",")
+                                        merged_attrs.insert("active_frigate_camera_events", next_ce_csv.clone())
+                                        let all_mapped = all_ids_have_camera_mapping(remaining, next_ce)
+                                        all_mapped && !(!sig_cam.is_empty() && active_camera_has_detection(next_ce_csv, sig_cam))
+                                    },
+                                    .None => false,
+                                }
+                                let partial_msg = if !sig_cam.is_empty() {
+                                    "${sig_cam} went quiet"
+                                } else {
+                                    "A correlated detection ended"
+                                }
                                 let next_partial = Incident {
                                     activity_state: .Live,
                                     attributes: merged_attrs,
@@ -533,10 +766,12 @@ pub fn apply_signal(inc: Incident, sig: Signal, now_ms: i64) -> TransitionOutcom
                                     incident: next_partial,
                                     changed: true,
                                     event_type: "signal_clear_partial",
-                                    event_message: "Detection ${eid} ended; other correlated detections remain active",
+                                    event_message: partial_msg,
+                                    record_event: should_record_partial,
                                 }
                             }
                             merged_attrs.insert("active_frigate_events", "")
+                            merged_attrs.insert("active_frigate_camera_events", "")
                         }
                     }
                 }
@@ -627,6 +862,15 @@ pub fn apply_signal(inc: Incident, sig: Signal, now_ms: i64) -> TransitionOutcom
                     event_message: "Suppressed within grace window",
                 }
             } else {
+                let sup_key = match sig.attributes.lookup("sub_label") {
+                    .Some(sl) if !sl.trim().is_empty() => sl.trim(),
+                    _ => {
+                        let t = sig.title.trim()
+                        if !t.is_empty() { t } else { "suppress" }
+                    },
+                }
+                let is_duplicate = inc.attributes.lookup("last_late_suppress") == .Some(sup_key.clone())
+                merged_attrs.insert("last_late_suppress", sup_key)
                 let next = Incident {
                     attributes: merged_attrs,
                     evidence_refs: merged_ev,
@@ -640,6 +884,7 @@ pub fn apply_signal(inc: Incident, sig: Signal, now_ms: i64) -> TransitionOutcom
                     changed: false,
                     event_type: "signal_suppress_late",
                     event_message: "Suppression arrived outside grace window; incident stays open",
+                    record_event: !is_duplicate,
                 }
             }
         },
