@@ -32,7 +32,7 @@ public struct PromqlCardView: View {
     @ViewState private var range: PromqlRange = .h1
     @ViewState private var mode: DisplayMode = .chart
     @ViewState private var response: PromqlIncidentResponse?
-    @ViewState private var isLoading = false
+    @ViewState private var isLoading = true
     @ViewState private var loadError: String?
     @ViewState private var reloadToken = 0
     @ViewState private var showsQuery = false
@@ -68,7 +68,7 @@ public struct PromqlCardView: View {
     }
 
     public var body: some View {
-        Group {
+        VStack(alignment: .leading, spacing: 0) {
             if let response {
                 if !response.configured {
                     unconfiguredView(response)
@@ -80,7 +80,7 @@ public struct PromqlCardView: View {
             } else if let loadError {
                 errorView(loadError)
             } else {
-                EmptyView()
+                loadingView
             }
         }
         .task(id: loadKey) {
