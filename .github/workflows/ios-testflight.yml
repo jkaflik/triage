@@ -1,0 +1,193 @@
+name: iOS TestFlight
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "ios/**"
+      - ".github/workflows/ios-testflight.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-testflight-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  testflight:
+    name: Build & upload iOS to TestFlight
+    runs-on: macos-latest
+    steps:
+      - name: Check signing & App Store Connect secrets
+        id: config
+        env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          IOS_BUNDLE_ID: ${{ secrets.IOS_BUNDLE_ID }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+          APPLE_SIGNING_CERT_P12_BASE64: ${{ secrets.APPLE_SIGNING_CERT_P12_BASE64 }}
+          APPLE_SIGNING_CERT_PASSWORD: ${{ secrets.APPLE_SIGNING_CERT_PASSWORD }}
+        run: |
+          missing=""
+          for var in APPLE_TEAM_ID IOS_BUNDLE_ID ASC_KEY_ID ASC_ISSUER_ID ASC_KEY_P8 APPLE_SIGNING_CERT_P12_BASE64 APPLE_SIGNING_CERT_PASSWORD; do
+            if [ -z "${!var}" ]; then
+              missing="${missing} ${var}"
+            fi
+          done
+          if [ -n "$missing" ]; then
+            echo "Skipping TestFlight upload; missing required secrets:${missing}"
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout
+        if: steps.config.outputs.configured == 'true'
+        uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        if: steps.config.outputs.configured == 'true'
+        run: |
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          xcodebuild -version
+          xcodegen --version
+
+      - name: Run Swift package tests
+        if: steps.config.outputs.configured == 'true'
+        working-directory: ios
+        run: swift test
+
+      - name: Generate Local.xcconfig and Xcode project
+        if: steps.config.outputs.configured == 'true'
+        working-directory: ios
+        env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          IOS_BUNDLE_ID: ${{ secrets.IOS_BUNDLE_ID }}
+          IOS_CRITICAL_ALERTS: ${{ secrets.IOS_CRITICAL_ALERTS }}
+        run: |
+          {
+            echo "DEVELOPMENT_TEAM = ${APPLE_TEAM_ID}"
+            echo "TRIAGE_BUNDLE_ID = ${IOS_BUNDLE_ID}"
+            if [ "${IOS_CRITICAL_ALERTS}" = "YES" ]; then
+              echo "TRIAGE_ENTITLEMENTS = App/Config/Triage-CriticalAlerts.entitlements"
+              echo "TRIAGE_CRITICAL_ALERTS = YES"
+            fi
+          } > App/Config/Local.xcconfig
+          xcodegen generate
+
+      - name: Import signing certificate and App Store Connect API key
+        if: steps.config.outputs.configured == 'true'
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+          APPLE_SIGNING_CERT_P12_BASE64: ${{ secrets.APPLE_SIGNING_CERT_P12_BASE64 }}
+          APPLE_SIGNING_CERT_PASSWORD: ${{ secrets.APPLE_SIGNING_CERT_PASSWORD }}
+        run: |
+          KEYCHAIN_PATH="${RUNNER_TEMP}/triage-signing.keychain-db"
+          KEYCHAIN_PASS="$(openssl rand -hex 24)"
+          P12_PATH="${RUNNER_TEMP}/signing-cert.p12"
+          ASC_KEY_PATH="${RUNNER_TEMP}/AuthKey_${ASC_KEY_ID}.p8"
+
+          echo "${APPLE_SIGNING_CERT_P12_BASE64}" | base64 --decode > "${P12_PATH}"
+          if printf '%s' "${ASC_KEY_P8}" | grep -q "BEGIN PRIVATE KEY"; then
+            printf '%s\n' "${ASC_KEY_P8}" > "${ASC_KEY_PATH}"
+          else
+            printf '%s' "${ASC_KEY_P8}" | base64 --decode > "${ASC_KEY_PATH}"
+          fi
+          chmod 600 "${P12_PATH}" "${ASC_KEY_PATH}"
+
+          security create-keychain -p "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
+          security set-keychain-settings -lut 21600 "${KEYCHAIN_PATH}"
+          security unlock-keychain -p "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
+          security import "${P12_PATH}" \
+            -P "${APPLE_SIGNING_CERT_PASSWORD}" \
+            -A -t cert -f pkcs12 \
+            -k "${KEYCHAIN_PATH}"
+          security set-key-partition-list \
+            -S apple-tool:,apple:,codesign: \
+            -s -k "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
+          security list-keychains -d user -s "${KEYCHAIN_PATH}" login.keychain-db
+          security default-keychain -d user -s "${KEYCHAIN_PATH}"
+
+          echo "ASC_KEY_PATH=${ASC_KEY_PATH}" >> "$GITHUB_ENV"
+          echo "KEYCHAIN_PATH=${KEYCHAIN_PATH}" >> "$GITHUB_ENV"
+
+      - name: Archive Release build
+        if: steps.config.outputs.configured == 'true'
+        working-directory: ios
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+        run: |
+          ARCHIVE_PATH="${RUNNER_TEMP}/Triage.xcarchive"
+          xcodebuild \
+            -project Triage.xcodeproj \
+            -scheme Triage \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath "${ARCHIVE_PATH}" \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "${ASC_KEY_PATH}" \
+            -authenticationKeyID "${ASC_KEY_ID}" \
+            -authenticationKeyIssuerID "${ASC_ISSUER_ID}" \
+            CURRENT_PROJECT_VERSION="${GITHUB_RUN_NUMBER}" \
+            archive
+
+          ENTITLEMENTS="$(codesign -d --entitlements :- "${ARCHIVE_PATH}/Products/Applications/Triage.app" 2>/dev/null)"
+          echo "${ENTITLEMENTS}" | grep -q "aps-environment"
+          echo "${ENTITLEMENTS}" | grep -q "com.apple.security.application-groups"
+
+          echo "ARCHIVE_PATH=${ARCHIVE_PATH}" >> "$GITHUB_ENV"
+
+      - name: Upload to TestFlight
+        if: steps.config.outputs.configured == 'true'
+        working-directory: ios
+        env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+        run: |
+          EXPORT_PLIST="${RUNNER_TEMP}/ExportOptions.plist"
+          cat > "${EXPORT_PLIST}" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>method</key>
+            <string>app-store-connect</string>
+            <key>destination</key>
+            <string>upload</string>
+            <key>signingStyle</key>
+            <string>automatic</string>
+            <key>teamID</key>
+            <string>${APPLE_TEAM_ID}</string>
+            <key>uploadSymbols</key>
+            <true/>
+            <key>manageAppVersionAndBuildNumber</key>
+            <true/>
+          </dict>
+          </plist>
+          EOF
+
+          xcodebuild \
+            -exportArchive \
+            -archivePath "${ARCHIVE_PATH}" \
+            -exportOptionsPlist "${EXPORT_PLIST}" \
+            -exportPath "${RUNNER_TEMP}/export" \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "${ASC_KEY_PATH}" \
+            -authenticationKeyID "${ASC_KEY_ID}" \
+            -authenticationKeyIssuerID "${ASC_ISSUER_ID}"
+
+      - name: Clean up temporary signing material
+        if: always() && steps.config.outputs.configured == 'true'
+        run: |
+          if [ -n "${KEYCHAIN_PATH:-}" ] && [ -f "${KEYCHAIN_PATH}" ]; then
+            security delete-keychain "${KEYCHAIN_PATH}" || true
+          fi
+          rm -f "${RUNNER_TEMP}/signing-cert.p12" "${ASC_KEY_PATH:-}" "${RUNNER_TEMP}/ExportOptions.plist" ios/App/Config/Local.xcconfig
