@@ -61,6 +61,7 @@ pub fn load_config_from_env() -> (u16, RuntimeConfig) needs { std.sys.Env } {
     let mqtt_password = env_or("TRIAGE_MQTT_PASSWORD", "")
     let mqtt_topic_prefix = env_or("TRIAGE_MQTT_TOPIC_PREFIX", "")
     let mqtt_client_id = env_or("TRIAGE_MQTT_CLIENT_ID", "triage-server")
+    let mqtt_allowed_hosts = parse_csv_list(env_or("TRIAGE_MQTT_ALLOWED_HOSTS", ""))
 
     let cfg = RuntimeConfig {
         db_path,
@@ -105,6 +106,7 @@ pub fn load_config_from_env() -> (u16, RuntimeConfig) needs { std.sys.Env } {
             client_id: mqtt_client_id,
             keep_alive_sec: 30u16,
         },
+        mqtt_allowed_hosts,
     }
     (port, cfg)
 }
@@ -125,27 +127,21 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net,
             return 1u8
         },
     }
-    // Resolve effective MQTT broker and topic prefix cleanly:
-    // - Env TRIAGE_MQTT_BROKER takes precedence and is the ONLY broker allowed to use env credentials.
-    // - Persisted Frigate mqtt_broker never receives env credentials (prevents credential redirection).
-    // - Unified effective prefix: env TRIAGE_MQTT_TOPIC_PREFIX > persisted Frigate prefix > "frigate".
+    // Resolve initial live MQTT config from env baseline + persisted frigate/default source config.
+    // Subsequent source config edits mark `mqtt_config_dirty` and hot-reload `mqtt_cfg_box` on tick.
     let (f_en, f_cfg) = load_frigate_config(mut rt.store, "default")
-    if rt.config.mqtt.broker.trim().is_empty() {
-        rt.config.mqtt.username = ""
-        rt.config.mqtt.password = ""
-        if f_en && !f_cfg.mqtt_broker.trim().is_empty() {
-            rt.config.mqtt.broker = f_cfg.mqtt_broker.trim()
-        }
-    }
-    let resolved_prefix = effective_mqtt_topic_prefix(rt.config, f_cfg)
-    let mqtt_cfg = MqttClientConfig {
-        topic_prefix: resolved_prefix,
-        ..rt.config.mqtt.clone()
-    }
+    let initial_mqtt_cfg = resolve_mqtt_client_config(rt.config, f_en, f_cfg)
+    rt.mqtt_config_dirty = false
+    rt.active_mqtt_broker = initial_mqtt_cfg.broker.clone()
+    rt.active_mqtt_topic_prefix = initial_mqtt_cfg.topic_prefix.clone()
     let runtime = std.sync.Mutex.new(move rt)
     defer {
         let inner = std.sync.Mutex.into_inner(move runtime)
         Runtime.close(move inner)
+    }
+    let mqtt_cfg_box = std.sync.Mutex.new(initial_mqtt_cfg)
+    defer {
+        let _ = std.sync.Mutex.into_inner(move mqtt_cfg_box)
     }
 
     let mqtt_ch = std.sync.Channel.new<MqttWorkerMsg>(256u64)
@@ -179,7 +175,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net,
             http.WorkerLane.None,
             http.PipeLane.None,
             TriageExchange(runtime),
-            TriageTicker(runtime, mqtt_ch, mqtt_ack_ch),
+            TriageTicker(runtime, mqtt_ch, mqtt_ack_ch, mqtt_cfg_box),
         } {
             // Crash-recovery on startup: resume any pending FALSE_ALARM cancellations
             let _ = runtime.with { mut r =>
@@ -187,44 +183,37 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net,
                     triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => 0u64,
                 }
             }
-            if !mqtt_cfg.broker.trim().is_empty() {
-                let exit_code: u8 = 0u8
-                scope {
-                    let mqtt_task = fork {
-                        scope {
-                            let mqtt_tok = std.tasks.scope_token()
-                            let mqtt_sink = std.sync.Channel.sink(mqtt_ch)
-                            run_mqtt_subscriber_loop(mqtt_cfg.clone(), move mqtt_sink, mqtt_ack_ch, mqtt_tok)
-                        }
+            // Always run the MQTT subscriber task: it waits (500ms) until live source config
+            // provides a broker and hot-reloads/disconnects as config changes.
+            let exit_code: u8 = 0u8
+            scope {
+                let mqtt_task = fork {
+                    scope {
+                        let mqtt_tok = std.tasks.scope_token()
+                        let mqtt_sink = std.sync.Channel.sink(mqtt_ch)
+                        run_mqtt_subscriber_loop(mqtt_cfg_box, move mqtt_sink, mqtt_ack_ch, mqtt_tok)
                     }
-                    exit_code = try {
-                        http.serve_exchange(port, opts)?
-                        0u8
-                    } catch {
-                        std.sys.IoError { .. } => {
-                            std.sys.Stdio.eprintln("triage-server exited with I/O error")
-                            1u8
-                        },
-                        e => {
-                            std.sys.Stdio.eprintln("triage-server exited with route conflict: $e")
-                            1u8
-                        },
-                    }
-                    std.tasks.Task.cancel(move mqtt_task)
                 }
-                exit_code
-            } else {
-                http.serve_exchange(port, opts)?
-                0u8
+                exit_code = try {
+                    http.serve_exchange(port, opts)?
+                    0u8
+                } catch {
+                    std.sys.IoError { .. } => {
+                        std.sys.Stdio.eprintln("triage-server exited with I/O error")
+                        1u8
+                    },
+                    e => {
+                        std.sys.Stdio.eprintln("triage-server exited with route conflict: $e")
+                        1u8
+                    },
+                }
+                std.tasks.Task.cancel(move mqtt_task)
             }
+            exit_code
         }
     } catch {
         std.sys.IoError { .. } => {
             std.sys.Stdio.eprintln("triage-server exited with I/O error")
-            1u8
-        },
-        e => {
-            std.sys.Stdio.eprintln("triage-server exited with route conflict: $e")
             1u8
         },
     }

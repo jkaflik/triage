@@ -17,6 +17,7 @@ import type {
   IncidentDetail,
   IncidentEvent,
   MessageTemplate,
+  MqttDiscoverResult,
   OperationSpec,
   Principal,
   RoutingRule,
@@ -130,6 +131,24 @@ export const usePaths = () => useList<EscalationPath[]>("escalation-paths", "/ap
 export const useRules = () => useList<RoutingRule[]>("routing-rules", "/api/routing-rules", "config:read");
 export const useSources = () => useList<SourceConfig[]>("sources", "/api/sources", "config:read");
 export const useSourceHealth = () => useList<SourceHealth[]>("source-health", "/api/sources/status", "config:read");
+
+export interface FrigateMqttDiscoverInput {
+  broker: string;
+  prefix?: string;
+  timeout_ms?: number;
+}
+
+/** Runs the Frigate MQTT discovery probe against the configured broker. */
+export function discoverFrigateMqtt(client: ApiClient, input: FrigateMqttDiscoverInput): Promise<MqttDiscoverResult> {
+  return client.command<MqttDiscoverResult>("POST", "/api/sources/frigate/mqtt/discover", input);
+}
+
+export function useFrigateMqttDiscovery() {
+  const { client } = useApi();
+  return useMutation({
+    mutationFn: (input: FrigateMqttDiscoverInput) => discoverFrigateMqtt(client, input),
+  });
+}
 export const useDevices = () => useList<Device[]>("devices", "/api/devices", "config:read");
 export const useDestinations = () => useList<Destination[]>("destinations", "/api/destinations", "config:read");
 export const useSmsStatus = () => useList<HardwareSmsStatus>("sms-status", "/api/channels/hardware-sms/status", "config:read");

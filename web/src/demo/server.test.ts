@@ -1,6 +1,14 @@
 import { describe, expect, it } from "vitest";
 import { ApiClient } from "@/lib/http";
-import type { Destination, DestinationTestResult, EscalationPath, Principal, SourceConfig, UserProfile } from "@/lib/types";
+import type {
+  Destination,
+  DestinationTestResult,
+  EscalationPath,
+  MqttDiscoverResult,
+  Principal,
+  SourceConfig,
+  UserProfile,
+} from "@/lib/types";
 import { DemoTransport } from "./server";
 
 const api = new ApiClient(new DemoTransport(), () => {});
@@ -151,5 +159,27 @@ describe("demo server profile and destination support", () => {
     const saved = (await api.query<EscalationPath[]>("/api/escalation-paths")).find((p) => p.id === "dest-path-demo");
     expect(saved?.steps[0]!.destination_id).toBe("sms-primary");
     await api.command("DELETE", "/api/escalation-paths/dest-path-demo");
+  });
+
+  it("answers Frigate MQTT discovery in demo mode with generic sample topics", async () => {
+    const result = await api.command<MqttDiscoverResult>("POST", "/api/sources/frigate/mqtt/discover", {
+      broker: "mqtt://mosquitto.example.local:1883",
+      prefix: "frigate",
+    });
+    expect(result).toMatchObject({
+      ok: true,
+      broker: "mqtt://mosquitto.example.local:1883",
+      suggested_prefixes: ["frigate"],
+      detected_profile: "disarmed",
+      detected_availability: "online",
+      error: "",
+    });
+    expect(result.topics.map((topic) => topic.topic)).toEqual([
+      "frigate/profile/state",
+      "frigate/available",
+      "frigate/front_gate/review_alerts/state",
+    ]);
+    const empty = await api.command<MqttDiscoverResult>("POST", "/api/sources/frigate/mqtt/discover", { broker: "" });
+    expect(empty.ok).toBe(false);
   });
 });

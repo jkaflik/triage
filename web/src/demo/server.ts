@@ -22,6 +22,7 @@ import type {
   Incident,
   IncidentEvent,
   MessageTemplate,
+  MqttDiscoverResult,
   OperationSpec,
   RoutingRule,
   Severity,
@@ -101,10 +102,14 @@ class DemoServer {
         config_json: JSON.stringify({
           base_url: "https://nvr.example.com",
           go2rtc_url: "https://nvr.example.com:1984",
+          mqtt_broker: "mqtt://mosquitto.example.local:1883",
+          mqtt_topic_prefix: "frigate",
           correlation_scope: "camera",
           min_score: 0.75,
           tracked_labels: ["person", "car"],
+          required_zones: [],
           known_sub_labels: ["delivery-driver"],
+          disarmed_profiles: ["disarmed"],
           require_alarm_armed: false,
           alarm_cache_max_stale_ms: 300_000,
         }),
@@ -626,6 +631,35 @@ class DemoServer {
     const url = new URL(req.path, "http://demo.invalid");
     if (url.pathname === "/api/operations") return ok(operations);
     if (url.pathname === "/api/audit") return ok(this.audit.slice(0, 100));
+    if (url.pathname === "/api/sources/frigate/mqtt/discover") {
+      if (req.method !== "POST") return fail(404, "not_found", tStatic("demo.errRouteNotFound"));
+      const body = (req.body ?? {}) as Body;
+      const broker = typeof body.broker === "string" ? body.broker.trim() : "";
+      if (!broker) {
+        return ok({
+          ok: false,
+          broker: "",
+          suggested_prefixes: [],
+          topics: [],
+          detected_profile: "",
+          detected_availability: "",
+          error: "MQTT broker is required.",
+        } satisfies MqttDiscoverResult);
+      }
+      return ok({
+        ok: true,
+        broker,
+        suggested_prefixes: ["frigate"],
+        topics: [
+          { topic: "frigate/profile/state", payload_preview: "disarmed", retained: true },
+          { topic: "frigate/available", payload_preview: "online", retained: true },
+          { topic: "frigate/front_gate/review_alerts/state", payload_preview: JSON.stringify({ state: "active" }), retained: false },
+        ],
+        detected_profile: "disarmed",
+        detected_availability: "online",
+        error: "",
+      } satisfies MqttDiscoverResult);
+    }
     if (url.pathname === "/api/auth/me") {
       return ok({
         actor: ACTOR,

@@ -1,6 +1,17 @@
 import { cn } from "cn";
-import { BellRingIcon, CctvIcon, PlusIcon, Trash2Icon, WebhookIcon, XIcon, type LucideIcon } from "lucide-react";
-import { useState } from "react";
+import {
+  BellRingIcon,
+  CctvIcon,
+  CheckIcon,
+  Loader2Icon,
+  PlusIcon,
+  RadarIcon,
+  Trash2Icon,
+  WebhookIcon,
+  XIcon,
+  type LucideIcon,
+} from "lucide-react";
+import { useReducer, useRef, useState, type KeyboardEvent } from "react";
 import { DurationInput, EditSheet, SwitchField, TagListField, TextField } from "@/components/forms";
 import { TimeAgo } from "@/components/incident-badges";
 import { CommandButton, ConfirmButton, CopyButton, EmptyState, Loaded, Page, PageHeader, Panel, Picker, Section } from "@/components/kit";
@@ -12,21 +23,24 @@ import { Switch } from "@/components/ui/switch";
 import { SEVERITIES } from "@/lib/domain";
 import { sentence, slugify, sourceLabel } from "@/lib/format";
 import { useI18n, type TranslationKey } from "@/lib/i18n";
-import { useCommand, useSourceHealth, useSources } from "@/lib/queries";
+import { useCommand, useFrigateMqttDiscovery, useSourceHealth, useSources, type FrigateMqttDiscoverInput } from "@/lib/queries";
 import { useSession } from "@/lib/session";
 import {
+  FRIGATE_DEFAULTS,
   emptyDraftFor,
+  mqttBrokerIssue,
   parseSourceConfig,
   serializeSourceConfig,
   sourceConfigIssues,
   sourceConfigSummary,
   sourceKindOf,
+  type FrigateDraft,
   type SourceConfigDraft,
   type SourceConfigIssueCode,
   type SourceConfigIssues,
   type SourceKind,
 } from "@/lib/source-config";
-import type { Severity, SourceConfig } from "@/lib/types";
+import type { MqttDiscoverResult, MqttDiscoverTopic, Severity, SourceConfig } from "@/lib/types";
 
 const SOURCE_CHOICES: { kind: SourceKind; icon: LucideIcon; titleKey: TranslationKey; descriptionKey: TranslationKey }[] = [
   { kind: "alertmanager", icon: BellRingIcon, titleKey: "sources.choiceAlertmanager", descriptionKey: "sources.choiceAlertmanagerDesc" },
@@ -50,6 +64,10 @@ function issueText(t: ReturnType<typeof useI18n>["t"], code?: SourceConfigIssueC
       return t("sources.issueHttpRequired");
     case "credentials_not_allowed":
       return t("sources.issueCredentialsNotAllowed");
+    case "invalid_mqtt_broker":
+      return t("sources.issueInvalidMqttBroker");
+    case "invalid_mqtt_prefix":
+      return t("sources.issueInvalidMqttPrefix");
     case "out_of_range":
       return t("sources.issueOutOfRange");
     case "empty_key":
@@ -92,17 +110,523 @@ function WebhookBox({ title, url, copyLabel, yaml, yamlLabel, yamlCopyLabel }: {
   );
 }
 
+const cleanMqttPrefix = (value: string): string => value.trim().replace(/\/+$/, "");
+
+export interface MqttSubscriptionPreview {
+  key: "events" | "profile" | "available";
+  topic: string;
+  live?: string;
+}
+
+/** Topics Triage subscribes to for the current prefix, with live broker state when scanned. */
+export function mqttSubscriptionPreview(prefix: string, discovery: MqttDiscoverResult | null): MqttSubscriptionPreview[] {
+  const base = cleanMqttPrefix(prefix) || FRIGATE_DEFAULTS.mqtt_topic_prefix;
+  const profileTopic = discovery?.topics.find((entry) => entry.topic === `${base}/profile/state`);
+  const availableTopic = discovery?.topics.find((entry) => entry.topic === `${base}/available`);
+  return [
+    { key: "events", topic: `${base}/events` },
+    {
+      key: "profile",
+      topic: `${base}/profile/state`,
+      live: profileTopic ? mqttProfileValue(profileTopic.payload_preview) || undefined : undefined,
+    },
+    {
+      key: "available",
+      topic: `${base}/available`,
+      live: availableTopic ? availableTopic.payload_preview.trim() || undefined : undefined,
+    },
+  ];
+}
+
+/** Extracts the Frigate base topic prefix from a discovered topic. */
+export function mqttTopicPrefix(topic: string, discovery: MqttDiscoverResult | null = null): string {
+  const clean = topic.trim().replace(/^\/+|\/+$/g, "");
+  if (!clean) return "";
+  const suggested = [...(discovery?.suggested_prefixes ?? [])]
+    .map(cleanMqttPrefix)
+    .filter((prefix) => prefix && (clean === prefix || clean.startsWith(`${prefix}/`)))
+    .sort((a, b) => b.length - a.length);
+  if (suggested.length > 0) return suggested[0]!;
+  for (const suffix of ["/profile/state", "/available", "/events"]) {
+    if (clean.endsWith(suffix) && clean.length > suffix.length) return clean.slice(0, -suffix.length);
+  }
+  const slash = clean.indexOf("/");
+  return slash > 0 ? clean.slice(0, slash) : clean;
+}
+
+/** Combines live discovered prefixes, prefixes parsed from topics, and the default frigate prefix. */
+export function mqttPrefixSuggestions(query: string, discovery: MqttDiscoverResult | null): string[] {
+  const candidates: string[] = [];
+  const add = (value: string) => {
+    const prefix = cleanMqttPrefix(value);
+    if (!prefix || /[#+\s\x00-\x1f\x7f]/.test(prefix) || candidates.includes(prefix)) return;
+    candidates.push(prefix);
+  };
+  if (discovery) {
+    for (const prefix of discovery.suggested_prefixes) add(prefix);
+    for (const topic of discovery.topics) add(mqttTopicPrefix(topic.topic, discovery));
+  }
+  add(FRIGATE_DEFAULTS.mqtt_topic_prefix);
+  const needle = query.trim().toLowerCase();
+  if (!needle) return candidates;
+  return candidates.filter((prefix) => prefix.toLowerCase().includes(needle));
+}
+
+/** Reads a profile name from a plain or JSON MQTT payload preview. */
+export function mqttProfileValue(payloadPreview: string): string {
+  const raw = payloadPreview.trim();
+  if (!raw) return "";
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (typeof parsed === "string") return parsed.trim();
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      const record = parsed as Record<string, unknown>;
+      for (const key of ["profile", "state", "value"]) {
+        const value = record[key];
+        if (typeof value === "string" && value.trim()) return value.trim();
+      }
+    }
+  } catch {
+    // Plain text payload such as `disarmed`.
+  }
+  return raw.replace(/^["']|["']$/g, "").trim();
+}
+
+export function isDisarmedProfile(profile: string, disarmedProfiles: string[]): boolean {
+  const value = profile.trim().toLowerCase();
+  if (!value) return false;
+  if (value === "disarmed") return true;
+  return disarmedProfiles.some((entry) => entry.trim().toLowerCase() === value);
+}
+
+export function selectMqttPrefix(draft: FrigateDraft, prefix: string): FrigateDraft {
+  return { ...draft, mqtt_topic_prefix: prefix };
+}
+
+export function selectDiscoveredMqttTopic(
+  draft: FrigateDraft,
+  topic: MqttDiscoverTopic | string,
+  discovery: MqttDiscoverResult | null,
+): FrigateDraft {
+  const name = typeof topic === "string" ? topic : topic.topic;
+  const prefix = mqttTopicPrefix(name, discovery);
+  return prefix ? { ...draft, mqtt_topic_prefix: prefix } : draft;
+}
+
+export function addDisarmedProfile(draft: FrigateDraft, profile: string): FrigateDraft {
+  const clean = profile.trim();
+  if (!clean || draft.disarmed_profiles.some((entry) => entry.trim().toLowerCase() === clean.toLowerCase())) return draft;
+  return { ...draft, disarmed_profiles: [...draft.disarmed_profiles, clean] };
+}
+
+export interface FrigateMqttState {
+  discovery: MqttDiscoverResult | null;
+  scanning: boolean;
+  scanError: string;
+  scanId: number;
+  open: boolean;
+  activeIndex: number;
+}
+
+export const FRIGATE_MQTT_INITIAL_STATE: FrigateMqttState = {
+  discovery: null,
+  scanning: false,
+  scanError: "",
+  scanId: 0,
+  open: false,
+  activeIndex: -1,
+};
+
+export type FrigateMqttAction =
+  | { type: "brokerEdited" }
+  | { type: "scanStarted"; scanId: number }
+  | { type: "scanSucceeded"; result: MqttDiscoverResult; scanId: number }
+  | { type: "scanFailed"; message: string; scanId: number }
+  | { type: "prefixFocus"; suggestionCount: number }
+  | { type: "prefixBlur" }
+  | { type: "prefixEdited"; suggestionCount: number }
+  | { type: "move"; delta: number; suggestionCount: number }
+  | { type: "select"; index: number }
+  | { type: "close" };
+
+export function frigateMqttReducer(state: FrigateMqttState, action: FrigateMqttAction): FrigateMqttState {
+  switch (action.type) {
+    case "brokerEdited":
+      return {
+        ...state,
+        scanId: state.scanId + 1,
+        discovery: null,
+        scanning: false,
+        scanError: "",
+        open: false,
+        activeIndex: -1,
+      };
+    case "scanStarted":
+      return { ...state, scanId: action.scanId, scanning: true, scanError: "", open: false, activeIndex: -1 };
+    case "scanSucceeded":
+      if (action.scanId !== state.scanId) return state;
+      return { ...state, scanning: false, scanError: "", discovery: action.result, open: false, activeIndex: -1 };
+    case "scanFailed":
+      if (action.scanId !== state.scanId) return state;
+      return { ...state, scanning: false, scanError: action.message, discovery: null, open: false, activeIndex: -1 };
+    case "prefixFocus":
+      return action.suggestionCount > 0
+        ? { ...state, open: true, activeIndex: 0 }
+        : { ...state, open: false, activeIndex: -1 };
+    case "prefixEdited":
+      return { ...state, open: true, activeIndex: action.suggestionCount > 0 ? 0 : -1 };
+    case "move": {
+      if (action.suggestionCount <= 0) return state;
+      const next =
+        state.activeIndex < 0
+          ? action.delta > 0
+            ? 0
+            : action.suggestionCount - 1
+          : (state.activeIndex + action.delta + action.suggestionCount) % action.suggestionCount;
+      return { ...state, open: true, activeIndex: next };
+    }
+    case "select":
+      return { ...state, open: false, activeIndex: action.index };
+    case "prefixBlur":
+    case "close":
+      return { ...state, open: false, activeIndex: -1 };
+  }
+}
+
+/** Runs the discovery request and maps both HTTP errors and `{ ok: false }` answers to an inline error. */
+export async function runFrigateMqttDiscovery(
+  discover: (input: FrigateMqttDiscoverInput) => Promise<MqttDiscoverResult>,
+  input: FrigateMqttDiscoverInput,
+  fallbackError: string,
+  scanId: number,
+): Promise<FrigateMqttAction> {
+  try {
+    const result = await discover(input);
+    if (!result.ok) return { type: "scanFailed", message: result.error.trim() || fallbackError, scanId };
+    return { type: "scanSucceeded", result, scanId };
+  } catch (error) {
+    const message = error instanceof Error ? error.message.trim() : "";
+    return { type: "scanFailed", message: message || fallbackError, scanId };
+  }
+}
+
+function previewLabel(t: ReturnType<typeof useI18n>["t"], key: MqttSubscriptionPreview["key"]): string {
+  if (key === "events") return t("sources.mqttPreviewEvents");
+  if (key === "profile") return t("sources.mqttPreviewProfile");
+  return t("sources.mqttPreviewAvailable");
+}
+
+function liveBadgeVariant(
+  key: MqttSubscriptionPreview["key"],
+  value: string,
+  disarmedProfiles: string[],
+): "ok" | "warning" | "critical" | "secondary" {
+  if (key === "available") {
+    const lower = value.toLowerCase();
+    return lower === "online" ? "ok" : lower === "offline" ? "critical" : "secondary";
+  }
+  if (key === "profile") return isDisarmedProfile(value, disarmedProfiles) ? "warning" : "ok";
+  return "secondary";
+}
+
+export function FrigateMqttFields({
+  draft,
+  onChange,
+  brokerError,
+  prefixError,
+  discover,
+  initialState = {},
+}: {
+  draft: FrigateDraft;
+  onChange: (draft: FrigateDraft) => void;
+  brokerError?: string;
+  prefixError?: string;
+  discover?: (input: FrigateMqttDiscoverInput) => Promise<MqttDiscoverResult>;
+  initialState?: Partial<FrigateMqttState>;
+}) {
+  const { t } = useI18n();
+  const [state, dispatch] = useReducer(frigateMqttReducer, initialState, (partial) => ({
+    ...FRIGATE_MQTT_INITIAL_STATE,
+    ...partial,
+  }));
+  const scanIdRef = useRef(initialState.scanId ?? FRIGATE_MQTT_INITIAL_STATE.scanId);
+  const broker = draft.mqtt_broker.trim();
+  const discovery = state.discovery;
+  const suggestions = mqttPrefixSuggestions(draft.mqtt_topic_prefix, discovery);
+  const preview = mqttSubscriptionPreview(draft.mqtt_topic_prefix, discovery);
+  const showPanel = Boolean(broker || discovery);
+  const liveBrokerIssue = mqttBrokerIssue(draft.mqtt_broker);
+  const canScan = Boolean(discover && broker && !liveBrokerIssue && !state.scanning);
+  const listboxId = "frigate-mqtt-prefix-listbox";
+  const brokerMessage = brokerError ?? (state.scanError || undefined);
+
+  const scan = () => {
+    if (!canScan || !discover) return;
+    scanIdRef.current += 1;
+    const scanId = scanIdRef.current;
+    dispatch({ type: "scanStarted", scanId });
+    void runFrigateMqttDiscovery(
+      discover,
+      { broker, prefix: draft.mqtt_topic_prefix.trim() },
+      t("sources.mqttScanFailed"),
+      scanId,
+    ).then(dispatch);
+  };
+
+  const chooseSuggestion = (suggestion: string) => {
+    onChange(selectMqttPrefix(draft, suggestion));
+    dispatch({ type: "close" });
+  };
+
+  const handlePrefixKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      if (suggestions.length === 0) return;
+      e.preventDefault();
+      dispatch({ type: "move", delta: e.key === "ArrowDown" ? 1 : -1, suggestionCount: suggestions.length });
+      return;
+    }
+    if (e.key === "Enter" && state.open && suggestions.length > 0) {
+      e.preventDefault();
+      const index = state.activeIndex >= 0 && state.activeIndex < suggestions.length ? state.activeIndex : 0;
+      chooseSuggestion(suggestions[index]!);
+      return;
+    }
+    if (e.key === "Escape" && state.open) {
+      e.preventDefault();
+      dispatch({ type: "close" });
+    }
+  };
+
+  return (
+    <div className="flex flex-col gap-4 rounded-lg border bg-muted/25 p-4">
+      <div className="flex flex-col gap-1">
+        <h3 className="text-sm font-medium">{t("sources.mqttTitle")}</h3>
+        <p className="text-sm text-muted-foreground">{t("sources.mqttDescription")}</p>
+      </div>
+      <Field data-invalid={Boolean(brokerMessage)}>
+        <FieldLabel htmlFor="frigate-mqtt-broker">{t("sources.mqttBroker")}</FieldLabel>
+        <div className="flex gap-2">
+          <Input
+            id="frigate-mqtt-broker"
+            type="text"
+            inputMode="url"
+            placeholder="mqtt://mosquitto.example.local:1883"
+            autoComplete="off"
+            spellCheck={false}
+            value={draft.mqtt_broker}
+            aria-invalid={Boolean(brokerMessage)}
+            className="bg-card font-mono text-[0.8125rem]"
+            onChange={(e) => {
+              onChange({ ...draft, mqtt_broker: e.target.value });
+              scanIdRef.current += 1;
+              dispatch({ type: "brokerEdited" });
+            }}
+          />
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            className="h-9 shrink-0"
+            disabled={!canScan}
+            aria-busy={state.scanning}
+            onClick={scan}
+          >
+            {state.scanning ? (
+              <Loader2Icon className="size-4 animate-spin" aria-hidden="true" />
+            ) : (
+              <RadarIcon className="size-4" aria-hidden="true" />
+            )}
+            {t("sources.mqttScan")}
+          </Button>
+        </div>
+        {brokerMessage ? <FieldError>{brokerMessage}</FieldError> : <FieldDescription>{t("sources.mqttBrokerDesc")}</FieldDescription>}
+      </Field>
+      <Field data-invalid={Boolean(prefixError)}>
+        <FieldLabel htmlFor="frigate-mqtt-topic-prefix">{t("sources.mqttPrefix")}</FieldLabel>
+        <div className="relative">
+          <Input
+            id="frigate-mqtt-topic-prefix"
+            role="combobox"
+            aria-expanded={state.open}
+            aria-controls={listboxId}
+            aria-autocomplete="list"
+            aria-activedescendant={
+              state.open && state.activeIndex >= 0 ? `${listboxId}-option-${state.activeIndex}` : undefined
+            }
+            autoComplete="off"
+            spellCheck={false}
+            placeholder="frigate"
+            value={draft.mqtt_topic_prefix}
+            aria-invalid={Boolean(prefixError)}
+            className="bg-card font-mono text-[0.8125rem]"
+            onFocus={() => dispatch({ type: "prefixFocus", suggestionCount: suggestions.length })}
+            onBlur={() => dispatch({ type: "prefixBlur" })}
+            onChange={(e) => {
+              const value = e.target.value;
+              onChange({ ...draft, mqtt_topic_prefix: value });
+              dispatch({
+                type: "prefixEdited",
+                suggestionCount: mqttPrefixSuggestions(value, discovery).length,
+              });
+            }}
+            onKeyDown={handlePrefixKeyDown}
+          />
+          {state.open && (
+            <div className="absolute top-full right-0 left-0 z-30 mt-1 overflow-hidden rounded-md border bg-popover p-1 shadow-md">
+              <div
+                id={listboxId}
+                role="listbox"
+                aria-label={t("sources.mqttPrefixSuggestionsAria")}
+                className="flex max-h-64 flex-col gap-0.5 overflow-y-auto"
+              >
+                {suggestions.length === 0 ? (
+                  <p className="px-2.5 py-2 text-sm text-muted-foreground">{t("sources.mqttPrefixNoMatches")}</p>
+                ) : (
+                  suggestions.map((suggestion, index) => {
+                    const active = index === state.activeIndex;
+                    return (
+                      <button
+                        key={suggestion}
+                        id={`${listboxId}-option-${index}`}
+                        type="button"
+                        role="option"
+                        aria-selected={active}
+                        onMouseDown={(e) => e.preventDefault()}
+                        onClick={() => chooseSuggestion(suggestion)}
+                        className={cn(
+                          "flex w-full flex-col items-start gap-0.5 rounded-sm px-2.5 py-1.5 text-left outline-none",
+                          active ? "bg-accent text-accent-foreground" : "hover:bg-muted/60 focus-visible:bg-muted/60",
+                        )}
+                      >
+                        <span className="font-mono text-[0.8125rem] font-medium">{suggestion}</span>
+                        <span className="w-full truncate font-mono text-[11px] text-muted-foreground">
+                          {suggestion}/events · {suggestion}/profile/state · {suggestion}/available
+                        </span>
+                      </button>
+                    );
+                  })
+                )}
+              </div>
+            </div>
+          )}
+        </div>
+        {prefixError ? <FieldError>{prefixError}</FieldError> : <FieldDescription>{t("sources.mqttPrefixDesc")}</FieldDescription>}
+      </Field>
+      {showPanel && (
+        <div className="flex flex-col gap-3 rounded-md border bg-card p-3.5">
+          <div className="flex flex-wrap items-start justify-between gap-x-3 gap-y-1">
+            <div className="flex flex-col gap-0.5">
+              <p className="text-sm font-medium">{t("sources.mqttPreviewTitle")}</p>
+              <p className="text-xs text-muted-foreground">{t("sources.mqttPreviewDescription")}</p>
+            </div>
+            {broker && (
+              <code
+                className="max-w-full truncate rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground"
+                title={broker}
+              >
+                {broker}
+              </code>
+            )}
+          </div>
+          <ul className="flex flex-col gap-1.5">
+            {preview.map((row) => (
+              <li key={row.key} className="flex items-center gap-2">
+                <code className="min-w-0 flex-1 truncate font-mono text-xs">{row.topic}</code>
+                <span className="shrink-0 text-xs text-muted-foreground">{previewLabel(t, row.key)}</span>
+                {row.live && (
+                  <Badge variant={liveBadgeVariant(row.key, row.live, draft.disarmed_profiles)}>{row.live}</Badge>
+                )}
+              </li>
+            ))}
+          </ul>
+          <div className="flex flex-col gap-1.5 border-t pt-3">
+            <p className="text-xs font-medium text-muted-foreground">{t("sources.mqttDiscoveredTitle")}</p>
+            {discovery ? (
+              discovery.topics.length > 0 ? (
+                <ul className="flex flex-col gap-1.5">
+                  {discovery.topics.map((topic) => {
+                    const isProfileState = topic.topic.endsWith("/profile/state");
+                    const profile = isProfileState ? mqttProfileValue(topic.payload_preview) : "";
+                    const listed =
+                      Boolean(profile) &&
+                      draft.disarmed_profiles.some((entry) => entry.trim().toLowerCase() === profile.toLowerCase());
+                    const disarmed = Boolean(profile) && isDisarmedProfile(profile, draft.disarmed_profiles);
+                    return (
+                      <li key={topic.topic} className="flex items-start gap-2 rounded-md border bg-muted/20 px-2.5 py-2">
+                        <button
+                          type="button"
+                          className="flex min-w-0 flex-1 flex-col items-start gap-0.5 rounded-sm text-left outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                          onClick={() => {
+                            onChange(selectDiscoveredMqttTopic(draft, topic, discovery));
+                            dispatch({ type: "close" });
+                          }}
+                        >
+                          <span className="flex max-w-full flex-wrap items-center gap-1.5">
+                            <code className="font-mono text-xs break-all">{topic.topic}</code>
+                            {topic.retained && (
+                              <Badge variant="outline" className="px-1.5 py-0 text-[10px]">
+                                {t("sources.mqttRetained")}
+                              </Badge>
+                            )}
+                            {profile && (
+                              <Badge variant={disarmed ? "warning" : "secondary"} className="px-1.5 py-0 text-[10px]">
+                                {t("sources.mqttProfileBadge", { profile })}
+                              </Badge>
+                            )}
+                          </span>
+                          <span className="w-full truncate font-mono text-[11px] text-muted-foreground">
+                            {topic.payload_preview || t("sources.mqttNoPayload")}
+                          </span>
+                          {disarmed && (
+                            <span className="inline-flex items-center gap-1 text-[11px] text-muted-foreground">
+                              <CheckIcon className="size-3 text-warning" aria-hidden="true" />
+                              {t("sources.mqttDisarmedHint")}
+                            </span>
+                          )}
+                        </button>
+                        {profile && !listed && (
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="xs"
+                            className="shrink-0"
+                            onClick={() => onChange(addDisarmedProfile(draft, profile))}
+                          >
+                            {t("sources.mqttAddDisarmedProfile")}
+                          </Button>
+                        )}
+                      </li>
+                    );
+                  })}
+                </ul>
+              ) : (
+                <p className="text-xs text-muted-foreground">{t("sources.mqttNoTopics")}</p>
+              )
+            ) : (
+              <p className="text-xs text-muted-foreground">{t("sources.mqttScanHint")}</p>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
 /** Structured fields for each source schema. Exported so tests can assert there is no raw JSON editor. */
 export function SourceConfigFields({
   draft,
   onChange,
   webhookBaseUrl,
   errors = {},
+  discoverMqtt,
+  mqttInitialState,
 }: {
   draft: SourceConfigDraft;
   onChange: (draft: SourceConfigDraft) => void;
   webhookBaseUrl: string;
   errors?: SourceConfigIssues;
+  discoverMqtt?: (input: FrigateMqttDiscoverInput) => Promise<MqttDiscoverResult>;
+  mqttInitialState?: Partial<FrigateMqttState>;
 }) {
   const { t } = useI18n();
   const origin = webhookBaseUrl.replace(/\/+$/, "");
@@ -184,6 +708,14 @@ export function SourceConfigFields({
             description={t("sources.go2rtcUrlDesc")}
           />
         </div>
+        <FrigateMqttFields
+          draft={draft}
+          onChange={onChange}
+          brokerError={err(errors.mqtt_broker)}
+          prefixError={err(errors.mqtt_topic_prefix)}
+          discover={discoverMqtt}
+          initialState={mqttInitialState}
+        />
         <div className="grid gap-5 sm:grid-cols-2">
           <TextField
             id="frigate-correlation-scope"
@@ -220,12 +752,28 @@ export function SourceConfigFields({
           placeholder="person"
         />
         <TagListField
+          id="frigate-required-zones"
+          label={t("sources.requiredZones")}
+          description={t("sources.requiredZonesDesc")}
+          values={draft.required_zones}
+          onChange={(required_zones) => onChange({ ...draft, required_zones })}
+          placeholder="alert"
+        />
+        <TagListField
           id="frigate-known-sub-labels"
           label={t("sources.knownSubLabels")}
           description={t("sources.knownSubLabelsDesc")}
           values={draft.known_sub_labels}
           onChange={(known_sub_labels) => onChange({ ...draft, known_sub_labels })}
           placeholder={t("sources.knownSubLabelsPlaceholder")}
+        />
+        <TagListField
+          id="frigate-disarmed-profiles"
+          label={t("sources.disarmedProfiles")}
+          description={t("sources.disarmedProfilesDesc")}
+          values={draft.disarmed_profiles}
+          onChange={(disarmed_profiles) => onChange({ ...draft, disarmed_profiles })}
+          placeholder="disarmed"
         />
         <SwitchField
           id="frigate-require-armed"
@@ -360,6 +908,7 @@ function SourceSheet({ initial, existing, onClose }: { initial: SourceConfig; ex
   const typeMissing = isNew && kind === "custom" && !source_type;
   const typeError = typeMissing ? t("sources.typeRequired") : duplicate ? t("sources.existsError") : undefined;
   const issues = sourceConfigIssues(draft);
+  const discoverMqtt = useFrigateMqttDiscovery();
 
   const save = useCommand(saveSource, {
     success: () => t("sources.savedToast"),
@@ -490,7 +1039,13 @@ function SourceSheet({ initial, existing, onClose }: { initial: SourceConfig; ex
           checked={enabled}
           onChange={setEnabled}
         />
-        <SourceConfigFields draft={draft} onChange={setDraft} webhookBaseUrl={origin} errors={submitted ? issues : {}} />
+        <SourceConfigFields
+          draft={draft}
+          onChange={setDraft}
+          webhookBaseUrl={origin}
+          errors={submitted ? issues : {}}
+          discoverMqtt={(input) => discoverMqtt.mutateAsync(input)}
+        />
       </FieldGroup>
     </EditSheet>
   );

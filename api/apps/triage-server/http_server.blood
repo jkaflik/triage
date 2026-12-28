@@ -88,6 +88,7 @@ priv const R_DESTINATIONS_CREATE: u32 = 115u32
 priv const R_DESTINATIONS_UPDATE: u32 = 116u32
 priv const R_DESTINATIONS_DELETE: u32 = 117u32
 priv const R_DESTINATIONS_TEST: u32 = 118u32
+priv const R_FRIGATE_MQTT_DISCOVER: u32 = 119u32
 
 priv fn json_response(status: u16, body: str, cors_origin: str = "") -> http.Response {
     let r = http.Response.text(status, body.clone())
@@ -321,6 +322,7 @@ pub fn register_triage_routes(mut b: http.RouterBuilder) fails { http.RouteConfl
 
     b.add(.Get, "/api/sources", R_SOURCES_LIST)?
     b.add(.Get, "/api/sources/status", R_SOURCES_STATUS)?
+    b.add(.Post, "/api/sources/frigate/mqtt/discover", R_FRIGATE_MQTT_DISCOVER)?
     b.add(.Get, "/api/sources/{type}/{id}/config", R_SOURCES_CFG_GET)?
     b.add(.Put, "/api/sources/{type}/{id}/config", R_SOURCES_CFG_PUT)?
     b.add(.Delete, "/api/sources/{type}/{id}/config", R_SOURCES_CFG_DELETE)?
@@ -394,7 +396,7 @@ pub fn collect_watchdog_apns_tokens(mut store: triage.store.Store) -> Vec<str> n
 }
 
 /// Primary HTTP `Exchange` layer serving `/healthz`, `/metrics`, `/events` (SSE), `/mcp`, OAuth 2.1 DCR, webhooks, and `/api/*`.
-pub layer TriageExchange(runtime: view std.sync.Mutex<Runtime>): http.Exchange needs { http.SseHub, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+pub layer TriageExchange(runtime: view std.sync.Mutex<Runtime>): http.Exchange needs { http.SseHub, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         register_triage_routes(mut b)?
     }
@@ -686,6 +688,57 @@ pub layer TriageExchange(runtime: view std.sync.Mutex<Runtime>): http.Exchange n
             return .Reply(json_response(st, resp_body, cors).with_header("Cache-Control", "no-store"))
         }
 
+        if meta.route_id == R_FRIGATE_MQTT_DISCOVER {
+            if !principal.has_scope(.ConfigWrite) {
+                return .Reply(
+                    json_response(403u16, "{\"error\":\"forbidden\",\"message\":\"Missing config:write scope\"}", cors)
+                        .with_header("Cache-Control", "no-store")
+                )
+            }
+            let body = req_body_str(req)
+            let input = try { std.json.decode<MqttDiscoverInput>(body)? } catch {
+                std.json.Bad { .. } => return .Reply(
+                    json_response(400u16, "{\"error\":\"invalid_input\",\"message\":\"Invalid JSON for MQTT topic discovery\"}", cors)
+                        .with_header("Cache-Control", "no-store")
+                ),
+            }
+            let (acquired, allowed_hosts) = runtime.with { mut rt =>
+                let hosts = rt.config.mqtt_allowed_hosts.clone()
+                if rt.discover_in_flight {
+                    (false, hosts)
+                } else {
+                    rt.discover_in_flight = true
+                    (true, hosts)
+                }
+            }
+            if !acquired {
+                return .Reply(
+                    json_response(429u16, "{\"error\":\"too_many_requests\",\"message\":\"MQTT discovery already in progress\"}", cors)
+                        .with_header("Cache-Control", "no-store")
+                )
+            }
+            defer {
+                let _ = runtime.with { mut rt =>
+                    rt.discover_in_flight = false
+                    true
+                }
+            }
+            let result = discover_mqtt_topics(input, allowed_hosts)
+            let status: u16 = if !result.ok
+                && (result.error.starts_with("Invalid MQTT broker address")
+                    || result.error.starts_with("Invalid MQTT topic prefix")
+                    || result.error.starts_with("MQTT broker host is not allowed"))
+            {
+                400u16
+            } else {
+                200u16
+            }
+            return .Reply(
+                json_response(status, std.json.encode(result), cors)
+                    .with_header("Cache-Control", "no-store")
+            )
+        }
+
         if meta.route_id == R_FRIGATE_CAM_INFO {
             if !principal.has_scope(.IncidentsRead) {
                 return .Reply(json_response(403u16, "{\"error\":\"forbidden\",\"message\":\"Missing incidents:read scope\"}", cors))
@@ -933,47 +986,80 @@ pub layer TriageExchange(runtime: view std.sync.Mutex<Runtime>): http.Exchange n
     }
 }
 
+/// Applies one drained native MQTT worker message to the runtime.
+/// Obsolete-session frames (not matching the active connected session) are ignored.
+pub fn handle_mqtt_worker_msg(mut rt: Runtime, msg: MqttWorkerMsg, now_ms: i64) needs { std.sys.Fs, http.Client } {
+    match msg {
+        .Connected { session_id } => {
+            rt.mqtt_connected = true
+            rt.mqtt_session_id = session_id
+            rt.frigate_available = "unknown"
+            rt.frigate_session_profile = .None
+            rt.pending_mqtt_acks.clear()
+        },
+        .Disconnected { session_id } => {
+            if rt.mqtt_session_id == session_id {
+                rt.mqtt_connected = false
+                rt.frigate_available = "unknown"
+                rt.frigate_session_profile = .None
+                rt.pending_mqtt_acks.clear()
+            }
+        },
+        .Heartbeat { session_id } => {
+            if rt.mqtt_connected && rt.mqtt_session_id == session_id {
+                refresh_live_profile_heartbeat(mut rt, now_ms)
+            }
+        },
+        .Frame { session_id, raw, qos1_packet_id } => {
+            if rt.mqtt_connected && rt.mqtt_session_id == session_id {
+                let (ok, _) = handle_mqtt_wire_frame(mut rt, raw, now_ms)
+                if ok && rt.mqtt_connected && rt.mqtt_session_id == session_id {
+                    if qos1_packet_id is .Some(pid) {
+                        rt.pending_mqtt_acks.push(MqttAck { session_id, packet_id: pid })
+                    }
+                }
+            }
+        },
+    }
+}
+
+/// Resolves the live MQTT config and invalidates any cached Frigate profile/alarm-panel state
+/// whenever the active broker endpoint or topic prefix changes.
+pub fn refresh_mqtt_runtime_config(mut rt: Runtime, now_ms: i64) -> Option<MqttClientConfig> needs { std.sys.Fs } {
+    let (f_enabled, f_cfg) = load_frigate_config(mut rt.store, "default")
+    let next_cfg = resolve_mqtt_client_config(rt.config, f_enabled, f_cfg)
+    let broker_changed = rt.active_mqtt_broker != next_cfg.broker
+    let prefix_changed = rt.active_mqtt_topic_prefix != next_cfg.topic_prefix
+    if broker_changed || prefix_changed {
+        rt.frigate_available = "unknown"
+        rt.frigate_session_profile = .None
+        let _ = persist_frigate_profile_state(mut rt, "${next_cfg.topic_prefix}/profile/state", "unknown", now_ms)
+    }
+    rt.active_mqtt_broker = next_cfg.broker.clone()
+    rt.active_mqtt_topic_prefix = next_cfg.topic_prefix.clone()
+    .Some(next_cfg)
+}
+
 /// Periodic escalation, native MQTT frame drain, crash-recovery, and Dead Man's Switch heartbeat ticker.
 pub layer TriageTicker(
     runtime: view std.sync.Mutex<Runtime>,
     mqtt_rx: view std.sync.Channel<MqttWorkerMsg>,
     mqtt_ack_tx: view std.sync.Channel<MqttAck>,
+    mqtt_cfg_box: view std.sync.Mutex<MqttClientConfig>,
 ): http.Ticker needs { http.SseHub, http.Client, std.sys.Fs, std.sys.Clock } {
     fn on_tick(_mono_ms: u64) -> http.TickAction {
         let now_ms = current_wall_ms()
         let inbound_mqtt: Vec<MqttWorkerMsg> = []
         let _ = std.sync.Channel.drain(mqtt_rx, mut inbound_mqtt)
-        let acks_to_send: Vec<MqttAck> = []
-        let (events, send_keepalive, hb_info) = runtime.with { mut rt =>
+        let (events, send_keepalive, hb_info, acks_to_send, mqtt_update) = runtime.with { mut rt =>
             for msg in inbound_mqtt {
-                match msg {
-                    .Connected { session_id } => {
-                        rt.mqtt_connected = true
-                        rt.mqtt_session_id = session_id
-                        rt.frigate_available = "unknown"
-                        rt.frigate_session_profile = .None
-                    },
-                    .Disconnected { session_id } => {
-                        if rt.mqtt_session_id == session_id {
-                            rt.mqtt_connected = false
-                            rt.frigate_available = "unknown"
-                            rt.frigate_session_profile = .None
-                        }
-                    },
-                    .Heartbeat { session_id } => {
-                        if rt.mqtt_connected && rt.mqtt_session_id == session_id {
-                            refresh_live_profile_heartbeat(mut rt, now_ms)
-                        }
-                    },
-                    .Frame { session_id, raw, qos1_packet_id } => {
-                        let (ok, _) = handle_mqtt_wire_frame(mut rt, raw, now_ms)
-                        if ok {
-                            if qos1_packet_id is .Some(pid) {
-                                acks_to_send.push(MqttAck { session_id, packet_id: pid })
-                            }
-                        }
-                    },
-                }
+                handle_mqtt_worker_msg(mut rt, msg, now_ms)
+            }
+            let acks_out: Vec<MqttAck> = if rt.mqtt_connected {
+                std.mem.take(mut rt.pending_mqtt_acks)
+            } else {
+                rt.pending_mqtt_acks.clear()
+                []
             }
             let _ = try { rt.run_due_escalations(now_ms)? } catch {
                 triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => 0u64,
@@ -1002,12 +1088,48 @@ pub layer TriageTicker(
             } else {
                 .None
             }
-            (rt.drain_sse(), should_keepalive, hb)
+            let mqtt_update: Option<MqttClientConfig> = if rt.mqtt_config_dirty {
+                rt.mqtt_config_dirty = false
+                refresh_mqtt_runtime_config(mut rt, now_ms)
+            } else {
+                .None
+            }
+            (rt.drain_sse(), should_keepalive, hb, acks_out, mqtt_update)
+        }
+        if mqtt_update is .Some(desired_mqtt) {
+            let _ = mqtt_cfg_box.with { mut c =>
+                c.broker = desired_mqtt.broker.clone()
+                c.username = desired_mqtt.username.clone()
+                c.password = desired_mqtt.password.clone()
+                c.topic_prefix = desired_mqtt.topic_prefix.clone()
+                c.client_id = desired_mqtt.client_id.clone()
+                c.keep_alive_sec = desired_mqtt.keep_alive_sec
+                true
+            }
+        }
+        if !acks_to_send.is_empty() {
+            let unsent: Vec<MqttAck> = []
+            for ack in acks_to_send {
+                match std.sync.Channel.try_send(mqtt_ack_tx, ack) {
+                    .Ok(_) => {},
+                    .Err(.Full { item }) => unsent.push(item),
+                    .Err(.Closed { item: _ }) => {},
+                }
+            }
+            if !unsent.is_empty() {
+                let _ = runtime.with { mut rt =>
+                    if rt.mqtt_connected {
+                        for u in unsent {
+                            if u.session_id == rt.mqtt_session_id {
+                                rt.pending_mqtt_acks.push(u)
+                            }
+                        }
+                    }
+                    true
+                }
+            }
         }
         flush_sse_events(events)
-        for ack in acks_to_send {
-            let _ = std.sync.Channel.try_send(mqtt_ack_tx, move ack)
-        }
         if send_keepalive && http.SseHub.subscriber_count("events") > 0u64 {
             let _ = http.SseHub.publish("events", http.SseFrame {
                 event: "heartbeat",

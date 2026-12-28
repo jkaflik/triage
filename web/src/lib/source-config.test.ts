@@ -33,14 +33,26 @@ describe("structured source config", () => {
       kind: "frigate",
       base_url: "",
       go2rtc_url: "",
+      mqtt_broker: "",
+      mqtt_topic_prefix: "frigate",
       correlation_scope: "perimeter",
       min_score: 0.65,
       tracked_labels: ["person"],
+      required_zones: [],
       known_sub_labels: [],
+      disarmed_profiles: ["disarmed"],
       require_alarm_armed: true,
       alarm_cache_max_stale_ms: 300_000,
     });
-    expect(emptyFrigateDraft()).toMatchObject({ tracked_labels: ["person"], min_score: 0.65, require_alarm_armed: true });
+    expect(emptyFrigateDraft()).toMatchObject({
+      mqtt_broker: "",
+      mqtt_topic_prefix: "frigate",
+      tracked_labels: ["person"],
+      required_zones: [],
+      disarmed_profiles: ["disarmed"],
+      min_score: 0.65,
+      require_alarm_armed: true,
+    });
     const draft = parseSourceConfig(
       "frigate",
       JSON.stringify({
@@ -63,6 +75,43 @@ describe("structured source config", () => {
     expect(serialized).toMatchObject({ extra_setting: "kept", base_url: "https://nvr.example.com", min_score: 1, require_alarm_armed: true });
     expect(serialized.tracked_labels).toEqual(["person"]);
     expect(serialized.known_sub_labels).toEqual([]);
+    expect(serialized.mqtt_broker).toBe("");
+    expect(serialized.mqtt_topic_prefix).toBe("frigate");
+    expect(serialized.required_zones).toEqual([]);
+    expect(serialized.disarmed_profiles).toEqual(["disarmed"]);
+  });
+
+  it("round-trips Frigate MQTT broker, topic prefix, required zones and disarmed profiles", () => {
+    const draft = parseSourceConfig(
+      "frigate",
+      JSON.stringify({
+        base_url: "https://nvr.example.com",
+        mqtt_broker: " mqtt://mosquitto.example.local:1883 ",
+        mqtt_topic_prefix: " site/frigate ",
+        required_zones: ["alert", " alert ", "perimeter"],
+        disarmed_profiles: ["disarmed", "away", "away"],
+        extra_setting: "kept",
+      }),
+    );
+    expect(draft).toMatchObject({
+      kind: "frigate",
+      mqtt_broker: " mqtt://mosquitto.example.local:1883 ",
+      mqtt_topic_prefix: " site/frigate ",
+      required_zones: ["alert", "perimeter"],
+      disarmed_profiles: ["disarmed", "away"],
+    });
+    const serialized = JSON.parse(serializeSourceConfig(draft)) as Record<string, unknown>;
+    expect(serialized).toMatchObject({
+      mqtt_broker: "mqtt://mosquitto.example.local:1883",
+      mqtt_topic_prefix: "site/frigate",
+      required_zones: ["alert", "perimeter"],
+      disarmed_profiles: ["disarmed", "away"],
+      extra_setting: "kept",
+    });
+    expect(parseSourceConfig("frigate", JSON.stringify({ disarmed_profiles: [] }))).toMatchObject({
+      disarmed_profiles: [],
+      required_zones: [],
+    });
   });
 
   it("parses custom webhook configs and serializes clean attribute rows", () => {
@@ -141,9 +190,77 @@ describe("structured source config", () => {
     expect(sourceConfigIssues(custom)).toEqual({ attributes: "duplicate_key" });
   });
 
+  it("validates Frigate MQTT broker addresses and topic prefixes", () => {
+    const base = { ...emptyFrigateDraft(), base_url: "https://nvr.example.com" };
+    for (const valid of [
+      "",
+      "mosquitto.example.local",
+      "mosquitto.example.local:1883",
+      "mqtt://mosquitto.example.local:1883",
+      "MQTT://mosquitto.example.local",
+      "tcp://192.0.2.10:1883",
+      "[::1]:1883",
+      "[::1]",
+      "mqtt://[::1]:1883",
+    ]) {
+      expect(sourceConfigIssues({ ...base, mqtt_broker: valid }), valid).toEqual({});
+    }
+    expect(sourceConfigIssues({ ...base, mqtt_broker: "mqtt://user:pass@mosquitto.example.local:1883" })).toEqual({
+      mqtt_broker: "credentials_not_allowed",
+    });
+    expect(sourceConfigIssues({ ...base, mqtt_broker: "user:pass@mosquitto.example.local:1883" })).toEqual({
+      mqtt_broker: "credentials_not_allowed",
+    });
+    for (const invalid of [
+      "http://mosquitto.example.local:1883",
+      "ws://mosquitto.example.local:1883",
+      "mqtt://mosquitto.example.local:1883/topic",
+      "mqtt://mosquitto.example.local:0",
+      "mqtt://mosquitto.example.local:65536",
+      "mqtt://mosquitto.example.local:abc",
+      "mqtt://mosquitto example.local:1883",
+      "mqtt://mosquitto.example.local:",
+      "mqtt://",
+      "[::1",
+      "[::1]:0",
+      ":1883",
+      "mosquitto.example.local:1883:9000",
+    ]) {
+      expect(sourceConfigIssues({ ...base, mqtt_broker: invalid }), invalid).toEqual({
+        mqtt_broker: "invalid_mqtt_broker",
+      });
+    }
+
+    for (const valid of ["", "frigate", "site/frigate", "site-frigate_01"]) {
+      expect(sourceConfigIssues({ ...base, mqtt_topic_prefix: valid }), valid).toEqual({});
+    }
+    for (const invalid of ["frigate/#", "frigate/+", "fr igate", " frigate", "frigate\t", "frigate\n"]) {
+      expect(sourceConfigIssues({ ...base, mqtt_topic_prefix: invalid }), invalid).toEqual({
+        mqtt_topic_prefix: "invalid_mqtt_prefix",
+      });
+    }
+  });
+
   it("summarizes each config for the source list", () => {
     expect(sourceConfigSummary("alertmanager", JSON.stringify({ alertmanager_url: "https://am.example.com" }))).toEqual({ primary: "https://am.example.com" });
     expect(sourceConfigSummary("frigate", JSON.stringify({ base_url: "https://nvr.example.com", tracked_labels: ["person", "car"], min_score: 0.75 }))).toEqual({ primary: "https://nvr.example.com", detail: "person, car · ≥ 0.75" });
+    expect(
+      sourceConfigSummary(
+        "frigate",
+        JSON.stringify({
+          base_url: "https://nvr.example.com",
+          mqtt_broker: "mqtt://mosquitto.example.local:1883",
+          tracked_labels: ["person"],
+          min_score: 0.75,
+        }),
+      ),
+    ).toEqual({ primary: "https://nvr.example.com", detail: "mqtt://mosquitto.example.local:1883 · person · ≥ 0.75" });
+    expect(
+      sourceConfigSummary(
+        "frigate",
+        JSON.stringify({ base_url: "https://nvr.example.com", mqtt_broker: "mosquitto.example.local", tracked_labels: [] }),
+      ),
+    ).toEqual({ primary: "https://nvr.example.com", detail: "mosquitto.example.local" });
     expect(sourceConfigSummary("webhook", JSON.stringify({ display_name: "Home Assistant", default_severity: "Warning" }))).toEqual({ primary: "Home Assistant", detail: "Warning" });
   });
 });

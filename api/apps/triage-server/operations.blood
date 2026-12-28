@@ -1409,6 +1409,9 @@ priv fn dispatch_op_inner(
         },
         "sources_status" => {
             let configs = rt.store.list_source_configs()?
+            let (mqtt_f_enabled, mqtt_fcfg) = load_frigate_config(mut rt.store, "default")
+            let resolved_mqtt = resolve_mqtt_client_config(rt.config, mqtt_f_enabled, mqtt_fcfg)
+            let has_mqtt_broker = !resolved_mqtt.broker.trim().is_empty()
             let healths: Vec<triage.core.SourceHealth> = []
             for cfg in configs {
                 let status_msg = if cfg.enabled { "enabled" } else { "disabled" }
@@ -1425,12 +1428,12 @@ priv fn dispatch_op_inner(
                         },
                         .None => "unknown",
                     }
-                    let mqtt_info = if rt.mqtt_connected {
-                        "connected"
-                    } else if !rt.config.mqtt.broker.trim().is_empty() {
-                        "reconnecting"
-                    } else {
+                    let mqtt_info = if !has_mqtt_broker {
                         "webhook-only"
+                    } else if rt.mqtt_connected {
+                        "connected"
+                    } else {
+                        "reconnecting"
                     }
                     status_msg = "enabled (profile: ${profile_info}, mqtt: ${mqtt_info})"
                 }
@@ -1468,6 +1471,9 @@ priv fn dispatch_op_inner(
                 updated_at_ms: now_ms,
             }
             rt.store.upsert_source_config(rec)?
+            if input.source_type == "frigate" && input.source_id == "default" {
+                rt.mqtt_config_dirty = true
+            }
             (ok_json(200u16, rec), "${input.source_type}:${input.source_id}")
         },
         "sources_config_delete" => {
@@ -1479,6 +1485,9 @@ priv fn dispatch_op_inner(
                 return (err_result(400u16, "invalid_input", "source_type and source_id must match [a-z0-9_-] and be at most 64 characters"), composite_id)
             }
             let deleted = rt.store.delete_source_config(input.source_type, input.source_id)?
+            if input.source_type == "frigate" && input.source_id == "default" {
+                rt.mqtt_config_dirty = true
+            }
             (ok_json(200u16, OkDeletedOutput { deleted, id: composite_id.clone() }), composite_id)
         },
         // Destinations (SMS Gateways)

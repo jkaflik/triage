@@ -9,6 +9,7 @@ priv fn test_config(db_path: str) -> RuntimeConfig {
                 TokenSpec { token: "tok-admin", actor: "owner", scopes: [.Admin] },
                 TokenSpec { token: "tok-admin2", actor: "owner2", scopes: [.Admin] },
                 TokenSpec { token: "tok-viewer", actor: "viewer", scopes: [.IncidentsRead, .ConfigRead] },
+                TokenSpec { token: "tok-responder", actor: "responder", scopes: [.IncidentsRead, .IncidentsWrite, .DevicesWrite] },
             ],
             webhook_token: "wh-secret-token",
             cors_allowed_origin: "https://console.example.com",
@@ -1769,6 +1770,12 @@ test "native Blood MQTT 3.1.1 TCP subscriber connects to mock broker, verifies t
                                     }
                                     let _ = try { std.sys.Net.send(conn, [0x90u8, 0x03u8, pid_hi, pid_lo, 0x01u8])?; true } catch { std.sys.IoError { .. } => false }
                                     subs_seen = subs_seen + 1u64
+                                    // Simulate real Mosquitto behavior: emit retained profile immediately after
+                                    // SUBSCRIBE #2 (BEFORE SUBACK #3 arrives!) to verify Connected never wipes it.
+                                    if subs_seen == 2u64 {
+                                        let p_prof_early = encode_mqtt_publish("frigate/profile/state", std.bytes.of_str("away"), 0u8, true, .None)
+                                        let _ = try { std.sys.Net.send(conn, p_prof_early)?; true } catch { std.sys.IoError { .. } => false }
+                                    }
                                 }
                                 offset = offset + 2u64 + rlen
                             }
@@ -1785,8 +1792,7 @@ test "native Blood MQTT 3.1.1 TCP subscriber connects to mock broker, verifies t
                             sub_topics_ok.store(true, .SeqCst)
                         }
 
-                        // Send retained profile=away + QoS 1 Frigate event split into two fragments!
-                        let p_prof = encode_mqtt_publish("frigate/profile/state", std.bytes.of_str("away"), 0u8, true, .None)
+                        // Send QoS 1 Frigate event split into two fragments!
                         let p_ev = encode_mqtt_publish(
                             "frigate/events",
                             std.bytes.of_str("{\"type\":\"new\",\"after\":{\"id\":\"tcp-ev-1\",\"camera\":\"front_gate\",\"label\":\"person\",\"top_score\":null,\"data\":{\"score\":0.93},\"entered_zones\":[\"alert\"]}}"),
@@ -1794,7 +1800,6 @@ test "native Blood MQTT 3.1.1 TCP subscriber connects to mock broker, verifies t
                             false,
                             .Some(77u16),
                         )
-                        let _ = try { std.sys.Net.send(conn, p_prof)?; true } catch { std.sys.IoError { .. } => false }
                         let split_at = p_ev.len() / 2u64
                         let part1: Vec<u8> = []
                         let part2: Vec<u8> = []
@@ -1828,7 +1833,9 @@ test "native Blood MQTT 3.1.1 TCP subscriber connects to mock broker, verifies t
                         client_id: "triage-test-client",
                         keep_alive_sec: 30u16,
                     }
-                    let _ = run_mqtt_session_once(cfg, 1u64, sink, ack_ch, tok)
+                    let cfg_box = std.sync.Mutex.new(cfg.clone())
+                    let _ = run_mqtt_session_once(cfg, cfg_box, 1u64, sink, ack_ch, tok)
+                    let _ = std.sync.Mutex.into_inner(move cfg_box)
                 }
             }
 
@@ -1846,6 +1853,8 @@ test "native Blood MQTT 3.1.1 TCP subscriber connects to mock broker, verifies t
                                     let _ = shared_rt.with { mut r =>
                                         r.mqtt_connected = true
                                         r.mqtt_session_id = session_id
+                                        r.frigate_available = "unknown"
+                                        r.frigate_session_profile = .None
                                         true
                                     }
                                 },
@@ -1880,12 +1889,692 @@ test "native Blood MQTT 3.1.1 TCP subscriber connects to mock broker, verifies t
             let list = try { r.store.list_incidents(.None, false, 50u64)? } catch {
                 triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => [],
             }
+            let prof = r.frigate_session_profile ?? "none"
             if list.len() == 1u64 {
-                "${list[0].title}|${list[0].severity}"
+                "${list[0].title}|${list[0].severity}|${prof}"
             } else {
                 "count:${list.len()}"
             }
         }
-        assert inc_check == "Person detected on front_gate|Severity.Critical"
+        assert inc_check == "Person detected on front_gate|Severity.Critical|away"
+    }
+}
+
+test "live MQTT topic discovery collects retained Frigate metadata topics" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer { std.sys.Net.close_quiet(move listener) }
+        let port = std.sys.Net.local_port(listener)?
+
+        scope {
+            let broker_task = fork {
+                let conn_opt: Option<std.os.Fd> = try {
+                    .Some(std.sys.Net.accept(listener)?)
+                } catch {
+                    std.sys.IoError { .. } => .None,
+                }
+                match conn_opt {
+                    .None => {},
+                    .Some(conn) => {
+                        defer { std.sys.Net.close_quiet(move conn) }
+                        let connect_buf = std.bytes.Bytes.with_capacity(4096u64)
+                        let _ = try { std.sys.Net.recv_upto(conn, mut connect_buf, 4096u64)? } catch { std.sys.IoError { .. } => 0u64 }
+                        let _ = try { std.sys.Net.send(conn, [0x20u8, 0x02u8, 0x00u8, 0x00u8])?; true } catch { std.sys.IoError { .. } => false }
+                        let sub_buf = std.bytes.Bytes.with_capacity(4096u64)
+                        let _ = try { std.sys.Net.recv_upto(conn, mut sub_buf, 4096u64)? } catch { std.sys.IoError { .. } => 0u64 }
+                        let p_profile = encode_mqtt_publish("frigate/profile/state", std.bytes.of_str("disarmed"), 0u8, true, .None)
+                        let p_avail = encode_mqtt_publish("frigate/available", std.bytes.of_str("online"), 0u8, true, .None)
+                        let p_review = encode_mqtt_publish("frigate/front_gate/review_alerts/state", std.bytes.of_str("OFF"), 0u8, true, .None)
+                        let _ = try { std.sys.Net.send(conn, p_profile)?; true } catch { std.sys.IoError { .. } => false }
+                        let _ = try { std.sys.Net.send(conn, p_avail)?; true } catch { std.sys.IoError { .. } => false }
+                        let _ = try { std.sys.Net.send(conn, p_review)?; true } catch { std.sys.IoError { .. } => false }
+                        let drain = std.bytes.Bytes.with_capacity(64u64)
+                        loop {
+                            let rn = try { std.sys.Net.recv_upto(conn, mut drain, 64u64)? } catch { std.sys.IoError { .. } => 0u64 }
+                            if rn == 0u64 {
+                                break ()
+                            }
+                        }
+                    },
+                }
+            }
+
+            let result = discover_mqtt_topics(MqttDiscoverInput {
+                broker: "mqtt://127.0.0.1:${port}",
+                prefix: "",
+                timeout_ms: 300u64,
+            }, [])
+            std.tasks.Task.join_ok(move broker_task)
+
+            assert result.ok
+            assert result.suggested_prefixes.contains("frigate")
+            assert result.detected_profile == "disarmed"
+            assert result.detected_availability == "online"
+            assert result.topics.len() == 3u64
+        }
+    }
+}
+
+test "POST /api/sources/frigate/mqtt/discover enforces ConfigWrite RBAC and rejects invalid broker" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-mqtt-discover-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+
+        let rt = Runtime.open(test_config(db_path))?
+        let mtx = std.sync.Mutex.new(move rt)
+        defer {
+            let inner = std.sync.Mutex.into_inner(move mtx)
+            Runtime.close(move inner)
+        }
+
+        provide {
+            http.DnsLookup,
+            http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+            http.SseHub.None,
+            TriageExchange(mtx),
+        } {
+            let srv = http.TestServer.new()?
+
+            let r_responder = srv.call(
+                http.TestReq.post("/api/sources/frigate/mqtt/discover")
+                    .bearer("tok-responder")
+                    .body_json("{\"broker\":\"mosquitto.example.local:1883\"}")
+            )
+            assert r_responder.status == 403u16
+
+            let r_bad_broker = srv.call(
+                http.TestReq.post("/api/sources/frigate/mqtt/discover")
+                    .bearer("tok-admin")
+                    .body_json("{\"broker\":\"http://user:pass@mosquitto.example.local:1883\"}")
+            )
+            assert r_bad_broker.status == 400u16
+            let guard_clear_after_error = mtx.with { mut r => !r.discover_in_flight }
+            assert guard_clear_after_error
+
+            let r_bad_json = srv.call(
+                http.TestReq.post("/api/sources/frigate/mqtt/discover")
+                    .bearer("tok-admin")
+                    .body_json("{")
+            )
+            assert r_bad_json.status == 400u16
+
+            // H1 single-flight guard rejects overlapping discovery requests with 429
+            let _ = mtx.with { mut r =>
+                r.discover_in_flight = true
+                true
+            }
+            let r_busy = srv.call(
+                http.TestReq.post("/api/sources/frigate/mqtt/discover")
+                    .bearer("tok-admin")
+                    .body_json("{\"broker\":\"mqtt://127.0.0.1:1\"}")
+            )
+            assert r_busy.status == 429u16
+            let _ = mtx.with { mut r =>
+                r.discover_in_flight = false
+                true
+            }
+        }
+    }
+}
+
+test "MQTT hot-reload config update exits active session promptly without hanging" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer { std.sys.Net.close_quiet(move listener) }
+        let port = std.sys.Net.local_port(listener)?
+        let accepted = std.sync.WaitFlag.new()
+        defer { std.sync.WaitFlag.close(move accepted) }
+
+        let ch = std.sync.Channel.new<MqttWorkerMsg>(16u64)
+        defer { std.sync.Channel.release(move ch) }
+        let ack_ch = std.sync.Channel.new<MqttAck>(16u64)
+        defer { std.sync.Channel.release(move ack_ch) }
+
+        let cfg_box = std.sync.Mutex.new(MqttClientConfig {
+            broker: "mqtt://127.0.0.1:${port}",
+            topic_prefix: "frigate",
+            client_id: "triage-hot-reload-test",
+            keep_alive_sec: 30u16,
+        })
+        defer {
+            let _ = std.sync.Mutex.into_inner(move cfg_box)
+        }
+
+        scope {
+            let broker_task = fork {
+                let conn_opt: Option<std.os.Fd> = try {
+                    .Some(std.sys.Net.accept(listener)?)
+                } catch {
+                    std.sys.IoError { .. } => .None,
+                }
+                match conn_opt {
+                    .None => {},
+                    .Some(conn) => {
+                        defer { std.sys.Net.close_quiet(move conn) }
+                        std.sync.WaitFlag.notify_all(accepted)
+                        let drain = std.bytes.Bytes.with_capacity(128u64)
+                        loop {
+                            let n = try { std.sys.Net.recv_upto(conn, mut drain, 128u64)? } catch { std.sys.IoError { .. } => 0u64 }
+                            if n == 0u64 {
+                                break ()
+                            }
+                        }
+                    },
+                }
+            }
+
+            let session_task = fork {
+                scope {
+                    let tok = std.tasks.scope_token()
+                    let sink = std.sync.Channel.sink(ch)
+                    let cfg = cfg_box.with { mut c => c.clone() }
+                    let ready = run_mqtt_session_once(cfg, cfg_box, 1u64, sink, ack_ch, tok)
+                    std.sync.Sink.release(move sink)
+                    ready
+                }
+            }
+
+            assert std.sync.WaitFlag.wait_timeout(accepted, 2_000_000_000u64)
+
+            let _ = cfg_box.with { mut c =>
+                c.broker = "mqtt://127.0.0.1:1"
+                true
+            }
+
+            let ready = std.tasks.Task.join_ok(move session_task)
+            assert !ready
+            std.tasks.Task.join_ok(move broker_task)
+        }
+    }
+}
+
+test "persisted mqtt_topic_prefix takes effect even when TRIAGE_MQTT_BROKER is configured (H3)" {
+    let rt_cfg = RuntimeConfig {
+        db_path: "",
+        mqtt: MqttClientConfig {
+            broker: "mqtt://env-broker.example.local:1883",
+            username: "env-user",
+            password: "env-pass",
+            topic_prefix: "env-prefix",
+            client_id: "triage-server",
+            keep_alive_sec: 30u16,
+        },
+    }
+    let base_fcfg = FrigateAdapterConfig {}
+
+    let f_same_broker = FrigateAdapterConfig {
+        mqtt_broker: "mqtt://env-broker.example.local:1883",
+        mqtt_topic_prefix: "persisted-prefix",
+        ..base_fcfg.clone()
+    }
+    let resolved_same = resolve_mqtt_client_config(rt_cfg, true, f_same_broker)
+    assert resolved_same.broker == "mqtt://env-broker.example.local:1883"
+    assert resolved_same.topic_prefix == "persisted-prefix"
+    assert resolved_same.username == "env-user"
+    assert resolved_same.password == "env-pass"
+
+    let f_persisted_broker = FrigateAdapterConfig {
+        mqtt_broker: "mqtt://persisted-broker.example.local:1883",
+        mqtt_topic_prefix: "persisted-prefix/",
+        ..base_fcfg.clone()
+    }
+    let resolved_persisted = resolve_mqtt_client_config(rt_cfg, true, f_persisted_broker)
+    assert resolved_persisted.broker == "mqtt://persisted-broker.example.local:1883"
+    assert resolved_persisted.topic_prefix == "persisted-prefix"
+    assert resolved_persisted.username == ""
+    assert resolved_persisted.password == ""
+
+    let f_empty_prefix = FrigateAdapterConfig {
+        mqtt_broker: "",
+        mqtt_topic_prefix: "   ",
+        ..base_fcfg.clone()
+    }
+    let resolved_empty_prefix = resolve_mqtt_client_config(rt_cfg, true, f_empty_prefix)
+    assert resolved_empty_prefix.broker == "mqtt://env-broker.example.local:1883"
+    assert resolved_empty_prefix.topic_prefix == "env-prefix"
+
+    let rt_cfg_no_prefix = RuntimeConfig {
+        db_path: "",
+        mqtt: MqttClientConfig {
+            broker: "mqtt://env-broker.example.local:1883",
+            topic_prefix: "",
+        },
+    }
+    let resolved_default = resolve_mqtt_client_config(rt_cfg_no_prefix, true, f_empty_prefix)
+    assert resolved_default.topic_prefix == "frigate"
+}
+
+test "is_mqtt_host_allowed enforces TRIAGE_MQTT_ALLOWED_HOSTS for discovery and persisted brokers (M4)" {
+    provide { std.sys.Host } {
+        assert is_mqtt_host_allowed("mosquitto.example.local", [])
+        assert is_mqtt_host_allowed("MQTT.EXAMPLE.LOCAL", [" mqtt.example.local ", ""])
+        assert is_mqtt_host_allowed("127.0.0.1", ["127.0.0.1"])
+        assert !is_mqtt_host_allowed("other.example.local", ["mqtt.example.local"])
+        assert !is_mqtt_host_allowed("", ["mqtt.example.local"])
+        assert !is_mqtt_host_allowed("mqtt.example.local", ["   "])
+
+        let rt_cfg = RuntimeConfig {
+            db_path: "",
+            mqtt_allowed_hosts: ["mqtt.example.local"],
+        }
+        let blocked_fcfg = FrigateAdapterConfig {
+            mqtt_broker: "mqtt://blocked.example.local:1883",
+            mqtt_topic_prefix: "frigate",
+        }
+        let resolved_blocked = resolve_mqtt_client_config(rt_cfg, true, blocked_fcfg)
+        assert resolved_blocked.broker == ""
+
+        let allowed_fcfg = FrigateAdapterConfig {
+            mqtt_broker: "mqtt://MQTT.EXAMPLE.LOCAL:1883",
+            mqtt_topic_prefix: "frigate",
+        }
+        let resolved_allowed = resolve_mqtt_client_config(rt_cfg, true, allowed_fcfg)
+        assert resolved_allowed.broker == "mqtt://MQTT.EXAMPLE.LOCAL:1883"
+
+        let denied = discover_mqtt_topics(MqttDiscoverInput {
+            broker: "mqtt://blocked.example.local:1883",
+            prefix: "",
+            timeout_ms: 300u64,
+        }, ["mqtt.example.local"])
+        assert !denied.ok
+        assert denied.error.contains("not allowed")
+    }
+}
+
+test "obsolete MQTT session frames are ignored and broker/prefix change invalidates persisted disarmed cache (H2)" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-mqtt-h2-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+        let rt = Runtime.open(test_config(db_path))?
+        defer { Runtime.close(move rt) }
+
+        let t0: i64 = 1_767_500_000_000
+        let base_fcfg = FrigateAdapterConfig {
+            mqtt_broker: "mqtt://broker-a.example.local:1883",
+            mqtt_topic_prefix: "frigate",
+            require_alarm_armed: true,
+            alarm_cache_max_stale_ms: 300_000,
+        }
+        rt.store.upsert_source_config(triage.store.SourceConfigRecord {
+            source_type: "frigate",
+            source_id: "default",
+            enabled: true,
+            config_json: std.json.encode(base_fcfg.clone()),
+            updated_at_ms: t0,
+        })?
+        let initial_update = refresh_mqtt_runtime_config(mut rt, t0)
+        assert initial_update is .Some(_)
+        assert rt.active_mqtt_broker == "mqtt://broker-a.example.local:1883"
+        assert rt.active_mqtt_topic_prefix == "frigate"
+
+        provide { http.Client.Stub(http.ClientStubConfig {}) } {
+            handle_mqtt_worker_msg(mut rt, .Connected { session_id: 2u64 }, t0 + 100)
+            assert rt.mqtt_connected
+            let disarmed = encode_mqtt_publish("frigate/profile/state", std.bytes.of_str("disarmed"), 0u8, true, .None)
+
+            // Obsolete session frame is ignored before decoding/persisting
+            handle_mqtt_worker_msg(mut rt, .Frame {
+                session_id: 1u64,
+                raw: disarmed.clone(),
+                qos1_packet_id: .Some(3u16),
+            }, t0 + 200)
+            assert rt.frigate_session_profile is .None
+            assert rt.pending_mqtt_acks.is_empty()
+            let rec0 = rt.store.get_source_state("frigate", "default", "alarm_panel")?
+            let .Some(st0) = rec0 else {
+                assert false
+                return
+            }
+            let cached0 = std.json.decode<AlarmPanelCache>(st0.state_json)?
+            assert cached0.state == "unknown"
+
+            // Active-session frame is processed normally
+            handle_mqtt_worker_msg(mut rt, .Frame {
+                session_id: 2u64,
+                raw: disarmed,
+                qos1_packet_id: .Some(4u16),
+            }, t0 + 300)
+            assert rt.frigate_session_profile == .Some("disarmed")
+            assert rt.pending_mqtt_acks.len() == 1u64
+            let rec1 = rt.store.get_source_state("frigate", "default", "alarm_panel")?
+            let .Some(st1) = rec1 else {
+                assert false
+                return
+            }
+            let cached1 = std.json.decode<AlarmPanelCache>(st1.state_json)?
+            assert cached1.state == "disarmed"
+            assert !is_frigate_armed_fail_safe(.Some(cached1), base_fcfg.disarmed_profiles, t0 + 301, base_fcfg.alarm_cache_max_stale_ms)
+
+            // Prefix hot-reload invalidates cached disarmed state and returns to fail-safe armed
+            let prefix_fcfg = FrigateAdapterConfig {
+                mqtt_topic_prefix: "secure",
+                ..base_fcfg.clone()
+            }
+            rt.store.upsert_source_config(triage.store.SourceConfigRecord {
+                source_type: "frigate",
+                source_id: "default",
+                enabled: true,
+                config_json: std.json.encode(prefix_fcfg.clone()),
+                updated_at_ms: t0 + 400,
+            })?
+            let prefix_update = refresh_mqtt_runtime_config(mut rt, t0 + 400)
+            let .Some(prefix_cfg) = prefix_update else {
+                assert false
+                return
+            }
+            assert prefix_cfg.broker == "mqtt://broker-a.example.local:1883"
+            assert prefix_cfg.topic_prefix == "secure"
+            assert rt.active_mqtt_topic_prefix == "secure"
+            assert rt.frigate_available == "unknown"
+            assert rt.frigate_session_profile is .None
+            let rec2 = rt.store.get_source_state("frigate", "default", "alarm_panel")?
+            let .Some(st2) = rec2 else {
+                assert false
+                return
+            }
+            let cached2 = std.json.decode<AlarmPanelCache>(st2.state_json)?
+            assert cached2.entity_id == "secure/profile/state"
+            assert cached2.state == "unknown"
+            assert is_frigate_armed_fail_safe(.Some(cached2), base_fcfg.disarmed_profiles, t0 + 401, base_fcfg.alarm_cache_max_stale_ms)
+
+            // Re-arm disarmed cache under new prefix, then broker-only change must invalidate it too
+            let secure_disarmed = encode_mqtt_publish("secure/profile/state", std.bytes.of_str("disarmed"), 0u8, true, .None)
+            handle_mqtt_worker_msg(mut rt, .Frame {
+                session_id: 2u64,
+                raw: secure_disarmed,
+                qos1_packet_id: .None,
+            }, t0 + 450)
+            let rec3 = rt.store.get_source_state("frigate", "default", "alarm_panel")?
+            let .Some(st3) = rec3 else {
+                assert false
+                return
+            }
+            let cached3 = std.json.decode<AlarmPanelCache>(st3.state_json)?
+            assert cached3.state == "disarmed"
+
+            let broker_fcfg = FrigateAdapterConfig {
+                mqtt_broker: "mqtt://broker-b.example.local:1883",
+                ..prefix_fcfg.clone()
+            }
+            rt.store.upsert_source_config(triage.store.SourceConfigRecord {
+                source_type: "frigate",
+                source_id: "default",
+                enabled: true,
+                config_json: std.json.encode(broker_fcfg.clone()),
+                updated_at_ms: t0 + 500,
+            })?
+            let broker_update = refresh_mqtt_runtime_config(mut rt, t0 + 500)
+            let .Some(broker_cfg) = broker_update else {
+                assert false
+                return
+            }
+            assert broker_cfg.broker == "mqtt://broker-b.example.local:1883"
+            assert rt.active_mqtt_broker == "mqtt://broker-b.example.local:1883"
+            assert rt.active_mqtt_topic_prefix == "secure"
+            assert rt.frigate_available == "unknown"
+            assert rt.frigate_session_profile is .None
+            let rec4 = rt.store.get_source_state("frigate", "default", "alarm_panel")?
+            let .Some(st4) = rec4 else {
+                assert false
+                return
+            }
+            let cached4 = std.json.decode<AlarmPanelCache>(st4.state_json)?
+            assert cached4.entity_id == "secure/profile/state"
+            assert cached4.state == "unknown"
+            assert is_frigate_armed_fail_safe(.Some(cached4), broker_fcfg.disarmed_profiles, t0 + 501, broker_fcfg.alarm_cache_max_stale_ms)
+        }
+    }
+}
+
+test "MQTT discovery rejects broker when all SUBACKs are 0x80 (M6)" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer { std.sys.Net.close_quiet(move listener) }
+        let port = std.sys.Net.local_port(listener)?
+
+        scope {
+            let broker_task = fork {
+                let conn_opt: Option<std.os.Fd> = try {
+                    .Some(std.sys.Net.accept(listener)?)
+                } catch {
+                    std.sys.IoError { .. } => .None,
+                }
+                match conn_opt {
+                    .None => {},
+                    .Some(conn) => {
+                        defer { std.sys.Net.close_quiet(move conn) }
+                        let connect_buf = std.bytes.Bytes.with_capacity(4096u64)
+                        let _ = try { std.sys.Net.recv_upto(conn, mut connect_buf, 4096u64)? } catch { std.sys.IoError { .. } => 0u64 }
+                        let _ = try { std.sys.Net.send(conn, [0x20u8, 0x02u8, 0x00u8, 0x00u8])?; true } catch { std.sys.IoError { .. } => false }
+                        let rx = std.bytes.Bytes.with_capacity(4096u64)
+                        let sent_rejects: u64 = 0u64
+                        while sent_rejects < 4u64 {
+                            let n = try { std.sys.Net.recv_upto(conn, mut rx, 4096u64)? } catch { std.sys.IoError { .. } => 0u64 }
+                            if n == 0u64 {
+                                break ()
+                            }
+                            let bytes = rx.view_of()
+                            let offset: u64 = 0u64
+                            while offset + 2u64 <= bytes.len() {
+                                let hdr = bytes[offset]
+                                let rlen = bytes[offset + 1u64].to_u64()
+                                if offset + 2u64 + rlen > bytes.len() {
+                                    break ()
+                                }
+                                if hdr == 0x82u8 && rlen >= 5u64 {
+                                    let pid_hi = bytes[offset + 2u64]
+                                    let pid_lo = bytes[offset + 3u64]
+                                    let _ = try { std.sys.Net.send(conn, [0x90u8, 0x03u8, pid_hi, pid_lo, 0x80u8])?; true } catch { std.sys.IoError { .. } => false }
+                                    sent_rejects = sent_rejects + 1u64
+                                }
+                                offset = offset + 2u64 + rlen
+                            }
+                            if offset > 0u64 {
+                                let rem = bytes.len() - offset
+                                let next_rx = std.bytes.Bytes.with_capacity(if rem > 64u64 { rem } else { 64u64 })
+                                if rem > 0u64 {
+                                    next_rx.push_bytes(bytes[offset..bytes.len()])
+                                }
+                                rx = move next_rx
+                            }
+                        }
+                        let drain = std.bytes.Bytes.with_capacity(64u64)
+                        loop {
+                            let rn = try { std.sys.Net.recv_upto(conn, mut drain, 64u64)? } catch { std.sys.IoError { .. } => 0u64 }
+                            if rn == 0u64 {
+                                break ()
+                            }
+                        }
+                    },
+                }
+            }
+
+            let result = discover_mqtt_topics(MqttDiscoverInput {
+                broker: "mqtt://127.0.0.1:${port}",
+                prefix: "",
+                timeout_ms: 300u64,
+            }, [])
+            std.tasks.Task.join_ok(move broker_task)
+
+            assert !result.ok
+            assert result.error == "MQTT broker rejected topic subscriptions"
+            assert result.topics.is_empty()
+        }
+    }
+}
+
+test "MQTT discovery isolates detected profile and availability to requested prefix (M5)" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer { std.sys.Net.close_quiet(move listener) }
+        let port = std.sys.Net.local_port(listener)?
+
+        scope {
+            let broker_task = fork {
+                let conn_opt: Option<std.os.Fd> = try {
+                    .Some(std.sys.Net.accept(listener)?)
+                } catch {
+                    std.sys.IoError { .. } => .None,
+                }
+                match conn_opt {
+                    .None => {},
+                    .Some(conn) => {
+                        defer { std.sys.Net.close_quiet(move conn) }
+                        let connect_buf = std.bytes.Bytes.with_capacity(4096u64)
+                        let _ = try { std.sys.Net.recv_upto(conn, mut connect_buf, 4096u64)? } catch { std.sys.IoError { .. } => 0u64 }
+                        let _ = try { std.sys.Net.send(conn, [0x20u8, 0x02u8, 0x00u8, 0x00u8])?; true } catch { std.sys.IoError { .. } => false }
+                        let rx = std.bytes.Bytes.with_capacity(4096u64)
+                        let sent_acks: u64 = 0u64
+                        while sent_acks < 8u64 {
+                            let n = try { std.sys.Net.recv_upto(conn, mut rx, 4096u64)? } catch { std.sys.IoError { .. } => 0u64 }
+                            if n == 0u64 {
+                                break ()
+                            }
+                            let bytes = rx.view_of()
+                            let offset: u64 = 0u64
+                            while offset + 2u64 <= bytes.len() {
+                                let hdr = bytes[offset]
+                                let rlen = bytes[offset + 1u64].to_u64()
+                                if offset + 2u64 + rlen > bytes.len() {
+                                    break ()
+                                }
+                                if hdr == 0x82u8 && rlen >= 5u64 {
+                                    let pid_hi = bytes[offset + 2u64]
+                                    let pid_lo = bytes[offset + 3u64]
+                                    let _ = try { std.sys.Net.send(conn, [0x90u8, 0x03u8, pid_hi, pid_lo, 0x00u8])?; true } catch { std.sys.IoError { .. } => false }
+                                    sent_acks = sent_acks + 1u64
+                                }
+                                offset = offset + 2u64 + rlen
+                            }
+                            if offset > 0u64 {
+                                let rem = bytes.len() - offset
+                                let next_rx = std.bytes.Bytes.with_capacity(if rem > 64u64 { rem } else { 64u64 })
+                                if rem > 0u64 {
+                                    next_rx.push_bytes(bytes[offset..bytes.len()])
+                                }
+                                rx = move next_rx
+                            }
+                        }
+                        let p_other_prof = encode_mqtt_publish("other/profile/state", std.bytes.of_str("disarmed"), 0u8, true, .None)
+                        let p_other_avail = encode_mqtt_publish("other/available", std.bytes.of_str("offline"), 0u8, true, .None)
+                        let p_home_prof = encode_mqtt_publish("home/profile/state", std.bytes.of_str("armed_away"), 0u8, true, .None)
+                        let p_home_avail = encode_mqtt_publish("home/available", std.bytes.of_str("online"), 0u8, true, .None)
+                        let p_nested_prof = encode_mqtt_publish("home/cam1/profile/state", std.bytes.of_str("bogus"), 0u8, true, .None)
+                        let _ = try { std.sys.Net.send(conn, p_other_prof)?; true } catch { std.sys.IoError { .. } => false }
+                        let _ = try { std.sys.Net.send(conn, p_other_avail)?; true } catch { std.sys.IoError { .. } => false }
+                        let _ = try { std.sys.Net.send(conn, p_nested_prof)?; true } catch { std.sys.IoError { .. } => false }
+                        let _ = try { std.sys.Net.send(conn, p_home_prof)?; true } catch { std.sys.IoError { .. } => false }
+                        let _ = try { std.sys.Net.send(conn, p_home_avail)?; true } catch { std.sys.IoError { .. } => false }
+                        let drain = std.bytes.Bytes.with_capacity(64u64)
+                        loop {
+                            let rn = try { std.sys.Net.recv_upto(conn, mut drain, 64u64)? } catch { std.sys.IoError { .. } => 0u64 }
+                            if rn == 0u64 {
+                                break ()
+                            }
+                        }
+                    },
+                }
+            }
+
+            let result = discover_mqtt_topics(MqttDiscoverInput {
+                broker: "mqtt://127.0.0.1:${port}",
+                prefix: "home",
+                timeout_ms: 400u64,
+            }, [])
+            std.tasks.Task.join_ok(move broker_task)
+
+            assert result.ok
+            assert result.detected_profile == "armed_away"
+            assert result.detected_availability == "online"
+            assert result.suggested_prefixes.contains("home")
+            assert result.suggested_prefixes.contains("other")
+            assert result.topics.len() >= 5u64
+        }
+    }
+}
+
+test "MQTT discovery returns empty detections when requested prefix has no exact profile/availability topics (M5)" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer { std.sys.Net.close_quiet(move listener) }
+        let port = std.sys.Net.local_port(listener)?
+
+        scope {
+            let broker_task = fork {
+                let conn_opt: Option<std.os.Fd> = try {
+                    .Some(std.sys.Net.accept(listener)?)
+                } catch {
+                    std.sys.IoError { .. } => .None,
+                }
+                match conn_opt {
+                    .None => {},
+                    .Some(conn) => {
+                        defer { std.sys.Net.close_quiet(move conn) }
+                        let connect_buf = std.bytes.Bytes.with_capacity(4096u64)
+                        let _ = try { std.sys.Net.recv_upto(conn, mut connect_buf, 4096u64)? } catch { std.sys.IoError { .. } => 0u64 }
+                        let _ = try { std.sys.Net.send(conn, [0x20u8, 0x02u8, 0x00u8, 0x00u8])?; true } catch { std.sys.IoError { .. } => false }
+                        let rx = std.bytes.Bytes.with_capacity(4096u64)
+                        let sent_acks: u64 = 0u64
+                        while sent_acks < 8u64 {
+                            let n = try { std.sys.Net.recv_upto(conn, mut rx, 4096u64)? } catch { std.sys.IoError { .. } => 0u64 }
+                            if n == 0u64 {
+                                break ()
+                            }
+                            let bytes = rx.view_of()
+                            let offset: u64 = 0u64
+                            while offset + 2u64 <= bytes.len() {
+                                let hdr = bytes[offset]
+                                let rlen = bytes[offset + 1u64].to_u64()
+                                if offset + 2u64 + rlen > bytes.len() {
+                                    break ()
+                                }
+                                if hdr == 0x82u8 && rlen >= 5u64 {
+                                    let pid_hi = bytes[offset + 2u64]
+                                    let pid_lo = bytes[offset + 3u64]
+                                    let _ = try { std.sys.Net.send(conn, [0x90u8, 0x03u8, pid_hi, pid_lo, 0x00u8])?; true } catch { std.sys.IoError { .. } => false }
+                                    sent_acks = sent_acks + 1u64
+                                }
+                                offset = offset + 2u64 + rlen
+                            }
+                            if offset > 0u64 {
+                                let rem = bytes.len() - offset
+                                let next_rx = std.bytes.Bytes.with_capacity(if rem > 64u64 { rem } else { 64u64 })
+                                if rem > 0u64 {
+                                    next_rx.push_bytes(bytes[offset..bytes.len()])
+                                }
+                                rx = move next_rx
+                            }
+                        }
+                        let p_other_prof = encode_mqtt_publish("other/profile/state", std.bytes.of_str("disarmed"), 0u8, true, .None)
+                        let p_other_avail = encode_mqtt_publish("other/available", std.bytes.of_str("offline"), 0u8, true, .None)
+                        let p_nested_prof = encode_mqtt_publish("home/cam1/profile/state", std.bytes.of_str("bogus"), 0u8, true, .None)
+                        let _ = try { std.sys.Net.send(conn, p_other_prof)?; true } catch { std.sys.IoError { .. } => false }
+                        let _ = try { std.sys.Net.send(conn, p_other_avail)?; true } catch { std.sys.IoError { .. } => false }
+                        let _ = try { std.sys.Net.send(conn, p_nested_prof)?; true } catch { std.sys.IoError { .. } => false }
+                        let drain = std.bytes.Bytes.with_capacity(64u64)
+                        loop {
+                            let rn = try { std.sys.Net.recv_upto(conn, mut drain, 64u64)? } catch { std.sys.IoError { .. } => 0u64 }
+                            if rn == 0u64 {
+                                break ()
+                            }
+                        }
+                    },
+                }
+            }
+
+            let result = discover_mqtt_topics(MqttDiscoverInput {
+                broker: "mqtt://127.0.0.1:${port}",
+                prefix: "home",
+                timeout_ms: 400u64,
+            }, [])
+            std.tasks.Task.join_ok(move broker_task)
+
+            assert result.ok
+            assert result.detected_profile == ""
+            assert result.detected_availability == ""
+            assert result.suggested_prefixes.contains("other")
+        }
     }
 }

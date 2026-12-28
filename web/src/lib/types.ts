@@ -183,6 +183,22 @@ export interface SourceHealth {
   last_signal_at_ms?: Maybe<number>;
 }
 
+export interface MqttDiscoverTopic {
+  topic: string;
+  payload_preview: string;
+  retained: boolean;
+}
+
+export interface MqttDiscoverResult {
+  ok: boolean;
+  broker: string;
+  suggested_prefixes: string[];
+  topics: MqttDiscoverTopic[];
+  detected_profile: string;
+  detected_availability: string;
+  error: string;
+}
+
 export interface Device {
   id: string;
   contact_id: string;

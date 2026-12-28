@@ -265,20 +265,121 @@ pub struct AlarmPanelCache {
     pub fail_safe_armed: bool = true,
 }
 
+priv fn same_mqtt_broker_endpoint(a: str, b: str) -> bool {
+    let at = a.trim()
+    let bt = b.trim()
+    if at == bt {
+        return true
+    }
+    let .Some((ah, ap)) = parse_mqtt_broker_addr(at) else {
+        return false
+    }
+    let .Some((bh, bp)) = parse_mqtt_broker_addr(bt) else {
+        return false
+    }
+    ah == bh && ap == bp
+}
+
+/// Returns true when `host` matches the optional `TRIAGE_MQTT_ALLOWED_HOSTS` allowlist.
+/// An empty allowlist permits any host; otherwise comparison is case-insensitive exact match
+/// against trimmed non-empty allowlist entries.
+pub fn is_mqtt_host_allowed(host: str, allowed_hosts: [str]) -> bool {
+    if allowed_hosts.is_empty() {
+        return true
+    }
+    let target = std.text.ascii_lower_str(host.trim())
+    if target.is_empty() {
+        return false
+    }
+    for entry in allowed_hosts {
+        let allowed = std.text.ascii_lower_str(entry.trim())
+        if !allowed.is_empty() && target == allowed {
+            return true
+        }
+    }
+    false
+}
+
 /// Canonical MQTT topic prefix precedence shared by subscription, dispatch, and heartbeats:
-/// 1. `RuntimeConfig.mqtt.topic_prefix` (when explicitly set via `TRIAGE_MQTT_TOPIC_PREFIX`)
-/// 2. `FrigateAdapterConfig.mqtt_topic_prefix` (persisted source config)
+/// 1. Persisted `FrigateAdapterConfig.mqtt_topic_prefix` (when non-empty)
+/// 2. `RuntimeConfig.mqtt.topic_prefix` (when explicitly set via `TRIAGE_MQTT_TOPIC_PREFIX`)
 /// 3. `"frigate"`
 pub fn effective_mqtt_topic_prefix(rt_cfg: RuntimeConfig, fcfg: FrigateAdapterConfig) -> str {
-    let env_prefix = rt_cfg.mqtt.topic_prefix.trim()
-    if !env_prefix.is_empty() {
-        return trim_trailing_slash(env_prefix)
-    }
     let cfg_prefix = fcfg.mqtt_topic_prefix.trim()
     if !cfg_prefix.is_empty() {
         return trim_trailing_slash(cfg_prefix)
     }
+    let env_prefix = rt_cfg.mqtt.topic_prefix.trim()
+    if !env_prefix.is_empty() {
+        return trim_trailing_slash(env_prefix)
+    }
     "frigate"
+}
+
+/// Resolves the live MQTT client configuration from the env-provided baseline plus the
+/// persisted `frigate/default` source configuration.
+///
+/// Security invariant: env `TRIAGE_MQTT_USERNAME` / `TRIAGE_MQTT_PASSWORD` are ONLY attached
+/// when the effective broker is the env-provided `TRIAGE_MQTT_BROKER` endpoint. If persisted
+/// `mqtt_broker` points at a different endpoint, it is used without env credentials. When
+/// `frigate/default` is disabled or has no persisted broker (and env broker is unset), the
+/// returned broker is empty so the subscriber disconnects.
+pub fn resolve_mqtt_client_config(
+    rt_cfg: RuntimeConfig,
+    f_enabled: bool,
+    fcfg: FrigateAdapterConfig,
+) -> MqttClientConfig {
+    let env_broker = rt_cfg.mqtt.broker.trim()
+    let persisted_broker = fcfg.mqtt_broker.trim()
+    let has_env_broker = !env_broker.is_empty()
+    let persisted_broker_allowed = if persisted_broker.is_empty() {
+        true
+    } else {
+        match parse_mqtt_broker_addr(persisted_broker) {
+            .Some((persisted_host, _)) => is_mqtt_host_allowed(persisted_host, rt_cfg.mqtt_allowed_hosts),
+            .None => false,
+        }
+    }
+    let persisted_overrides = !persisted_broker.is_empty()
+        && persisted_broker_allowed
+        && (!has_env_broker || !same_mqtt_broker_endpoint(env_broker, persisted_broker))
+    let broker = if !f_enabled {
+        ""
+    } else if persisted_overrides {
+        persisted_broker
+    } else if has_env_broker {
+        env_broker
+    } else if persisted_broker_allowed {
+        persisted_broker
+    } else {
+        ""
+    }
+    let attach_env_creds = f_enabled && has_env_broker && !env_broker.is_empty()
+        && broker.trim() == env_broker
+    let username = if attach_env_creds { rt_cfg.mqtt.username.clone() } else { "" }
+    let password = if attach_env_creds { rt_cfg.mqtt.password.clone() } else { "" }
+    let client_id = if rt_cfg.mqtt.client_id.trim().is_empty() {
+        "triage-server"
+    } else {
+        rt_cfg.mqtt.client_id.trim()
+    }
+    let prefix = effective_mqtt_topic_prefix(rt_cfg, fcfg)
+    MqttClientConfig {
+        broker: broker.clone(),
+        username,
+        password,
+        topic_prefix: prefix.clone(),
+        client_id: client_id.clone(),
+        keep_alive_sec: rt_cfg.mqtt.keep_alive_sec,
+    }
+}
+
+/// True when the four session-defining fields differ between two resolved MQTT configs.
+pub fn mqtt_config_changed(active: MqttClientConfig, current: MqttClientConfig) -> bool {
+    active.broker.trim() != current.broker.trim()
+        || active.topic_prefix.trim() != current.topic_prefix.trim()
+        || active.username.trim() != current.username.trim()
+        || active.password != current.password
 }
 
 priv fn persist_frigate_profile_state(
@@ -313,30 +414,28 @@ priv fn suppress_active_frigate_incidents(
     profile_state: str,
     now_ms: i64,
 ) needs { std.sys.Fs } {
-    let active_incs = try { rt.store.list_incidents(.Some("new"), false, 100u64)? } catch {
+    let active_incs = try { rt.store.list_new_incidents_by_source("frigate", "default")? } catch {
         triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => [],
     }
     for inc in active_incs {
-        if inc.source_type == "frigate" && inc.source_id == "default" {
-            let sup_sig = triage.core.Signal {
-                source_type: "frigate",
-                source_id: "default",
-                correlation_key: inc.correlation_key.clone(),
-                kind: .Suppress,
-                severity: .Info,
-                title: "Frigate disarmed (${profile_state})",
-                summary: "Frigate profile switched to ${profile_state}",
-                attributes: Map.new(),
-                evidence_refs: [],
-                occurred_at_ms: now_ms,
-                is_test: false,
-            }
-            let _ = try {
-                let _ = rt.ingest_signal(sup_sig, now_ms, false, 1u32)?
-                true
-            } catch {
-                triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => false,
-            }
+        let sup_sig = triage.core.Signal {
+            source_type: "frigate",
+            source_id: "default",
+            correlation_key: inc.correlation_key.clone(),
+            kind: .Suppress,
+            severity: .Info,
+            title: "Frigate disarmed (${profile_state})",
+            summary: "Frigate profile switched to ${profile_state}",
+            attributes: Map.new(),
+            evidence_refs: [],
+            occurred_at_ms: now_ms,
+            is_test: false,
+        }
+        let _ = try {
+            let _ = rt.ingest_signal(sup_sig, now_ms, false, 1u32)?
+            true
+        } catch {
+            triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => false,
         }
     }
 }
@@ -797,11 +896,16 @@ priv fn dial_mqtt_socket(
 /// Returns `true` if the session completed `CONNACK` and all 3 `SUBACK`s (so caller can reset backoff).
 pub fn run_mqtt_session_once(
     cfg: MqttClientConfig,
+    cfg_box: view std.sync.Mutex<MqttClientConfig>,
     session_id: u64,
     sink: view std.sync.Sink<MqttWorkerMsg>,
     ack_rx: view std.sync.Channel<MqttAck>,
     cancel: std.tasks.CancelToken,
 ) -> bool needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let initial_cfg = cfg_box.with { mut c => c.clone() }
+    if mqtt_config_changed(cfg, initial_cfg) {
+        return false
+    }
     let .Some((host, port)) = parse_mqtt_broker_addr(cfg.broker) else {
         std.sys.Stdio.eprintln("triage-server mqtt: invalid broker address configured (expected host:port or mqtt://host:port without credentials)")
         return false
@@ -870,6 +974,7 @@ pub fn run_mqtt_session_once(
 
     let rx_buf = std.bytes.Bytes.with_capacity(8192u64)
     let poll_events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+    let pending_early_frames: Vec<(Vec<u8>, Option<u16>)> = []
     let connack_ok = false
     let sub_ack_1 = false
     let sub_ack_2 = false
@@ -890,6 +995,10 @@ pub fn run_mqtt_session_once(
 
     loop {
         if cancel.is_cancelled() {
+            return ready
+        }
+        let latest_cfg = cfg_box.with { mut c => c.clone() }
+        if mqtt_config_changed(cfg, latest_cfg) {
             return ready
         }
         if !flush_pending_pubacks(fd, session_id, ack_rx, cancel) {
@@ -944,9 +1053,19 @@ pub fn run_mqtt_session_once(
         }
 
         if readable_now {
-            // Incremental read + decode loop: decode between chunks so bursts > 1 MiB of valid
-            // small packets never trigger false buffer-overflow disconnects, and compact once per chunk.
-            loop {
+            // Bounded incremental read + decode loop (at most 8 chunks per poll cycle) so
+            // continuous readable TCP traffic never starves cancellation, PUBACK flushing,
+            // or monotonic PINGREQ/PINGRESP deadlines.
+            let chunks_read: u32 = 0u32
+            while chunks_read < 8u32 {
+                if cancel.is_cancelled() {
+                    return ready
+                }
+                let chunk_cfg = cfg_box.with { mut c => c.clone() }
+                if mqtt_config_changed(cfg, chunk_cfg) {
+                    return ready
+                }
+                chunks_read = chunks_read + 1u32
                 let got: i64 = try {
                     std.sys.Net.recv_upto(fd, mut rx_buf, 16384u64)?.to_i64()
                 } catch {
@@ -1045,6 +1164,25 @@ pub fn run_mqtt_session_once(
                                     batch_err = true
                                     break ()
                                 }
+                                // Flush any retained/early PUBLISH frames that arrived between SUBSCRIBE 1 and SUBACK 3
+                                // AFTER emitting Connected so session state is never wiped!
+                                let early = std.mem.take(mut pending_early_frames)
+                                for (early_raw, early_pid) in early {
+                                    if !send_worker_msg_backpressured(
+                                        sink,
+                                        .Frame { session_id, raw: early_raw.clone(), qos1_packet_id: early_pid },
+                                        fd,
+                                        session_id,
+                                        ack_rx,
+                                        cancel,
+                                    ) {
+                                        batch_err = true
+                                        break ()
+                                    }
+                                }
+                                if batch_err {
+                                    break ()
+                                }
                                 std.sys.Stdio.eprintln("triage-server mqtt: connected and subscribed on ${host}:${port} (prefix=${prefix})")
                             }
                         },
@@ -1054,7 +1192,13 @@ pub fn run_mqtt_session_once(
                                 break ()
                             }
                             let qos1_pid: Option<u16> = if qos == 1u8 { packet_id } else { .None }
-                            if !send_worker_msg_backpressured(
+                            if !ready {
+                                if pending_early_frames.len() >= 64u64 {
+                                    batch_err = true
+                                    break ()
+                                }
+                                pending_early_frames.push((raw_frame, qos1_pid))
+                            } else if !send_worker_msg_backpressured(
                                 sink,
                                 .Frame { session_id, raw: raw_frame, qos1_packet_id: qos1_pid },
                                 fd,
@@ -1108,8 +1252,10 @@ pub fn run_mqtt_session_once(
 }
 
 /// Runs the reconnecting native MQTT 3.1.1 subscriber loop until the enclosing task scope is cancelled.
+/// Reads the live config from `cfg_box` on every iteration so source config changes hot-reload
+/// without restarting the server.
 pub fn run_mqtt_subscriber_loop(
-    cfg: MqttClientConfig,
+    cfg_box: view std.sync.Mutex<MqttClientConfig>,
     move sink: std.sync.Sink<MqttWorkerMsg>,
     ack_rx: view std.sync.Channel<MqttAck>,
     cancel: std.tasks.CancelToken,
@@ -1117,16 +1263,29 @@ pub fn run_mqtt_subscriber_loop(
     defer {
         std.sync.Sink.release(move sink)
     }
-    if cfg.broker.trim().is_empty() {
-        return
-    }
     let backoff_ms: i64 = 1_000
     let session_id: u64 = 1u64
     while !cancel.is_cancelled() {
-        let was_ready = run_mqtt_session_once(cfg, session_id, sink, ack_rx, cancel)
+        let cfg = cfg_box.with { mut c => c.clone() }
+        if cfg.broker.trim().is_empty() {
+            let _ = try {
+                std.tasks.sleep(std.time.Duration { ns: 500_000_000 })?
+                true
+            } catch {
+                std.tasks.Cancelled => return,
+            }
+            backoff_ms = 1_000
+            continue
+        }
+        let was_ready = run_mqtt_session_once(cfg.clone(), cfg_box, session_id, sink, ack_rx, cancel)
         session_id = session_id + 1u64
         if cancel.is_cancelled() {
             return
+        }
+        let latest = cfg_box.with { mut c => c.clone() }
+        if mqtt_config_changed(cfg, latest) {
+            backoff_ms = 1_000
+            continue
         }
         if was_ready {
             backoff_ms = 1_000
@@ -1144,5 +1303,673 @@ pub fn run_mqtt_subscriber_loop(
                 backoff_ms = 30_000
             }
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Live MQTT Topic Discovery (sources/frigate configuration helper)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show, std.Json)
+pub struct MqttDiscoverInput {
+    pub broker: str,
+    pub prefix: str = "",
+    pub timeout_ms: u64 = 800u64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MqttDiscoverTopic {
+    pub topic: str,
+    pub payload_preview: str,
+    pub retained: bool = false,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MqttDiscoverResult {
+    pub ok: bool = false,
+    pub broker: str = "",
+    pub suggested_prefixes: Vec<str> = [],
+    pub topics: Vec<MqttDiscoverTopic> = [],
+    pub detected_profile: str = "",
+    pub detected_availability: str = "",
+    pub error: str = "",
+}
+
+priv struct DiscoverState {
+    phase: u8,
+    error: str,
+    topics: Vec<MqttDiscoverTopic>,
+    seen_topics: Vec<str>,
+    deadline_ms: i64,
+    sent_sub_ids: Vec<u16>,
+    acked_sub_ids: Vec<u16>,
+    sub_acks_ok: u64,
+    sub_acks_rejected: u64,
+    last_publish_ms: i64,
+    all_subacks_ms: i64,
+}
+
+priv fn discover_sanitize_preview(payload: [u8]) -> str {
+    let valid_utf8 = try { std.bytes.validate_utf8(payload)?; true } catch { std.Malformed { .. } => false }
+    if !valid_utf8 {
+        return "<binary>"
+    }
+    for i in 0..payload.len() {
+        let b = payload[i]
+        if (b < 0x20u8 && b != 0x0Au8 && b != 0x0Du8 && b != 0x09u8) || b == 0x7Fu8 {
+            return "<binary>"
+        }
+    }
+    let text = try { std.text.from_utf8_slice(payload)? } catch { std.Malformed { .. } => return "<binary>" }
+    let trimmed = text.trim()
+    if trimmed.len() > 160u64 {
+        let cut = std.text.floor_char_boundary(trimmed, 160u64)
+        return trimmed[0..cut].clone()
+    }
+    trimmed.clone()
+}
+
+priv fn discover_send_all(fd: std.os.Fd, data: [u8], deadline_ms: i64) -> bool needs { std.sys.Net, std.sys.Clock } {
+    if data.len() == 0u64 {
+        return true
+    }
+    let tx = std.bytes.Bytes.with_capacity(data.len())
+    tx.push_bytes(data)
+    let sent: u64 = 0u64
+    let retries: u32 = 0u32
+    while sent < tx.len() {
+        if current_mono_ms() >= deadline_ms {
+            return false
+        }
+        let wrote: i64 = try {
+            std.sys.Net.send_from(fd, tx, sent)?.to_i64()
+        } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => -1,
+            std.sys.IoError { .. } => return false,
+        }
+        if wrote < 0 {
+            retries = retries + 1u32
+            let remaining_ms = deadline_ms - current_mono_ms()
+            if retries > 400u32 || remaining_ms <= 0 {
+                return false
+            }
+            let sleep_ms = if remaining_ms < 5i64 { remaining_ms } else { 5i64 }
+            std.sys.Clock.sleep(std.time.Duration { ns: sleep_ms * 1_000_000i64 })
+            continue
+        }
+        if wrote == 0 {
+            return false
+        }
+        sent = sent + wrote.to_u64()
+        retries = 0u32
+    }
+    true
+}
+
+priv fn discover_subscribe_filters(clean_prefix: str) -> Vec<str> {
+    let filters: Vec<str> = [
+        "+/profile/state",
+        "+/available",
+        "+/+/review_alerts/state",
+        "+/events",
+    ]
+    if !clean_prefix.is_empty() && clean_prefix != "frigate" {
+        let candidates: Vec<str> = [
+            "${clean_prefix}/profile/state",
+            "${clean_prefix}/available",
+            "${clean_prefix}/+/review_alerts/state",
+            "${clean_prefix}/events",
+        ]
+        for c in candidates {
+            if !filters.contains(c.clone()) {
+                filters.push(c.clone())
+            }
+        }
+    }
+    filters
+}
+
+priv fn discover_process_buffer(
+    mut st: DiscoverState,
+    mut buf: std.bytes.Bytes,
+    fd: std.os.Fd,
+    clean_prefix: str,
+    now_ms: i64,
+) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let offset: u64 = 0u64
+    let ok = true
+    loop {
+        if offset >= buf.len() {
+            break ()
+        }
+        let slice = buf.view_of()[offset..buf.len()]
+        let dec_res: i32 = 0
+        let consumed: u64 = 0u64
+        let pkt_opt: Option<MqttPacket> = try {
+            let (p, c) = decode_mqtt_packet(slice)?
+            consumed = c
+            .Some(p)
+        } catch {
+            MqttError.Truncated => {
+                dec_res = 1
+                .None
+            },
+            MqttError.MalformedLength | MqttError.UnsupportedPacket(_) | MqttError.InvalidUtf8 => {
+                dec_res = 2
+                .None
+            },
+        }
+        if dec_res == 1 {
+            break ()
+        }
+        if dec_res == 2 {
+            st.error = "MQTT broker sent a malformed packet"
+            ok = false
+            break ()
+        }
+        let .Some(pkt) = pkt_opt else {
+            break ()
+        }
+        offset = offset + consumed
+        match pkt {
+            .ConnAck { session_present: _, return_code } => {
+                if st.phase != 0u8 {
+                    st.error = "MQTT broker sent an unexpected CONNACK"
+                    ok = false
+                    break ()
+                }
+                if return_code != 0u8 {
+                    st.error = "MQTT broker refused connection (return code ${return_code})"
+                    ok = false
+                    break ()
+                }
+                let filters = discover_subscribe_filters(clean_prefix)
+                let pid: u16 = 1u16
+                let send_ok = for filter in filters {
+                    if !discover_send_all(fd, encode_mqtt_subscribe(pid, filter, 0u8), st.deadline_ms) {
+                        break false
+                    }
+                    st.sent_sub_ids.push(pid)
+                    pid = pid + 1u16
+                } else {
+                    true
+                }
+                if !send_ok {
+                    st.error = "Failed to send MQTT SUBSCRIBE"
+                    ok = false
+                    break ()
+                }
+                st.phase = 1u8
+            },
+            .SubAck { packet_id, return_code } => {
+                if st.phase != 1u8 || !st.sent_sub_ids.contains(packet_id) || st.acked_sub_ids.contains(packet_id) {
+                    st.error = "MQTT broker sent an unexpected SUBACK"
+                    ok = false
+                    break ()
+                }
+                if return_code == 0x80u8 {
+                    st.acked_sub_ids.push(packet_id)
+                    st.sub_acks_rejected = st.sub_acks_rejected + 1u64
+                } else if return_code <= 0x02u8 {
+                    st.acked_sub_ids.push(packet_id)
+                    st.sub_acks_ok = st.sub_acks_ok + 1u64
+                } else {
+                    st.error = "MQTT broker sent an invalid SUBACK return code"
+                    ok = false
+                    break ()
+                }
+                if st.acked_sub_ids.len() >= st.sent_sub_ids.len() && st.all_subacks_ms == 0 {
+                    st.all_subacks_ms = now_ms
+                }
+            },
+            .Publish { topic, qos: _, retain, packet_id: _, payload } => {
+                if st.phase == 1u8 {
+                    st.last_publish_ms = now_ms
+                    if !topic.is_empty() && !st.seen_topics.contains(topic.clone()) {
+                        st.seen_topics.push(topic.clone())
+                        st.topics.push(MqttDiscoverTopic {
+                            topic: topic.clone(),
+                            payload_preview: discover_sanitize_preview(payload),
+                            retained: retain,
+                        })
+                    }
+                }
+            },
+            _ => {},
+        }
+        if st.topics.len() >= 64u64 {
+            break ()
+        }
+    }
+    consume_prefix_bytes(mut buf, offset)
+    ok
+}
+
+priv fn dial_discover_socket_bounded(
+    addrs: [std.sys.SocketAddr],
+    deadline_ms: i64,
+) -> Option<std.os.Fd> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    for addr in addrs {
+        let now_ms = current_mono_ms()
+        if now_ms >= deadline_ms {
+            break ()
+        }
+        let remaining_ms = deadline_ms - now_ms
+        let bound_ms = if remaining_ms < 500i64 { remaining_ms } else { 500i64 }
+        let start_opt: Option<std.os.TcpConnectStart> = try {
+            .Some(std.sys.Net.connect_start(addr)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        let .Some(start) = start_opt else {
+            continue
+        }
+        match start {
+            .Connected { fd } => return .Some(fd),
+            .InProgress { fd } => {
+                let poller_opt: Option<std.sys.Poller> = try {
+                    .Some(std.sys.Poll.open()?)
+                } catch {
+                    std.sys.IoError { .. } => .None,
+                }
+                let .Some(poller) = poller_opt else {
+                    std.sys.Net.close_quiet(move fd)
+                    return .None
+                }
+                let tok = std.sys.Token { raw: 2u64 }
+                let reg_ok = try {
+                    std.sys.Poll.register_fd(mut poller, std.os.Fd.borrow(fd), tok, std.sys.Interest.of(.Writable))?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                if !reg_ok {
+                    let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false }
+                    std.sys.Net.close_quiet(move fd)
+                    return .None
+                }
+                let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+                let bound_deadline_ms = now_ms + bound_ms
+                let connected_ok = false
+                loop {
+                    let wait_remaining_ms = bound_deadline_ms - current_mono_ms()
+                    if wait_remaining_ms <= 0 {
+                        break ()
+                    }
+                    let wait_ns = (wait_remaining_ms * 1_000_000i64).to_u64()
+                    let wait_ok = try {
+                        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(wait_ns))?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false,
+                    }
+                    if !wait_ok {
+                        break ()
+                    }
+                    let writable = false
+                    let failed = false
+                    for ev in events {
+                        if ev.writable {
+                            writable = true
+                        }
+                        if ev.error || ev.hangup {
+                            failed = true
+                        }
+                    }
+                    if failed {
+                        break ()
+                    }
+                    if writable {
+                        let finish_ok = try {
+                            std.sys.Net.connect_finish(fd)?
+                            true
+                        } catch {
+                            std.sys.IoError { .. } => false,
+                        }
+                        if finish_ok {
+                            connected_ok = true
+                        }
+                        break ()
+                    }
+                }
+                let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false }
+                if connected_ok {
+                    return .Some(fd)
+                }
+                std.sys.Net.close_quiet(move fd)
+            },
+        }
+    }
+    .None
+}
+
+/// Connects to an MQTT broker, subscribes only to targeted Frigate metadata topics (never `#`,
+/// since Frigate publishes binary snapshots), and collects retained/live PUBLISH previews until
+/// the timeout elapses or 64 unique topics are seen.
+pub fn discover_mqtt_topics(input: MqttDiscoverInput, allowed_hosts: [str]) -> MqttDiscoverResult needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } {
+    let broker_text = input.broker.trim()
+    let .Some((host, port)) = parse_mqtt_broker_addr(broker_text) else {
+        return MqttDiscoverResult {
+            ok: false,
+            broker: "",
+            error: "Invalid MQTT broker address (expected host:port or mqtt://host:port without credentials)",
+        }
+    }
+    if !is_mqtt_host_allowed(host, allowed_hosts) {
+        return MqttDiscoverResult {
+            ok: false,
+            broker: broker_text.clone(),
+            error: "MQTT broker host is not allowed by TRIAGE_MQTT_ALLOWED_HOSTS",
+        }
+    }
+    let prefix_raw = input.prefix.trim()
+    let invalid_prefix = prefix_raw.len() > 256u64
+    if !invalid_prefix {
+        for i in 0..prefix_raw.len() {
+            let b = prefix_raw.byte(i)
+            if b <= 32u8 || b == 127u8 || b == 35u8 || b == 43u8 {
+                invalid_prefix = true
+                break ()
+            }
+        }
+    }
+    if invalid_prefix {
+        return MqttDiscoverResult {
+            ok: false,
+            broker: broker_text.clone(),
+            error: "Invalid MQTT topic prefix (must not contain wildcards, whitespace, or control characters)",
+        }
+    }
+    let clean_prefix = trim_trailing_slash(prefix_raw)
+    let requested_timeout_ms = if input.timeout_ms == 0u64 { 800u64 } else { input.timeout_ms }
+    let timeout_ms = if requested_timeout_ms < 300u64 {
+        300u64
+    } else if requested_timeout_ms > 1500u64 {
+        1500u64
+    } else {
+        requested_timeout_ms
+    }
+    let deadline_ms = current_mono_ms() + timeout_ms.to_i64()
+
+    let addrs = resolve_mqtt_addrs(host, port)
+    if addrs.is_empty() {
+        return MqttDiscoverResult {
+            ok: false,
+            broker: broker_text.clone(),
+            error: "MQTT broker host could not be resolved",
+        }
+    }
+    let .Some(fd) = dial_discover_socket_bounded(addrs, deadline_ms) else {
+        return MqttDiscoverResult {
+            ok: false,
+            broker: broker_text.clone(),
+            error: "Failed to connect to MQTT broker",
+        }
+    }
+    defer {
+        std.sys.Net.close_quiet(move fd)
+    }
+    let nb_ok = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !nb_ok {
+        return MqttDiscoverResult {
+            ok: false,
+            broker: broker_text.clone(),
+            error: "Failed to configure MQTT socket",
+        }
+    }
+    let poller = try {
+        std.sys.Poll.open()?
+    } catch {
+        std.sys.IoError { .. } => return MqttDiscoverResult {
+            ok: false,
+            broker: broker_text.clone(),
+            error: "Failed to open MQTT poller",
+        },
+    }
+    defer {
+        let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false }
+    }
+    let tok = std.sys.Token { raw: 1u64 }
+    let reg_ok = try {
+        std.sys.Poll.register_fd(mut poller, std.os.Fd.borrow(fd), tok, std.sys.Interest.of(.Readable))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !reg_ok {
+        return MqttDiscoverResult {
+            ok: false,
+            broker: broker_text.clone(),
+            error: "Failed to register MQTT socket",
+        }
+    }
+
+    let connect_pkt = encode_mqtt_connect("triage-discover", 15u16, .None, .None)
+    if !discover_send_all(fd, connect_pkt, deadline_ms) {
+        return MqttDiscoverResult {
+            ok: false,
+            broker: broker_text.clone(),
+            error: "Failed to send MQTT CONNECT",
+        }
+    }
+
+    let rx_buf = std.bytes.Bytes.with_capacity(8192u64)
+    let poll_events: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
+    let st = DiscoverState {
+        phase: 0u8,
+        error: "",
+        topics: [],
+        seen_topics: [],
+        deadline_ms,
+        sent_sub_ids: [],
+        acked_sub_ids: [],
+        sub_acks_ok: 0u64,
+        sub_acks_rejected: 0u64,
+        last_publish_ms: 0,
+        all_subacks_ms: 0,
+    }
+    let peer_closed = false
+
+    loop {
+        let now_ms = current_mono_ms()
+        if !rx_buf.is_empty() {
+            let _ = discover_process_buffer(mut st, mut rx_buf, fd, clean_prefix, now_ms)
+        }
+        if !st.error.is_empty() {
+            break ()
+        }
+        let check_ms = current_mono_ms()
+        if st.phase == 0u8 && check_ms >= deadline_ms {
+            st.error = "MQTT broker did not respond to CONNECT before timeout"
+            break ()
+        }
+        if st.phase == 1u8 {
+            if st.topics.len() >= 64u64 || check_ms >= deadline_ms {
+                break ()
+            }
+            let subacks_done = !st.sent_sub_ids.is_empty() && st.acked_sub_ids.len() >= st.sent_sub_ids.len()
+            if subacks_done && st.all_subacks_ms > 0 {
+                let quiet_since_ms = if st.last_publish_ms > st.all_subacks_ms { st.last_publish_ms } else { st.all_subacks_ms }
+                if check_ms - quiet_since_ms >= 150i64 {
+                    break ()
+                }
+            }
+        }
+        if peer_closed {
+            if st.phase == 0u8 {
+                st.error = "MQTT broker closed connection before CONNACK"
+            }
+            break ()
+        }
+        let remaining_ms = deadline_ms - check_ms
+        if remaining_ms <= 0 {
+            break ()
+        }
+        let slice_ms: i64 = if remaining_ms < 50i64 { remaining_ms } else { 50i64 }
+        let subacks_done = st.phase == 1u8
+            && !st.sent_sub_ids.is_empty()
+            && st.acked_sub_ids.len() >= st.sent_sub_ids.len()
+        let wait_ms = if subacks_done && st.all_subacks_ms > 0 {
+            let quiet_since_ms = if st.last_publish_ms > st.all_subacks_ms { st.last_publish_ms } else { st.all_subacks_ms }
+            let quiet_remaining_ms = 150i64 - (check_ms - quiet_since_ms)
+            if quiet_remaining_ms > 0 && quiet_remaining_ms < slice_ms { quiet_remaining_ms } else { slice_ms }
+        } else {
+            slice_ms
+        }
+        let wait_ns = (wait_ms * 1_000_000i64).to_u64()
+        let wait_ok = try {
+            let _ = std.sys.Poll.wait(mut poller, mut poll_events, .Some(wait_ns))?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !wait_ok {
+            st.error = "MQTT socket poll failed during discovery"
+            break ()
+        }
+        let readable = false
+        let sock_error = false
+        for ev in poll_events {
+            if ev.readable || ev.hangup {
+                readable = true
+            }
+            if ev.error {
+                sock_error = true
+            }
+        }
+        if sock_error {
+            st.error = "MQTT socket error during discovery"
+            break ()
+        }
+        if readable {
+            let chunks: u32 = 0u32
+            while chunks < 8u32 {
+                chunks = chunks + 1u32
+                let got: i64 = try {
+                    std.sys.Net.recv_upto(fd, mut rx_buf, 16384u64)?.to_i64()
+                } catch {
+                    std.sys.IoError { kind: .WouldBlock, .. } => -1,
+                    std.sys.IoError { .. } => -2,
+                }
+                if got == -2 {
+                    st.error = "MQTT socket read failed during discovery"
+                    break ()
+                }
+                if got == 0 {
+                    peer_closed = true
+                    break ()
+                }
+                if got < 0 {
+                    break ()
+                }
+                if got < 16384 {
+                    break ()
+                }
+            }
+            if !st.error.is_empty() {
+                break ()
+            }
+        }
+    }
+
+    if st.error.is_empty() && !rx_buf.is_empty() {
+        let _ = discover_process_buffer(mut st, mut rx_buf, fd, clean_prefix, current_mono_ms())
+    }
+    if !st.error.is_empty() {
+        return MqttDiscoverResult {
+            ok: false,
+            broker: broker_text.clone(),
+            error: st.error,
+        }
+    }
+    if st.phase == 0u8 {
+        return MqttDiscoverResult {
+            ok: false,
+            broker: broker_text.clone(),
+            error: "MQTT broker did not respond to CONNECT before timeout",
+        }
+    }
+    if st.sub_acks_rejected > 0u64 && st.sub_acks_ok == 0u64 && st.topics.is_empty() {
+        return MqttDiscoverResult {
+            ok: false,
+            broker: broker_text.clone(),
+            error: "MQTT broker rejected topic subscriptions",
+        }
+    }
+
+    let suggested: Vec<str> = []
+    for i in 0..st.topics.len() {
+        let topic = st.topics[i].topic.clone()
+        if topic.ends_with("/profile/state") {
+            let suffix = "/profile/state"
+            let pfx = topic[0..topic.len() - suffix.len()].clone()
+            if !pfx.is_empty() && !suggested.contains(pfx.clone()) {
+                suggested.push(pfx.clone())
+            }
+        } else if topic.ends_with("/available") {
+            let suffix = "/available"
+            let pfx = topic[0..topic.len() - suffix.len()].clone()
+            if !pfx.is_empty() && !suggested.contains(pfx.clone()) {
+                suggested.push(pfx.clone())
+            }
+        } else if topic.ends_with("/events") {
+            let suffix = "/events"
+            let pfx = topic[0..topic.len() - suffix.len()].clone()
+            if !pfx.is_empty() && !suggested.contains(pfx.clone()) {
+                suggested.push(pfx.clone())
+            }
+        } else if topic.ends_with("/review_alerts/state") {
+            let suffix = "/review_alerts/state"
+            let before = topic[0..topic.len() - suffix.len()].clone()
+            let slash_idx: Option<u64> = try {
+                .Some(std.text.rfind(before, "/")?)
+            } catch {
+                NotFound => .None,
+            }
+            if slash_idx is .Some(idx) {
+                let pfx = before[0..idx].clone()
+                if !pfx.is_empty() && !suggested.contains(pfx.clone()) {
+                    suggested.push(pfx.clone())
+                }
+            }
+        }
+    }
+
+    let selected_prefix = if !clean_prefix.is_empty() {
+        clean_prefix.clone()
+    } else if !suggested.is_empty() {
+        suggested[0].clone()
+    } else {
+        ""
+    }
+    let selected_profile_topic = "${selected_prefix}/profile/state"
+    let selected_availability_topic = "${selected_prefix}/available"
+    let detected_profile: str = ""
+    let detected_availability: str = ""
+    if !selected_prefix.is_empty() {
+        for i in 0..st.topics.len() {
+            let topic = st.topics[i].topic.clone()
+            let preview = st.topics[i].payload_preview.clone()
+            if topic == selected_profile_topic && detected_profile.is_empty() {
+                detected_profile = preview
+            } else if topic == selected_availability_topic && detected_availability.is_empty() {
+                detected_availability = preview
+            }
+        }
+    }
+
+    MqttDiscoverResult {
+        ok: true,
+        broker: broker_text.clone(),
+        suggested_prefixes: suggested,
+        topics: st.topics,
+        detected_profile,
+        detected_availability,
+        error: "",
     }
 }

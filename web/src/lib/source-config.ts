@@ -25,10 +25,14 @@ export interface FrigateDraft {
   kind: "frigate";
   base_url: string;
   go2rtc_url: string;
+  mqtt_broker: string;
+  mqtt_topic_prefix: string;
   correlation_scope: string;
   min_score: number;
   tracked_labels: string[];
+  required_zones: string[];
   known_sub_labels: string[];
+  disarmed_profiles: string[];
   require_alarm_armed: boolean;
   alarm_cache_max_stale_ms: number;
   extra: Record<string, unknown>;
@@ -51,10 +55,14 @@ export interface CustomSourceDraft {
 export type SourceConfigDraft = AlertmanagerDraft | FrigateDraft | CustomSourceDraft;
 
 export const FRIGATE_DEFAULTS = {
+  mqtt_broker: "",
+  mqtt_topic_prefix: "frigate",
   correlation_scope: "perimeter",
   min_score: 0.65,
   tracked_labels: ["person"],
+  required_zones: [],
   known_sub_labels: [],
+  disarmed_profiles: ["disarmed"],
   require_alarm_armed: true,
   alarm_cache_max_stale_ms: 300_000,
 } as const;
@@ -63,10 +71,14 @@ const ALERTMANAGER_KEYS = new Set(["alertmanager_url", "troubleshoot_url", "webh
 const FRIGATE_KEYS = new Set([
   "base_url",
   "go2rtc_url",
+  "mqtt_broker",
+  "mqtt_topic_prefix",
   "correlation_scope",
   "min_score",
   "tracked_labels",
+  "required_zones",
   "known_sub_labels",
+  "disarmed_profiles",
   "require_alarm_armed",
   "alarm_cache_max_stale_ms",
 ]);
@@ -116,10 +128,14 @@ export function emptyFrigateDraft(): FrigateDraft {
     kind: "frigate",
     base_url: "",
     go2rtc_url: "",
+    mqtt_broker: FRIGATE_DEFAULTS.mqtt_broker,
+    mqtt_topic_prefix: FRIGATE_DEFAULTS.mqtt_topic_prefix,
     correlation_scope: FRIGATE_DEFAULTS.correlation_scope,
     min_score: FRIGATE_DEFAULTS.min_score,
     tracked_labels: [...FRIGATE_DEFAULTS.tracked_labels],
+    required_zones: [...FRIGATE_DEFAULTS.required_zones],
     known_sub_labels: [...FRIGATE_DEFAULTS.known_sub_labels],
+    disarmed_profiles: [...FRIGATE_DEFAULTS.disarmed_profiles],
     require_alarm_armed: FRIGATE_DEFAULTS.require_alarm_armed,
     alarm_cache_max_stale_ms: FRIGATE_DEFAULTS.alarm_cache_max_stale_ms,
     extra: {},
@@ -160,10 +176,16 @@ export function parseSourceConfig(sourceType: string, configJson: string): Sourc
         kind: "frigate",
         base_url: str(object.base_url),
         go2rtc_url: str(object.go2rtc_url),
+        mqtt_broker: str(object.mqtt_broker),
+        mqtt_topic_prefix: str(object.mqtt_topic_prefix, FRIGATE_DEFAULTS.mqtt_topic_prefix),
         correlation_scope: str(object.correlation_scope, FRIGATE_DEFAULTS.correlation_scope),
         min_score: Math.min(1, Math.max(0, minScore)),
         tracked_labels: Array.isArray(object.tracked_labels) ? stringList(object.tracked_labels) : [...FRIGATE_DEFAULTS.tracked_labels],
+        required_zones: stringList(object.required_zones),
         known_sub_labels: stringList(object.known_sub_labels),
+        disarmed_profiles: Array.isArray(object.disarmed_profiles)
+          ? stringList(object.disarmed_profiles)
+          : [...FRIGATE_DEFAULTS.disarmed_profiles],
         require_alarm_armed: bool(object.require_alarm_armed, FRIGATE_DEFAULTS.require_alarm_armed),
         alarm_cache_max_stale_ms: Math.max(0, Math.round(num(object.alarm_cache_max_stale_ms, FRIGATE_DEFAULTS.alarm_cache_max_stale_ms))),
         extra: extrasOf(object, FRIGATE_KEYS),
@@ -221,10 +243,14 @@ export function serializeSourceConfig(draft: SourceConfigDraft): string {
       ...draft.extra,
       base_url: draft.base_url.trim(),
       go2rtc_url: draft.go2rtc_url.trim(),
+      mqtt_broker: draft.mqtt_broker.trim(),
+      mqtt_topic_prefix: draft.mqtt_topic_prefix.trim(),
       correlation_scope: draft.correlation_scope.trim(),
       min_score: clampScore(draft.min_score),
       tracked_labels: cleanTags(draft.tracked_labels),
+      required_zones: cleanTags(draft.required_zones),
       known_sub_labels: cleanTags(draft.known_sub_labels),
+      disarmed_profiles: cleanTags(draft.disarmed_profiles),
       require_alarm_armed: draft.require_alarm_armed,
       alarm_cache_max_stale_ms: Math.max(0, Math.round(draft.alarm_cache_max_stale_ms)),
     };
@@ -249,6 +275,8 @@ export type SourceConfigIssueCode =
   | "invalid_url"
   | "http_required"
   | "credentials_not_allowed"
+  | "invalid_mqtt_broker"
+  | "invalid_mqtt_prefix"
   | "out_of_range"
   | "empty_key"
   | "duplicate_key";
@@ -258,6 +286,8 @@ export interface SourceConfigIssues {
   troubleshoot_url?: SourceConfigIssueCode;
   base_url?: SourceConfigIssueCode;
   go2rtc_url?: SourceConfigIssueCode;
+  mqtt_broker?: SourceConfigIssueCode;
+  mqtt_topic_prefix?: SourceConfigIssueCode;
   correlation_scope?: SourceConfigIssueCode;
   min_score?: SourceConfigIssueCode;
   alarm_cache_max_stale_ms?: SourceConfigIssueCode;
@@ -287,6 +317,47 @@ function urlIssue(value: string, options?: { requireHttp?: boolean }): SourceCon
   return undefined;
 }
 
+function isValidPort(port: string): boolean {
+  if (!/^\d+$/.test(port)) return false;
+  const parsed = Number(port);
+  return Number.isInteger(parsed) && parsed >= 1 && parsed <= 65535;
+}
+
+/** Validates the optional Frigate MQTT broker address, mirroring the server's parser. */
+export function mqttBrokerIssue(value: string): SourceConfigIssueCode | undefined {
+  const trimmed = value.trim();
+  if (!trimmed) return undefined;
+  if (trimmed.includes("@")) return "credentials_not_allowed";
+  if (trimmed.length > 256) return "invalid_mqtt_broker";
+  if (/[\s\x00-\x1f\x7f?#]/.test(trimmed)) return "invalid_mqtt_broker";
+  let rest = trimmed;
+  const lower = trimmed.toLowerCase();
+  if (lower.startsWith("mqtt://")) rest = trimmed.slice(7);
+  else if (lower.startsWith("tcp://")) rest = trimmed.slice(6);
+  else if (trimmed.includes("://")) return "invalid_mqtt_broker";
+  if (!rest || rest.includes("/")) return "invalid_mqtt_broker";
+  if (rest.startsWith("[")) {
+    const close = rest.indexOf("]");
+    if (close <= 1) return "invalid_mqtt_broker";
+    const after = rest.slice(close + 1);
+    if (!after) return undefined;
+    if (!after.startsWith(":")) return "invalid_mqtt_broker";
+    return isValidPort(after.slice(1)) ? undefined : "invalid_mqtt_broker";
+  }
+  const colon = rest.indexOf(":");
+  if (colon === -1) return undefined;
+  const host = rest.slice(0, colon);
+  const port = rest.slice(colon + 1);
+  if (!host || port.includes(":") || !isValidPort(port)) return "invalid_mqtt_broker";
+  return undefined;
+}
+
+/** Validates the optional Frigate MQTT topic prefix (no wildcards or whitespace). */
+export function mqttTopicPrefixIssue(value: string): SourceConfigIssueCode | undefined {
+  if (!value) return undefined;
+  return /[#+\s\x00-\x1f\x7f]/.test(value) ? "invalid_mqtt_prefix" : undefined;
+}
+
 export function sourceConfigIssues(draft: SourceConfigDraft): SourceConfigIssues {
   const issues: SourceConfigIssues = {};
   if (draft.kind === "alertmanager") {
@@ -299,6 +370,10 @@ export function sourceConfigIssues(draft: SourceConfigDraft): SourceConfigIssues
     if (!draft.base_url.trim()) issues.base_url = "required";
     else issues.base_url = urlIssue(draft.base_url);
     if (draft.go2rtc_url.trim()) issues.go2rtc_url = urlIssue(draft.go2rtc_url);
+    const brokerIssue = mqttBrokerIssue(draft.mqtt_broker);
+    if (brokerIssue) issues.mqtt_broker = brokerIssue;
+    const prefixIssue = mqttTopicPrefixIssue(draft.mqtt_topic_prefix);
+    if (prefixIssue) issues.mqtt_topic_prefix = prefixIssue;
     if (!draft.correlation_scope.trim()) issues.correlation_scope = "required";
     if (!Number.isFinite(draft.min_score) || draft.min_score < 0 || draft.min_score > 1) issues.min_score = "out_of_range";
     if (!Number.isFinite(draft.alarm_cache_max_stale_ms) || draft.alarm_cache_max_stale_ms < 0) issues.alarm_cache_max_stale_ms = "out_of_range";
@@ -335,10 +410,10 @@ export function sourceConfigSummary(sourceType: string, configJson: string): Sou
     return { primary: draft.alertmanager_url };
   }
   if (draft.kind === "frigate") {
-    return {
-      primary: draft.base_url,
-      detail: draft.tracked_labels.length ? `${draft.tracked_labels.join(", ")} · ≥ ${draft.min_score.toFixed(2)}` : undefined,
-    };
+    const parts: string[] = [];
+    if (draft.mqtt_broker.trim()) parts.push(draft.mqtt_broker.trim());
+    if (draft.tracked_labels.length) parts.push(`${draft.tracked_labels.join(", ")} · ≥ ${draft.min_score.toFixed(2)}`);
+    return parts.length ? { primary: draft.base_url, detail: parts.join(" · ") } : { primary: draft.base_url };
   }
   return {
     primary: draft.display_name || draft.correlation_key_field || draft.default_severity,

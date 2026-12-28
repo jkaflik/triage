@@ -18,6 +18,7 @@ pub struct RuntimeConfig {
     pub watchdog_status_token: str = "",
     pub watchdog_instance_id: str = "primary",
     pub mqtt: MqttClientConfig = MqttClientConfig {},
+    pub mqtt_allowed_hosts: Vec<str> = [],
     pub default_correlation_window_ms: i64 = 900_000,
     pub simulate_push_failure: bool = false,
 }
@@ -78,8 +79,13 @@ pub linear struct Runtime {
     pub last_sse_keepalive_ms: i64,
     pub mqtt_connected: bool,
     pub mqtt_session_id: u64,
+    pub mqtt_config_dirty: bool,
+    pub active_mqtt_broker: str,
+    pub active_mqtt_topic_prefix: str,
+    pub discover_in_flight: bool,
     pub frigate_available: str,
     pub frigate_session_profile: Option<str>,
+    pub pending_mqtt_acks: Vec<MqttAck>,
     pub pending_sse: Vec<LiveEvent>,
     pub recent_dispatches: Vec<DispatchedNotification>,
     pub callback_log: Vec<triage.core.SourceCallback>,
@@ -96,8 +102,13 @@ pub fn Runtime.open(config: RuntimeConfig) -> Runtime needs { std.sys.Fs } fails
         last_sse_keepalive_ms: 0,
         mqtt_connected: false,
         mqtt_session_id: 0u64,
+        mqtt_config_dirty: true,
+        active_mqtt_broker: "",
+        active_mqtt_topic_prefix: "",
+        discover_in_flight: false,
         frigate_available: "unknown",
         frigate_session_profile: .None,
+        pending_mqtt_acks: [],
         pending_sse: [],
         recent_dispatches: [],
         callback_log: [],
@@ -106,7 +117,7 @@ pub fn Runtime.open(config: RuntimeConfig) -> Runtime needs { std.sys.Fs } fails
 }
 
 pub fn Runtime.close(move rt: Runtime) needs { std.sys.Fs } {
-    let Runtime { store, config: _, metrics: m, seq: _, last_heartbeat_ms: _, last_sse_keepalive_ms: _, mqtt_connected: _, mqtt_session_id: _, frigate_available: _, frigate_session_profile: _, pending_sse: _, recent_dispatches: _, callback_log: _ } = rt
+    let Runtime { store, config: _, metrics: m, seq: _, last_heartbeat_ms: _, last_sse_keepalive_ms: _, mqtt_connected: _, mqtt_session_id: _, mqtt_config_dirty: _, active_mqtt_broker: _, active_mqtt_topic_prefix: _, discover_in_flight: _, frigate_available: _, frigate_session_profile: _, pending_mqtt_acks: _, pending_sse: _, recent_dispatches: _, callback_log: _ } = rt
     triage.store.Store.close(move store)
     ServerMetrics.close(move m)
 }
