@@ -4,23 +4,40 @@ import {
   DEFAULT_MODEM_PORT,
   DEFAULT_POLL_INTERVAL_SEC,
   DEFAULT_TEST_PREFIX,
+  MIKROTIK_DEFAULT_USERNAME,
+  MIKROTIK_SMS_POLICIES,
   SMS_MODES,
   buildDestinationCreateBody,
   buildDestinationToggleBody,
   buildDestinationUpdateBody,
+  buildMikrotikPermissionCommands,
+  buildMikrotikProbeInput,
+  buildMikrotikProvisionInput,
   buildSmsConfigInput,
   buildSmsTestHttpBody,
   buildSmsTestRequest,
+  canReuseMikrotikSavedSecret,
   destinationIdFor,
   draftFromDestination,
+  emptyMikrotikProvisionForm,
   emptySmsDraft,
   hasCredentialContextChanged,
   isDestinationGuarded,
+  isValidMikrotikAccountName,
+  isValidMikrotikAllowedAddress,
+  isValidMikrotikGroupName,
+  isValidMikrotikPassword,
+  mikrotikDetectedPorts,
+  mikrotikProbeWarnings,
+  mikrotikProvisionErrorKey,
+  mikrotikWarningKey,
   modeMeta,
+  normalizeMikrotikGatewayBase,
   pathsReferencingDestination,
   smsEndpointSummary,
   smsInputFromView,
   smsModeFields,
+  validateMikrotikProvision,
   validateSmsDraft,
   type SmsFormDraft,
 } from "./destinations";
@@ -529,5 +546,283 @@ describe("SMS destination model", () => {
       message: "Hello",
     });
     expect(buildSmsTestHttpBody("+15550100", "Hi")).not.toHaveProperty("destination_id");
+  });
+});
+
+describe("MikroTik RouterOS discovery and provisioning model", () => {
+  const routerDestination = destination({
+    id: "sms-router",
+    sms: {
+      ...destination().sms,
+      mode: "mikrotik_routeros",
+      gateway_url: "http://192.0.2.1",
+      auth_username: "triage-sms",
+      has_auth_secret: true,
+      modem_port: "lte1",
+    },
+  });
+  const routerDraft = (over: Partial<SmsFormDraft> = {}): SmsFormDraft => ({
+    ...draftFromDestination(routerDestination),
+    ...over,
+  });
+
+  it("validates RouterOS account names, passwords and address restrictions", () => {
+    expect(isValidMikrotikAccountName("triage-sms")).toBe(true);
+    expect(isValidMikrotikAccountName("a")).toBe(true);
+    expect(isValidMikrotikAccountName("-bad")).toBe(false);
+    expect(isValidMikrotikAccountName("bad-")).toBe(false);
+    expect(isValidMikrotikAccountName("bad name")).toBe(false);
+    expect(isValidMikrotikAccountName("bad/name")).toBe(false);
+    expect(isValidMikrotikAccountName("a".repeat(65))).toBe(false);
+
+    expect(isValidMikrotikGroupName("triage-sms")).toBe(true);
+    expect(isValidMikrotikGroupName("read")).toBe(false);
+    expect(isValidMikrotikGroupName("WRITE")).toBe(false);
+    expect(isValidMikrotikGroupName("full")).toBe(false);
+
+    expect(isValidMikrotikPassword("strong-pass-123")).toBe(true);
+    expect(isValidMikrotikPassword("short")).toBe(false);
+    expect(isValidMikrotikPassword("bad\npass-123")).toBe(false);
+    expect(isValidMikrotikPassword("a".repeat(129))).toBe(false);
+
+    expect(isValidMikrotikAllowedAddress("")).toBe(true);
+    expect(isValidMikrotikAllowedAddress("192.0.2.10/32")).toBe(true);
+    expect(isValidMikrotikAllowedAddress("2001:db8::/64")).toBe(true);
+    expect(isValidMikrotikAllowedAddress("::ffff:192.0.2.1/128")).toBe(true);
+    expect(isValidMikrotikAllowedAddress("192.0.2.10/32,192.0.2.11/32")).toBe(true);
+    expect(isValidMikrotikAllowedAddress("192.0.2.10/32,2001:db8::/64")).toBe(true);
+    expect(isValidMikrotikAllowedAddress("192.0.2.10/32; rm")).toBe(false);
+    expect(isValidMikrotikAllowedAddress("not an ip")).toBe(false);
+    expect(isValidMikrotikAllowedAddress("999.999.999.999/99")).toBe(false);
+    expect(isValidMikrotikAllowedAddress("192.0.2.10/33")).toBe(false);
+    expect(isValidMikrotikAllowedAddress("2001:db8::/129")).toBe(false);
+    expect(isValidMikrotikAllowedAddress(",,,")).toBe(false);
+    expect(isValidMikrotikAllowedAddress("deadbeef")).toBe(false);
+    expect(isValidMikrotikAllowedAddress("192.0.2.10/32,")).toBe(false);
+    expect(isValidMikrotikAllowedAddress("192.0.2.10/32, 192.0.2.11/32")).toBe(false);
+    expect(isValidMikrotikAllowedAddress("192.0.2.010/32")).toBe(false);
+    expect(isValidMikrotikAllowedAddress("1:2:3:4:5:6:7:8:9")).toBe(false);
+    expect(isValidMikrotikAllowedAddress("1:::2")).toBe(false);
+    expect(isValidMikrotikAllowedAddress("::1::2")).toBe(false);
+  });
+
+  it("builds least-privilege RouterOS terminal commands with safe placeholders", () => {
+    expect(MIKROTIK_SMS_POLICIES).toBe("read,write,test,api,rest-api");
+    expect(MIKROTIK_DEFAULT_USERNAME).toBe("triage-sms");
+    const commands = buildMikrotikPermissionCommands("triage-sms", "lte2");
+    expect(commands.split("\n")).toEqual([
+      "/user/group/add name=triage-sms policy=read,write,test,api,rest-api",
+      '/user/add name=triage-sms group=triage-sms password="<strong-password>" address=192.0.2.10/32',
+      '/tool/sms/set port=lte2 receive-enabled=yes polling=yes allowed-number="" auto-erase=no',
+    ]);
+    // Invalid draft values must never be injected into the snippet.
+    const fallback = buildMikrotikPermissionCommands("bad name\nrm", "bad port");
+    expect(fallback).toContain("name=triage-sms");
+    expect(fallback).toContain("port=lte1");
+    expect(fallback).not.toContain("bad name");
+    // Reserved built-in group names are never used as the group in the copied commands.
+    const defaults = buildMikrotikPermissionCommands("triage-sms", "lte1");
+    for (const reserved of ["read", "write", "full"]) {
+      expect(buildMikrotikPermissionCommands(reserved, "lte1")).toBe(defaults);
+    }
+  });
+
+  it("reuses a saved RouterOS secret only for the same URL and username", () => {
+    const draft = routerDraft({ auth_secret: "" });
+    expect(canReuseMikrotikSavedSecret(draft, routerDestination)).toBe(true);
+    expect(buildMikrotikProbeInput(draft, routerDestination)).toEqual({
+      gateway_url: "http://192.0.2.1",
+      auth_username: "triage-sms",
+      auth_secret: "",
+      modem_port: "lte1",
+      use_saved_secret: true,
+      destination_id: "sms-router",
+    });
+
+    expect(buildMikrotikProbeInput({ ...draft, auth_secret: "entered" }, routerDestination)).toEqual({
+      gateway_url: "http://192.0.2.1",
+      auth_username: "triage-sms",
+      auth_secret: "entered",
+      modem_port: "lte1",
+    });
+
+    for (const changed of [
+      { gateway_url: "http://192.0.2.2" },
+      { auth_username: "other-user" },
+      { has_auth_secret: false },
+    ]) {
+      const next = { ...draft, ...changed };
+      expect(canReuseMikrotikSavedSecret(next, routerDestination)).toBe(false);
+      expect(buildMikrotikProbeInput(next, routerDestination)).toBeNull();
+    }
+    expect(buildMikrotikProbeInput({ ...draft, auth_secret: "" }, null)).toBeNull();
+    expect(buildMikrotikProbeInput({ ...draft, auth_secret: "" }, destination())).toBeNull();
+    expect(canReuseMikrotikSavedSecret(draft, destination())).toBe(false);
+
+    expect(
+      buildMikrotikProbeInput({
+        ...routerDraft(),
+        gateway_url: "http://192.0.2.1?foo=bar",
+      }),
+    ).toBeNull();
+    expect(buildMikrotikProbeInput({ ...routerDraft(), gateway_url: "" })).toBeNull();
+    expect(buildMikrotikProbeInput({ ...routerDraft(), auth_username: "" })).toBeNull();
+    expect(
+      buildMikrotikProbeInput({ ...routerDraft({ auth_secret: "secret" }), modem_port: "" }),
+    ).toMatchObject({ modem_port: DEFAULT_MODEM_PORT });
+  });
+
+  it("prefills and validates the provisioning form", () => {
+    const form = emptyMikrotikProvisionForm(routerDraft());
+    expect(form).toMatchObject({
+      admin_username: "admin",
+      admin_password: "",
+      username: "triage-sms",
+      password: "",
+      group_name: "triage-sms",
+      allowed_address: "",
+      configure_sms: true,
+      enable_receive: true,
+      enable_polling: true,
+      auto_erase: false,
+      overwrite: false,
+    });
+    expect(emptyMikrotikProvisionForm({ auth_username: "admin" }).username).toBe("triage-sms");
+    expect(emptyMikrotikProvisionForm({ auth_username: "ops-sms" })).toMatchObject({
+      username: "ops-sms",
+      group_name: "ops-sms",
+    });
+
+    const input = buildMikrotikProvisionInput({ gateway_url: " http://192.0.2.1 ", modem_port: "" }, {
+      ...form,
+      admin_username: " ",
+      admin_password: "admin-pass",
+      username: " triage-sms ",
+      password: "  new-secret-1  ",
+      group_name: " triage-sms ",
+      allowed_address: " 192.0.2.10/32 ",
+      overwrite: true,
+    });
+    expect(input).toEqual({
+      gateway_url: "http://192.0.2.1",
+      admin_username: "admin",
+      admin_password: "admin-pass",
+      username: "triage-sms",
+      password: "new-secret-1",
+      group_name: "triage-sms",
+      allowed_address: "192.0.2.10/32",
+      modem_port: "lte1",
+      configure_sms: true,
+      enable_receive: true,
+      enable_polling: true,
+      auto_erase: false,
+      overwrite: true,
+    });
+
+    const validDraft = { gateway_url: "http://192.0.2.1", modem_port: "lte1" };
+    const validForm = { ...form, admin_password: "admin-pass" };
+    expect(validateMikrotikProvision(validDraft, validForm)).toEqual({});
+    expect(
+      validateMikrotikProvision({ gateway_url: "", modem_port: "bad port" }, { ...form, admin_username: "" }),
+    ).toMatchObject({
+      gateway_url: "required",
+      admin_username: "required",
+      admin_password: "required",
+      modem_port: "invalid",
+    });
+    expect(
+      validateMikrotikProvision({ gateway_url: "http://192.0.2.1?x=1", modem_port: "lte1" }, validForm),
+    ).toEqual({ gateway_url: "invalid" });
+    expect(validateMikrotikProvision(validDraft, { ...validForm, admin_username: "a".repeat(129) })).toEqual({
+      admin_username: "invalid",
+    });
+    expect(validateMikrotikProvision(validDraft, { ...validForm, admin_password: "bad\npass" })).toEqual({
+      admin_password: "invalid",
+    });
+    expect(validateMikrotikProvision(validDraft, { ...validForm, username: "admin" })).toEqual({
+      username: "same_as_admin",
+    });
+    expect(validateMikrotikProvision(validDraft, { ...validForm, username: "bad name" })).toEqual({
+      username: "invalid",
+    });
+    expect(validateMikrotikProvision(validDraft, { ...validForm, password: "short" })).toEqual({
+      password: "invalid",
+    });
+    expect(validateMikrotikProvision(validDraft, { ...validForm, group_name: "full" })).toEqual({
+      group_name: "reserved",
+    });
+    expect(validateMikrotikProvision(validDraft, { ...validForm, group_name: "bad/group" })).toEqual({
+      group_name: "invalid",
+    });
+    expect(validateMikrotikProvision(validDraft, { ...validForm, allowed_address: "bad;ip" })).toEqual({
+      allowed_address: "invalid",
+    });
+    expect(
+      validateMikrotikProvision(
+        { gateway_url: "http://192.0.2.1", modem_port: "bad port" },
+        { ...validForm, configure_sms: false },
+      ),
+    ).toEqual({});
+  });
+
+  it("orders detected ports and maps warning and error codes", () => {
+    expect(
+      mikrotikDetectedPorts({
+        ok: true,
+        lte_ports: ["lte2", "lte1"],
+        port_names: ["ether1", "lte2", "usb1", "wlan1"],
+        suggested_port: "lte1",
+        sms_port: "lte2",
+      }),
+    ).toEqual(["lte2", "lte1", "usb1"]);
+    expect(
+      mikrotikDetectedPorts({ ok: true, lte_ports: [], port_names: [], suggested_port: "", sms_port: "usb0" }),
+    ).toEqual(["usb0"]);
+    expect(
+      mikrotikDetectedPorts({ ok: false, lte_ports: ["lte1"], port_names: [], suggested_port: "lte1", sms_port: "" }),
+    ).toEqual([]);
+    expect(mikrotikDetectedPorts(null)).toEqual([]);
+
+    expect(mikrotikWarningKey("no_lte_interface")).toBe("destinations.mikrotikWarningNoLte");
+    expect(mikrotikWarningKey("polling_unsupported_routeros")).toBe(
+      "destinations.mikrotikWarningPollingUnsupported",
+    );
+    expect(mikrotikWarningKey("something_else")).toBeNull();
+    expect(mikrotikProvisionErrorKey("user_exists")).toBe("destinations.mikrotikProvisionErrUserExists");
+    expect(mikrotikProvisionErrorKey("group_policy_mismatch")).toBe(
+      "destinations.mikrotikProvisionErrGroupPolicyMismatch",
+    );
+    expect(mikrotikProvisionErrorKey("verification_failed")).toBe(
+      "destinations.mikrotikProvisionErrVerification",
+    );
+    expect(mikrotikProvisionErrorKey("unknown")).toBeNull();
+  });
+
+  it("recomputes port-dependent probe warnings and normalizes gateway bases", () => {
+    const base = {
+      ok: true,
+      warnings: ["no_lte_interface", "port_not_found", "sms_port_mismatch"],
+      lte_ports: ["lte1"],
+      port_names: ["ether1", "lte1"],
+      sms_port: "lte1",
+    };
+    expect(mikrotikProbeWarnings(base, "lte1")).toEqual(["no_lte_interface"]);
+    expect(mikrotikProbeWarnings(base, "lte2")).toEqual([
+      "no_lte_interface",
+      "port_not_found",
+      "sms_port_mismatch",
+    ]);
+    expect(mikrotikProbeWarnings({ ...base, lte_ports: [], port_names: [] }, "lte9")).toEqual([
+      "no_lte_interface",
+      "sms_port_mismatch",
+    ]);
+    expect(mikrotikProbeWarnings({ ...base, sms_port: "" }, "lte1")).toEqual(["no_lte_interface"]);
+    expect(mikrotikProbeWarnings({ ...base, ok: false }, "lte2")).toEqual(["no_lte_interface"]);
+
+    expect(normalizeMikrotikGatewayBase("https://router.example.com/rest/tool/sms/send")).toBe(
+      "https://router.example.com",
+    );
+    expect(normalizeMikrotikGatewayBase("http://192.0.2.1/gw/rest/")).toBe("http://192.0.2.1/gw");
+    expect(normalizeMikrotikGatewayBase("http://192.0.2.1///")).toBe("http://192.0.2.1");
   });
 });

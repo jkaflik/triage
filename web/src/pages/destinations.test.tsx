@@ -76,6 +76,29 @@ describe("destination mode fields", () => {
     expect(html).not.toContain("Clear saved secret");
   });
 
+  it("explains RouterOS permissions, discovery and optional provisioning", () => {
+    const html = render("mikrotik_routeros", { auth_username: "triage-sms", modem_port: "lte2" });
+    expect(html).toContain("Required RouterOS permissions");
+    for (const policy of ["read", "write", "test", "api", "rest-api"]) {
+      expect(html).toContain(`>${policy}<`);
+    }
+    expect(html).toContain(
+      "/user/group/add name=triage-sms policy=read,write,test,api,rest-api",
+    );
+    expect(html).toContain(
+      '/user/add name=triage-sms group=triage-sms password=&quot;&lt;strong-password&gt;&quot; address=192.0.2.10/32',
+    );
+    expect(html).toContain(
+      '/tool/sms/set port=lte2 receive-enabled=yes polling=yes allowed-number=&quot;&quot; auto-erase=no',
+    );
+    expect(html).toContain("incidents:write");
+    expect(html).toContain("Test connection &amp; discover");
+    expect(html).toContain("Provision router automatically");
+    expect(html).toContain("RouterOS admin password (not stored)");
+    expect(html).toContain("Also configure /tool/sms");
+    expect(html).toContain("New RouterOS username");
+  });
+
   it("does not offer to clear a saved secret for RouterOS destinations", () => {
     const html = render("mikrotik_routeros", { auth_username: "triage", has_auth_secret: true });
     expect(html).toContain("Saved — leave blank to keep.");

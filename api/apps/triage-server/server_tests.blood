@@ -8415,3 +8415,445 @@ test "RouterOS SMS poller keeps failed deletes in seen cache and retries with ba
         }
     }
 }
+
+priv fn mikrotik_provision_stub_routes(
+    version: str,
+    groups_body: str,
+    users_body: str,
+    sms_body: str,
+) -> Vec<http.StubRoute> {
+    let resource_body = "{\"version\":${std.json.encode(version)}}"
+    let routes: Vec<http.StubRoute> = [
+        http.StubRoute {
+            method: .Some(.Get),
+            matcher: .Exact { path: "/rest/system/resource" },
+            reply: .Ok { status: 200u16, body: std.bytes.of_str(resource_body) },
+        },
+        http.StubRoute {
+            method: .Some(.Get),
+            matcher: .Exact { path: "/rest/user/group" },
+            reply: .Ok { status: 200u16, body: std.bytes.of_str(groups_body) },
+        },
+        http.StubRoute {
+            method: .Some(.Get),
+            matcher: .Exact { path: "/rest/user" },
+            reply: .Ok { status: 200u16, body: std.bytes.of_str(users_body) },
+        },
+        http.StubRoute {
+            method: .Some(.Post),
+            matcher: .Exact { path: "/rest/user/group/add" },
+            reply: .Ok { status: 200u16, body: std.bytes.of_str("{}") },
+        },
+        http.StubRoute {
+            method: .Some(.Post),
+            matcher: .Exact { path: "/rest/user/add" },
+            reply: .Ok { status: 200u16, body: std.bytes.of_str("{}") },
+        },
+        http.StubRoute {
+            method: .Some(.Post),
+            matcher: .Exact { path: "/rest/user/set" },
+            reply: .Ok { status: 200u16, body: std.bytes.of_str("{}") },
+        },
+        http.StubRoute {
+            method: .Some(.Post),
+            matcher: .Exact { path: "/rest/tool/sms/set" },
+            reply: .Ok { status: 200u16, body: std.bytes.of_str("{}") },
+        },
+        http.StubRoute {
+            method: .Some(.Get),
+            matcher: .Exact { path: "/rest/tool/sms" },
+            reply: .Ok { status: 200u16, body: std.bytes.of_str(sms_body) },
+        },
+    ]
+    routes
+}
+
+test "RouterOS probe and provisioning HTTP endpoints" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-srv-mikrotik-probe-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+        let t0: i64 = 1_767_500_000_000
+        let rt = Runtime.open(test_config(db_path))?
+        let mtx = std.sync.Mutex.new(move rt)
+        defer {
+            let inner = std.sync.Mutex.into_inner(move mtx)
+            Runtime.close(move inner)
+        }
+        mtx.with { mut rt =>
+            rt.store.upsert_destination(triage.store.DestinationRecord {
+                id: "sms-mikrotik",
+                kind: "hardware_sms",
+                name: "MikroTik LTE",
+                enabled: true,
+                config_json: std.json.encode(SmsDestinationConfigStored {
+                    mode: "mikrotik_routeros",
+                    gateway_url: "http://192.0.2.1",
+                    auth_username: "triage",
+                    auth_secret: "saved-secret",
+                    modem_port: "lte1",
+                    request_delivery_report: false,
+                    poll_inbox: false,
+                    poll_interval_sec: 15u32,
+                }),
+                updated_at_ms: t0,
+            })?
+        }
+
+        let sms_json = "[{\"port\":\"lte1\",\"receive-enabled\":\"true\",\"polling\":\"true\",\"auto-erase\":\"false\",\"status\":\"running\",\"allowed-number\":\"\"}]"
+        let get_routes: Vec<http.StubRoute> = [
+            http.StubRoute {
+                method: .Some(.Get),
+                matcher: .Exact { path: "/rest/system/resource" },
+                reply: .Ok { status: 200u16, body: std.bytes.of_str("{\"version\":\"7.16.2 (stable)\"}") },
+            },
+            http.StubRoute {
+                method: .Some(.Get),
+                matcher: .Exact { path: "/rest/interface/lte" },
+                reply: .Ok { status: 200u16, body: std.bytes.of_str("[{\"name\":\"lte1\"}]") },
+            },
+            http.StubRoute {
+                method: .Some(.Get),
+                matcher: .Exact { path: "/rest/port" },
+                reply: .Ok { status: 200u16, body: std.bytes.of_str("[{\"name\":\"ether1\"},{\"name\":\"lte1\"}]") },
+            },
+            http.StubRoute {
+                method: .Some(.Get),
+                matcher: .Exact { path: "/rest/tool/sms" },
+                reply: .Ok { status: 200u16, body: std.bytes.of_str(sms_json) },
+            },
+            http.StubRoute {
+                method: .Some(.Get),
+                matcher: .Exact { path: "/rest/user/group" },
+                reply: .Ok { status: 200u16, body: std.bytes.of_str("[{\"name\":\"read\"},{\"name\":\"write\"},{\"name\":\"full\"}]") },
+            },
+            http.StubRoute {
+                method: .Some(.Get),
+                matcher: .Exact { path: "/rest/user" },
+                reply: .Ok { status: 200u16, body: std.bytes.of_str("[]") },
+            },
+            http.StubRoute {
+                method: .Some(.Post),
+                matcher: .Exact { path: "/rest/user/group/add" },
+                reply: .Ok { status: 200u16, body: std.bytes.of_str("{}") },
+            },
+            http.StubRoute {
+                method: .Some(.Post),
+                matcher: .Exact { path: "/rest/user/add" },
+                reply: .Ok { status: 200u16, body: std.bytes.of_str("{}") },
+            },
+            http.StubRoute {
+                method: .Some(.Post),
+                matcher: .Exact { path: "/rest/tool/sms/set" },
+                reply: .Ok { status: 200u16, body: std.bytes.of_str("{}") },
+            },
+        ]
+        let stub_cfg = http.ClientStubConfig { routes: get_routes }
+
+        provide {
+            http.Client.Stub(move stub_cfg),
+            http.SseHub.None,
+            std.tasks.PoolTasks,
+            PrometheusQueryState.Empty,
+            TriageExchange(mtx),
+        } {
+            let srv = http.TestServer.new()?
+
+            // Missing config:write scope is denied.
+            let r_forb = srv.call(
+                http.TestReq.post("/api/destinations/mikrotik/probe")
+                    .bearer("tok-responder")
+                    .body_json("{\"gateway_url\":\"http://192.0.2.1\",\"auth_username\":\"triage\",\"auth_secret\":\"secret\"}")
+            )
+            assert r_forb.status == 403u16
+
+            // Invalid URLs, JSON and reserved build-in group names are rejected.
+            let r_bad_url = srv.call(
+                http.TestReq.post("/api/destinations/mikrotik/probe")
+                    .bearer("tok-admin")
+                    .body_json("{\"gateway_url\":\"http://192.0.2.1?x=1\",\"auth_username\":\"triage\",\"auth_secret\":\"secret\"}")
+            )
+            assert r_bad_url.status == 400u16
+            let r_bad_json = srv.call(
+                http.TestReq.post("/api/destinations/mikrotik/probe")
+                    .bearer("tok-admin")
+                    .body_json("{")
+            )
+            assert r_bad_json.status == 400u16
+            let r_reserved = srv.call(
+                http.TestReq.post("/api/destinations/mikrotik/provision")
+                    .bearer("tok-admin")
+                    .body_json("{\"gateway_url\":\"http://192.0.2.1\",\"admin_username\":\"admin\",\"admin_password\":\"admin-pass\",\"username\":\"triage-sms\",\"group_name\":\"read\"}")
+            )
+            assert r_reserved.status == 400u16
+            let r_no_admin_pw = srv.call(
+                http.TestReq.post("/api/destinations/mikrotik/provision")
+                    .bearer("tok-admin")
+                    .body_json("{\"gateway_url\":\"http://192.0.2.1\",\"admin_username\":\"admin\",\"admin_password\":\"\",\"username\":\"triage-sms\",\"group_name\":\"triage-sms\"}")
+            )
+            assert r_no_admin_pw.status == 400u16
+
+            // Explicit-credential probe discovers version, LTE interface and SMS state.
+            let r_probe = srv.call(
+                http.TestReq.post("/api/destinations/mikrotik/probe")
+                    .bearer("tok-admin")
+                    .body_json("{\"gateway_url\":\"http://192.0.2.1\",\"auth_username\":\"triage\",\"auth_secret\":\"secret\",\"modem_port\":\"lte1\"}")
+            )
+            assert r_probe.status == 200u16
+            let probe_body = body_str(r_probe)
+            assert !probe_body.contains("secret")
+            let probe = std.json.decode<MikrotikProbeResult>(probe_body)?
+            assert probe.ok
+            assert probe.routeros_version == "7.16.2 (stable)"
+            assert probe.lte_ports == ["lte1"]
+            assert probe.suggested_port == "lte1"
+            assert probe.sms_port == "lte1"
+            assert probe.sms_receive_enabled
+            assert probe.sms_polling_enabled
+            assert !probe.sms_auto_erase
+            assert probe.warnings.len() == 0u64
+
+            // A port mismatch is reported as a warning, not a failed probe.
+            let r_probe_warn = srv.call(
+                http.TestReq.post("/api/destinations/mikrotik/probe")
+                    .bearer("tok-admin")
+                    .body_json("{\"gateway_url\":\"http://192.0.2.1\",\"auth_username\":\"triage\",\"auth_secret\":\"secret\",\"modem_port\":\"lte2\"}")
+            )
+            assert r_probe_warn.status == 200u16
+            let warn_probe = std.json.decode<MikrotikProbeResult>(body_str(r_probe_warn))?
+            assert warn_probe.ok
+            assert warn_probe.warnings.contains("port_not_found")
+            assert warn_probe.warnings.contains("sms_port_mismatch")
+
+            // Saved secret is reused only for the exact saved endpoint and username.
+            let r_saved = srv.call(
+                http.TestReq.post("/api/destinations/mikrotik/probe")
+                    .bearer("tok-admin")
+                    .body_json("{\"gateway_url\":\"http://192.0.2.1\",\"auth_username\":\"triage\",\"auth_secret\":\"\",\"use_saved_secret\":true,\"destination_id\":\"sms-mikrotik\",\"modem_port\":\"lte1\"}")
+            )
+            assert r_saved.status == 200u16
+            let saved_probe = std.json.decode<MikrotikProbeResult>(body_str(r_saved))?
+            assert saved_probe.ok
+            let r_saved_url = srv.call(
+                http.TestReq.post("/api/destinations/mikrotik/probe")
+                    .bearer("tok-admin")
+                    .body_json("{\"gateway_url\":\"http://192.0.2.9\",\"auth_username\":\"triage\",\"auth_secret\":\"\",\"use_saved_secret\":true,\"destination_id\":\"sms-mikrotik\"}")
+            )
+            assert r_saved_url.status == 400u16
+            assert body_str(r_saved_url).contains("different RouterOS endpoint")
+            let r_saved_user = srv.call(
+                http.TestReq.post("/api/destinations/mikrotik/probe")
+                    .bearer("tok-admin")
+                    .body_json("{\"gateway_url\":\"http://192.0.2.1\",\"auth_username\":\"other\",\"auth_secret\":\"\",\"use_saved_secret\":true,\"destination_id\":\"sms-mikrotik\"}")
+            )
+            assert r_saved_user.status == 400u16
+            assert body_str(r_saved_user).contains("different RouterOS username")
+
+            // Provisioning creates the group and user, configures /tool/sms, returns the generated
+            // password once, and never echoes the admin password.
+            http.ClientStubCtrl.clear_requests()
+            let r_prov = srv.call(
+                http.TestReq.post("/api/destinations/mikrotik/provision")
+                    .bearer("tok-admin")
+                    .body_json("{\"gateway_url\":\"http://192.0.2.1\",\"admin_username\":\"admin\",\"admin_password\":\"admin-pass\",\"username\":\"triage-sms\",\"password\":\"\",\"group_name\":\"triage-sms\",\"allowed_address\":\"192.0.2.10/32\",\"modem_port\":\"lte1\",\"configure_sms\":true,\"enable_receive\":true,\"enable_polling\":true,\"auto_erase\":false,\"overwrite\":false}")
+            )
+            assert r_prov.status == 200u16
+            let prov_body = body_str(r_prov)
+            assert !prov_body.contains("admin-pass")
+            let prov = std.json.decode<MikrotikProvisionResult>(prov_body)?
+            assert prov.ok
+            assert prov.username == "triage-sms"
+            assert prov.group_name == "triage-sms"
+            assert prov.password_generated
+            assert prov.password.len() == 32u64
+            assert prov.routeros_version == "7.16.2 (stable)"
+            assert prov.group_created
+            assert prov.user_created
+            assert !prov.user_updated
+            assert prov.sms_configured
+            assert prov.sms_polling_supported
+            assert prov.warnings.len() == 0u64
+
+            let reqs = http.ClientStubCtrl.requests()
+            let post_count: u64 = 0u64
+            for r in reqs {
+                if r.method == .Post {
+                    post_count = post_count + 1u64
+                    let body_text = match r.body {
+                        .Json { data } | .Text { data } => data.clone(),
+                        .Bytes { data } => std.text.from_utf8_lossy(data),
+                        .Empty => "",
+                    }
+                    assert !body_text.contains("admin-pass")
+                    if r.url.ends_with("/rest/user/group/add") {
+                        assert body_text.contains("\"name\":\"triage-sms\"")
+                        assert body_text.contains("\"policy\":\"read,write,test,api,rest-api\"")
+                    } else if r.url.ends_with("/rest/user/add") {
+                        assert body_text.contains("\"group\":\"triage-sms\"")
+                        assert body_text.contains("\"address\":\"192.0.2.10/32\"")
+                        assert body_text.contains("\"password\":")
+                    } else if r.url.ends_with("/rest/tool/sms/set") {
+                        assert body_text.contains("\"port\":\"lte1\"")
+                        assert body_text.contains("\"receive-enabled\":\"yes\"")
+                        assert body_text.contains("\"polling\":\"yes\"")
+                        assert body_text.contains("\"auto-erase\":\"no\"")
+                    } else {
+                        assert false
+                    }
+                }
+            }
+            assert post_count == 3u64
+
+            let valid_sms_json = "[{\"port\":\"lte1\",\"receive-enabled\":\"true\",\"polling\":\"true\",\"auto-erase\":\"false\",\"status\":\"running\"}]"
+            let provision_json = std.json.encode(MikrotikProvisionInput {
+                gateway_url: "http://192.0.2.1",
+                admin_password: "admin-pass",
+                overwrite: true,
+                ..MikrotikProvisionInput {}
+            })
+
+            // Existing groups with excessive or missing policies are rejected before any POST.
+            let excessive_groups = "[{\"name\":\"triage-sms\",\"policy\":\"read,write,test,api,rest-api,policy\"}]"
+            let missing_groups = "[{\"name\":\"triage-sms\",\"policy\":\"read,write,api,rest-api\"}]"
+            for groups_body in [excessive_groups, missing_groups] {
+                http.ClientStubCtrl.clear_routes()
+                for route in mikrotik_provision_stub_routes("7.16.2 (stable)", groups_body, "[]", valid_sms_json) {
+                    http.ClientStubCtrl.add_route(route)
+                }
+                http.ClientStubCtrl.clear_requests()
+                let r_policy = srv.call(
+                    http.TestReq.post("/api/destinations/mikrotik/provision")
+                        .bearer("tok-admin")
+                        .body_json(provision_json)
+                )
+                assert r_policy.status == 200u16
+                let policy_res = std.json.decode<MikrotikProvisionResult>(body_str(r_policy))?
+                assert !policy_res.ok
+                assert policy_res.error_code == "group_policy_mismatch"
+                assert policy_res.password == ""
+                let policy_reqs = http.ClientStubCtrl.requests()
+                for req in policy_reqs {
+                    assert req.method != .Post
+                }
+            }
+
+            // Matching existing group + existing user with overwrite updates the user and keeps the group.
+            http.ClientStubCtrl.clear_routes()
+            let matching_groups = "[{\"name\":\"triage-sms\",\"policy\":\"read,write,test,api,rest-api\"}]"
+            for route in mikrotik_provision_stub_routes("7.16.2 (stable)", matching_groups, "[{\"name\":\"triage-sms\"}]", valid_sms_json) {
+                http.ClientStubCtrl.add_route(route)
+            }
+            http.ClientStubCtrl.clear_requests()
+            let update_json = std.json.encode(MikrotikProvisionInput {
+                gateway_url: "http://192.0.2.1",
+                admin_password: "admin-pass",
+                password: "explicit-secret-1",
+                overwrite: true,
+                ..MikrotikProvisionInput {}
+            })
+            let r_update = srv.call(
+                http.TestReq.post("/api/destinations/mikrotik/provision")
+                    .bearer("tok-admin")
+                    .body_json(update_json)
+            )
+            assert r_update.status == 200u16
+            let update_res = std.json.decode<MikrotikProvisionResult>(body_str(r_update))?
+            assert update_res.ok
+            assert !update_res.group_created
+            assert !update_res.user_created
+            assert update_res.user_updated
+            assert update_res.password == ""
+            assert update_res.warnings.contains("group_existing_unchanged")
+            let update_reqs = http.ClientStubCtrl.requests()
+            let user_set_count: u64 = 0u64
+            for req in update_reqs {
+                if req.method == .Post && req.url.ends_with("/rest/user/set") {
+                    user_set_count = user_set_count + 1u64
+                    let body_text = match req.body {
+                        .Json { data } | .Text { data } => data.clone(),
+                        .Bytes { data } => std.text.from_utf8_lossy(data),
+                        .Empty => "",
+                    }
+                    assert body_text.contains("\"numbers\":\"triage-sms\"")
+                }
+            }
+            assert user_set_count == 1u64
+
+            // Malformed upstream group/user/SMS responses fail closed instead of pretending success.
+            http.ClientStubCtrl.clear_routes()
+            for route in mikrotik_provision_stub_routes("7.16.2 (stable)", "<html>login</html>", "[]", valid_sms_json) {
+                http.ClientStubCtrl.add_route(route)
+            }
+            let r_bad_groups = srv.call(
+                http.TestReq.post("/api/destinations/mikrotik/provision")
+                    .bearer("tok-admin")
+                    .body_json(provision_json.clone())
+            )
+            let bad_groups_res = std.json.decode<MikrotikProvisionResult>(body_str(r_bad_groups))?
+            assert !bad_groups_res.ok
+            assert bad_groups_res.error_code == "group_lookup_failed"
+            assert bad_groups_res.password == ""
+
+            http.ClientStubCtrl.clear_routes()
+            for route in mikrotik_provision_stub_routes("7.16.2 (stable)", "[]", "{\"error\":500}", valid_sms_json) {
+                http.ClientStubCtrl.add_route(route)
+            }
+            let r_bad_users = srv.call(
+                http.TestReq.post("/api/destinations/mikrotik/provision")
+                    .bearer("tok-admin")
+                    .body_json(provision_json.clone())
+            )
+            let bad_users_res = std.json.decode<MikrotikProvisionResult>(body_str(r_bad_users))?
+            assert !bad_users_res.ok
+            assert bad_users_res.error_code == "user_lookup_failed"
+
+            http.ClientStubCtrl.clear_routes()
+            for route in mikrotik_provision_stub_routes("7.16.2 (stable)", "[]", "[]", "{}") {
+                http.ClientStubCtrl.add_route(route)
+            }
+            let r_bad_verify = srv.call(
+                http.TestReq.post("/api/destinations/mikrotik/provision")
+                    .bearer("tok-admin")
+                    .body_json(provision_json.clone())
+            )
+            let bad_verify_res = std.json.decode<MikrotikProvisionResult>(body_str(r_bad_verify))?
+            assert !bad_verify_res.ok
+            assert bad_verify_res.error_code == "verification_failed"
+            assert bad_verify_res.user_created
+            assert bad_verify_res.password.len() == 32u64
+
+            // Older and unrecognized RouterOS versions omit polling and warn.
+            for old_version in ["7.15.3", "unknown"] {
+                http.ClientStubCtrl.clear_routes()
+                for route in mikrotik_provision_stub_routes(old_version, "[]", "[]", valid_sms_json) {
+                    http.ClientStubCtrl.add_route(route)
+                }
+                http.ClientStubCtrl.clear_requests()
+                let r_old = srv.call(
+                    http.TestReq.post("/api/destinations/mikrotik/provision")
+                        .bearer("tok-admin")
+                        .body_json(provision_json)
+                )
+                assert r_old.status == 200u16
+                let old_res = std.json.decode<MikrotikProvisionResult>(body_str(r_old))?
+                assert old_res.ok
+                assert !old_res.sms_polling_supported
+                assert old_res.warnings.contains("polling_unsupported_routeros")
+                let old_reqs = http.ClientStubCtrl.requests()
+                let saw_sms_set: bool = false
+                for req in old_reqs {
+                    if req.method == .Post && req.url.ends_with("/rest/tool/sms/set") {
+                        saw_sms_set = true
+                        let body_text = match req.body {
+                            .Json { data } | .Text { data } => data.clone(),
+                            .Bytes { data } => std.text.from_utf8_lossy(data),
+                            .Empty => "",
+                        }
+                        assert !body_text.contains("\"polling\"")
+                    }
+                }
+                assert saw_sms_set
+            }
+        }
+    }
+}

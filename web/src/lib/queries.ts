@@ -49,6 +49,10 @@ import type {
   IntelligenceConfigInput,
   IntelligenceStatus,
   MessageTemplate,
+  MikrotikProbeInput,
+  MikrotikProbeResult,
+  MikrotikProvisionInput,
+  MikrotikProvisionResult,
   MonitorPreviewInput,
   MonitorPreviewResult,
   MqttDiscoverResult,
@@ -487,6 +491,28 @@ export function useFrigateCameras(enabled: boolean) {
     retry: false,
   });
 }
+/** Probes a MikroTik RouterOS v7 router for version, LTE interfaces and `/tool/sms` state. */
+export function probeMikrotikRouter(client: ApiClient, input: MikrotikProbeInput): Promise<MikrotikProbeResult> {
+  return client.probe<MikrotikProbeResult>("/api/destinations/mikrotik/probe", input);
+}
+
+/**
+ * Optionally creates a dedicated RouterOS user/group and configures `/tool/sms`.
+ * Called directly from the component (not through TanStack Mutation) so the transient admin
+ * password and generated destination password are not retained in the global mutation cache.
+ * The generous timeout covers the sequential RouterOS requests; callers must never auto-retry.
+ */
+export const MIKROTIK_PROVISION_TIMEOUT_MS = 180_000;
+
+export function provisionMikrotikRouter(
+  client: ApiClient,
+  input: MikrotikProvisionInput,
+): Promise<MikrotikProvisionResult> {
+  return client.probe<MikrotikProvisionResult>("/api/destinations/mikrotik/provision", input, {
+    timeoutMs: MIKROTIK_PROVISION_TIMEOUT_MS,
+  });
+}
+
 export const useDevices = () => useList<Device[]>("devices", "/api/devices", "config:read");
 export const useDestinations = () => useList<Destination[]>("destinations", "/api/destinations", "config:read");
 export const useSmsStatus = () => useList<HardwareSmsStatus>("sms-status", "/api/channels/hardware-sms/status", "config:read");

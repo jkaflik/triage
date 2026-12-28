@@ -548,6 +548,64 @@ export interface DestinationTestResult {
   error: string;
 }
 
+export interface MikrotikProbeInput {
+  gateway_url: string;
+  auth_username: string;
+  auth_secret: string;
+  destination_id?: string;
+  use_saved_secret?: boolean;
+  modem_port?: string;
+}
+
+export interface MikrotikProbeResult {
+  ok: boolean;
+  routeros_version: string;
+  lte_ports: string[];
+  port_names: string[];
+  suggested_port: string;
+  sms_port: string;
+  sms_receive_enabled: boolean;
+  sms_polling_enabled: boolean;
+  sms_auto_erase: boolean;
+  sms_status: string;
+  sms_allowed_number: string;
+  warnings: string[];
+  error: string;
+}
+
+export interface MikrotikProvisionInput {
+  gateway_url: string;
+  admin_username: string;
+  admin_password: string;
+  username: string;
+  password: string;
+  group_name: string;
+  allowed_address: string;
+  modem_port: string;
+  configure_sms: boolean;
+  enable_receive: boolean;
+  enable_polling: boolean;
+  auto_erase: boolean;
+  overwrite: boolean;
+}
+
+export interface MikrotikProvisionResult {
+  ok: boolean;
+  username: string;
+  group_name: string;
+  password: string;
+  password_generated: boolean;
+  routeros_version: string;
+  group_created: boolean;
+  user_created: boolean;
+  user_updated: boolean;
+  sms_configured: boolean;
+  sms_polling_supported: boolean;
+  warnings: string[];
+  error_code: string;
+  error: string;
+}
+
 export interface UserProfile {
   owner_key: string;
   actor: string;

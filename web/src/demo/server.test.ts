@@ -8,6 +8,8 @@ import type {
   FrigateDiscoverResult,
   Incident,
   IntelligenceStatus,
+  MikrotikProbeResult,
+  MikrotikProvisionResult,
   MqttDiscoverResult,
   Principal,
   PromqlIncidentResponse,
@@ -132,6 +134,188 @@ describe("demo server profile and destination support", () => {
     const removed = await api.command<{ deleted: boolean; id: string }>("DELETE", "/api/destinations/sms-test-demo");
     expect(removed).toEqual({ deleted: true, id: "sms-test-demo" });
     expect((await api.query<Destination[]>("/api/destinations")).some((d) => d.id === "sms-test-demo")).toBe(false);
+  });
+
+  it("serves demo MikroTik RouterOS probe and provisioning routes", async () => {
+    const probe = await api.probe<MikrotikProbeResult>("/api/destinations/mikrotik/probe", {
+      gateway_url: "http://192.0.2.1",
+      auth_username: "triage-sms",
+      auth_secret: "secret",
+      modem_port: "lte2",
+    });
+    expect(probe).toMatchObject({
+      ok: true,
+      routeros_version: "7.16.2 (stable)",
+      lte_ports: ["lte1"],
+      sms_port: "lte1",
+      suggested_port: "lte1",
+      sms_receive_enabled: true,
+      sms_polling_enabled: true,
+    });
+    expect(probe.warnings).toContain("sms_port_mismatch");
+    await expect(
+      api.probe("/api/destinations/mikrotik/probe", {
+        gateway_url: "http://192.0.2.1?x=1",
+        auth_username: "triage-sms",
+        auth_secret: "secret",
+      }),
+    ).rejects.toMatchObject({ status: 400 });
+    await expect(
+      api.probe("/api/destinations/mikrotik/probe", {
+        gateway_url: "http://192.0.2.1",
+        auth_username: "triage-sms",
+        auth_secret: "",
+      }),
+    ).rejects.toMatchObject({ status: 400 });
+
+    const provision = await api.probe<MikrotikProvisionResult>("/api/destinations/mikrotik/provision", {
+      gateway_url: "http://192.0.2.1",
+      admin_username: "admin",
+      admin_password: "admin-pass",
+      username: "triage-sms",
+      password: "",
+      group_name: "triage-sms",
+      allowed_address: "192.0.2.10/32",
+      modem_port: "lte1",
+      configure_sms: true,
+      enable_receive: true,
+      enable_polling: true,
+      auto_erase: false,
+      overwrite: false,
+    });
+    expect(provision).toMatchObject({
+      ok: true,
+      username: "triage-sms",
+      group_name: "triage-sms",
+      password_generated: true,
+      sms_configured: true,
+      sms_polling_supported: true,
+    });
+    expect(provision.password).toMatch(/^demo-/);
+    await expect(
+      api.probe("/api/destinations/mikrotik/provision", {
+        gateway_url: "http://192.0.2.1",
+        admin_username: "admin",
+        admin_password: "admin-pass",
+        username: "admin",
+        group_name: "triage-sms",
+      }),
+    ).rejects.toMatchObject({ status: 400 });
+    await expect(
+      api.probe("/api/destinations/mikrotik/provision", {
+        gateway_url: "http://192.0.2.1",
+        admin_username: "admin",
+        admin_password: "admin-pass",
+        username: "triage-sms",
+        group_name: "full",
+      }),
+    ).rejects.toMatchObject({ status: 400 });
+
+    // A second run reports collisions; overwrite keeps the matching group and updates the user.
+    const provisionBody = {
+      gateway_url: "http://192.0.2.1",
+      admin_username: "admin",
+      admin_password: "admin-pass",
+      username: "triage-sms",
+      password: "",
+      group_name: "triage-sms",
+      allowed_address: "192.0.2.10/32",
+      modem_port: "lte1",
+      configure_sms: true,
+      enable_receive: true,
+      enable_polling: true,
+      auto_erase: false,
+      overwrite: false,
+    };
+    const groupCollision = await api.probe<MikrotikProvisionResult>(
+      "/api/destinations/mikrotik/provision",
+      provisionBody,
+    );
+    expect(groupCollision).toMatchObject({ ok: false, error_code: "group_exists", password: "" });
+    const overwritten = await api.probe<MikrotikProvisionResult>("/api/destinations/mikrotik/provision", {
+      ...provisionBody,
+      overwrite: true,
+    });
+    expect(overwritten).toMatchObject({
+      ok: true,
+      group_created: false,
+      user_created: false,
+      user_updated: true,
+      password_generated: true,
+    });
+    expect(overwritten.warnings).toContain("group_existing_unchanged");
+    const otherRouter = await api.probe<MikrotikProvisionResult>("/api/destinations/mikrotik/provision", {
+      ...provisionBody,
+      gateway_url: "http://192.0.2.2",
+    });
+    expect(otherRouter).toMatchObject({ ok: true, group_created: true, user_created: true });
+    const userCollision = await api.probe<MikrotikProvisionResult>("/api/destinations/mikrotik/provision", {
+      ...provisionBody,
+      group_name: "triage-sms-2",
+    });
+    expect(userCollision).toMatchObject({
+      ok: false,
+      error_code: "user_exists",
+      group_created: false,
+      user_created: false,
+      password: "",
+    });
+
+    // Saved-secret probes reuse credentials only for the matching destination URL and username.
+    await api.command<Destination>("POST", "/api/destinations", {
+      id: "demo-mikrotik-probe",
+      kind: "hardware_sms",
+      name: "Demo RouterOS",
+      enabled: true,
+      sms: {
+        ...smsConfig,
+        mode: "mikrotik_routeros",
+        gateway_url: "http://192.0.2.1",
+        auth_username: "triage-sms",
+        auth_secret: "router-secret",
+        modem_port: "lte1",
+      },
+    });
+    try {
+      const savedProbe = await api.probe<MikrotikProbeResult>("/api/destinations/mikrotik/probe", {
+        gateway_url: "http://192.0.2.1",
+        auth_username: "triage-sms",
+        auth_secret: "",
+        use_saved_secret: true,
+        destination_id: "demo-mikrotik-probe",
+        modem_port: "lte1",
+      });
+      expect(savedProbe.ok).toBe(true);
+      await expect(
+        api.probe("/api/destinations/mikrotik/probe", {
+          gateway_url: "http://192.0.2.9",
+          auth_username: "triage-sms",
+          auth_secret: "",
+          use_saved_secret: true,
+          destination_id: "demo-mikrotik-probe",
+        }),
+      ).rejects.toMatchObject({ status: 400 });
+      await expect(
+        api.probe("/api/destinations/mikrotik/probe", {
+          gateway_url: "http://192.0.2.1",
+          auth_username: "other-user",
+          auth_secret: "",
+          use_saved_secret: true,
+          destination_id: "demo-mikrotik-probe",
+        }),
+      ).rejects.toMatchObject({ status: 400 });
+      await expect(
+        api.probe("/api/destinations/mikrotik/probe", {
+          gateway_url: "http://192.0.2.1",
+          auth_username: "triage-sms",
+          auth_secret: "",
+          use_saved_secret: true,
+          destination_id: "missing-destination",
+        }),
+      ).rejects.toMatchObject({ status: 400 });
+    } finally {
+      await api.command("DELETE", "/api/destinations/demo-mikrotik-probe");
+    }
   });
 
   it("deletes source configs and persists destination_id on escalation path steps", async () => {

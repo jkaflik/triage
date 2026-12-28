@@ -420,6 +420,621 @@ pub fn build_mikrotik_routeros_send_payload(
 }
 
 // ---------------------------------------------------------------------------
+// RouterOS discovery & provisioning helpers
+// ---------------------------------------------------------------------------
+
+pub const MIKROTIK_SMS_USER_POLICIES: str = "read,write,test,api,rest-api"
+pub const MIKROTIK_MIN_POLLING_MINOR_VERSION: u64 = 16u64
+
+@derive(Eq, Show, std.Json)
+pub struct MikrotikToolSmsState {
+    pub port: str = "",
+    pub receive_enabled: bool = false,
+    pub polling_enabled: bool = false,
+    pub auto_erase: bool = false,
+    pub status: str = "",
+    pub allowed_number: str = "",
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MikrotikProbeInput {
+    pub gateway_url: str = "",
+    pub auth_username: str = "",
+    pub auth_secret: str = "",
+    pub destination_id: Option<str> = .None,
+    pub use_saved_secret: bool = false,
+    pub modem_port: str = "",
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MikrotikProbeResult {
+    pub ok: bool = false,
+    pub routeros_version: str = "",
+    pub lte_ports: Vec<str> = [],
+    pub port_names: Vec<str> = [],
+    pub suggested_port: str = "",
+    pub sms_port: str = "",
+    pub sms_receive_enabled: bool = false,
+    pub sms_polling_enabled: bool = false,
+    pub sms_auto_erase: bool = false,
+    pub sms_status: str = "",
+    pub sms_allowed_number: str = "",
+    pub warnings: Vec<str> = [],
+    pub error: str = "",
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MikrotikProvisionInput {
+    pub gateway_url: str = "",
+    pub admin_username: str = "admin",
+    pub admin_password: str = "",
+    pub username: str = "triage-sms",
+    pub password: str = "",
+    pub group_name: str = "triage-sms",
+    pub allowed_address: str = "",
+    pub modem_port: str = "lte1",
+    pub configure_sms: bool = true,
+    pub enable_receive: bool = true,
+    pub enable_polling: bool = true,
+    pub auto_erase: bool = false,
+    pub overwrite: bool = false,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MikrotikProvisionResult {
+    pub ok: bool = false,
+    pub username: str = "",
+    pub group_name: str = "",
+    pub password: str = "",
+    pub password_generated: bool = false,
+    pub routeros_version: str = "",
+    pub group_created: bool = false,
+    pub user_created: bool = false,
+    pub user_updated: bool = false,
+    pub sms_configured: bool = false,
+    pub sms_polling_supported: bool = false,
+    pub warnings: Vec<str> = [],
+    pub error_code: str = "",
+    pub error: str = "",
+}
+
+priv fn is_ascii_alnum_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+/// Validates a RouterOS local user/group identifier (`[A-Za-z0-9._-]`, starts and ends alphanumeric).
+pub fn is_valid_mikrotik_account_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 64u64 {
+        return false
+    }
+    if !is_ascii_alnum_byte(name.byte(0u64)) || !is_ascii_alnum_byte(name.byte(name.len() - 1u64)) {
+        return false
+    }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !(is_ascii_alnum_byte(b) || b == 46u8 || b == 95u8 || b == 45u8) {
+            return false
+        }
+    }
+    true
+}
+
+/// Validates a custom RouterOS user group name, rejecting built-in groups.
+pub fn is_valid_mikrotik_group_name(name: str) -> bool {
+    if !is_valid_mikrotik_account_name(name) {
+        return false
+    }
+    let lower = ascii_lower(name)
+    lower != "read" && lower != "write" && lower != "full"
+}
+
+priv fn mikrotik_parse_uint(raw: str) -> Option<u64> {
+    if raw.is_empty() || raw.len() > 3u64 {
+        return .None
+    }
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+    }
+    try {
+        .Some(std.num.parse_u64(raw)?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None,
+    }
+}
+
+priv fn is_valid_mikrotik_ipv4(raw: str) -> bool {
+    let parts = raw.split(".")
+    if parts.len() != 4u64 {
+        return false
+    }
+    for part in parts {
+        if part.is_empty() || part.len() > 3u64 {
+            return false
+        }
+        if part.len() > 1u64 && part.byte(0u64) == 48u8 {
+            return false
+        }
+        let .Some(octet) = mikrotik_parse_uint(part) else {
+            return false
+        }
+        if octet > 255u64 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_hex_digit_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 70u8) || (b >= 97u8 && b <= 102u8)
+}
+
+priv fn is_valid_mikrotik_ipv6_group(raw: str) -> bool {
+    if raw.is_empty() || raw.len() > 4u64 {
+        return false
+    }
+    for i in 0..raw.len() {
+        if !is_hex_digit_byte(raw.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn count_mikrotik_ipv6_side_groups(part: str, allow_ipv4_tail: bool) -> Option<u64> {
+    if part.is_empty() {
+        return .Some(0u64)
+    }
+    let tokens = part.split(":")
+    let count = tokens.len()
+    let groups = 0u64
+    for i in 0..count {
+        let token = tokens[i].clone()
+        if token.is_empty() {
+            return .None
+        }
+        if token.contains(".") {
+            if !allow_ipv4_tail || i + 1u64 != count || !is_valid_mikrotik_ipv4(token.clone()) {
+                return .None
+            }
+            groups = groups + 2u64
+        } else {
+            if !is_valid_mikrotik_ipv6_group(token) {
+                return .None
+            }
+            groups = groups + 1u64
+        }
+    }
+    .Some(groups)
+}
+
+priv fn is_valid_mikrotik_ipv6(raw: str) -> bool {
+    if raw.is_empty() || raw.len() > 45u64 {
+        return false
+    }
+    let idx_opt: Option<u64> = try {
+        .Some(raw.find("::")?)
+    } catch {
+        NotFound => .None,
+    }
+    match idx_opt {
+        .Some(idx) => {
+            let left = raw[0u64..idx].clone()
+            let right = raw[idx + 2u64..raw.len()].clone()
+            if right.contains("::") {
+                return false
+            }
+            let .Some(left_groups) = count_mikrotik_ipv6_side_groups(left, false) else {
+                return false
+            }
+            let .Some(right_groups) = count_mikrotik_ipv6_side_groups(right, true) else {
+                return false
+            }
+            left_groups + right_groups <= 7u64
+        },
+        .None => {
+            let .Some(groups) = count_mikrotik_ipv6_side_groups(raw, true) else {
+                return false
+            }
+            groups == 8u64
+        },
+    }
+}
+
+/// Validates optional RouterOS source address restriction: a comma-separated list of IPv4/IPv6
+/// addresses or CIDR prefixes (for example `192.0.2.10/32,2001:db8::/64`).
+pub fn is_valid_mikrotik_allowed_address(raw: str) -> bool {
+    let clean = raw.trim()
+    if clean.is_empty() {
+        return true
+    }
+    if clean.len() > 256u64 {
+        return false
+    }
+    for entry in clean.split(",") {
+        if entry.is_empty() || entry.trim() != entry {
+            return false
+        }
+        let slash_parts = entry.split("/")
+        if slash_parts.len() > 2u64 {
+            return false
+        }
+        let addr = slash_parts[0u64].clone()
+        let is_v4 = is_valid_mikrotik_ipv4(addr.clone())
+        let is_v6 = if is_v4 { false } else { is_valid_mikrotik_ipv6(addr.clone()) }
+        if !is_v4 && !is_v6 {
+            return false
+        }
+        if slash_parts.len() == 2u64 {
+            let prefix_raw = slash_parts[1u64].clone()
+            if prefix_raw.is_empty() || prefix_raw.len() > 3u64 {
+                return false
+            }
+            if prefix_raw.len() > 1u64 && prefix_raw.byte(0u64) == 48u8 {
+                return false
+            }
+            let .Some(prefix) = mikrotik_parse_uint(prefix_raw) else {
+                return false
+            }
+            if is_v4 && prefix > 32u64 {
+                return false
+            }
+            if is_v6 && prefix > 128u64 {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Validates a RouterOS password (8-128 bytes, no control characters).
+pub fn is_valid_mikrotik_password(raw: str) -> bool {
+    if raw.len() < 8u64 || raw.len() > 128u64 {
+        return false
+    }
+    !has_control_chars(raw)
+}
+
+/// Validates a RouterOS base URL (http/https, no query string, no fragment).
+pub fn is_valid_mikrotik_probe_url(raw: str) -> bool {
+    let clean = raw.trim()
+    if clean.is_empty() || clean.contains("?") || clean.contains("#") {
+        return false
+    }
+    is_valid_http_url(clean.clone(), true)
+}
+
+priv fn mikrotik_json_bool(val: Option<std.json.Value>) -> bool {
+    match val {
+        .Some(.Bool { value }) => value,
+        .Some(.Str { value }) => {
+            let lower = ascii_lower(value.trim())
+            lower == "true" || lower == "yes"
+        },
+        _ => false,
+    }
+}
+
+/// Extracts the RouterOS `version` string from `/rest/system/resource` JSON (object or single-item list).
+pub fn parse_mikrotik_resource_version(raw: str) -> Option<str> {
+    let root = try { std.json.decode<std.json.Value>(raw)? } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    let version: str = match root {
+        .Object { keys, values } => mikrotik_json_val_str(mikrotik_json_obj_get(keys, values, "version")).trim().clone(),
+        .List { items } => if items.len() == 0u64 {
+            ""
+        } else {
+            match items[0u64].clone() {
+                .Object { keys, values } => mikrotik_json_val_str(mikrotik_json_obj_get(keys, values, "version")).trim().clone(),
+                _ => "",
+            }
+        },
+        _ => "",
+    }
+    if version.is_empty() { .None } else { .Some(version) }
+}
+
+/// Parses `name` fields from RouterOS list or single-object JSON responses.
+pub fn parse_mikrotik_named_records_json(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let root = try { std.json.decode<std.json.Value>(raw)? } catch {
+        std.json.Bad { .. } => return out,
+    }
+    match root {
+        .List { items } => {
+            for i in 0..items.len() {
+                if items[i] is .Object { keys: item_keys, values: item_values } {
+                    let name = mikrotik_json_val_str(mikrotik_json_obj_get(item_keys, item_values, "name")).trim().clone()
+                    if !name.is_empty() && !out.contains(name.clone()) {
+                        out.push(name)
+                    }
+                }
+            }
+        },
+        .Object { keys, values } => {
+            let name = mikrotik_json_val_str(mikrotik_json_obj_get(keys, values, "name")).trim().clone()
+            if !name.is_empty() {
+                out.push(name)
+            }
+        },
+        _ => {},
+    }
+    out
+}
+
+/// Strict parser for RouterOS list/single-object records that must each carry a non-empty `name`.
+pub fn parse_mikrotik_named_records_strict(raw: str) -> Option<Vec<str>> {
+    let root = try { std.json.decode<std.json.Value>(raw)? } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    let out: Vec<str> = []
+    match root {
+        .List { items } => {
+            for i in 0..items.len() {
+                let .Object { keys, values } = items[i].clone() else {
+                    return .None
+                }
+                let name = mikrotik_json_val_str(mikrotik_json_obj_get(keys, values, "name")).trim().clone()
+                if name.is_empty() {
+                    return .None
+                }
+                if !out.contains(name.clone()) {
+                    out.push(name)
+                }
+            }
+        },
+        .Object { keys, values } => {
+            let name = mikrotik_json_val_str(mikrotik_json_obj_get(keys, values, "name")).trim().clone()
+            if name.is_empty() {
+                return .None
+            }
+            out.push(name)
+        },
+        _ => return .None,
+    }
+    .Some(out)
+}
+
+@derive(Eq, Show)
+pub struct MikrotikUserGroupInfo {
+    pub name: str = "",
+    pub policy: str = "",
+}
+
+priv fn mikrotik_json_policy_str(val: Option<std.json.Value>) -> str {
+    match val {
+        .Some(.Str { value }) => value.trim().clone(),
+        .Some(.List { items }) => {
+            let joined = ""
+            for i in 0..items.len() {
+                match items[i].clone() {
+                    .Str { value } => {
+                        if !joined.is_empty() {
+                            joined = "${joined},"
+                        }
+                        joined = "${joined}${value.trim()}"
+                    },
+                    _ => return "",
+                }
+            }
+            joined
+        },
+        _ => "",
+    }
+}
+
+/// Parses `/rest/user/group` into strict named records with their policy strings.
+pub fn parse_mikrotik_user_groups_json(raw: str) -> Option<Vec<MikrotikUserGroupInfo>> {
+    let root = try { std.json.decode<std.json.Value>(raw)? } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    let out: Vec<MikrotikUserGroupInfo> = []
+    match root {
+        .List { items } => {
+            for i in 0..items.len() {
+                let .Object { keys, values } = items[i].clone() else {
+                    return .None
+                }
+                let name = mikrotik_json_val_str(mikrotik_json_obj_get(keys.clone(), values.clone(), "name")).trim().clone()
+                if name.is_empty() {
+                    return .None
+                }
+                let policy = mikrotik_json_policy_str(mikrotik_json_obj_get(keys, values, "policy"))
+                out.push(MikrotikUserGroupInfo { name, policy })
+            }
+        },
+        .Object { keys, values } => {
+            let name = mikrotik_json_val_str(mikrotik_json_obj_get(keys.clone(), values.clone(), "name")).trim().clone()
+            if name.is_empty() {
+                return .None
+            }
+            let policy = mikrotik_json_policy_str(mikrotik_json_obj_get(keys, values, "policy"))
+            out.push(MikrotikUserGroupInfo { name, policy })
+        },
+        _ => return .None,
+    }
+    .Some(out)
+}
+
+priv fn mikrotik_policy_tokens(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in raw.split(",") {
+        let token = ascii_lower(part.trim()).trim().clone()
+        if !token.is_empty() && !out.contains(token.clone()) {
+            out.push(token)
+        }
+    }
+    out
+}
+
+/// Returns whether a RouterOS group policy set is exactly the required policy set.
+pub fn mikrotik_policy_matches_required(policy: str, required: str) -> bool {
+    let have = mikrotik_policy_tokens(policy)
+    let need = mikrotik_policy_tokens(required)
+    if have.len() != need.len() {
+        return false
+    }
+    for token in need {
+        if !have.contains(token) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn mikrotik_tool_sms_from_object(keys: buf<str>, values: buf<std.json.Value>) -> Option<MikrotikToolSmsState> {
+    let has_known = mikrotik_json_obj_get(keys.clone(), values.clone(), "port") is .Some(_)
+        || mikrotik_json_obj_get(keys.clone(), values.clone(), "receive-enabled") is .Some(_)
+        || mikrotik_json_obj_get(keys.clone(), values.clone(), "polling") is .Some(_)
+        || mikrotik_json_obj_get(keys.clone(), values.clone(), "auto-erase") is .Some(_)
+        || mikrotik_json_obj_get(keys.clone(), values.clone(), "allowed-number") is .Some(_)
+    if !has_known {
+        return .None
+    }
+    .Some(MikrotikToolSmsState {
+        port: mikrotik_json_val_str(mikrotik_json_obj_get(keys.clone(), values.clone(), "port")).trim().clone(),
+        receive_enabled: mikrotik_json_bool(mikrotik_json_obj_get(keys.clone(), values.clone(), "receive-enabled")),
+        polling_enabled: mikrotik_json_bool(mikrotik_json_obj_get(keys.clone(), values.clone(), "polling")),
+        auto_erase: mikrotik_json_bool(mikrotik_json_obj_get(keys.clone(), values.clone(), "auto-erase")),
+        status: mikrotik_json_val_str(mikrotik_json_obj_get(keys.clone(), values.clone(), "status")).trim().clone(),
+        allowed_number: mikrotik_json_val_str(mikrotik_json_obj_get(keys, values, "allowed-number")).trim().clone(),
+    })
+}
+
+/// Parses `/rest/tool/sms` JSON into typed SMS state, rejecting unrecognized response shapes.
+pub fn parse_mikrotik_tool_sms_json(raw: str) -> Option<MikrotikToolSmsState> {
+    let root = try { std.json.decode<std.json.Value>(raw)? } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    match root {
+        .Object { keys, values } => mikrotik_tool_sms_from_object(keys, values),
+        .List { items } => {
+            if items.len() == 0u64 {
+                return .None
+            }
+            match items[0u64].clone() {
+                .Object { keys, values } => mikrotik_tool_sms_from_object(keys, values),
+                _ => .None,
+            }
+        },
+        _ => .None,
+    }
+}
+
+/// Parses the leading `major.minor` integer pair of a RouterOS version string (e.g. `7.16.2 (stable)`).
+pub fn parse_routeros_version_tuple(version: str) -> Option<(u64, u64)> {
+    let clean = version.trim()
+    let first_dot: u64 = try { clean.find(".")? } catch {
+        NotFound => return .None,
+    }
+    if first_dot == 0u64 {
+        return .None
+    }
+    let major = try { std.num.parse_u64(clean[0u64..first_dot].clone())? } catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None,
+    }
+    let rest = clean[first_dot + 1u64..clean.len()].clone()
+    let minor_end: u64 = for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b < 48u8 || b > 57u8 {
+            break i
+        }
+    } else {
+        rest.len()
+    }
+    if minor_end == 0u64 {
+        return .None
+    }
+    let minor = try { std.num.parse_u64(rest[0u64..minor_end].clone())? } catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None,
+    }
+    .Some((major, minor))
+}
+
+/// Returns whether the given RouterOS version positively supports `/tool/sms` `polling` (added in 7.16).
+/// Unknown or unparseable versions fail closed and omit the parameter.
+pub fn routeros_supports_sms_polling(version: str) -> bool {
+    match parse_routeros_version_tuple(version) {
+        .Some((major, minor)) => major > 7u64 || (major == 7u64 && minor >= MIKROTIK_MIN_POLLING_MINOR_VERSION),
+        .None => false,
+    }
+}
+
+/// Picks the best modem port candidate from detected LTE interfaces and `/port` names.
+pub fn select_mikrotik_suggested_port(lte_ports: Vec<str>, port_names: Vec<str>) -> str {
+    for i in 0..lte_ports.len() {
+        if lte_ports[i] == "lte1" {
+            return "lte1"
+        }
+    }
+    if !lte_ports.is_empty() {
+        return lte_ports[0u64].clone()
+    }
+    for i in 0..port_names.len() {
+        let name = port_names[i].clone()
+        if name.starts_with("lte") {
+            return name
+        }
+    }
+    for i in 0..port_names.len() {
+        let name = port_names[i].clone()
+        if name.starts_with("usb") {
+            return name
+        }
+    }
+    ""
+}
+
+/// Returns whether a list of RouterOS names contains `wanted`.
+pub fn mikrotik_names_contain(names: Vec<str>, wanted: str) -> bool {
+    for i in 0..names.len() {
+        if names[i] == wanted {
+            return true
+        }
+    }
+    false
+}
+
+pub fn build_mikrotik_user_group_add_payload(group_name: str) -> str {
+    "{\"name\":${std.json.encode(group_name)},\"policy\":${std.json.encode(MIKROTIK_SMS_USER_POLICIES)}}"
+}
+
+pub fn build_mikrotik_user_add_payload(username: str, password: str, group_name: str, allowed_address: str) -> str {
+    let base = "{\"name\":${std.json.encode(username)},\"password\":${std.json.encode(password)},\"group\":${std.json.encode(group_name)},\"comment\":\"Triage SMS gateway\""
+    if allowed_address.trim().is_empty() {
+        "${base}}"
+    } else {
+        "${base},\"address\":${std.json.encode(allowed_address.trim())}}"
+    }
+}
+
+pub fn build_mikrotik_user_set_payload(username: str, password: str, group_name: str, allowed_address: str) -> str {
+    let base = "{\"numbers\":${std.json.encode(username)},\"password\":${std.json.encode(password)},\"group\":${std.json.encode(group_name)},\"comment\":\"Triage SMS gateway\""
+    "${base},\"address\":${std.json.encode(allowed_address.trim())}}"
+}
+
+pub fn build_mikrotik_tool_sms_set_payload(
+    port: str,
+    enable_receive: bool,
+    enable_polling: bool,
+    include_polling: bool,
+    auto_erase: bool,
+) -> str {
+    let receive_val = if enable_receive { "yes" } else { "no" }
+    let erase_val = if auto_erase { "yes" } else { "no" }
+    let poll_val = if enable_polling { "yes" } else { "no" }
+    let poll_part = if include_polling {
+        ",\"polling\":${std.json.encode(poll_val)}"
+    } else {
+        ""
+    }
+    "{\"port\":${std.json.encode(port)},\"receive-enabled\":${std.json.encode(receive_val)},\"allowed-number\":\"\",\"auto-erase\":${std.json.encode(erase_val)}${poll_part}}"
+}
+
+// ---------------------------------------------------------------------------
 // GSM 03.40 SMS-STATUS-REPORT PDU decoder
 // ---------------------------------------------------------------------------
 
@@ -1287,4 +1902,172 @@ test "parse_mikrotik_inbox_json parses entries and rejects unsafe ids" {
     assert parsed[0].id == "*0"
     assert parsed[99].id == "*99"
     assert parsed[104].id == "*104"
+}
+
+test "mikrotik validation, version parsing and provisioning payload helpers" {
+    assert is_valid_mikrotik_account_name("triage-sms")
+    assert is_valid_mikrotik_account_name("a")
+    assert !is_valid_mikrotik_account_name("")
+    assert !is_valid_mikrotik_account_name("-bad")
+    assert !is_valid_mikrotik_account_name("bad-")
+    assert !is_valid_mikrotik_account_name("bad name")
+    assert !is_valid_mikrotik_account_name("bad/name")
+    assert !is_valid_mikrotik_account_name("bad*name")
+    let long_name = ""
+    while long_name.len() <= 64u64 {
+        long_name.push("a")
+    }
+    assert !is_valid_mikrotik_account_name(long_name)
+
+    assert is_valid_mikrotik_group_name("triage-sms")
+    assert !is_valid_mikrotik_group_name("read")
+    assert !is_valid_mikrotik_group_name("write")
+    assert !is_valid_mikrotik_group_name("full")
+
+    assert is_valid_mikrotik_allowed_address("")
+    assert is_valid_mikrotik_allowed_address("192.0.2.10/32")
+    assert is_valid_mikrotik_allowed_address("192.0.2.10")
+    assert is_valid_mikrotik_allowed_address("0.0.0.0/0")
+    assert is_valid_mikrotik_allowed_address("255.255.255.255/32")
+    assert is_valid_mikrotik_allowed_address("2001:db8::/64")
+    assert is_valid_mikrotik_allowed_address("2001:DB8:0:0:0:0:2:1/128")
+    assert is_valid_mikrotik_allowed_address("::1/128")
+    assert is_valid_mikrotik_allowed_address("::ffff:192.0.2.1/128")
+    assert is_valid_mikrotik_allowed_address("192.0.2.10/32,192.0.2.11/32")
+    assert is_valid_mikrotik_allowed_address("192.0.2.10/32,2001:db8::/64")
+    assert !is_valid_mikrotik_allowed_address("192.0.2.10/32; rm")
+    assert !is_valid_mikrotik_allowed_address("not an ip")
+    assert !is_valid_mikrotik_allowed_address("999.999.999.999/99")
+    assert !is_valid_mikrotik_allowed_address("192.0.2.10/33")
+    assert !is_valid_mikrotik_allowed_address("2001:db8::/129")
+    assert !is_valid_mikrotik_allowed_address(",,,")
+    assert !is_valid_mikrotik_allowed_address("deadbeef")
+    assert !is_valid_mikrotik_allowed_address("192.0.2.10/32,")
+    assert !is_valid_mikrotik_allowed_address("192.0.2.10/32, 192.0.2.11/32")
+    assert !is_valid_mikrotik_allowed_address("192.0.2.010/32")
+    assert !is_valid_mikrotik_allowed_address("192.0.2.10/032")
+    assert !is_valid_mikrotik_allowed_address("1:2:3:4:5:6:7:8:9")
+    assert !is_valid_mikrotik_allowed_address("1:::2")
+    assert !is_valid_mikrotik_allowed_address("::1::2")
+    assert !is_valid_mikrotik_allowed_address("1:2:3:4:5:6:7")
+    assert !is_valid_mikrotik_allowed_address("2001:db8::zzzz")
+
+    assert is_valid_mikrotik_password("strong-pass-123")
+    assert !is_valid_mikrotik_password("short")
+    assert !is_valid_mikrotik_password("bad\npass-123")
+
+    assert is_valid_mikrotik_probe_url("http://192.0.2.1")
+    assert is_valid_mikrotik_probe_url("https://router.example.com/gw")
+    assert !is_valid_mikrotik_probe_url("http://192.0.2.1?x=1")
+    assert !is_valid_mikrotik_probe_url("http://192.0.2.1#frag")
+    assert !is_valid_mikrotik_probe_url("ftp://192.0.2.1")
+    assert !is_valid_mikrotik_probe_url("")
+
+    assert parse_routeros_version_tuple("7.16.2 (stable)") == .Some((7u64, 16u64))
+    assert parse_routeros_version_tuple("7.15.3") == .Some((7u64, 15u64))
+    assert parse_routeros_version_tuple("8.0") == .Some((8u64, 0u64))
+    assert parse_routeros_version_tuple("not-a-version") is .None
+    assert routeros_supports_sms_polling("7.16.2 (stable)")
+    assert routeros_supports_sms_polling("7.20")
+    assert !routeros_supports_sms_polling("7.15.3")
+    assert !routeros_supports_sms_polling("unknown")
+    assert !routeros_supports_sms_polling("")
+    assert routeros_supports_sms_polling("7.16")
+
+    assert parse_mikrotik_resource_version("{\"version\":\"7.16.2 (stable)\",\"board-name\":\"x\"}") == .Some("7.16.2 (stable)")
+    assert parse_mikrotik_resource_version("[{\"version\":\"7.18.1\"}]") == .Some("7.18.1")
+    assert parse_mikrotik_resource_version("{\"version\":\"\"}") is .None
+    assert parse_mikrotik_resource_version("not json") is .None
+
+    let ports = parse_mikrotik_named_records_json("[{\"name\":\"lte1\"},{\"name\":\"ether1\"},{\"name\":\"lte1\"}]")
+    assert ports.len() == 2u64
+    assert ports[0] == "lte1"
+    assert ports[1] == "ether1"
+    let single_port = parse_mikrotik_named_records_json("{\"name\":\"lte2\"}")
+    assert single_port.len() == 1u64
+    assert single_port[0] == "lte2"
+
+    assert parse_mikrotik_named_records_strict("[]") == .Some([])
+    assert parse_mikrotik_named_records_strict("[{\"name\":\"triage-sms\"}]") == .Some(["triage-sms"])
+    assert parse_mikrotik_named_records_strict("{\"name\":\"triage-sms\"}") == .Some(["triage-sms"])
+    assert parse_mikrotik_named_records_strict("not json") is .None
+    assert parse_mikrotik_named_records_strict("{\"foo\":\"bar\"}") is .None
+    assert parse_mikrotik_named_records_strict("[{\"name\":\"ok\"},{}]") is .None
+    assert parse_mikrotik_named_records_strict("{\"error\":500,\"message\":\"boom\"}") is .None
+
+    let parsed_groups = parse_mikrotik_user_groups_json("[{\"name\":\"write\",\"policy\":\"read,write,test,api,rest-api\",\"dynamic\":\"false\"}]")
+    let .Some(groups1) = parsed_groups else {
+        assert false
+        return
+    }
+    assert groups1.len() == 1u64
+    assert groups1[0].name == "write"
+    assert groups1[0].policy == "read,write,test,api,rest-api"
+    let parsed_group_policy_list = parse_mikrotik_user_groups_json("{\"name\":\"triage-sms\",\"policy\":[\"read\",\"write\",\"test\",\"api\",\"rest-api\"]}")
+    let .Some(groups2) = parsed_group_policy_list else {
+        assert false
+        return
+    }
+    assert groups2[0].name == "triage-sms"
+    assert groups2[0].policy == "read,write,test,api,rest-api"
+    assert parse_mikrotik_user_groups_json("not json") is .None
+    assert parse_mikrotik_user_groups_json("[]") == .Some([])
+    assert parse_mikrotik_user_groups_json("[{\"policy\":\"read\"}]") is .None
+    assert parse_mikrotik_user_groups_json("[{\"name\":\"g\",\"policy\":\"read\"}, 7]") is .None
+    assert parse_mikrotik_user_groups_json("{\"error\":500}") is .None
+
+    assert mikrotik_policy_matches_required("read,write,test,api,rest-api", MIKROTIK_SMS_USER_POLICIES)
+    assert mikrotik_policy_matches_required("api, read,rest-api,test,write", MIKROTIK_SMS_USER_POLICIES)
+    assert mikrotik_policy_matches_required("read,write,test,api,rest-api,read", MIKROTIK_SMS_USER_POLICIES)
+    assert !mikrotik_policy_matches_required("read,write,test,api", MIKROTIK_SMS_USER_POLICIES)
+    assert !mikrotik_policy_matches_required("read,write,test,api,rest-api,policy", MIKROTIK_SMS_USER_POLICIES)
+    assert !mikrotik_policy_matches_required("full", MIKROTIK_SMS_USER_POLICIES)
+    assert !mikrotik_policy_matches_required("", MIKROTIK_SMS_USER_POLICIES)
+
+    let sms_obj = parse_mikrotik_tool_sms_json("{\"port\":\"lte1\",\"receive-enabled\":\"true\",\"polling\":\"yes\",\"auto-erase\":false,\"status\":\"running\",\"allowed-number\":\"\"}")
+    let .Some(sms1) = sms_obj else {
+        assert false
+        return
+    }
+    assert sms1.port == "lte1"
+    assert sms1.receive_enabled
+    assert sms1.polling_enabled
+    assert !sms1.auto_erase
+    assert sms1.status == "running"
+    assert sms1.allowed_number == ""
+    let sms_list = parse_mikrotik_tool_sms_json("[{\"port\":\"usb1\",\"receive-enabled\":true,\"polling\":\"false\",\"auto-erase\":\"yes\",\"status\":\"running\"}]")
+    let .Some(sms2) = sms_list else {
+        assert false
+        return
+    }
+    assert sms2.port == "usb1"
+    assert sms2.receive_enabled
+    assert !sms2.polling_enabled
+    assert sms2.auto_erase
+    assert sms2.status == "running"
+    assert sms2.allowed_number == ""
+    assert parse_mikrotik_tool_sms_json("[]") is .None
+    assert parse_mikrotik_tool_sms_json("{}") is .None
+    assert parse_mikrotik_tool_sms_json("{\".id\":\"*1\"}") is .None
+    assert parse_mikrotik_tool_sms_json("{\"error\":500,\"message\":\"boom\"}") is .None
+    assert parse_mikrotik_tool_sms_json("{\"status\":\"error\"}") is .None
+    assert parse_mikrotik_tool_sms_json("<html>login</html>") is .None
+    assert parse_mikrotik_tool_sms_json("not json") is .None
+
+    assert select_mikrotik_suggested_port(["lte2", "lte1"], ["ether1"]) == "lte1"
+    assert select_mikrotik_suggested_port(["lte2"], ["ether1"]) == "lte2"
+    assert select_mikrotik_suggested_port([], ["ether1", "lte3", "lte4"]) == "lte3"
+    assert select_mikrotik_suggested_port([], ["ether1", "usb0"]) == "usb0"
+    assert select_mikrotik_suggested_port([], ["ether1"]) == ""
+    assert mikrotik_names_contain(["read", "triage-sms"], "triage-sms")
+    assert !mikrotik_names_contain(["read"], "triage-sms")
+
+    assert MIKROTIK_SMS_USER_POLICIES == "read,write,test,api,rest-api"
+    assert build_mikrotik_user_group_add_payload("triage-sms") == "{\"name\":\"triage-sms\",\"policy\":\"read,write,test,api,rest-api\"}"
+    assert build_mikrotik_user_add_payload("triage-sms", "p\"w", "triage-sms", "") == "{\"name\":\"triage-sms\",\"password\":\"p\\\"w\",\"group\":\"triage-sms\",\"comment\":\"Triage SMS gateway\"}"
+    assert build_mikrotik_user_add_payload("triage-sms", "pw123456", "triage-sms", "192.0.2.10/32") == "{\"name\":\"triage-sms\",\"password\":\"pw123456\",\"group\":\"triage-sms\",\"comment\":\"Triage SMS gateway\",\"address\":\"192.0.2.10/32\"}"
+    assert build_mikrotik_user_set_payload("triage-sms", "pw123456", "triage-sms", "") == "{\"numbers\":\"triage-sms\",\"password\":\"pw123456\",\"group\":\"triage-sms\",\"comment\":\"Triage SMS gateway\",\"address\":\"\"}"
+    assert build_mikrotik_tool_sms_set_payload("lte1", true, true, true, false) == "{\"port\":\"lte1\",\"receive-enabled\":\"yes\",\"allowed-number\":\"\",\"auto-erase\":\"no\",\"polling\":\"yes\"}"
+    assert build_mikrotik_tool_sms_set_payload("lte1", true, false, true, true) == "{\"port\":\"lte1\",\"receive-enabled\":\"yes\",\"allowed-number\":\"\",\"auto-erase\":\"yes\",\"polling\":\"no\"}"
+    assert build_mikrotik_tool_sms_set_payload("lte1", true, true, false, false) == "{\"port\":\"lte1\",\"receive-enabled\":\"yes\",\"allowed-number\":\"\",\"auto-erase\":\"no\"}"
 }
