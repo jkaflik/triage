@@ -1085,39 +1085,431 @@ priv fn validate_source_config(
     ""
 }
 
-/// Unified executor used by BOTH HTTP `/api/*` and MCP `/mcp`.
-/// Guarantees identical validation, scope authorization, idempotency, and audit logging.
-pub fn execute_operation(
+/// Off-mutex external side-effect payload staged ONLY AFTER Raft commits an idempotent
+/// intent `TxnPlan` (#5: zero pre-commit external I/O, zero HTTP while holding Mutex<Runtime>).
+pub enum ExternalOpEffect {
+    DeviceTestPush {
+        device_id: str,
+        device_token: str,
+        environment: str,
+        channel: triage.core.ChannelKind,
+        critical: bool,
+        clean_msg: str,
+        apns_relay_url: str,
+        apns_relay_auth_token: str,
+    },
+    AlertmanagerSilence {
+        am_url: str,
+        payload: AlertmanagerSilencePayload,
+        silence_id: str,
+        target_incident_id: str,
+        actor: str,
+        duration_sec: u64,
+    },
+    DestinationTest {
+        dest_id: str,
+        sms_cfg: SmsDestinationConfigStored,
+        guardrail: triage.core.SmsGuardrailConfig,
+        destination_phone: str,
+        message: str,
+        apns_relay_url: str,
+        apns_relay_auth_token: str,
+    },
+    HardwareSmsTest {
+        sms_cfg: SmsDestinationConfigStored,
+        guardrail: triage.core.SmsGuardrailConfig,
+        destination_phone: str,
+        message: str,
+        apns_relay_url: str,
+        apns_relay_auth_token: str,
+    },
+}
+
+/// Result of executing an OperationRegistry command with Raft commit-before-visibility (C1, #3, #5).
+pub enum StagedRaftOp {
+    Immediate(OperationResult),
+    Proposed {
+        proposed_index: u64,
+        proposed_term: u64,
+        operation_id: str,
+        idem_owner: str,
+        idem_key: Option<str>,
+        req_hash: str,
+        result: OperationResult,
+        sse_events: Vec<LiveEvent>,
+        trigger_cancels: bool,
+        trigger_escalations: bool,
+        trigger_mqtt_reload: bool,
+    },
+    ExternalIntent {
+        proposed_index: u64,
+        proposed_term: u64,
+        operation_id: str,
+        actor: str,
+        scope: str,
+        target_id: str,
+        idem_owner: str,
+        idem_key: Option<str>,
+        req_hash: str,
+        effect: ExternalOpEffect,
+    },
+}
+
+/// Executes a staged external side effect COMPLETELY OUTSIDE `Mutex<Runtime>` after
+/// its idempotent intent has been durably committed by Raft (#5).
+pub fn execute_external_op_effect(
+    move effect: ExternalOpEffect,
+    move ev_id: str,
+    now_ms: i64,
+) -> (OperationResult, Option<triage.core.IncidentEvent>, Option<str>, Option<DispatchedNotification>) needs { http.Client } {
+    match effect {
+        .DeviceTestPush { device_id, device_token, environment, channel, critical, clean_msg, apns_relay_url, apns_relay_auth_token } => {
+            let relay_configured = !apns_relay_url.trim().is_empty()
+            let invalid_tok = false
+            let (status, err_msg): (triage.core.DeliveryStatus, str) = if !relay_configured {
+                (.SkippedDryRun, "apns_relay_url not configured")
+            } else {
+                let push_type = if critical { "critical" } else { "alert" }
+                let level = if critical { "critical" } else { "time-sensitive" }
+                let relay_res = send_via_apns_relay(
+                    apns_relay_url,
+                    apns_relay_auth_token,
+                    ApnsRelayRequest {
+                        device_token,
+                        device_id: device_id.clone(),
+                        push_type,
+                        interruption_level: level,
+                        title: "[TEST] Triage Push Test",
+                        body: clean_msg.clone(),
+                        incident_id: "",
+                        source_type: "test",
+                        severity: if critical { "critical" } else { "info" },
+                        is_test: true,
+                        escalation_step: 0u32,
+                        environment,
+                    },
+                )
+                invalid_tok = relay_res.invalid_token
+                if relay_res.ok {
+                    (.Sent, "")
+                } else {
+                    (.Failed, relay_res.reason)
+                }
+            }
+            let dispatch = DispatchedNotification {
+                channel,
+                destination: device_id.clone(),
+                original_destination: device_id.clone(),
+                title: "[TEST] Triage Push Test",
+                body: clean_msg,
+                is_test: true,
+                is_cancel: false,
+                dry_run: !relay_configured,
+                redirected: false,
+                status,
+                error: classify_delivery_error(err_msg.clone()),
+            }
+            let del_dev: Option<str> = if invalid_tok { .Some(device_id) } else { .None }
+            let res = if status == .Failed {
+                err_result(502u16, "apns_dispatch_failed", if err_msg.trim().is_empty() { "APNs relay rejected test push" } else { err_msg })
+            } else {
+                ok_json(200u16, dispatch.clone())
+            }
+            (res, .None, del_dev, .Some(dispatch))
+        },
+        .AlertmanagerSilence { am_url, payload, silence_id, target_incident_id, actor, duration_sec } => {
+            let (dispatched, am_detail) = post_alertmanager_silence(am_url.clone(), payload.clone())
+            if !dispatched {
+                let detail = if am_detail.trim().is_empty() {
+                    "Failed to create silence in Alertmanager"
+                } else {
+                    "Alertmanager rejected silence: ${am_detail}"
+                }
+                return (err_result(502u16, "alertmanager_dispatch_failed", detail), .None, .None, .None)
+            }
+            let ev_opt: Option<triage.core.IncidentEvent> = if !target_incident_id.is_empty() {
+                .Some(triage.core.IncidentEvent {
+                    id: ev_id,
+                    incident_id: target_incident_id,
+                    event_type: "alertmanager_silence_created",
+                    actor,
+                    message: "Created Alertmanager silence ${silence_id} for ${duration_sec}s",
+                    payload_json: std.json.encode(payload.clone()),
+                    created_at_ms: now_ms,
+                })
+            } else {
+                .None
+            }
+            let out = AlertmanagerSilenceOutput {
+                silence_id,
+                alertmanager_url: am_url,
+                dispatched: true,
+                payload,
+            }
+            (ok_json(200u16, out), ev_opt, .None, .None)
+        },
+        .DestinationTest { dest_id, sms_cfg, guardrail, destination_phone, message, apns_relay_url, apns_relay_auth_token } => {
+            let outcome = try {
+                dispatch_sms(
+                    sms_cfg.clone(),
+                    guardrail,
+                    true,
+                    destination_phone,
+                    message,
+                    false,
+                    apns_relay_url,
+                    apns_relay_auth_token,
+                )?
+            } catch {
+                triage.core.SmsGuardrailError.MissingTestRedirectPhone => {
+                    return (err_result(412u16, "missing_test_redirect_phone", "test_redirect_phone must be configured before sending test SMS"), .None, .None, .None)
+                },
+                triage.core.SmsGuardrailError.EmptyDestinationPhone => {
+                    return (err_result(400u16, "empty_destination_phone", "destination_phone is required"), .None, .None, .None)
+                },
+            }
+            let out = DestinationTestOutput {
+                destination_id: dest_id,
+                mode: sms_cfg.mode.clone(),
+                plan: outcome.plan,
+                status: outcome.status,
+                error: outcome.error,
+            }
+            (ok_json(200u16, out), .None, .None, .None)
+        },
+        .HardwareSmsTest { sms_cfg, guardrail, destination_phone, message, apns_relay_url, apns_relay_auth_token } => {
+            let outcome = try {
+                dispatch_sms(
+                    sms_cfg,
+                    guardrail,
+                    true,
+                    destination_phone,
+                    message,
+                    false,
+                    apns_relay_url,
+                    apns_relay_auth_token,
+                )?
+            } catch {
+                triage.core.SmsGuardrailError.MissingTestRedirectPhone => {
+                    return (err_result(412u16, "missing_test_redirect_phone", "test_redirect_phone must be configured before sending test SMS"), .None, .None, .None)
+                },
+                triage.core.SmsGuardrailError.EmptyDestinationPhone => {
+                    return (err_result(400u16, "empty_destination_phone", "destination_phone is required"), .None, .None, .None)
+                },
+            }
+            let dispatch = DispatchedNotification {
+                channel: .HardwareSms,
+                destination: outcome.plan.destination_phone.clone(),
+                original_destination: outcome.plan.original_phone.clone(),
+                title: "",
+                body: outcome.plan.message.clone(),
+                is_test: true,
+                is_cancel: false,
+                dry_run: outcome.status == .SkippedDryRun,
+                redirected: outcome.plan.redirected,
+                status: outcome.status,
+                error: classify_delivery_error(outcome.error.clone()),
+            }
+            let res = if outcome.status == .Failed {
+                let err_msg = if outcome.error.trim().is_empty() { "SMS gateway rejected test message" } else { outcome.error.clone() }
+                err_result(502u16, "sms_dispatch_failed", err_msg)
+            } else {
+                ok_json(200u16, outcome.plan)
+            }
+            (res, .None, .None, .Some(dispatch))
+        },
+    }
+}
+
+/// Validates and stages a pure external side-effect command into an idempotent Raft intent
+/// WITHOUT executing any external HTTP I/O (#5).
+priv fn stage_external_op_intent(
+    mut rt: Runtime,
+    principal: Principal,
+    operation_id: str,
+    params_json: str,
+    now_ms: i64,
+) -> (Option<OperationResult>, str, Option<ExternalOpEffect>) needs { std.sys.Fs } fails { triage.store.Error } {
+    match operation_id {
+        "devices_test_push" => {
+            let input = try { std.json.decode<DeviceTestPushInput>(params_json)? } catch {
+                std.json.Bad { .. } => return (.Some(err_result(400u16, "invalid_input", "Invalid JSON for devices_test_push")), "", .None),
+            }
+            let .Some(dev) = rt.store.get_device(input.device_id)? else {
+                return (.Some(err_result(404u16, "not_found", "Device not found")), input.device_id, .None)
+            }
+            if !principal.has_scope(.Admin) && !device_owned_by_principal(dev, principal) {
+                return (.Some(err_result(403u16, "forbidden", "Cannot send test push to a device owned by another user")), input.device_id, .None)
+            }
+            let ch: triage.core.ChannelKind = if input.critical { .IosCritical } else { .IosPush }
+            let clean_msg = triage.core.sanitize_plain_text("[TEST] ${input.message}", 256u64)
+            (.None, dev.id.clone(), .Some(.DeviceTestPush {
+                device_id: dev.id.clone(),
+                device_token: dev.apns_token.clone(),
+                environment: dev.environment.clone(),
+                channel: ch,
+                critical: input.critical,
+                clean_msg,
+                apns_relay_url: rt.config.apns_relay_url.clone(),
+                apns_relay_auth_token: rt.config.apns_relay_auth_token.clone(),
+            }))
+        },
+        "alertmanager_create_silence" => {
+            let input = try { std.json.decode<AlertmanagerSilenceInput>(params_json)? } catch {
+                std.json.Bad { .. } => return (.Some(err_result(400u16, "invalid_input", "Invalid JSON for alertmanager_create_silence")), "", .None),
+            }
+            let matchers = input.matchers.clone()
+            let target_incident_id = input.incident_id.trim().clone()
+            if !target_incident_id.is_empty() {
+                let .Some(inc) = rt.store.get_incident(target_incident_id)? else {
+                    return (.Some(err_result(404u16, "not_found", "Incident not found")), target_incident_id, .None)
+                }
+                if inc.source_type != "alertmanager" {
+                    return (.Some(err_result(400u16, "invalid_source", "Alertmanager silences are only supported for Alertmanager incidents")), target_incident_id, .None)
+                }
+                if matchers.is_empty() {
+                    if inc.attributes.lookup("alertname") is .Some(aname) && !aname.trim().is_empty() {
+                        matchers.push(AlertmanagerMatcher { name: "alertname", value: aname })
+                    }
+                    if inc.attributes.lookup("instance") is .Some(inst) && !inst.trim().is_empty() {
+                        matchers.push(AlertmanagerMatcher { name: "instance", value: inst })
+                    }
+                }
+            }
+            if matchers.is_empty() {
+                return (.Some(err_result(400u16, "missing_matchers", "Provide explicit matchers or an Alertmanager incident with label matchers")), target_incident_id, .None)
+            }
+            let (am_url, _ts_url) = resolve_alertmanager_urls(
+                mut rt.store,
+                rt.config.alertmanager_url,
+                rt.config.troubleshoot_url,
+            )
+            if am_url.trim().is_empty() {
+                return (.Some(err_result(503u16, "alertmanager_unconfigured", "Alertmanager URL is not configured")), target_incident_id, .None)
+            }
+            let payload = build_alertmanager_silence_payload(matchers, principal.actor, input.comment, input.duration_sec, now_ms)
+            let sil_id = rt.next_id("sil", now_ms)
+            (.None, target_incident_id.clone(), .Some(.AlertmanagerSilence {
+                am_url,
+                payload,
+                silence_id: sil_id,
+                target_incident_id,
+                actor: principal.actor.clone(),
+                duration_sec: input.duration_sec,
+            }))
+        },
+        "destinations_test" => {
+            let input = try { std.json.decode<DestinationTestInput>(params_json)? } catch {
+                std.json.Bad { .. } => return (.Some(err_result(400u16, "invalid_input", "Invalid JSON for destinations_test")), "", .None),
+            }
+            let did = input.destination_id.trim().clone()
+            let .Some(rec) = rt.store.get_destination(did)? else {
+                return (.Some(err_result(404u16, "not_found", "Destination not found")), did, .None)
+            }
+            if !rec.enabled {
+                return (.Some(err_result(400u16, "invalid_input", "Cannot send test SMS through a disabled destination")), did, .None)
+            }
+            if rec.kind != "hardware_sms" {
+                return (.Some(err_result(400u16, "invalid_input", "Unsupported destination kind")), did, .None)
+            }
+            let .Some(cfg) = decode_destination_config(rec) else {
+                return (.Some(err_result(400u16, "invalid_input", "Destination configuration is invalid")), did, .None)
+            }
+            let guardrail = effective_sms_guardrail(cfg.clone(), rt.config.sms_guardrail.clone())
+            // Validate SMS test guardrail BEFORE proposing intent!
+            let _ = try { triage.core.apply_sms_test_guardrail(true, input.destination_phone.clone(), input.message.clone(), guardrail.clone())? } catch {
+                triage.core.SmsGuardrailError.MissingTestRedirectPhone => {
+                    return (.Some(err_result(412u16, "missing_test_redirect_phone", "test_redirect_phone must be configured before sending test SMS")), did, .None)
+                },
+                triage.core.SmsGuardrailError.EmptyDestinationPhone => {
+                    return (.Some(err_result(400u16, "empty_destination_phone", "destination_phone is required")), did, .None)
+                },
+            }
+            (.None, did.clone(), .Some(.DestinationTest {
+                dest_id: did,
+                sms_cfg: cfg,
+                guardrail,
+                destination_phone: input.destination_phone,
+                message: input.message,
+                apns_relay_url: rt.config.apns_relay_url.clone(),
+                apns_relay_auth_token: rt.config.apns_relay_auth_token.clone(),
+            }))
+        },
+        "hardware_sms_send_test" => {
+            let input = try { std.json.decode<HardwareSmsSendTestInput>(params_json)? } catch {
+                std.json.Bad { .. } => return (.Some(err_result(400u16, "invalid_input", "Invalid JSON for hardware_sms_send_test")), "", .None),
+            }
+            let cfg = resolve_default_sms_config(
+                mut rt.store,
+                rt.config.sms_gateway_mode,
+                rt.config.sms_gateway_url,
+                rt.config.sms_guardrail,
+            )?
+            let guardrail = effective_sms_guardrail(cfg.clone(), rt.config.sms_guardrail.clone())
+            let _ = try { triage.core.apply_sms_test_guardrail(true, input.destination_phone.clone(), input.message.clone(), guardrail.clone())? } catch {
+                triage.core.SmsGuardrailError.MissingTestRedirectPhone => {
+                    return (.Some(err_result(412u16, "missing_test_redirect_phone", "test_redirect_phone must be configured before sending test SMS")), "hardware_sms", .None)
+                },
+                triage.core.SmsGuardrailError.EmptyDestinationPhone => {
+                    return (.Some(err_result(400u16, "empty_destination_phone", "destination_phone is required")), "hardware_sms", .None)
+                },
+            }
+            (.None, "hardware_sms", .Some(.HardwareSmsTest {
+                sms_cfg: cfg,
+                guardrail,
+                destination_phone: input.destination_phone,
+                message: input.message,
+                apns_relay_url: rt.config.apns_relay_url.clone(),
+                apns_relay_auth_token: rt.config.apns_relay_auth_token.clone(),
+            }))
+        },
+        _ => (.None, "", .None),
+    }
+}
+
+/// Executes an operation through the single OperationRegistry, staging Raft proposals
+/// without mutating local SQLite before quorum commit when `cluster.enabled == true` (C1, M2, H3).
+pub fn execute_operation_staged(
     mut rt: Runtime,
     principal: Principal,
     operation_id: str,
     params_json: str,
     idempotency_key: Option<str>,
     now_ms: i64,
-) -> OperationResult needs { std.sys.Fs, http.Client } {
+) -> StagedRaftOp needs { std.sys.Fs, http.Client } {
     let .Some(spec) = find_operation(operation_id) else {
-        return err_result(404u16, "unknown_operation", "Unknown operation_id: ${operation_id}")
+        return .Immediate(err_result(404u16, "unknown_operation", "Unknown operationId: ${operation_id}"))
     }
 
     // 1. Scope authorization
     if !principal.has_scope(spec.required_scope) {
-        let _ = try {
-            rt.store.append_audit(triage.store.AuditEntry {
-                id: rt.next_id("aud", now_ms),
-                operation_id: operation_id.clone(),
-                actor: principal.actor.clone(),
-                scope: spec.required_scope.as_str(),
-                target_id: "",
-                idempotency_key: idempotency_key.clone(),
-                outcome: "forbidden",
-                detail_json: "{\"required_scope\":\"${spec.required_scope.as_str()}\"}",
-                created_at_ms: now_ms,
-            })?
-            true
-        } catch {
-            triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => false,
+        if !rt.config.cluster.enabled {
+            let _ = try {
+                rt.store.append_audit(triage.store.AuditEntry {
+                    id: rt.next_id("aud", now_ms),
+                    operation_id: operation_id.clone(),
+                    actor: principal.actor.clone(),
+                    scope: spec.required_scope.as_str(),
+                    target_id: "",
+                    idempotency_key: idempotency_key.clone(),
+                    outcome: "forbidden",
+                    detail_json: "{\"required_scope\":\"${spec.required_scope.as_str()}\"}",
+                    created_at_ms: now_ms,
+                })?
+                true
+            } catch {
+                triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => false,
+            }
         }
-        return err_result(403u16, "forbidden", "Missing required scope: ${spec.required_scope.as_str()}")
+        return .Immediate(err_result(403u16, "forbidden", "Missing required scope: ${spec.required_scope.as_str()}"))
+    }
+
+    if spec.is_command && rt.config.cluster.enabled && !rt.can_accept_mutations() {
+        return .Immediate(err_result(
+            503u16,
+            "no_raft_leader",
+            "Cluster has no active Raft leader; writes paused to prevent split-brain",
+        ))
     }
 
     let clean_params = if params_json.trim().is_empty() { "{}" } else { params_json.clone() }
@@ -1131,25 +1523,176 @@ pub fn execute_operation(
     let idem_owner = principal.owner_key()
     if spec.is_command {
         let .Some(ikey) = clean_idem else {
-            return err_result(400u16, "idempotency_key_required", "Command '${operation_id}' requires an Idempotency-Key")
+            return .Immediate(err_result(400u16, "idempotency_key_required", "Command '${operation_id}' requires an Idempotency-Key"))
         }
         let existing_idem = try { rt.store.get_idempotency(idem_owner, operation_id, ikey)? } catch {
-            e => return err_result(500u16, "store_error", "Idempotency lookup failed: $e"),
+            e => return .Immediate(err_result(500u16, "store_error", "Idempotency lookup failed: $e")),
         }
         if existing_idem is .Some(rec) {
             if rec.request_hash != req_hash {
-                return err_result(409u16, "idempotency_conflict", "Idempotency key '${ikey}' already used with a different payload")
+                return .Immediate(err_result(409u16, "idempotency_conflict", "Idempotency key '${ikey}' already used with a different payload"))
             }
             rt.metrics.operations_idempotent_replays.inc()
-            return OperationResult {
+            return .Immediate(OperationResult {
                 status: rec.status_code.to_u16(),
                 body_json: rec.response_json,
                 replayed: true,
-            }
+            })
         }
     }
 
-    // 3. Dispatch operation
+    // 3. HA Cluster Mode Commit-Before-Visibility Path (C1 + M2 + H3 + #5):
+    // Build a deterministic TxnPlan WITHOUT mutating SQLite; attach ONE canonical
+    // AuditEntry and ONE canonical IdempotencyRecord; propose through Raft.
+    if spec.is_command && rt.config.cluster.enabled {
+        // Defense-in-depth (#1): never stage a state-dependent command while a prior Raft
+        // entry is still unapplied (rechecked under the exact runtime mutex that reads SQLite).
+        if !rt.raft_log_caught_up() {
+            return .Immediate(err_result(
+                503u16,
+                "raft_proposal_backlog",
+                "Leader is still applying a prior Raft proposal; retry shortly",
+            ))
+        }
+        rt.metrics.operations_executed.inc()
+        // #5: External side-effect commands MUST commit an idempotent Raft intent FIRST,
+        // execute external HTTP I/O off-mutex, and then commit the outcome & any domain writes.
+        if operation_id == "devices_test_push"
+            || operation_id == "alertmanager_create_silence"
+            || operation_id == "destinations_test"
+            || operation_id == "hardware_sms_send_test"
+        {
+            let (err_opt, target_id, eff_opt): (Option<OperationResult>, str, Option<ExternalOpEffect>) = try {
+                stage_external_op_intent(mut rt, principal, operation_id, clean_params, now_ms)?
+            } catch {
+                e => (.Some(err_result(500u16, "store_error", "Operation failed: $e")), "", .None),
+            }
+            if err_opt is .Some(err_res) {
+                return .Immediate(err_res)
+            }
+            if eff_opt is .Some(effect) {
+                let intent_plan = triage.store.TxnPlan {
+                    kind: "${operation_id}_intent",
+                    audit: .Some(triage.store.AuditEntry {
+                        id: rt.next_id("aud", now_ms),
+                        operation_id: operation_id.clone(),
+                        actor: principal.actor.clone(),
+                        scope: spec.required_scope.as_str(),
+                        target_id: target_id.clone(),
+                        idempotency_key: clean_idem.clone(),
+                        outcome: "intent",
+                        detail_json: "{}",
+                        created_at_ms: now_ms,
+                    }),
+                    idempotency: match clean_idem.clone() {
+                        .Some(ikey) => .Some(triage.store.IdempotencyRecord {
+                            key: ikey,
+                            operation_id: operation_id.clone(),
+                            actor: idem_owner.clone(),
+                            request_hash: req_hash.clone(),
+                            response_json: "{\"status\":\"in_progress\",\"message\":\"External operation intent committed; outcome pending\"}",
+                            status_code: 202,
+                            created_at_ms: now_ms,
+                        }),
+                        .None => .None,
+                    },
+                    replicated_now_ms: now_ms,
+                    ..triage.store.TxnPlan {}
+                }
+                match rt.propose_raft_plan_tracked(intent_plan, now_ms) {
+                    .Some((pidx, pterm)) => {
+                        return .ExternalIntent {
+                            proposed_index: pidx,
+                            proposed_term: pterm,
+                            operation_id: operation_id.clone(),
+                            actor: principal.actor.clone(),
+                            scope: spec.required_scope.as_str(),
+                            target_id,
+                            idem_owner,
+                            idem_key: clean_idem,
+                            req_hash,
+                            effect,
+                        }
+                    },
+                    .None => {
+                        return .Immediate(err_result(
+                            503u16,
+                            "raft_commit_failed",
+                            "Failed proposing external command intent to Raft cluster",
+                        ))
+                    },
+                }
+            }
+        }
+
+        let (res, target_id, plan_opt, sse_evs, trig_cancel, trig_esc, trig_mqtt): (OperationResult, str, Option<triage.store.TxnPlan>, Vec<LiveEvent>, bool, bool, bool) = try {
+            stage_op_for_raft(mut rt, principal, operation_id, clean_params, now_ms)?
+        } catch {
+            e => (
+                err_result(500u16, "store_error", "Operation failed: $e"),
+                "",
+                .None,
+                [],
+                false,
+                false,
+                false,
+            ),
+        }
+        if plan_opt is .Some(plan) {
+            let outcome_str = if res.status < 400u16 { "ok" } else { "error_${res.status}" }
+            plan.audit = .Some(triage.store.AuditEntry {
+                id: rt.next_id("aud", now_ms),
+                operation_id: operation_id.clone(),
+                actor: principal.actor.clone(),
+                scope: spec.required_scope.as_str(),
+                target_id,
+                idempotency_key: clean_idem.clone(),
+                outcome: outcome_str,
+                detail_json: "{}",
+                created_at_ms: now_ms,
+            })
+            if res.status < 500u16 {
+                if clean_idem is .Some(ikey) {
+                    plan.idempotency = .Some(triage.store.IdempotencyRecord {
+                        key: ikey.clone(),
+                        operation_id: operation_id.clone(),
+                        actor: idem_owner.clone(),
+                        request_hash: req_hash.clone(),
+                        response_json: res.body_json.clone(),
+                        status_code: res.status.to_i64(),
+                        created_at_ms: now_ms,
+                    })
+                }
+            }
+            match rt.propose_raft_plan_tracked(plan, now_ms) {
+                .Some((pidx, pterm)) => {
+                    return .Proposed {
+                        proposed_index: pidx,
+                        proposed_term: pterm,
+                        operation_id: operation_id.clone(),
+                        idem_owner,
+                        idem_key: clean_idem,
+                        req_hash,
+                        result: res,
+                        sse_events: sse_evs,
+                        trigger_cancels: trig_cancel,
+                        trigger_escalations: trig_esc,
+                        trigger_mqtt_reload: trig_mqtt,
+                    }
+                },
+                .None => {
+                    return .Immediate(err_result(
+                        503u16,
+                        "no_raft_leader",
+                        "Raft proposal rejected; leadership lost or quorum unavailable",
+                    ))
+                },
+            }
+        }
+        return .Immediate(res)
+    }
+
+    // 4. Standalone Mode (or read-only query in either mode)
     rt.metrics.operations_executed.inc()
     let (res, target_id) = try {
         dispatch_op_inner(mut rt, principal, operation_id, clean_params, now_ms)?
@@ -1157,7 +1700,6 @@ pub fn execute_operation(
         e => (err_result(500u16, "store_error", "Operation failed: $e"), ""),
     }
 
-    // 4. Persist idempotency key (for successful or client-error deterministic commands) and audit entry
     if spec.is_command && res.status < 500u16 {
         if clean_idem is .Some(ikey) {
             let _ = try {
@@ -1186,7 +1728,7 @@ pub fn execute_operation(
                 actor: principal.actor.clone(),
                 scope: spec.required_scope.as_str(),
                 target_id,
-                idempotency_key: clean_idem,
+                idempotency_key: clean_idem.clone(),
                 outcome: outcome_str,
                 detail_json: "{}",
                 created_at_ms: now_ms,
@@ -1197,7 +1739,1160 @@ pub fn execute_operation(
         }
     }
 
-    res
+    .Immediate(res)
+}
+
+/// Convenience wrapper for tests and single-node callers.
+pub fn execute_operation(
+    mut rt: Runtime,
+    principal: Principal,
+    operation_id: str,
+    params_json: str,
+    idempotency_key: Option<str>,
+    now_ms: i64,
+) -> OperationResult needs { std.sys.Fs, http.Client } {
+    match execute_operation_staged(mut rt, principal, operation_id, params_json, idempotency_key, now_ms) {
+        .Immediate(res) => res,
+        .Proposed { result, sse_events, .. } => {
+            for ev in sse_events {
+                rt.pending_sse.push(ev.clone())
+            }
+            result
+        },
+        .ExternalIntent { .. } => {
+            // #1/#5: Never execute external HTTP I/O before Raft quorum commitment!
+            // Cluster callers must execute via the staged post-commit worker path.
+            err_result(503u16, "raft_commit_required", "External operations in cluster mode must execute via staged Raft commit")
+        },
+    }
+}
+
+priv fn stage_incident_op_for_raft(
+    mut rt: Runtime,
+    principal: Principal,
+    operation_id: str,
+    params_json: str,
+    now_ms: i64,
+) -> (OperationResult, str, Option<triage.store.TxnPlan>, Vec<LiveEvent>, bool, bool, bool) needs { std.sys.Fs } fails { triage.store.Error } {
+    let no_plan: Option<triage.store.TxnPlan> = .None
+    let no_sse: Vec<LiveEvent> = []
+    match operation_id {
+        "incidents_ack" => {
+            let input = try { std.json.decode<IncidentActionInput>(params_json)? } catch {
+                std.json.Bad { .. } => return (err_result(400u16, "invalid_input", "Invalid JSON for incidents_ack"), "", no_plan, no_sse, false, false, false),
+            }
+            let .Some(inc) = rt.store.get_incident(input.incident_id)? else {
+                return (err_result(404u16, "not_found", "Incident not found"), input.incident_id, no_plan, no_sse, false, false, false)
+            }
+            let outcome = try { triage.core.ack_incident(inc, principal.actor, now_ms)? } catch {
+                triage.core.TransitionError.AlreadyTerminal => return (err_result(409u16, "already_terminal", "Incident is already closed"), input.incident_id, no_plan, no_sse, false, false, false),
+                triage.core.TransitionError.EmptyActor => return (err_result(400u16, "invalid_actor", "Actor cannot be empty"), input.incident_id, no_plan, no_sse, false, false, false),
+                triage.core.TransitionError.NotInGraceWindow => return (err_result(409u16, "invalid_state", "Invalid state transition"), input.incident_id, no_plan, no_sse, false, false, false),
+            }
+            let next_run: Option<triage.core.EscalationRun> = match rt.store.get_escalation_run_for_incident(inc.id)? {
+                .Some(r) => .Some(triage.core.EscalationRun {
+                    status: .Acked,
+                    next_step_due_at_ms: .None,
+                    updated_at_ms: now_ms,
+                    ..r
+                }),
+                .None => .None,
+            }
+            let evs: Vec<triage.core.IncidentEvent> = if outcome.changed {
+                [triage.core.IncidentEvent {
+                    id: rt.next_id("ev", now_ms),
+                    incident_id: inc.id.clone(),
+                    event_type: outcome.event_type,
+                    actor: principal.actor.clone(),
+                    message: outcome.event_message,
+                    created_at_ms: now_ms,
+                }]
+            } else {
+                []
+            }
+            let sse: Vec<LiveEvent> = if outcome.changed {
+                [LiveEvent {
+                    event: "incident.acked",
+                    id: rt.next_id("sse", now_ms),
+                    data: std.json.encode(outcome.incident.clone()),
+                }]
+            } else {
+                []
+            }
+            let plan = triage.store.TxnPlan {
+                kind: "incidents_ack",
+                incident: .Some(outcome.incident.clone()),
+                incident_events: evs,
+                escalation_run: next_run,
+                replicated_now_ms: now_ms,
+                ..triage.store.TxnPlan {}
+            }
+            (ok_json(200u16, outcome.incident), input.incident_id, .Some(plan), sse, false, false, false)
+        },
+        "incidents_mark_false_alarm" => {
+            let input = try { std.json.decode<IncidentActionInput>(params_json)? } catch {
+                std.json.Bad { .. } => return (err_result(400u16, "invalid_input", "Invalid JSON for incidents_mark_false_alarm"), "", no_plan, no_sse, false, false, false),
+            }
+            let .Some(inc) = rt.store.get_incident(input.incident_id)? else {
+                return (err_result(404u16, "not_found", "Incident not found"), input.incident_id, no_plan, no_sse, false, false, false)
+            }
+            let outcome = try { triage.core.mark_false_alarm(inc, principal.actor, input.note, now_ms)? } catch {
+                triage.core.TransitionError.AlreadyTerminal => return (err_result(409u16, "already_terminal", "Incident is already closed"), input.incident_id, no_plan, no_sse, false, false, false),
+                triage.core.TransitionError.EmptyActor => return (err_result(400u16, "invalid_actor", "Actor cannot be empty"), input.incident_id, no_plan, no_sse, false, false, false),
+                triage.core.TransitionError.NotInGraceWindow => return (err_result(409u16, "invalid_state", "Invalid state transition"), input.incident_id, no_plan, no_sse, false, false, false),
+            }
+            let next_run: Option<triage.core.EscalationRun> = match rt.store.get_escalation_run_for_incident(inc.id)? {
+                .Some(r) => .Some(triage.core.EscalationRun {
+                    status: .Cancelled,
+                    next_step_due_at_ms: .None,
+                    updated_at_ms: now_ms,
+                    ..r
+                }),
+                .None => .None,
+            }
+            let evs: Vec<triage.core.IncidentEvent> = if outcome.changed {
+                [triage.core.IncidentEvent {
+                    id: rt.next_id("ev", now_ms),
+                    incident_id: inc.id.clone(),
+                    event_type: outcome.event_type,
+                    actor: principal.actor.clone(),
+                    message: outcome.event_message,
+                    created_at_ms: now_ms,
+                }]
+            } else {
+                []
+            }
+            let sse: Vec<LiveEvent> = if outcome.changed {
+                [LiveEvent {
+                    event: "incident.false_alarm",
+                    id: rt.next_id("sse", now_ms),
+                    data: std.json.encode(outcome.incident.clone()),
+                }]
+            } else {
+                []
+            }
+            let plan = triage.store.TxnPlan {
+                kind: "incidents_mark_false_alarm",
+                incident: .Some(outcome.incident.clone()),
+                incident_events: evs,
+                escalation_run: next_run,
+                replicated_now_ms: now_ms,
+                ..triage.store.TxnPlan {}
+            }
+            // H3: Do NOT perform synchronous cancel SMS I/O under mutex before Raft commit;
+            // caller triggers off-reactor cancel pipeline after commit!
+            (ok_json(200u16, FalseAlarmOutput { incident: outcome.incident, cancels_dispatched: 0u64 }), input.incident_id, .Some(plan), sse, true, false, false)
+        },
+        "incidents_escalate_now" => {
+            let input = try { std.json.decode<IncidentActionInput>(params_json)? } catch {
+                std.json.Bad { .. } => return (err_result(400u16, "invalid_input", "Invalid JSON for incidents_escalate_now"), "", no_plan, no_sse, false, false, false),
+            }
+            let .Some(inc) = rt.store.get_incident(input.incident_id)? else {
+                return (err_result(404u16, "not_found", "Incident not found"), input.incident_id, no_plan, no_sse, false, false, false)
+            }
+            if inc.status != .New {
+                return (err_result(409u16, "not_escalatable", "Only NEW incidents can be escalated"), input.incident_id, no_plan, no_sse, false, false, false)
+            }
+            let .Some(run) = rt.store.get_escalation_run_for_incident(inc.id)? else {
+                return (err_result(409u16, "no_escalation_run", "Incident has no escalation path attached"), input.incident_id, no_plan, no_sse, false, false, false)
+            }
+            let due_run = triage.core.EscalationRun {
+                status: .Active,
+                next_step_due_at_ms: .Some(now_ms),
+                updated_at_ms: now_ms,
+                ..run
+            }
+            let attempts = rt.store.list_delivery_attempts(inc.id)?
+            let plan = triage.store.TxnPlan {
+                kind: "incidents_escalate_now",
+                escalation_run: .Some(due_run.clone()),
+                replicated_now_ms: now_ms,
+                ..triage.store.TxnPlan {}
+            }
+            (ok_json(200u16, IncidentDetailOutput { incident: inc, escalation_run: .Some(due_run), delivery_attempts: attempts }), input.incident_id, .Some(plan), no_sse, false, true, false)
+        },
+        "incidents_resolve" => {
+            let input = try { std.json.decode<IncidentActionInput>(params_json)? } catch {
+                std.json.Bad { .. } => return (err_result(400u16, "invalid_input", "Invalid JSON for incidents_resolve"), "", no_plan, no_sse, false, false, false),
+            }
+            let .Some(inc) = rt.store.get_incident(input.incident_id)? else {
+                return (err_result(404u16, "not_found", "Incident not found"), input.incident_id, no_plan, no_sse, false, false, false)
+            }
+            let outcome = try { triage.core.resolve_incident(inc, principal.actor, input.note, now_ms)? } catch {
+                triage.core.TransitionError.AlreadyTerminal => return (err_result(409u16, "already_terminal", "Incident is already closed"), input.incident_id, no_plan, no_sse, false, false, false),
+                triage.core.TransitionError.EmptyActor => return (err_result(400u16, "invalid_actor", "Actor cannot be empty"), input.incident_id, no_plan, no_sse, false, false, false),
+                triage.core.TransitionError.NotInGraceWindow => return (err_result(409u16, "invalid_state", "Invalid state transition"), input.incident_id, no_plan, no_sse, false, false, false),
+            }
+            let next_run: Option<triage.core.EscalationRun> = match rt.store.get_escalation_run_for_incident(inc.id)? {
+                .Some(r) => .Some(triage.core.EscalationRun {
+                    status: .Cancelled,
+                    next_step_due_at_ms: .None,
+                    updated_at_ms: now_ms,
+                    ..r
+                }),
+                .None => .None,
+            }
+            let evs: Vec<triage.core.IncidentEvent> = if outcome.changed {
+                [triage.core.IncidentEvent {
+                    id: rt.next_id("ev", now_ms),
+                    incident_id: inc.id.clone(),
+                    event_type: outcome.event_type,
+                    actor: principal.actor.clone(),
+                    message: outcome.event_message,
+                    created_at_ms: now_ms,
+                }]
+            } else {
+                []
+            }
+            let sse: Vec<LiveEvent> = if outcome.changed {
+                [LiveEvent {
+                    event: "incident.resolved",
+                    id: rt.next_id("sse", now_ms),
+                    data: std.json.encode(outcome.incident.clone()),
+                }]
+            } else {
+                []
+            }
+            let plan = triage.store.TxnPlan {
+                kind: "incidents_resolve",
+                incident: .Some(outcome.incident.clone()),
+                incident_events: evs,
+                escalation_run: next_run,
+                replicated_now_ms: now_ms,
+                ..triage.store.TxnPlan {}
+            }
+            (ok_json(200u16, outcome.incident), input.incident_id, .Some(plan), sse, false, false, false)
+        },
+        "incidents_add_note" => {
+            let input = try { std.json.decode<IncidentAddNoteInput>(params_json)? } catch {
+                std.json.Bad { .. } => return (err_result(400u16, "invalid_input", "Invalid JSON for incidents_add_note"), "", no_plan, no_sse, false, false, false),
+            }
+            if input.note.trim().is_empty() {
+                return (err_result(400u16, "empty_note", "Note cannot be empty"), input.incident_id, no_plan, no_sse, false, false, false)
+            }
+            let .Some(_) = rt.store.get_incident(input.incident_id)? else {
+                return (err_result(404u16, "not_found", "Incident not found"), input.incident_id, no_plan, no_sse, false, false, false)
+            }
+            let ev = triage.core.IncidentEvent {
+                id: rt.next_id("ev", now_ms),
+                incident_id: input.incident_id.clone(),
+                event_type: "operator_note",
+                actor: principal.actor.clone(),
+                message: input.note.trim(),
+                created_at_ms: now_ms,
+            }
+            let sse: Vec<LiveEvent> = [LiveEvent {
+                event: "incident.note",
+                id: rt.next_id("sse", now_ms),
+                data: std.json.encode(ev.clone()),
+            }]
+            let plan = triage.store.TxnPlan {
+                kind: "incidents_add_note",
+                incident_events: [ev.clone()],
+                replicated_now_ms: now_ms,
+                ..triage.store.TxnPlan {}
+            }
+            (ok_json(201u16, ev), input.incident_id, .Some(plan), sse, false, false, false)
+        },
+        _ => (err_result(404u16, "unknown_operation", "Unknown operation: ${operation_id}"), "", no_plan, no_sse, false, false, false),
+    }
+}
+
+priv fn stage_device_profile_op_for_raft(
+    mut rt: Runtime,
+    principal: Principal,
+    operation_id: str,
+    params_json: str,
+    now_ms: i64,
+) -> (OperationResult, str, Option<triage.store.TxnPlan>, Vec<LiveEvent>, bool, bool, bool) needs { std.sys.Fs } fails { triage.store.Error } {
+    let no_plan: Option<triage.store.TxnPlan> = .None
+    let no_sse: Vec<LiveEvent> = []
+    match operation_id {
+        "devices_register" => {
+            let input = try { std.json.decode<DeviceRegisterInput>(params_json)? } catch {
+                std.json.Bad { .. } => return (err_result(400u16, "invalid_input", "Invalid JSON for devices_register"), "", no_plan, no_sse, false, false, false),
+            }
+            let canon_token = canonicalize_apns_token(input.apns_token)
+            if input.id.trim().is_empty() || canon_token.is_empty() || input.contact_id.trim().is_empty() {
+                return (err_result(400u16, "invalid_input", "Device id, contact_id, and apns_token are required"), input.id, no_plan, no_sse, false, false, false)
+            }
+            if canon_token.len() > 512u64 {
+                return (err_result(400u16, "invalid_input", "apns_token exceeds maximum length of 512 bytes"), input.id, no_plan, no_sse, false, false, false)
+            }
+            if !principal.has_scope(.Admin) && !contact_matches_principal(input.contact_id, principal) {
+                return (err_result(403u16, "forbidden", "Responders may only register devices for their own contact_id"), input.id, no_plan, no_sse, false, false, false)
+            }
+            let contacts = rt.store.list_contacts()?
+            let matched_contact: Option<triage.core.Contact> = for c in contacts {
+                if c.id == input.contact_id {
+                    break .Some(c.clone())
+                }
+            } else {
+                .None
+            }
+            let .Some(contact) = matched_contact else {
+                return (err_result(400u16, "unknown_contact", "Contact not found: ${input.contact_id}"), input.id, no_plan, no_sse, false, false, false)
+            }
+            if !contact.push_enabled {
+                return (err_result(400u16, "push_disabled", "Contact has push notifications disabled"), input.id, no_plan, no_sse, false, false, false)
+            }
+            let existing = rt.store.get_device(input.id)?
+            if existing is .Some(prev) {
+                if !principal.has_scope(.Admin)
+                    && !device_owned_by_principal(prev, principal)
+                    && canonicalize_apns_token(prev.apns_token) != canon_token
+                {
+                    return (err_result(403u16, "forbidden", "Cannot overwrite a device owned by another user"), input.id, no_plan, no_sse, false, false, false)
+                }
+            }
+            let resolved_pts = match input.push_to_start_token {
+                .Some(tok) => tok,
+                .None => match existing {
+                    .Some(prev) if prev.contact_id == input.contact_id && device_owned_by_principal(prev, principal) => prev.push_to_start_token.clone(),
+                    _ => "",
+                },
+            }
+            let registered_at_ms = match existing {
+                .Some(prev) if prev.contact_id == input.contact_id && prev.registered_at_ms > 0 => prev.registered_at_ms,
+                _ => now_ms,
+            }
+            let dev = triage.store.DeviceRecord {
+                id: input.id.clone(),
+                contact_id: input.contact_id,
+                owner_actor: principal.owner_key(),
+                name: input.name,
+                platform: input.platform,
+                apns_token: canon_token,
+                environment: input.environment,
+                critical_alerts_enabled: input.critical_alerts_enabled,
+                live_activities_enabled: input.live_activities_enabled,
+                push_to_start_token: resolved_pts,
+                registered_at_ms,
+                last_seen_at_ms: now_ms,
+            }
+            let plan = triage.store.TxnPlan {
+                kind: "devices_register",
+                device: .Some(dev.clone()),
+                replicated_now_ms: now_ms,
+                ..triage.store.TxnPlan {}
+            }
+            (ok_json(200u16, redact_device(dev)), input.id, .Some(plan), no_sse, false, false, false)
+        },
+        "devices_unregister" => {
+            let input = try { std.json.decode<DeviceIdInput>(params_json)? } catch {
+                std.json.Bad { .. } => return (err_result(400u16, "invalid_input", "Invalid JSON for devices_unregister"), "", no_plan, no_sse, false, false, false),
+            }
+            let existing = rt.store.get_device(input.device_id)?
+            if !principal.has_scope(.Admin) {
+                if existing is .Some(dev) {
+                    if !device_owned_by_principal(dev, principal) {
+                        return (err_result(403u16, "forbidden", "Cannot unregister a device owned by another user"), input.device_id, no_plan, no_sse, false, false, false)
+                    }
+                }
+            }
+            let plan = triage.store.TxnPlan {
+                kind: "devices_unregister",
+                delete_entity: .Some("device"),
+                delete_id: .Some(input.device_id.clone()),
+                replicated_now_ms: now_ms,
+                ..triage.store.TxnPlan {}
+            }
+            (ok_json(200u16, OkDeletedOutput { deleted: existing.is_some(), id: input.device_id.clone() }), input.device_id, .Some(plan), no_sse, false, false, false)
+        },
+        "profile_update" => {
+            let input = try { std.json.decode<ProfileUpdateInput>(params_json)? } catch {
+                std.json.Bad { .. } => return (err_result(400u16, "invalid_input", "Invalid JSON for profile_update"), "", no_plan, no_sse, false, false, false),
+            }
+            let owner_key = principal.owner_key()
+            let existing = rt.store.get_user_profile(owner_key)?
+            let existing_display = match existing {
+                .Some(rec) => rec.display_name.clone(),
+                .None => "",
+            }
+            let existing_avatar = match existing {
+                .Some(rec) => rec.avatar_data_url.clone(),
+                .None => "",
+            }
+            let display_name: str = match input.display_name {
+                .Some(raw) => {
+                    let clean = raw.trim()
+                    if !is_valid_display_name(clean) {
+                        return (err_result(400u16, "invalid_input", "display_name must be at most 80 characters without control characters"), owner_key, no_plan, no_sse, false, false, false)
+                    }
+                    clean.clone()
+                },
+                .None => existing_display.clone(),
+            }
+            let avatar_data_url: str = if input.clear_avatar {
+                ""
+            } else {
+                match input.avatar_data_url {
+                    .Some(raw) if !raw.trim().is_empty() => {
+                        if !is_valid_avatar_data_url(raw) {
+                            return (err_result(400u16, "invalid_input", "avatar_data_url must be a valid JPEG, PNG, or WebP base64 data URL within size limits"), owner_key, no_plan, no_sse, false, false, false)
+                        }
+                        raw.trim().clone()
+                    },
+                    _ => existing_avatar.clone(),
+                }
+            }
+            let rec = triage.store.UserProfileRecord {
+                owner_key: owner_key.clone(),
+                actor: principal.actor.clone(),
+                display_name: display_name.clone(),
+                avatar_data_url: avatar_data_url.clone(),
+                updated_at_ms: now_ms,
+            }
+            let profile = UserProfile {
+                owner_key: owner_key.clone(),
+                actor: principal.actor.clone(),
+                display_name,
+                avatar_data_url,
+                updated_at_ms: now_ms,
+            }
+            let plan = triage.store.TxnPlan {
+                kind: "profile_update",
+                user_profile: .Some(rec),
+                replicated_now_ms: now_ms,
+                ..triage.store.TxnPlan {}
+            }
+            (ok_json(200u16, profile), owner_key, .Some(plan), no_sse, false, false, false)
+        },
+        _ => (err_result(404u16, "unknown_operation", "Unknown operation: ${operation_id}"), "", no_plan, no_sse, false, false, false),
+    }
+}
+
+priv fn stage_config_crud_op_for_raft(
+    mut rt: Runtime,
+    principal: Principal,
+    operation_id: str,
+    params_json: str,
+    now_ms: i64,
+) -> (OperationResult, str, Option<triage.store.TxnPlan>, Vec<LiveEvent>, bool, bool, bool) needs { std.sys.Fs } fails { triage.store.Error } {
+    let no_plan: Option<triage.store.TxnPlan> = .None
+    let no_sse: Vec<LiveEvent> = []
+    match operation_id {
+        "contacts_create" | "contacts_update" => {
+            let input = try { std.json.decode<triage.core.Contact>(params_json)? } catch {
+                std.json.Bad { .. } => return (err_result(400u16, "invalid_input", "Invalid JSON for contact"), "", no_plan, no_sse, false, false, false),
+            }
+            if input.id.trim().is_empty() || input.name.trim().is_empty() {
+                return (err_result(400u16, "invalid_input", "Contact id and name are required"), input.id, no_plan, no_sse, false, false, false)
+            }
+            let plan = triage.store.TxnPlan {
+                kind: operation_id.clone(),
+                contact: .Some(input.clone()),
+                replicated_now_ms: now_ms,
+                ..triage.store.TxnPlan {}
+            }
+            (ok_json(200u16, input), input.id, .Some(plan), no_sse, false, false, false)
+        },
+        "contacts_delete" => {
+            let input = try { std.json.decode<DeleteByIdInput>(params_json)? } catch {
+                std.json.Bad { .. } => return (err_result(400u16, "invalid_input", "Invalid JSON for contacts_delete"), "", no_plan, no_sse, false, false, false),
+            }
+            let contacts = rt.store.list_contacts()?
+            let exists = for c in contacts { if c.id == input.id { break true } } else { false }
+            let plan = triage.store.TxnPlan {
+                kind: "contacts_delete",
+                delete_entity: .Some("contact"),
+                delete_id: .Some(input.id.clone()),
+                replicated_now_ms: now_ms,
+                ..triage.store.TxnPlan {}
+            }
+            (ok_json(200u16, OkDeletedOutput { deleted: exists, id: input.id.clone() }), input.id, .Some(plan), no_sse, false, false, false)
+        },
+        "contact_groups_create" => {
+            let input = try { std.json.decode<triage.core.ContactGroup>(params_json)? } catch {
+                std.json.Bad { .. } => return (err_result(400u16, "invalid_input", "Invalid JSON for contact_group"), "", no_plan, no_sse, false, false, false),
+            }
+            let plan = triage.store.TxnPlan {
+                kind: "contact_groups_create",
+                contact_group: .Some(input.clone()),
+                replicated_now_ms: now_ms,
+                ..triage.store.TxnPlan {}
+            }
+            (ok_json(200u16, input), input.id, .Some(plan), no_sse, false, false, false)
+        },
+        "message_templates_create" | "message_templates_update" => {
+            let input = try { std.json.decode<triage.core.MessageTemplate>(params_json)? } catch {
+                std.json.Bad { .. } => return (err_result(400u16, "invalid_input", "Invalid JSON for message_template"), "", no_plan, no_sse, false, false, false),
+            }
+            let plan = triage.store.TxnPlan {
+                kind: operation_id.clone(),
+                template: .Some(input.clone()),
+                replicated_now_ms: now_ms,
+                ..triage.store.TxnPlan {}
+            }
+            (ok_json(200u16, input), input.id, .Some(plan), no_sse, false, false, false)
+        },
+        "message_templates_delete" => {
+            let input = try { std.json.decode<DeleteByIdInput>(params_json)? } catch {
+                std.json.Bad { .. } => return (err_result(400u16, "invalid_input", "Invalid JSON for message_templates_delete"), "", no_plan, no_sse, false, false, false),
+            }
+            let items = rt.store.list_message_templates()?
+            let exists = for t in items { if t.id == input.id { break true } } else { false }
+            let plan = triage.store.TxnPlan {
+                kind: "message_templates_delete",
+                delete_entity: .Some("template"),
+                delete_id: .Some(input.id.clone()),
+                replicated_now_ms: now_ms,
+                ..triage.store.TxnPlan {}
+            }
+            (ok_json(200u16, OkDeletedOutput { deleted: exists, id: input.id.clone() }), input.id, .Some(plan), no_sse, false, false, false)
+        },
+        "escalation_paths_create" | "escalation_paths_update" => {
+            let input = try { std.json.decode<triage.core.EscalationPath>(params_json)? } catch {
+                std.json.Bad { .. } => return (err_result(400u16, "invalid_input", "Invalid JSON for escalation_path"), "", no_plan, no_sse, false, false, false),
+            }
+            let plan = triage.store.TxnPlan {
+                kind: operation_id.clone(),
+                escalation_path: .Some(input.clone()),
+                replicated_now_ms: now_ms,
+                ..triage.store.TxnPlan {}
+            }
+            (ok_json(200u16, input), input.id, .Some(plan), no_sse, false, false, false)
+        },
+        "escalation_paths_delete" => {
+            let input = try { std.json.decode<DeleteByIdInput>(params_json)? } catch {
+                std.json.Bad { .. } => return (err_result(400u16, "invalid_input", "Invalid JSON for escalation_paths_delete"), "", no_plan, no_sse, false, false, false),
+            }
+            let exists = rt.store.get_escalation_path(input.id.clone())?.is_some()
+            let plan = triage.store.TxnPlan {
+                kind: "escalation_paths_delete",
+                delete_entity: .Some("escalation_path"),
+                delete_id: .Some(input.id.clone()),
+                replicated_now_ms: now_ms,
+                ..triage.store.TxnPlan {}
+            }
+            (ok_json(200u16, OkDeletedOutput { deleted: exists, id: input.id.clone() }), input.id, .Some(plan), no_sse, false, false, false)
+        },
+        "routing_rules_create" | "routing_rules_update" => {
+            let input = try { std.json.decode<triage.core.RoutingRule>(params_json)? } catch {
+                std.json.Bad { .. } => return (err_result(400u16, "invalid_input", "Invalid JSON for routing_rule"), "", no_plan, no_sse, false, false, false),
+            }
+            let plan = triage.store.TxnPlan {
+                kind: operation_id.clone(),
+                routing_rule: .Some(input.clone()),
+                replicated_now_ms: now_ms,
+                ..triage.store.TxnPlan {}
+            }
+            (ok_json(200u16, input), input.id, .Some(plan), no_sse, false, false, false)
+        },
+        "routing_rules_delete" => {
+            let input = try { std.json.decode<DeleteByIdInput>(params_json)? } catch {
+                std.json.Bad { .. } => return (err_result(400u16, "invalid_input", "Invalid JSON for routing_rules_delete"), "", no_plan, no_sse, false, false, false),
+            }
+            let items = rt.store.list_routing_rules()?
+            let exists = for r in items { if r.id == input.id { break true } } else { false }
+            let plan = triage.store.TxnPlan {
+                kind: "routing_rules_delete",
+                delete_entity: .Some("routing_rule"),
+                delete_id: .Some(input.id.clone()),
+                replicated_now_ms: now_ms,
+                ..triage.store.TxnPlan {}
+            }
+            (ok_json(200u16, OkDeletedOutput { deleted: exists, id: input.id.clone() }), input.id, .Some(plan), no_sse, false, false, false)
+        },
+        _ => (err_result(404u16, "unknown_operation", "Unknown operation: ${operation_id}"), "", no_plan, no_sse, false, false, false),
+    }
+}
+
+priv fn stage_source_monitor_op_for_raft(
+    mut rt: Runtime,
+    principal: Principal,
+    operation_id: str,
+    params_json: str,
+    now_ms: i64,
+) -> (OperationResult, str, Option<triage.store.TxnPlan>, Vec<LiveEvent>, bool, bool, bool) needs { std.sys.Fs } fails { triage.store.Error } {
+    let no_plan: Option<triage.store.TxnPlan> = .None
+    let no_sse: Vec<LiveEvent> = []
+    match operation_id {
+        "sources_config_update" => {
+            let input = try { std.json.decode<SourceConfigUpdateInput>(params_json)? } catch {
+                std.json.Bad { .. } => return (err_result(400u16, "invalid_input", "Invalid JSON for sources_config_update"), "", no_plan, no_sse, false, false, false),
+            }
+            let composite_id = "${input.source_type}:${input.source_id}"
+            let validation_err = validate_source_config(
+                input.source_type,
+                input.source_id,
+                input.config_json,
+                rt.config.frigate_allowed_hosts,
+                rt.config.prometheus_allowed_hosts,
+            )
+            if !validation_err.is_empty() {
+                return (err_result(400u16, "invalid_input", validation_err), composite_id, no_plan, no_sse, false, false, false)
+            }
+            if input.source_type == "clickhouse" {
+                let cfg_input = try { std.json.decode<ClickHouseSourceConfigInput>(input.config_json.clone())? } catch {
+                    std.json.Bad { .. } => return (err_result(400u16, "invalid_input", "config_json is not a valid clickhouse configuration"), composite_id, no_plan, no_sse, false, false, false),
+                }
+                let existing: Option<ClickHouseSourceConfigStored> = match rt.store.get_source_config("clickhouse", input.source_id.clone())? {
+                    .Some(prev) => clickhouse_decode_stored_config(prev.config_json),
+                    .None => Option.None,
+                }
+                let merged = match merge_clickhouse_source_config(cfg_input, existing) {
+                    .Ok(cfg) => cfg,
+                    .Err(msg) => return (err_result(400u16, "invalid_input", msg), composite_id, no_plan, no_sse, false, false, false),
+                }
+                let rec = triage.store.SourceConfigRecord {
+                    source_type: input.source_type.clone(),
+                    source_id: input.source_id.clone(),
+                    enabled: input.enabled,
+                    config_json: std.json.encode(merged),
+                    updated_at_ms: now_ms,
+                }
+                let plan = triage.store.TxnPlan {
+                    kind: "sources_config_update",
+                    source_config: .Some(rec.clone()),
+                    replicated_now_ms: now_ms,
+                    ..triage.store.TxnPlan {}
+                }
+                return (ok_json(200u16, clickhouse_redact_source_record(rec)), composite_id, .Some(plan), no_sse, false, false, false)
+            }
+            let rec = triage.store.SourceConfigRecord {
+                source_type: input.source_type.clone(),
+                source_id: input.source_id.clone(),
+                enabled: input.enabled,
+                config_json: input.config_json,
+                updated_at_ms: now_ms,
+            }
+            let trig_mqtt = input.source_type == "frigate" && input.source_id == "default"
+            let plan = triage.store.TxnPlan {
+                kind: "sources_config_update",
+                source_config: .Some(rec.clone()),
+                replicated_now_ms: now_ms,
+                ..triage.store.TxnPlan {}
+            }
+            (ok_json(200u16, rec), composite_id, .Some(plan), no_sse, false, false, trig_mqtt)
+        },
+        "sources_config_delete" => {
+            let input = try { std.json.decode<SourceKeyInput>(params_json)? } catch {
+                std.json.Bad { .. } => return (err_result(400u16, "invalid_input", "Invalid JSON for sources_config_delete"), "", no_plan, no_sse, false, false, false),
+            }
+            let composite_id = "${input.source_type}:${input.source_id}"
+            if !is_safe_slug(input.source_type) || !is_safe_slug(input.source_id) {
+                return (err_result(400u16, "invalid_input", "source_type and source_id must match [a-z0-9_-] and be at most 64 characters"), composite_id, no_plan, no_sse, false, false, false)
+            }
+            let exists = rt.store.get_source_config(input.source_type.clone(), input.source_id.clone())?.is_some()
+            let trig_mqtt = input.source_type == "frigate" && input.source_id == "default"
+            let plan = triage.store.TxnPlan {
+                kind: "sources_config_delete",
+                delete_entity: .Some("source_config"),
+                delete_id: .Some(input.source_type),
+                delete_secondary_id: .Some(input.source_id),
+                replicated_now_ms: now_ms,
+                ..triage.store.TxnPlan {}
+            }
+            (ok_json(200u16, OkDeletedOutput { deleted: exists, id: composite_id.clone() }), composite_id, .Some(plan), no_sse, false, false, trig_mqtt)
+        },
+        "source_monitors_create" => {
+            let input = try { std.json.decode<MonitorUpsertInput>(params_json)? } catch {
+                std.json.Bad { .. } => return (err_result(400u16, "invalid_input", "Invalid JSON for source_monitors_create"), "", no_plan, no_sse, false, false, false),
+            }
+            let validated = match validate_monitor_input(input) {
+                .Ok(v) => v,
+                .Err(msg) => return (err_result(400u16, "invalid_input", msg), "", no_plan, no_sse, false, false, false),
+            }
+            let source_type = validated.source_type.clone()
+            let source_id = validated.source_id.clone()
+            let monitor_id = validated.id.clone()
+            if rt.store.get_source_config(source_type.clone(), source_id.clone())? is .None {
+                return (err_result(404u16, "not_found", "Source configuration not found"), monitor_id, no_plan, no_sse, false, false, false)
+            }
+            if rt.store.get_source_monitor(source_type.clone(), source_id.clone(), monitor_id.clone())? is .Some(_) {
+                return (err_result(409u16, "conflict", "Source monitor already exists: ${monitor_id}"), monitor_id, no_plan, no_sse, false, false, false)
+            }
+            let rec = monitor_record_from_input(validated.clone(), now_ms)
+            let plan = triage.store.TxnPlan {
+                kind: "source_monitors_create",
+                source_monitor: .Some(rec.clone()),
+                replicated_now_ms: now_ms,
+                ..triage.store.TxnPlan {}
+            }
+            (ok_json(201u16, monitor_view_from_record(rec, .None)), monitor_id, .Some(plan), no_sse, false, false, false)
+        },
+        "source_monitors_update" => {
+            let input = try { std.json.decode<MonitorUpsertInput>(params_json)? } catch {
+                std.json.Bad { .. } => return (err_result(400u16, "invalid_input", "Invalid JSON for source_monitors_update"), "", no_plan, no_sse, false, false, false),
+            }
+            let validated = match validate_monitor_input(input) {
+                .Ok(v) => v,
+                .Err(msg) => return (err_result(400u16, "invalid_input", msg), "", no_plan, no_sse, false, false, false),
+            }
+            let source_type = validated.source_type.clone()
+            let source_id = validated.source_id.clone()
+            let monitor_id = validated.id.clone()
+            if rt.store.get_source_config(source_type.clone(), source_id.clone())? is .None {
+                return (err_result(404u16, "not_found", "Source configuration not found"), monitor_id, no_plan, no_sse, false, false, false)
+            }
+            if rt.store.get_source_monitor(source_type.clone(), source_id.clone(), monitor_id.clone())? is .None {
+                return (err_result(404u16, "not_found", "Source monitor not found"), monitor_id, no_plan, no_sse, false, false, false)
+            }
+            let rec = monitor_record_from_input(validated.clone(), now_ms)
+            let state_opt = monitor_load_runtime_state(
+                mut rt.store,
+                source_type.clone(),
+                source_id.clone(),
+                monitor_id.clone(),
+            )
+            let plan = triage.store.TxnPlan {
+                kind: "source_monitors_update",
+                source_monitor: .Some(rec.clone()),
+                replicated_now_ms: now_ms,
+                ..triage.store.TxnPlan {}
+            }
+            (ok_json(200u16, monitor_view_from_record(rec, state_opt)), monitor_id, .Some(plan), no_sse, false, false, false)
+        },
+        "source_monitors_delete" => {
+            let input = try { std.json.decode<SourceMonitorKeyInput>(params_json)? } catch {
+                std.json.Bad { .. } => return (err_result(400u16, "invalid_input", "Invalid JSON for source_monitors_delete"), "", no_plan, no_sse, false, false, false),
+            }
+            let source_type = input.source_type.trim().clone()
+            let source_id = input.source_id.trim().clone()
+            let monitor_id = if !input.id.trim().is_empty() {
+                input.id.trim().clone()
+            } else {
+                input.monitor_id.trim().clone()
+            }
+            if source_type.is_empty() || source_id.is_empty() || monitor_id.is_empty() {
+                return (err_result(400u16, "invalid_input", "source_type, source_id, and monitor id are required"), "", no_plan, no_sse, false, false, false)
+            }
+            if !source_supports_monitors(source_type.clone()) {
+                return (err_result(400u16, "invalid_input", "source type does not support monitors"), monitor_id, no_plan, no_sse, false, false, false)
+            }
+            if rt.store.get_source_config(source_type.clone(), source_id.clone())? is .None {
+                return (err_result(404u16, "not_found", "Source configuration not found"), monitor_id, no_plan, no_sse, false, false, false)
+            }
+            let exists = rt.store.get_source_monitor(source_type.clone(), source_id.clone(), monitor_id.clone())?.is_some()
+            let plan = triage.store.TxnPlan {
+                kind: "source_monitors_delete",
+                delete_entity: .Some("source_monitor"),
+                delete_id: .Some(source_type),
+                delete_secondary_id: .Some(source_id),
+                delete_tertiary_id: .Some(monitor_id.clone()),
+                replicated_now_ms: now_ms,
+                ..triage.store.TxnPlan {}
+            }
+            (ok_json(200u16, OkDeletedOutput { deleted: exists, id: monitor_id.clone() }), monitor_id, .Some(plan), no_sse, false, false, false)
+        },
+        _ => (err_result(404u16, "unknown_operation", "Unknown operation: ${operation_id}"), "", no_plan, no_sse, false, false, false),
+    }
+}
+
+priv fn stage_dest_sim_op_for_raft(
+    mut rt: Runtime,
+    principal: Principal,
+    operation_id: str,
+    params_json: str,
+    now_ms: i64,
+) -> (OperationResult, str, Option<triage.store.TxnPlan>, Vec<LiveEvent>, bool, bool, bool) needs { std.sys.Fs } fails { triage.store.Error } {
+    let no_plan: Option<triage.store.TxnPlan> = .None
+    let no_sse: Vec<LiveEvent> = []
+    match operation_id {
+        "destinations_create" | "destinations_update" => {
+            let is_create = operation_id == "destinations_create"
+            let input = try { std.json.decode<DestinationUpsertInput>(params_json)? } catch {
+                std.json.Bad { .. } => return (err_result(400u16, "invalid_input", "Invalid JSON for destination"), "", no_plan, no_sse, false, false, false),
+            }
+            if !is_safe_slug(input.id) {
+                return (err_result(400u16, "invalid_input", "Destination id must match [a-z0-9_-] and be 1-64 characters"), input.id, no_plan, no_sse, false, false, false)
+            }
+            if input.kind != "hardware_sms" {
+                return (err_result(400u16, "invalid_input", "Unsupported destination kind; expected hardware_sms"), input.id, no_plan, no_sse, false, false, false)
+            }
+            let clean_name = input.name.trim().clone()
+            if clean_name.is_empty() || clean_name.len() > 100u64 {
+                return (err_result(400u16, "invalid_input", "Destination name is required and must be at most 100 characters"), input.id, no_plan, no_sse, false, false, false)
+            }
+            let existing_rec = rt.store.get_destination(input.id)?
+            if is_create && existing_rec is .Some(_) {
+                return (err_result(409u16, "conflict", "Destination already exists: ${input.id}"), input.id, no_plan, no_sse, false, false, false)
+            }
+            if !is_create && existing_rec is .None {
+                return (err_result(404u16, "not_found", "Destination not found"), input.id, no_plan, no_sse, false, false, false)
+            }
+            let existing_cfg = match existing_rec {
+                .Some(rec) => match decode_destination_config(rec) {
+                    .Some(c) => c,
+                    .None => SmsDestinationConfigStored {},
+                },
+                .None => SmsDestinationConfigStored {},
+            }
+            let clear_secret = input.sms.clear_auth_secret
+            let incoming_secret_empty = input.sms.auth_secret.trim().is_empty()
+            let (cfg_opt, cfg_err) = prepare_destination_config(input.sms, "")
+            let .Some(candidate_cfg) = cfg_opt else {
+                return (err_result(400u16, "invalid_input", cfg_err), input.id, no_plan, no_sse, false, false, false)
+            }
+            let cfg: SmsDestinationConfigStored = if !is_create
+                && !clear_secret
+                && incoming_secret_empty
+                && !existing_cfg.auth_secret.trim().is_empty()
+            {
+                let context_changed = candidate_cfg.mode != existing_cfg.mode
+                    || candidate_cfg.gateway_url != existing_cfg.gateway_url
+                    || candidate_cfg.auth_header != existing_cfg.auth_header
+                    || candidate_cfg.auth_username != existing_cfg.auth_username
+                if context_changed {
+                    return (
+                        err_result(400u16, "invalid_input", "Changing mode, gateway URL, or auth context requires providing a new auth_secret or setting clear_auth_secret=true"),
+                        input.id,
+                        no_plan,
+                        no_sse,
+                        false,
+                        false,
+                        false,
+                    )
+                }
+                SmsDestinationConfigStored {
+                    auth_secret: existing_cfg.auth_secret.clone(),
+                    ..candidate_cfg
+                }
+            } else {
+                candidate_cfg
+            }
+            let effective_redirect = !cfg.test_redirect_phone.trim().is_empty()
+                || !rt.config.sms_guardrail.test_redirect_phone.trim().is_empty()
+            let cfg_json = std.json.encode(cfg.clone())
+            let rec = triage.store.DestinationRecord {
+                id: input.id.clone(),
+                kind: "hardware_sms",
+                name: clean_name,
+                enabled: input.enabled,
+                config_json: cfg_json,
+                updated_at_ms: now_ms,
+            }
+            let view = DestinationView {
+                id: rec.id.clone(),
+                kind: rec.kind.clone(),
+                name: rec.name.clone(),
+                enabled: rec.enabled,
+                sms: sms_destination_config_to_view(cfg),
+                effective_test_redirect_configured: effective_redirect,
+                updated_at_ms: rec.updated_at_ms,
+            }
+            let plan = triage.store.TxnPlan {
+                kind: operation_id.clone(),
+                destination: .Some(rec.clone()),
+                replicated_now_ms: now_ms,
+                ..triage.store.TxnPlan {}
+            }
+            (ok_json(200u16, view), rec.id, .Some(plan), no_sse, false, false, false)
+        },
+        "destinations_delete" => {
+            let input = try { std.json.decode<DeleteByIdInput>(params_json)? } catch {
+                std.json.Bad { .. } => return (err_result(400u16, "invalid_input", "Invalid JSON for destinations_delete"), "", no_plan, no_sse, false, false, false),
+            }
+            if !is_safe_slug(input.id) {
+                return (err_result(400u16, "invalid_input", "Destination id must match [a-z0-9_-] and be 1-64 characters"), input.id, no_plan, no_sse, false, false, false)
+            }
+            let paths = rt.store.list_escalation_paths()?
+            let refs: Vec<str> = []
+            for path in paths {
+                let uses_dest = for step in path.steps {
+                    if step.destination_id is .Some(did) {
+                        if did == input.id {
+                            break true
+                        }
+                    }
+                } else {
+                    false
+                }
+                if uses_dest {
+                    let label = "${path.name} (${path.id})"
+                    if !refs.contains(label) {
+                        refs.push(label)
+                    }
+                }
+            }
+            if !refs.is_empty() {
+                let joined = std.text.join(refs, ", ")
+                return (
+                    err_result(409u16, "conflict", "Destination '${input.id}' is referenced by escalation path(s): ${joined}"),
+                    input.id,
+                    no_plan,
+                    no_sse,
+                    false,
+                    false,
+                    false,
+                )
+            }
+            let exists = rt.store.get_destination(input.id.clone())?.is_some()
+            let plan = triage.store.TxnPlan {
+                kind: "destinations_delete",
+                delete_entity: .Some("destination"),
+                delete_id: .Some(input.id.clone()),
+                replicated_now_ms: now_ms,
+                ..triage.store.TxnPlan {}
+            }
+            (ok_json(200u16, OkDeletedOutput { deleted: exists, id: input.id.clone() }), input.id, .Some(plan), no_sse, false, false, false)
+        },
+        "test_incidents_start" => {
+            let input = try { std.json.decode<TestIncidentStartInput>(params_json)? } catch {
+                std.json.Bad { .. } => return (err_result(400u16, "invalid_input", "Invalid JSON for test_incidents_start"), "", no_plan, no_sse, false, false, false),
+            }
+            let sig = triage.core.Signal {
+                source_type: input.source_type,
+                source_id: "simulator",
+                correlation_key: input.correlation_key,
+                kind: .Trigger,
+                severity: input.severity,
+                title: input.title,
+                summary: input.summary,
+                attributes: input.attributes,
+                occurred_at_ms: now_ms,
+                is_test: true,
+            }
+            let (outcome, plan_opt, sse_evs) = rt.stage_signal_for_raft(sig, now_ms, input.dry_run, input.time_scale)?
+            let inc = match outcome {
+                .Created(i) | .Updated(i) => i,
+                .IgnoredUnmatchedClear => return (err_result(400u16, "invalid_signal", "Start signal did not create incident"), "", no_plan, no_sse, false, false, false),
+            }
+            (ok_json(201u16, inc), inc.id, plan_opt, sse_evs, false, true, false)
+        },
+        "test_incidents_inject_signal" => {
+            let input = try { std.json.decode<TestIncidentInjectSignalInput>(params_json)? } catch {
+                std.json.Bad { .. } => return (err_result(400u16, "invalid_input", "Invalid JSON for test_incidents_inject_signal"), "", no_plan, no_sse, false, false, false),
+            }
+            let .Some(existing) = rt.store.get_incident(input.incident_id)? else {
+                return (err_result(404u16, "not_found", "Test incident not found"), input.incident_id, no_plan, no_sse, false, false, false)
+            }
+            if !existing.is_test {
+                return (err_result(400u16, "not_a_test_incident", "Cannot inject simulated signal into a production incident"), input.incident_id, no_plan, no_sse, false, false, false)
+            }
+            let sig = triage.core.Signal {
+                source_type: existing.source_type.clone(),
+                source_id: existing.source_id.clone(),
+                correlation_key: existing.correlation_key.clone(),
+                kind: input.kind,
+                severity: input.severity,
+                title: input.title,
+                summary: input.summary,
+                attributes: input.attributes,
+                occurred_at_ms: now_ms,
+                is_test: true,
+            }
+            let (outcome, plan_opt, sse_evs) = rt.stage_signal_for_raft(sig, now_ms, existing.dry_run, existing.time_scale)?
+            let inc = match outcome {
+                .Created(i) | .Updated(i) => i,
+                .IgnoredUnmatchedClear => existing,
+            }
+            (ok_json(200u16, inc), inc.id, plan_opt, sse_evs, false, false, false)
+        },
+        _ => (err_result(404u16, "unknown_operation", "Unknown operation: ${operation_id}"), "", no_plan, no_sse, false, false, false),
+    }
+}
+
+priv fn stage_legacy_ext_op_for_raft(
+    mut rt: Runtime,
+    principal: Principal,
+    operation_id: str,
+    params_json: str,
+    now_ms: i64,
+) -> (OperationResult, str, Option<triage.store.TxnPlan>, Vec<LiveEvent>, bool, bool, bool) needs { std.sys.Fs, http.Client } fails { triage.store.Error } {
+    let no_plan: Option<triage.store.TxnPlan> = .None
+    let no_sse: Vec<LiveEvent> = []
+    match operation_id {
+        "devices_test_push" => {
+            let input = try { std.json.decode<DeviceTestPushInput>(params_json)? } catch {
+                std.json.Bad { .. } => return (err_result(400u16, "invalid_input", "Invalid JSON for devices_test_push"), "", no_plan, no_sse, false, false, false),
+            }
+            let .Some(dev) = rt.store.get_device(input.device_id)? else {
+                return (err_result(404u16, "not_found", "Device not found"), input.device_id, no_plan, no_sse, false, false, false)
+            }
+            if !principal.has_scope(.Admin) && !device_owned_by_principal(dev, principal) {
+                return (err_result(403u16, "forbidden", "Cannot send test push to a device owned by another user"), input.device_id, no_plan, no_sse, false, false, false)
+            }
+            let ch: triage.core.ChannelKind = if input.critical { .IosCritical } else { .IosPush }
+            let clean_msg = triage.core.sanitize_plain_text("[TEST] ${input.message}", 256u64)
+            let relay_configured = !rt.config.apns_relay_url.trim().is_empty()
+            let invalid_tok = false
+            let (status, err_msg): (triage.core.DeliveryStatus, str) = if !relay_configured {
+                (.SkippedDryRun, "apns_relay_url not configured")
+            } else {
+                let push_type = if input.critical { "critical" } else { "alert" }
+                let level = if input.critical { "critical" } else { "time-sensitive" }
+                let relay_res = send_via_apns_relay(
+                    rt.config.apns_relay_url,
+                    rt.config.apns_relay_auth_token,
+                    ApnsRelayRequest {
+                        device_token: dev.apns_token.clone(),
+                        device_id: dev.id.clone(),
+                        push_type,
+                        interruption_level: level,
+                        title: "[TEST] Triage Push Test",
+                        body: clean_msg.clone(),
+                        incident_id: "",
+                        source_type: "test",
+                        severity: if input.critical { "critical" } else { "info" },
+                        is_test: true,
+                        escalation_step: 0u32,
+                        environment: dev.environment.clone(),
+                    },
+                )
+                invalid_tok = relay_res.invalid_token
+                if relay_res.ok {
+                    (.Sent, "")
+                } else {
+                    (.Failed, relay_res.reason)
+                }
+            }
+            let dispatch = DispatchedNotification {
+                channel: ch,
+                destination: dev.id.clone(),
+                original_destination: dev.id.clone(),
+                title: "[TEST] Triage Push Test",
+                body: clean_msg,
+                is_test: true,
+                is_cancel: false,
+                dry_run: !relay_configured,
+                redirected: false,
+                status,
+                error: err_msg.clone(),
+            }
+            push_bounded_dispatch(mut rt.recent_dispatches, dispatch.clone())
+            // #7: Replicate device deletion (if invalid token) + canonical audit & idempotency via Raft!
+            let plan = triage.store.TxnPlan {
+                kind: "devices_test_push",
+                delete_entity: if invalid_tok { .Some("device") } else { .None },
+                delete_id: if invalid_tok { .Some(dev.id.clone()) } else { .None },
+                replicated_now_ms: now_ms,
+                ..triage.store.TxnPlan {}
+            }
+            if status == .Failed {
+                return (
+                    err_result(502u16, "apns_dispatch_failed", if err_msg.trim().is_empty() { "APNs relay rejected test push" } else { err_msg }),
+                    dev.id,
+                    .Some(plan),
+                    no_sse,
+                    false,
+                    false,
+                    false,
+                )
+            }
+            (ok_json(200u16, dispatch), dev.id, .Some(plan), no_sse, false, false, false)
+        },
+        "alertmanager_create_silence" => {
+            let input = try { std.json.decode<AlertmanagerSilenceInput>(params_json)? } catch {
+                std.json.Bad { .. } => return (err_result(400u16, "invalid_input", "Invalid JSON for alertmanager_create_silence"), "", no_plan, no_sse, false, false, false),
+            }
+            let matchers = input.matchers.clone()
+            let target_incident_id = input.incident_id.trim().clone()
+            if !target_incident_id.is_empty() {
+                let .Some(inc) = rt.store.get_incident(target_incident_id)? else {
+                    return (err_result(404u16, "not_found", "Incident not found"), target_incident_id, no_plan, no_sse, false, false, false)
+                }
+                if inc.source_type != "alertmanager" {
+                    return (err_result(400u16, "invalid_source", "Alertmanager silences are only supported for Alertmanager incidents"), target_incident_id, no_plan, no_sse, false, false, false)
+                }
+                if matchers.is_empty() {
+                    if inc.attributes.lookup("alertname") is .Some(aname) && !aname.trim().is_empty() {
+                        matchers.push(AlertmanagerMatcher { name: "alertname", value: aname })
+                    }
+                    if inc.attributes.lookup("instance") is .Some(inst) && !inst.trim().is_empty() {
+                        matchers.push(AlertmanagerMatcher { name: "instance", value: inst })
+                    }
+                }
+            }
+            if matchers.is_empty() {
+                return (err_result(400u16, "missing_matchers", "Provide explicit matchers or an Alertmanager incident with label matchers"), target_incident_id, no_plan, no_sse, false, false, false)
+            }
+            let (am_url, _ts_url) = resolve_alertmanager_urls(
+                mut rt.store,
+                rt.config.alertmanager_url,
+                rt.config.troubleshoot_url,
+            )
+            if am_url.trim().is_empty() {
+                return (err_result(503u16, "alertmanager_unconfigured", "Alertmanager URL is not configured"), target_incident_id, no_plan, no_sse, false, false, false)
+            }
+            let payload = build_alertmanager_silence_payload(matchers, principal.actor, input.comment, input.duration_sec, now_ms)
+            let (dispatched, am_detail) = post_alertmanager_silence(am_url, payload)
+            if !dispatched {
+                let detail = if am_detail.trim().is_empty() {
+                    "Failed to create silence in Alertmanager"
+                } else {
+                    "Alertmanager rejected silence: ${am_detail}"
+                }
+                return (err_result(502u16, "alertmanager_dispatch_failed", detail), target_incident_id, no_plan, no_sse, false, false, false)
+            }
+            let sil_id = rt.next_id("sil", now_ms)
+            let inc_evs: Vec<triage.core.IncidentEvent> = if !target_incident_id.is_empty() {
+                [triage.core.IncidentEvent {
+                    id: rt.next_id("ev", now_ms),
+                    incident_id: target_incident_id.clone(),
+                    event_type: "alertmanager_silence_created",
+                    actor: principal.actor.clone(),
+                    message: "Created Alertmanager silence ${sil_id} for ${input.duration_sec}s",
+                    payload_json: std.json.encode(payload),
+                    created_at_ms: now_ms,
+                }]
+            } else {
+                []
+            }
+            let plan = triage.store.TxnPlan {
+                kind: "alertmanager_create_silence",
+                incident_events: inc_evs,
+                replicated_now_ms: now_ms,
+                ..triage.store.TxnPlan {}
+            }
+            let out = AlertmanagerSilenceOutput {
+                silence_id: sil_id,
+                alertmanager_url: am_url.clone(),
+                dispatched: true,
+                payload,
+            }
+            (ok_json(200u16, out), target_incident_id, .Some(plan), no_sse, false, false, false)
+        },
+        _ => (err_result(404u16, "unknown_operation", "Unknown operation: ${operation_id}"), "", no_plan, no_sse, false, false, false),
+    }
+}
+
+/// Pure staging of mutating OperationRegistry commands into deterministic Raft `TxnPlan`s
+/// with ZERO local SQLite domain writes before Raft commit (C1, H3, H9, M2).
+priv fn stage_op_for_raft(
+    mut rt: Runtime,
+    principal: Principal,
+    operation_id: str,
+    params_json: str,
+    now_ms: i64,
+) -> (OperationResult, str, Option<triage.store.TxnPlan>, Vec<LiveEvent>, bool, bool, bool) needs { std.sys.Fs, http.Client } fails { triage.store.Error } {
+    let no_sse: Vec<LiveEvent> = []
+    match operation_id {
+        "incidents_ack" | "incidents_mark_false_alarm" | "incidents_escalate_now" | "incidents_resolve" | "incidents_add_note" => {
+            stage_incident_op_for_raft(mut rt, principal, operation_id, params_json, now_ms)?
+        },
+        "devices_register" | "devices_unregister" | "profile_update" => {
+            stage_device_profile_op_for_raft(mut rt, principal, operation_id, params_json, now_ms)?
+        },
+        "contacts_create" | "contacts_update" | "contacts_delete" | "contact_groups_create" | "message_templates_create" | "message_templates_update" | "message_templates_delete" | "escalation_paths_create" | "escalation_paths_update" | "escalation_paths_delete" | "routing_rules_create" | "routing_rules_update" | "routing_rules_delete" => {
+            stage_config_crud_op_for_raft(mut rt, principal, operation_id, params_json, now_ms)?
+        },
+        "sources_config_update" | "sources_config_delete" | "source_monitors_create" | "source_monitors_update" | "source_monitors_delete" => {
+            stage_source_monitor_op_for_raft(mut rt, principal, operation_id, params_json, now_ms)?
+        },
+        "destinations_create" | "destinations_update" | "destinations_delete" | "test_incidents_start" | "test_incidents_inject_signal" => {
+            stage_dest_sim_op_for_raft(mut rt, principal, operation_id, params_json, now_ms)?
+        },
+        "devices_test_push" | "alertmanager_create_silence" => {
+            stage_legacy_ext_op_for_raft(mut rt, principal, operation_id, params_json, now_ms)?
+        },
+        _ => {
+            // Remaining external/simulator test commands (`destinations_test`, `hardware_sms_send_test`,
+            // `test_incidents_tick`): still emit a canonical Raft TxnPlan for audit & idempotency (#7)!
+            let (res, target_id) = dispatch_op_inner(mut rt, principal, operation_id, params_json, now_ms)?
+            let plan_opt: Option<triage.store.TxnPlan> = if res.status < 500u16 {
+                .Some(triage.store.TxnPlan {
+                    kind: operation_id.clone(),
+                    replicated_now_ms: now_ms,
+                    ..triage.store.TxnPlan {}
+                })
+            } else {
+                .None
+            }
+            (res, target_id, plan_opt, no_sse, false, false, false)
+        },
+    }
 }
 
 priv fn dispatch_op_inner(

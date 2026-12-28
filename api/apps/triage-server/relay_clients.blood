@@ -20,6 +20,8 @@ pub struct ApnsRelayRequest {
     pub is_test: bool,
     pub escalation_step: u32,
     pub environment: str = "production",
+    pub fence_token: str = "",
+    pub idempotency_key: str = "",
 }
 
 @derive(Eq, Show, std.Json)
@@ -66,6 +68,10 @@ pub struct WatchdogHeartbeatPayload {
     pub sent_at_unix: i64,
     pub active_incidents: i64,
     pub apns_device_tokens: Vec<str> = [],
+    pub cluster_mode: str = "single",
+    pub quorum_lost: bool = false,
+    pub raft_role: str = "single",
+    pub raft_term: u64 = 0u64,
 }
 
 @derive(Eq, Show, std.Json)
@@ -244,7 +250,24 @@ pub fn send_via_apns_relay(
     payload: ApnsRelayRequest,
 ) -> ApnsRelayResponse needs { http.Client } {
     let url = "${trim_trailing_slash(relay_base_url)}/v1/apns/send"
-    let req = build_post_json_req(url, std.json.encode(payload), relay_auth_token)
+    let fence_token = payload.fence_token.trim()
+    let idem_key = payload.idempotency_key.trim()
+    let body_json = std.json.encode(payload)
+    let base = build_post_json_req(url, body_json, relay_auth_token)
+    let req = if !fence_token.is_empty() {
+        try { base.clone().with_header("X-Triage-Fence", fence_token.clone())? } catch {
+            http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => base,
+        }
+    } else {
+        base
+    }
+    let req = if !idem_key.is_empty() {
+        try { req.clone().with_header("Idempotency-Key", idem_key.clone())? } catch {
+            http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => req,
+        }
+    } else {
+        req
+    }
     let resp = try { http.Client.execute(req)? } catch {
         err => return ApnsRelayResponse {
             ok: false,
@@ -393,6 +416,10 @@ pub struct WatchdogHeartbeatDispatch {
     pub active_incidents: i64 = 0,
     pub apns_device_tokens: Vec<str> = [],
     pub now_ms: i64 = 0,
+    pub cluster_mode: str = "single",
+    pub quorum_lost: bool = false,
+    pub raft_role: str = "single",
+    pub raft_term: u64 = 0u64,
 }
 
 /// Sends a minimal Dead Man's Switch heartbeat to the external watchdog (`POST /v1/heartbeat`).
@@ -410,6 +437,10 @@ pub fn send_watchdog_heartbeat(d: WatchdogHeartbeatDispatch) -> bool needs { htt
         sent_at_unix: d.now_ms / 1_000,
         active_incidents: d.active_incidents,
         apns_device_tokens: d.apns_device_tokens.clone(),
+        cluster_mode: d.cluster_mode.clone(),
+        quorum_lost: d.quorum_lost,
+        raft_role: d.raft_role.clone(),
+        raft_term: d.raft_term,
     }
     let req = if lower_target.starts_with("https://") {
         let relay_base = trim_trailing_slash(d.apns_relay_url.trim())

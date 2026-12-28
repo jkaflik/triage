@@ -1,0 +1,2504 @@
+namespace triage.server
+
+// ---------------------------------------------------------------------------
+// Raft cluster configuration and helpers
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show, std.Json)
+pub struct ClusterPeer {
+    pub id: u64,
+    pub url: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ClusterConfig {
+    pub enabled: bool = false,
+    pub node_id: u64 = 1u64,
+    pub peers: Vec<ClusterPeer> = [],
+    pub auth_token: str = "",
+    pub peer_tokens: Map<str, str> = Map.new(),
+    pub election_timeout_ms: u64 = 1500u64,
+    pub heartbeat_ms: u64 = 300u64,
+    pub quorum_timeout_ms: u64 = 5000u64,
+    pub snapshot_threshold: u64 = 500u64,
+    pub allow_single_node: bool = false,
+}
+
+@derive(Eq, Show)
+pub struct OutboundRaftRpc {
+    pub to_node_id: u64,
+    pub to_url: str,
+    pub msg: triage.raft.RaftMessage,
+    pub auth_token: str,
+    pub from_node_id: u64,
+}
+
+pub struct ClusterRuntime {
+    pub node: Option<triage.raft.RaftNode>,
+    pub config: ClusterConfig,
+    pub leader_changes: u64,
+    pub last_leader_id: Option<u64>,
+    pub pending_outbound: Vec<OutboundRaftRpc>,
+    pub initialized: bool,
+    pub storage_fault: Option<str> = .None,
+    pub applied_terms: Map<u64, u64> = Map.new(),
+    pub recent_waiter_outcomes: Map<u64, (u64, triage.store.RaftEntryApplyOutcome)> = Map.new(),
+}
+
+@derive(Copy, Eq, Show)
+pub enum RaftApplyOutcome {
+    Applied,
+    LostLeadership,
+    Timeout,
+    StorageFault,
+}
+
+@derive(Copy, Eq, Show)
+pub enum RaftWaitOutcome {
+    Applied(triage.store.RaftEntryApplyOutcome),
+    LostLeadership,
+    Timeout,
+    StorageFault,
+}
+
+/// Forwarded client request sent from a follower to the Raft leader.
+/// Carries the client's original authentication headers so the leader
+/// ALWAYS re-authenticates the client Principal itself (a compromised
+/// cluster peer token cannot forge Admin scopes).
+@derive(Eq, Show, std.Json)
+pub struct RaftForwardRequest {
+    pub kind: str = "",
+    pub op_id: str = "",
+    pub payload_json: str = "{}",
+    pub client_bearer: Option<str> = .None,
+    pub proxy_user: Option<str> = .None,
+    pub proxy_email: Option<str> = .None,
+    pub proxy_groups: Option<str> = .None,
+    pub webhook_bearer: Option<str> = .None,
+    pub idempotency_key: Option<str> = .None,
+    pub content_type: Option<str> = .None,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RaftForwardResponse {
+    pub status: u16,
+    pub body_json: str,
+    pub idempotency_replayed: bool = false,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MinorityReconcileRequest {
+    pub origin_node_id: u64 = 0u64,
+    pub records: Vec<triage.store.MinorityEmergencyRecord> = [],
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RedactedEffectResult {
+    pub status: str,
+    pub channel: str,
+    pub error_message: str = "",
+    pub redirected: bool = false,
+    pub invalid_token: bool = false,
+    pub completed_at_ms: i64 = 0,
+}
+
+/// Outcome of planning a fail-operational DEGRADED-MINORITY emergency dispatch.
+pub enum MinorityPlanOutcome {
+    Planned(MinorityEmergencyPlan),
+    Duplicate,
+    NotEligible,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RaftStatusResponse {
+    pub node_id: u64,
+    pub role: triage.raft.Role,
+    pub cluster_mode: triage.raft.ClusterMode,
+    pub current_term: u64,
+    pub leader_id: Option<u64>,
+    pub commit_index: u64,
+    pub last_applied: u64,
+    pub last_log_index: u64,
+    pub last_log_term: u64,
+    pub snapshot_index: u64,
+    pub snapshot_term: u64,
+    pub quorum_size: u64,
+    pub reachable_peers: u64,
+    pub quorum_lost: bool,
+    pub fence_epoch: u64,
+    pub peers: Vec<ClusterPeer>,
+    pub unreconciled_minority: u64,
+    pub enabled: bool,
+}
+
+@derive(Eq, Show)
+pub struct RaftRpcReply {
+    pub from_node_id: u64,
+    pub msg: triage.raft.RaftMessage,
+}
+
+@derive(Eq, Show)
+pub struct ClusterRequestContext {
+    pub enabled: bool,
+    pub is_leader: bool,
+    pub role: str,
+    pub cluster_mode: str,
+    pub leader_id: Option<u64>,
+    pub leader_url: str,
+    pub degraded_minority: bool,
+    pub auth_token: str,
+    pub node_id: u64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MinorityEmergencyResponse {
+    pub status: str,
+    pub cluster_mode: str,
+    pub emergency_id: str,
+    pub dispatches: u64,
+    pub succeeded: u64 = 0u64,
+    pub failed: u64 = 0u64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MinorityEmergencyPlan {
+    pub record: triage.store.MinorityEmergencyRecord,
+    pub dispatches: Vec<PlannedDispatch> = [],
+    pub pre_failed_attempts: Vec<triage.core.DeliveryAttempt> = [],
+    pub deliverable_count: u64 = 0u64,
+    pub pre_failures_without_attempt: u64 = 0u64,
+    pub pre_successes: u64 = 0u64,
+    pub skipped_existing: u64 = 0u64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MinorityEmergencyResult {
+    pub plan: MinorityEmergencyPlan,
+    pub results: Vec<PlannedDispatchResult> = [],
+}
+
+/// Parses a Kubernetes StatefulSet pod ordinal suffix: `"triage-0"` -> `Some(1)`,
+/// `"triage-2"` -> `Some(3)`. Returns `.None` when there is no numeric suffix.
+pub fn parse_node_id_from_name(pod_name: str) -> Option<u64> {
+    let clean = pod_name.trim()
+    if clean.is_empty() {
+        return .None
+    }
+    let parts = clean.split("-")
+    if parts.len() < 2u64 {
+        return .None
+    }
+    let suffix = parts[parts.len() - 1u64].trim()
+    if suffix.is_empty() {
+        return .None
+    }
+    for i in 0..suffix.len() {
+        let b = suffix.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+    }
+    let ordinal = try { std.num.parse_u64(suffix)? } catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None,
+    }
+    .Some(ordinal + 1u64)
+}
+
+/// Resolves this node's ID from `TRIAGE_NODE_ID` first, then `TRIAGE_NODE_NAME`
+/// ordinal suffix, falling back to `1`.
+pub fn resolve_node_id_from_env() -> u64 needs { std.sys.Env } {
+    if std.sys.Env.var("TRIAGE_NODE_ID") is .Some(raw) {
+        let clean = raw.trim()
+        if !clean.is_empty() {
+            let parsed = try { std.num.parse_u64(clean)? } catch {
+                std.Malformed { .. } | std.Overflow { .. } => 0u64,
+            }
+            if parsed > 0u64 {
+                return parsed
+            }
+        }
+    }
+    if std.sys.Env.var("TRIAGE_NODE_NAME") is .Some(name) {
+        if parse_node_id_from_name(name) is .Some(id) {
+            return id
+        }
+    }
+    1u64
+}
+
+/// Strict cluster node ID resolver (H10): fails closed when `TRIAGE_NODE_ID` or
+/// `TRIAGE_NODE_NAME` is explicitly set to a malformed value instead of silently
+/// defaulting to node 1.
+pub fn resolve_node_id_from_env_strict() -> u64 needs { std.sys.Env } fails { triage.store.Error } {
+    if std.sys.Env.var("TRIAGE_NODE_ID") is .Some(raw) {
+        let clean = raw.trim()
+        if !clean.is_empty() {
+            let parsed = try { std.num.parse_u64(clean)? } catch {
+                std.Malformed { .. } | std.Overflow => fail triage.store.Error.Conflict("invalid TRIAGE_NODE_ID '${clean}'"),
+            }
+            if parsed == 0u64 {
+                fail triage.store.Error.Conflict("TRIAGE_NODE_ID must be >= 1")
+            }
+            return parsed
+        }
+    }
+    if std.sys.Env.var("TRIAGE_NODE_NAME") is .Some(name) {
+        let clean_name = name.trim()
+        if !clean_name.is_empty() {
+            match parse_node_id_from_name(clean_name) {
+                .Some(id) => return id,
+                .None => fail triage.store.Error.Conflict("invalid TRIAGE_NODE_NAME '${clean_name}' (expected trailing numeric ordinal like 'triage-0')"),
+            }
+        }
+    }
+    fail triage.store.Error.Conflict("TRIAGE_NODE_ID or TRIAGE_NODE_NAME is required when cluster mode is enabled")
+}
+
+/// Parses `TRIAGE_CLUSTER_PEERS` formatted as comma-separated `id=url` entries.
+pub fn parse_cluster_peers(raw: str) -> Vec<ClusterPeer> {
+    let out: Vec<ClusterPeer> = []
+    if raw.trim().is_empty() {
+        return out
+    }
+    for entry in raw.split(",") {
+        let trimmed = entry.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        let parts = trimmed.split("=")
+        if parts.len() < 2u64 {
+            continue
+        }
+        let id_raw = parts[0].trim()
+        let url = parts[1].trim()
+        if id_raw.is_empty() || url.is_empty() {
+            continue
+        }
+        let id = try { std.num.parse_u64(id_raw)? } catch {
+            std.Malformed { .. } | std.Overflow { .. } => continue,
+        }
+        if id == 0u64 {
+            continue
+        }
+        let lower = ascii_lower(url)
+        if !lower.starts_with("http://") && !lower.starts_with("https://") {
+            continue
+        }
+        let exists = for p in out {
+            if p.id == id {
+                break true
+            }
+        } else {
+            false
+        }
+        if exists {
+            continue
+        }
+        out.push(ClusterPeer { id, url: trim_trailing_slash(url).clone() })
+    }
+    out
+}
+
+/// Constant-time cluster peer Bearer token verification.
+/// Fail-closed: an empty configured token always rejects.
+pub fn verify_cluster_auth(expected_token: str, bearer_opt: Option<str>) -> bool {
+    let expected = expected_token.trim()
+    if expected.is_empty() {
+        return false
+    }
+    let .Some(provided) = bearer_opt else {
+        return false
+    }
+    let clean = provided.trim()
+    if clean.is_empty() {
+        return false
+    }
+    constant_time_eq(expected, clean)
+}
+
+/// Parses optional per-peer cluster tokens formatted as `1=tok1,2=tok2,3=tok3` (#11, #15).
+/// Rejects empty entries, duplicate peer IDs, and duplicate shared secrets.
+pub fn parse_cluster_peer_tokens(raw: str) -> Map<str, str> fails { triage.store.Error } {
+    let out: Map<str, str> = Map.new()
+    let seen_tokens: Vec<str> = []
+    if raw.trim().is_empty() {
+        return out
+    }
+    for entry in raw.split(",") {
+        let trimmed = entry.trim()
+        if trimmed.is_empty() {
+            fail triage.store.Error.Conflict("TRIAGE_CLUSTER_PEER_TOKENS contains an empty entry")
+        }
+        let eq_pos = try { trimmed.find("=")? } catch {
+            NotFound => fail triage.store.Error.Conflict("malformed entry in TRIAGE_CLUSTER_PEER_TOKENS"),
+        }
+        let id_raw = trimmed[0..eq_pos].trim()
+        let tok = trimmed[eq_pos + 1u64..trimmed.len()].trim()
+        if id_raw.is_empty() || tok.is_empty() {
+            fail triage.store.Error.Conflict("empty peer id or token in TRIAGE_CLUSTER_PEER_TOKENS")
+        }
+        let id = try { std.num.parse_u64(id_raw)? } catch {
+            std.Malformed { .. } | std.Overflow => fail triage.store.Error.Conflict("invalid peer id '${id_raw}' in TRIAGE_CLUSTER_PEER_TOKENS"),
+        }
+        if id == 0u64 {
+            fail triage.store.Error.Conflict("peer id must be >= 1 in TRIAGE_CLUSTER_PEER_TOKENS")
+        }
+        let key = "${id}"
+        if out.lookup(key.clone()).is_some() {
+            fail triage.store.Error.Conflict("duplicate peer id ${id} in TRIAGE_CLUSTER_PEER_TOKENS")
+        }
+        if seen_tokens.contains(tok.clone()) {
+            fail triage.store.Error.Conflict("duplicate peer token value in TRIAGE_CLUSTER_PEER_TOKENS; each peer must have a distinct token")
+        }
+        seen_tokens.push(tok.clone())
+        out.insert(key, tok.clone())
+    }
+    out
+}
+
+/// Verifies peer authentication bound to a specific `sender_id` (#11):
+/// - If per-peer tokens are configured (`!cfg.peer_tokens.is_empty()`), REQUIRES the token
+///   explicitly bound to `sender_id` (prevents one peer from spoofing another peer's node ID).
+/// - Otherwise falls back to constant-time verification against shared `cfg.auth_token`.
+pub fn verify_cluster_peer_auth(cfg: ClusterConfig, sender_id: u64, bearer_opt: Option<str>) -> bool {
+    if !cfg.peer_tokens.is_empty() {
+        match cfg.peer_tokens.lookup("${sender_id}") {
+            .Some(expected) => return verify_cluster_auth(expected, bearer_opt),
+            .None => return false,
+        }
+    }
+    verify_cluster_auth(cfg.auth_token.clone(), bearer_opt)
+}
+
+/// Returns the outbound Bearer token this node should present to peers (#11).
+pub fn cluster_self_outbound_token(cfg: ClusterConfig) -> str {
+    match cfg.peer_tokens.lookup("${cfg.node_id}") {
+        .Some(tok) if !tok.trim().is_empty() => tok,
+        _ => cfg.auth_token.clone(),
+    }
+}
+
+priv fn canonical_peer_membership_key(peers: Vec<ClusterPeer>) -> str {
+    let ids: Vec<u64> = []
+    for p in peers {
+        if !ids.contains(p.id) {
+            ids.push(p.id)
+        }
+    }
+    // Simple insertion sort for small cluster sizes (3..9)
+    let i = 1u64
+    while i < ids.len() {
+        let key = ids[i]
+        let j = i
+        while j > 0u64 && ids[j - 1u64] > key {
+            ids[j] = ids[j - 1u64]
+            j = j - 1u64
+        }
+        ids[j] = key
+        i = i + 1u64
+    }
+    let parts: Vec<str> = []
+    for id in ids {
+        parts.push("${id}")
+    }
+    std.text.join(parts, ",")
+}
+
+/// Monotonic clock in milliseconds used for Raft election/heartbeat/quorum deadlines
+/// so wall-clock NTP adjustments cannot disrupt consensus timers (H6).
+pub fn current_raft_mono_ms() -> i64 needs { std.sys.Clock } {
+    (std.sys.Clock.now() / 1_000_000u64).to_i64()
+}
+
+/// Strict parser for `TRIAGE_CLUSTER_PEERS` (H10). Rejects malformed entries,
+/// zero IDs, duplicate IDs, and non-HTTP(S) URLs instead of silently dropping them.
+pub fn parse_cluster_peers_strict(raw: str) -> Vec<ClusterPeer> fails { triage.store.Error } {
+    let out: Vec<ClusterPeer> = []
+    if raw.trim().is_empty() {
+        fail triage.store.Error.Conflict("TRIAGE_CLUSTER_PEERS must not be empty in cluster mode")
+    }
+    for entry in raw.split(",") {
+        let trimmed = entry.trim()
+        if trimmed.is_empty() {
+            fail triage.store.Error.Conflict("TRIAGE_CLUSTER_PEERS contains an empty peer entry")
+        }
+        let parts = trimmed.split("=")
+        if parts.len() != 2u64 {
+            fail triage.store.Error.Conflict("malformed peer entry in TRIAGE_CLUSTER_PEERS: '${trimmed}'")
+        }
+        let id_raw = parts[0].trim()
+        let url = parts[1].trim()
+        if id_raw.is_empty() || url.is_empty() {
+            fail triage.store.Error.Conflict("empty peer id or url in TRIAGE_CLUSTER_PEERS: '${trimmed}'")
+        }
+        let id = try { std.num.parse_u64(id_raw)? } catch {
+            std.Malformed { .. } | std.Overflow => fail triage.store.Error.Conflict("invalid peer id '${id_raw}' in TRIAGE_CLUSTER_PEERS"),
+        }
+        if id == 0u64 {
+            fail triage.store.Error.Conflict("peer id must be >= 1 in TRIAGE_CLUSTER_PEERS")
+        }
+        let lower = ascii_lower(url)
+        if !lower.starts_with("http://") && !lower.starts_with("https://") {
+            fail triage.store.Error.Conflict("peer url must start with http:// or https://: '${url}'")
+        }
+        let exists = for p in out {
+            if p.id == id {
+                break true
+            }
+        } else {
+            false
+        }
+        if exists {
+            fail triage.store.Error.Conflict("duplicate peer id ${id} in TRIAGE_CLUSTER_PEERS")
+        }
+        out.push(ClusterPeer { id, url: trim_trailing_slash(url).clone() })
+    }
+    out
+}
+
+/// Validates HA cluster configuration fail-closed before opening Raft state (H10).
+pub fn validate_cluster_config(cfg: ClusterConfig) fails { triage.store.Error } {
+    if !cfg.enabled {
+        return
+    }
+    if cfg.node_id == 0u64 {
+        fail triage.store.Error.Conflict("cluster node_id must be >= 1")
+    }
+    if cfg.auth_token.trim().is_empty() {
+        fail triage.store.Error.Conflict("TRIAGE_CLUSTER_AUTH_TOKEN is required when cluster mode is enabled")
+    }
+    if cfg.peers.is_empty() {
+        fail triage.store.Error.Conflict("TRIAGE_CLUSTER_PEERS must list all cluster members")
+    }
+    let self_present = for p in cfg.peers {
+        if p.id == cfg.node_id {
+            break true
+        }
+    } else {
+        false
+    }
+    if !self_present {
+        fail triage.store.Error.Conflict("cluster node_id ${cfg.node_id} is missing from TRIAGE_CLUSTER_PEERS")
+    }
+    if cfg.peers.len() < 3u64 && !cfg.allow_single_node {
+        fail triage.store.Error.Conflict("HA cluster mode requires at least 3 peers (got ${cfg.peers.len()}); set allow_single_node for single-node testing")
+    }
+    if cfg.heartbeat_ms == 0u64 || cfg.election_timeout_ms <= cfg.heartbeat_ms {
+        fail triage.store.Error.Conflict("cluster election_timeout_ms must be greater than heartbeat_ms (> 0)")
+    }
+    if cfg.quorum_timeout_ms < cfg.election_timeout_ms {
+        fail triage.store.Error.Conflict("cluster quorum_timeout_ms must be >= election_timeout_ms")
+    }
+    // #15: When per-peer tokens are configured, require exact coverage of every member
+    // with distinct non-empty tokens (no missing members, no extra unknown entries).
+    if !cfg.peer_tokens.is_empty() {
+        if cfg.peer_tokens.len() != cfg.peers.len() {
+            fail triage.store.Error.Conflict("TRIAGE_CLUSTER_PEER_TOKENS must provide exactly one distinct token per configured peer")
+        }
+        let seen_toks: Vec<str> = []
+        for p in cfg.peers {
+            match cfg.peer_tokens.lookup("${p.id}") {
+                .Some(tok) if !tok.trim().is_empty() => {
+                    let clean = tok.trim().clone()
+                    if seen_toks.contains(clean.clone()) {
+                        fail triage.store.Error.Conflict("TRIAGE_CLUSTER_PEER_TOKENS must assign distinct tokens to each peer")
+                    }
+                    seen_toks.push(clean)
+                },
+                _ => fail triage.store.Error.Conflict("TRIAGE_CLUSTER_PEER_TOKENS is missing a token for peer ${p.id}"),
+            }
+        }
+    }
+}
+
+pub fn init_cluster_runtime(
+    mut store: triage.store.Store,
+    cfg: ClusterConfig,
+    now_ms: i64,
+) -> ClusterRuntime needs { std.sys.Fs } fails { triage.store.Error } {
+    if !cfg.enabled {
+        return ClusterRuntime {
+            node: .None,
+            config: cfg.clone(),
+            leader_changes: 0u64,
+            last_leader_id: .None,
+            pending_outbound: [],
+            initialized: true,
+            storage_fault: .None,
+            applied_terms: Map.new(),
+        }
+    }
+    validate_cluster_config(cfg.clone())?
+    // #12: Pin voting membership on first boot and fail closed if peer IDs change
+    // without an explicit offline reconfiguration (prevents split quorums on Helm scaling).
+    let expected_members = canonical_peer_membership_key(cfg.peers.clone())
+    match store.get_source_state("system", "raft", "cluster_members")? {
+        .Some(rec) => {
+            if rec.state_json.trim() != expected_members {
+                fail triage.store.Error.Conflict("cluster peer membership changed from [${rec.state_json}] to [${expected_members}]; offline reconfiguration required")
+            }
+        },
+        .None => {
+            store.upsert_source_state(triage.store.SourceStateRecord {
+                source_type: "system",
+                source_id: "raft",
+                state_key: "cluster_members",
+                state_json: expected_members,
+                updated_at_ms: now_ms,
+            })?
+        },
+    }
+    let meta = store.load_raft_meta()?
+    let recs = store.load_raft_entries(1u64)?
+    let entries: Vec<triage.raft.LogEntry> = []
+    let applied_terms: Map<u64, u64> = Map.new()
+    if meta.snapshot_index > 0u64 {
+        applied_terms.insert(meta.snapshot_index, meta.snapshot_term)
+    }
+    for r in recs {
+        if r.idx <= meta.applied_index {
+            applied_terms.insert(r.idx, r.term)
+        }
+        entries.push(triage.raft.LogEntry {
+            index: r.idx,
+            term: r.term,
+            kind: r.kind.clone(),
+            payload_json: r.payload_json.clone(),
+        })
+    }
+    let peer_ids: Vec<u64> = []
+    for p in cfg.peers {
+        if !peer_ids.contains(p.id) {
+            peer_ids.push(p.id)
+        }
+    }
+    let raft_cfg = triage.raft.RaftConfig {
+        node_id: cfg.node_id,
+        peer_ids,
+        election_timeout_ms: cfg.election_timeout_ms,
+        heartbeat_ms: cfg.heartbeat_ms,
+        quorum_timeout_ms: cfg.quorum_timeout_ms,
+        snapshot_threshold: cfg.snapshot_threshold,
+        jitter_seed: cfg.node_id,
+    }
+    let hs = triage.raft.RaftHardState {
+        current_term: meta.current_term,
+        voted_for: meta.voted_for,
+        snapshot_index: meta.snapshot_index,
+        snapshot_term: meta.snapshot_term,
+    }
+    let node = triage.raft.RaftNode.restore(raft_cfg, hs, entries, meta.applied_index, now_ms)
+    node.set_fence_epoch(meta.fence_epoch)
+    ClusterRuntime {
+        node: .Some(node),
+        config: cfg.clone(),
+        leader_changes: 0u64,
+        last_leader_id: .None,
+        pending_outbound: [],
+        initialized: true,
+        storage_fault: .None,
+        applied_terms,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Runtime Raft helpers
+// ---------------------------------------------------------------------------
+
+pub fn Runtime.raft_status(rt: Runtime) -> Option<triage.raft.RaftStatus> {
+    if !rt.config.cluster.enabled {
+        return .None
+    }
+    match rt.cluster.node {
+        .Some(node) => .Some(node.status()),
+        .None => .None,
+    }
+}
+
+pub fn Runtime.raft_is_leader(rt: Runtime) -> bool {
+    match rt.raft_status() {
+        .Some(st) => st.role == .Leader,
+        .None => false,
+    }
+}
+
+pub fn Runtime.is_degraded_minority(rt: Runtime) -> bool {
+    if !rt.config.cluster.enabled {
+        return false
+    }
+    match rt.raft_status() {
+        .Some(st) => st.cluster_mode == .DegradedMinority,
+        .None => false,
+    }
+}
+
+pub fn Runtime.raft_role_str(rt: Runtime) -> str {
+    if !rt.config.cluster.enabled {
+        return "single"
+    }
+    match rt.raft_status() {
+        .Some(st) => st.role.as_str(),
+        .None => "single",
+    }
+}
+
+pub fn Runtime.raft_cluster_mode_str(rt: Runtime) -> str {
+    if !rt.config.cluster.enabled {
+        return "single"
+    }
+    match rt.raft_status() {
+        .Some(st) => st.cluster_mode.as_str(),
+        .None => "normal",
+    }
+}
+
+pub fn Runtime.raft_term_epoch(rt: Runtime) -> (u64, u64) {
+    match rt.raft_status() {
+        .Some(st) => (st.current_term, st.fence_epoch),
+        .None => (0u64, 0u64),
+    }
+}
+
+pub fn Runtime.is_cluster_member(rt: Runtime, node_id: u64) -> bool {
+    if !rt.config.cluster.enabled {
+        return false
+    }
+    for p in rt.cluster.config.peers {
+        if p.id == node_id {
+            return true
+        }
+    }
+    false
+}
+
+pub fn Runtime.can_run_escalations(rt: Runtime) -> bool {
+    if !rt.config.cluster.enabled {
+        return true
+    }
+    if rt.cluster.storage_fault is .Some(_) {
+        return false
+    }
+    // #2/#4: Require strict send-time-bounded quorum AppendEntries acknowledgement
+    // within `election_timeout_ms` (`st.fresh_quorum_ack`) — NEVER `reachable_peers`
+    // over `quorum_timeout_ms` or non-AppendEntries traffic!
+    match rt.raft_status() {
+        .Some(st) => st.role == .Leader
+            && st.cluster_mode == .Normal
+            && !st.quorum_lost
+            && st.leader_committed_current_term
+            && st.last_applied >= st.commit_index
+            && st.fresh_quorum_ack,
+        .None => false,
+    }
+}
+
+pub fn Runtime.can_accept_mutations(rt: Runtime) -> bool {
+    if !rt.config.cluster.enabled {
+        return true
+    }
+    if rt.cluster.storage_fault is .Some(_) {
+        return false
+    }
+    match rt.raft_status() {
+        .Some(st) => st.role == .Leader
+            && st.cluster_mode == .Normal
+            && st.leader_committed_current_term,
+        .None => false,
+    }
+}
+
+pub fn Runtime.raft_log_caught_up(rt: Runtime) -> bool {
+    if !rt.config.cluster.enabled {
+        return true
+    }
+    match rt.raft_status() {
+        .Some(st) => st.last_applied >= st.last_log_index,
+        .None => false,
+    }
+}
+
+pub fn Runtime.is_ready(mut rt: Runtime) -> bool needs { std.sys.Fs } {
+    if rt.cluster.storage_fault is .Some(_) {
+        return false
+    }
+    let store_ok = try {
+        rt.store.applied_schema_version()? >= triage.store.CURRENT_SCHEMA_VERSION
+    } catch {
+        triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => false,
+    }
+    if !store_ok {
+        return false
+    }
+    if !rt.config.cluster.enabled {
+        return true
+    }
+    rt.cluster.initialized && rt.cluster.node is .Some(_)
+}
+
+pub fn Runtime.cluster_context(rt: Runtime) -> ClusterRequestContext {
+    let enabled = rt.config.cluster.enabled
+    let status = rt.raft_status()
+    let is_leader = if !enabled {
+        true
+    } else {
+        match status {
+            .Some(st) => st.role == .Leader,
+            .None => false,
+        }
+    }
+    let role = if !enabled {
+        "single"
+    } else {
+        match status {
+            .Some(st) => st.role.as_str(),
+            .None => "single",
+        }
+    }
+    let mode = if !enabled {
+        "single"
+    } else {
+        match status {
+            .Some(st) => st.cluster_mode.as_str(),
+            .None => "normal",
+        }
+    }
+    let degraded = enabled && match status {
+        .Some(st) => st.cluster_mode == .DegradedMinority,
+        .None => false,
+    }
+    let leader_id: Option<u64> = match status {
+        .Some(st) => st.leader_id,
+        .None => .None,
+    }
+    let leader_url: str = match leader_id {
+        .Some(lid) => {
+            let peers = rt.cluster.config.peers.clone()
+            let found: str = for p in peers {
+                if p.id == lid {
+                    break p.url.clone()
+                }
+            } else {
+                ""
+            }
+            found
+        },
+        .None => "",
+    }
+    ClusterRequestContext {
+        enabled,
+        is_leader,
+        role,
+        cluster_mode: mode,
+        leader_id,
+        leader_url,
+        degraded_minority: degraded,
+        auth_token: cluster_self_outbound_token(rt.cluster.config.clone()),
+        node_id: rt.cluster.config.node_id,
+    }
+}
+
+/// Bounds in-memory `applied_terms` map by retaining only the snapshot boundary
+/// and entries strictly newer than `snapshot_index` (#20).
+priv fn prune_applied_terms(mut applied_terms: Map<u64, u64>, snapshot_index: u64, snapshot_term: u64) {
+    let keep: Vec<(u64, u64)> = []
+    if snapshot_index > 0u64 {
+        keep.push((snapshot_index, snapshot_term))
+    }
+    let idx = snapshot_index + 1u64
+    let scan_end = snapshot_index + 2048u64
+    while idx <= scan_end {
+        if applied_terms.lookup(idx) is .Some(t) {
+            keep.push((idx, t))
+        }
+        idx = idx + 1u64
+    }
+    applied_terms.clear()
+    for pair in keep {
+        applied_terms.insert(pair.0, pair.1)
+    }
+}
+
+/// Records a waiter outcome independent of snapshot compaction (#12) and bounds
+/// map size by keeping only the most recent 512 applied indexes.
+priv fn record_waiter_outcome(
+    mut outcomes: Map<u64, (u64, triage.store.RaftEntryApplyOutcome)>,
+    idx: u64,
+    term: u64,
+    outcome: triage.store.RaftEntryApplyOutcome,
+) {
+    outcomes.insert(idx, (term, outcome))
+    if outcomes.len() > 640u64 && idx > 512u64 {
+        let min_keep = idx - 512u64
+        let keep: Vec<(u64, (u64, triage.store.RaftEntryApplyOutcome))> = []
+        let k = min_keep
+        while k <= idx {
+            if outcomes.lookup(k) is .Some(v) {
+                keep.push((k, v))
+            }
+            k = k + 1u64
+        }
+        outcomes.clear()
+        for pair in keep {
+            outcomes.insert(pair.0, pair.1)
+        }
+    }
+}
+
+pub fn Runtime.take_pending_outbound(mut rt: Runtime) -> Vec<OutboundRaftRpc> {
+    // #14: Centralized fail-closed drain — never release outbound Raft RPCs after a storage fault!
+    if rt.cluster.storage_fault is .Some(_) {
+        rt.cluster.pending_outbound.clear()
+        return []
+    }
+    std.mem.take(mut rt.cluster.pending_outbound)
+}
+
+fn Runtime.sync_raft_metrics(mut rt: Runtime) {
+    match rt.raft_status() {
+        .Some(st) => {
+            rt.metrics.raft_role.set(st.role.as_metric_i64())
+            rt.metrics.raft_term.set(st.current_term.to_i64())
+            rt.metrics.raft_commit_index.set(st.commit_index.to_i64())
+            rt.metrics.raft_applied_index.set(st.last_applied.to_i64())
+            rt.metrics.raft_quorum_lost.set(if st.cluster_mode == .DegradedMinority { 1 } else { 0 })
+        },
+        .None => {
+            rt.metrics.raft_role.set(0)
+            rt.metrics.raft_term.set(0)
+            rt.metrics.raft_commit_index.set(0)
+            rt.metrics.raft_applied_index.set(0)
+            rt.metrics.raft_quorum_lost.set(0)
+        },
+    }
+}
+
+fn Runtime.raft_step_only(
+    mut rt: Runtime,
+    ev: triage.raft.RaftEvent,
+) -> Vec<triage.raft.RaftEffect> {
+    if !rt.config.cluster.enabled {
+        return []
+    }
+    let node_opt = std.mem.take(mut rt.cluster.node)
+    match node_opt {
+        .Some(node) => {
+            let effects = node.step(ev)
+            rt.cluster.node = .Some(node)
+            effects
+        },
+        .None => {
+            rt.cluster.node = .None
+            []
+        },
+    }
+}
+
+fn Runtime.mark_raft_node_applied(mut rt: Runtime, idx: u64) {
+    if !rt.config.cluster.enabled {
+        return
+    }
+    let node_opt = std.mem.take(mut rt.cluster.node)
+    match node_opt {
+        .Some(node) => {
+            node.mark_applied(idx)
+            rt.cluster.node = .Some(node)
+        },
+        .None => {
+            rt.cluster.node = .None
+        },
+    }
+}
+
+fn Runtime.reset_raft_node_applying(mut rt: Runtime) {
+    if !rt.config.cluster.enabled {
+        return
+    }
+    let node_opt = std.mem.take(mut rt.cluster.node)
+    match node_opt {
+        .Some(node) => {
+            node.reset_applying_to_applied()
+            rt.cluster.node = .Some(node)
+        },
+        .None => {
+            rt.cluster.node = .None
+        },
+    }
+}
+
+fn Runtime.enqueue_outbound(
+    mut rt: Runtime,
+    to: u64,
+    move msg: triage.raft.RaftMessage,
+) {
+    if !rt.config.cluster.enabled || rt.cluster.storage_fault is .Some(_) {
+        return
+    }
+    let peer_url: str = {
+        let peers = rt.cluster.config.peers.clone()
+        for p in peers {
+            if p.id == to {
+                break p.url.clone()
+            }
+        } else {
+            ""
+        }
+    }
+    if peer_url.is_empty() {
+        return
+    }
+    let auth_token = cluster_self_outbound_token(rt.cluster.config.clone())
+    let from_node_id = rt.cluster.config.node_id
+    rt.cluster.pending_outbound.push(OutboundRaftRpc {
+        to_node_id: to,
+        to_url: peer_url,
+        msg,
+        auth_token,
+        from_node_id,
+    })
+}
+
+fn is_raft_reply_msg(msg: triage.raft.RaftMessage) -> bool {
+    match msg {
+        .RequestVoteReply(_) | .AppendEntriesReply(_) | .InstallSnapshotReply(_) => true,
+        _ => false,
+    }
+}
+
+pub fn Runtime.drive_raft_effects(
+    mut rt: Runtime,
+    effects: Vec<triage.raft.RaftEffect>,
+    now_ms: i64,
+) needs { std.sys.Fs } {
+    let owned = effects.clone()
+    let _ = rt.drive_raft_effects_capture(move owned, now_ms, .None)
+}
+
+/// Fail-closed Raft effect driver (C2, H4, H1):
+/// - Any failure persisting hard state, log entries, committed transactions, or
+///   snapshots IMMEDIATELY halts effect processing, withholds ALL outbound RPCs
+///   and synchronous RPC replies, and marks `rt.cluster.storage_fault` so `/readyz`
+///   returns 503 and the replica refuses consensus participation until recovered.
+/// - `RaftNode.last_applied` advances ONLY after SQLite commits each entry.
+fn Runtime.drive_raft_effects_capture(
+    mut rt: Runtime,
+    move effects: Vec<triage.raft.RaftEffect>,
+    now_ms: i64,
+    capture_to: Option<u64>,
+) -> Option<triage.raft.RaftMessage> needs { std.sys.Fs } {
+    if rt.cluster.storage_fault is .Some(_) {
+        return .None
+    }
+    let buffered_reply: Option<triage.raft.RaftMessage> = .None
+    let buffered_sends: Vec<(u64, triage.raft.RaftMessage)> = []
+    let deferred_events: Vec<triage.raft.RaftEvent> = []
+    let should_reconcile = false
+    let became_leader = false
+    let faulted = false
+
+    for eff in move effects {
+        match eff {
+            .PersistHardState(hs) => {
+                let prev_hash_res: Option<str> = try {
+                    Option.Some(rt.store.load_raft_meta()?.state_hash.clone())
+                } catch {
+                    e => {
+                        rt.cluster.storage_fault = .Some("load_raft_meta failed: $e")
+                        .None
+                    },
+                }
+                let .Some(prev_hash) = prev_hash_res else {
+                    faulted = true
+                    break
+                }
+                let ok = try {
+                    rt.store.save_raft_hard_state(
+                        hs.current_term,
+                        hs.voted_for,
+                        hs.snapshot_index,
+                        hs.snapshot_term,
+                        prev_hash,
+                    )?
+                    true
+                } catch {
+                    e => {
+                        rt.cluster.storage_fault = .Some("save_raft_hard_state failed: $e")
+                        false
+                    },
+                }
+                if !ok {
+                    faulted = true
+                    break
+                }
+            },
+            .PersistEntries { from_index, entries } => {
+                let recs: Vec<triage.store.RaftLogEntryRecord> = []
+                for e in entries {
+                    recs.push(triage.store.RaftLogEntryRecord {
+                        idx: e.index,
+                        term: e.term,
+                        kind: e.kind.clone(),
+                        payload_json: e.payload_json.clone(),
+                    })
+                }
+                let ok = try {
+                    rt.store.append_raft_entries(from_index, recs)?
+                    true
+                } catch {
+                    e => {
+                        rt.cluster.storage_fault = .Some("append_raft_entries failed: $e")
+                        false
+                    },
+                }
+                if !ok {
+                    faulted = true
+                    break
+                }
+            },
+            .ApplyCommitted { entries } => {
+                let last_term = 0u64
+                for entry in move entries {
+                    let apply_outcome: triage.store.RaftEntryApplyOutcome = .Applied
+                    if entry.kind == "noop" {
+                        let ok = try {
+                            rt.store.mark_raft_applied_index(entry.index)?
+                            true
+                        } catch {
+                            e => {
+                                rt.cluster.storage_fault = .Some("mark_raft_applied_index(noop ${entry.index}) failed: $e")
+                                false
+                            },
+                        }
+                        if !ok {
+                            rt.reset_raft_node_applying()
+                            faulted = true
+                            break
+                        }
+                    } else {
+                        let decoded: Option<triage.store.TxnPlan> = try {
+                            Option.Some(std.json.decode<triage.store.TxnPlan>(entry.payload_json.clone())?)
+                        } catch {
+                            std.json.Bad { .. } => .None,
+                        }
+                        match decoded {
+                            .Some(plan) => {
+                                let touches_source_cfg = plan.source_config.is_some()
+                                    || plan.delete_entity == .Some("source_config")
+                                let touches_monitors = touches_source_cfg
+                                    || plan.source_monitor.is_some()
+                                    || plan.delete_entity == .Some("source_monitor")
+                                let out_opt: Option<triage.store.RaftEntryApplyOutcome> = try {
+                                    Option.Some(rt.store.apply_raft_entry_outcome(entry.index, plan)?)
+                                } catch {
+                                    e => {
+                                        rt.cluster.storage_fault = .Some("apply_raft_entry(${entry.index}) failed: $e")
+                                        .None
+                                    },
+                                }
+                                match out_opt {
+                                    .Some(ao) => {
+                                        apply_outcome = ao
+                                        // #16: Trigger MQTT/media and monitor runtime reload on EVERY replica upon applying
+                                        // any source config or monitor mutation (including followers & MCP writes).
+                                        if touches_source_cfg {
+                                            rt.mqtt_config_dirty = true
+                                        }
+                                        if touches_monitors {
+                                            rt.mark_monitors_dirty()
+                                        }
+                                    },
+                                    .None => {
+                                        rt.reset_raft_node_applying()
+                                        faulted = true
+                                        break
+                                    },
+                                }
+                            },
+                            .None => {
+                                rt.cluster.storage_fault = .Some("malformed committed TxnPlan JSON at index ${entry.index}")
+                                rt.reset_raft_node_applying()
+                                faulted = true
+                                break
+                            },
+                        }
+                    }
+                    rt.mark_raft_node_applied(entry.index)
+                    rt.cluster.applied_terms.insert(entry.index, entry.term)
+                    record_waiter_outcome(mut rt.cluster.recent_waiter_outcomes, entry.index, entry.term, apply_outcome)
+                    last_term = entry.term
+                }
+                if faulted {
+                    break
+                }
+                if last_term > 0u64 {
+                    let threshold = rt.config.cluster.snapshot_threshold
+                    if rt.raft_status() is .Some(st) {
+                        if st.last_applied > st.snapshot_index
+                            && (st.last_applied - st.snapshot_index) >= threshold
+                        {
+                            let snap_opt: Option<triage.store.RaftSnapshotRecord> = try {
+                                Option.Some(rt.store.export_logical_snapshot(st.last_applied, last_term, now_ms)?)
+                            } catch {
+                                e => {
+                                    rt.cluster.storage_fault = .Some("export_logical_snapshot failed: $e")
+                                    .None
+                                },
+                            }
+                            match snap_opt {
+                                .Some(snap) => {
+                                    let compact_ok = try {
+                                        rt.store.compact_raft_log(st.last_applied, last_term, snap.state_hash.clone())?
+                                        true
+                                    } catch {
+                                        e => {
+                                            rt.cluster.storage_fault = .Some("compact_raft_log failed: $e")
+                                            false
+                                        },
+                                    }
+                                    if !compact_ok {
+                                        faulted = true
+                                        break
+                                    }
+                                    deferred_events.push(.CompactLog {
+                                        snapshot_index: st.last_applied,
+                                        snapshot_term: last_term,
+                                        state_hash: snap.state_hash,
+                                    })
+                                    // #20: Prune compacted entries from applied_terms so memory stays bounded.
+                                    prune_applied_terms(mut rt.cluster.applied_terms, st.last_applied, last_term)
+                                },
+                                .None => {
+                                    faulted = true
+                                    break
+                                },
+                            }
+                        }
+                    }
+                }
+            },
+            .InstallSnapshotLocal { meta, data_json, retain_matching_suffix } => {
+                let snap = triage.store.RaftSnapshotRecord {
+                    idx: meta.last_included_index,
+                    term: meta.last_included_term,
+                    state_hash: meta.state_hash.clone(),
+                    data_json,
+                    created_at_ms: now_ms,
+                }
+                let ok = try {
+                    rt.store.install_logical_snapshot_checked(snap, retain_matching_suffix)?
+                    true
+                } catch {
+                    e => {
+                        rt.cluster.storage_fault = .Some("install_logical_snapshot_checked failed: $e")
+                        false
+                    },
+                }
+                if !ok {
+                    rt.reset_raft_node_applying()
+                    faulted = true
+                    break
+                }
+                rt.mark_raft_node_applied(meta.last_included_index)
+                // #16 & #20: Refresh source/MQTT/monitor config and prune old applied_terms on snapshot install.
+                rt.mqtt_config_dirty = true
+                rt.mark_monitors_dirty()
+                prune_applied_terms(mut rt.cluster.applied_terms, meta.last_included_index, meta.last_included_term)
+            },
+            .RequestSnapshotForPeer { to, snapshot_index } => {
+                let snap_meta_opt: Option<(u64, u64)> = match rt.raft_status() {
+                    .Some(st) => {
+                        let applied_idx = st.last_applied
+                        let applied_term = match rt.cluster.applied_terms.lookup(applied_idx) {
+                            .Some(t) => t,
+                            .None => st.snapshot_term,
+                        }
+                        .Some((applied_idx, applied_term))
+                    },
+                    .None => .None,
+                }
+                let existing: Option<triage.store.RaftSnapshotRecord> = try {
+                    rt.store.load_latest_raft_snapshot()?
+                } catch {
+                    e => {
+                        rt.cluster.storage_fault = .Some("load_latest_raft_snapshot failed: $e")
+                        faulted = true
+                        break
+                    },
+                }
+                let snap_opt: Option<triage.store.RaftSnapshotRecord> = match existing {
+                    .Some(s) if s.idx >= snapshot_index => Option.Some(s),
+                    _ => match snap_meta_opt {
+                        .Some((aidx, aterm)) if aidx >= snapshot_index && aidx > 0u64 => try {
+                            Option.Some(rt.store.export_logical_snapshot(aidx, aterm, now_ms)?)
+                        } catch {
+                            e => {
+                                rt.cluster.storage_fault = .Some("export_logical_snapshot for peer failed: $e")
+                                faulted = true
+                                break
+                            },
+                        },
+                        _ => .None,
+                    },
+                }
+                match snap_opt {
+                    .Some(snap) => {
+                        deferred_events.push(.SnapshotReady {
+                            to,
+                            meta: triage.raft.SnapshotMeta {
+                                last_included_index: snap.idx,
+                                last_included_term: snap.term,
+                                state_hash: snap.state_hash.clone(),
+                            },
+                            data_json: snap.data_json,
+                        })
+                    },
+                    .None => {},
+                }
+            },
+            .LeaderChanged { leader_id, term } => {
+                let _ = term
+                rt.cluster.leader_changes = rt.cluster.leader_changes + 1u64
+                rt.cluster.last_leader_id = leader_id
+                rt.metrics.raft_leader_changes.inc()
+                let ep = rt.raft_term_epoch().1
+                if ep > 0u64 {
+                    let ep_ok = try {
+                        rt.store.save_raft_fence_epoch(ep)?
+                        true
+                    } catch {
+                        e => {
+                            rt.cluster.storage_fault = .Some("save_raft_fence_epoch failed: $e")
+                            false
+                        },
+                    }
+                    if !ep_ok {
+                        faulted = true
+                        break
+                    }
+                }
+                if leader_id is .Some(lid) && lid == rt.cluster.config.node_id {
+                    became_leader = true
+                }
+            },
+            .ModeChanged { mode, reason } => {
+                let _ = reason
+                rt.metrics.raft_quorum_lost.set(if mode == .DegradedMinority { 1 } else { 0 })
+                if mode == .Normal {
+                    should_reconcile = true
+                }
+            },
+            .Send { to, msg } => {
+                if capture_to is .Some(cid) && to == cid && is_raft_reply_msg(msg.clone()) {
+                    buffered_reply = .Some(msg)
+                } else {
+                    buffered_sends.push((to, msg))
+                }
+            },
+            .ReadIndexReady { req_id: _, read_index: _ } => {},
+            .ProposalRejected { reason: _, leader_id: _ } => {},
+        }
+    }
+
+    // Fail-closed: if ANY storage/application effect failed, clear pending outbound and drop all replies! (#14)
+    if faulted {
+        rt.cluster.pending_outbound.clear()
+        rt.sync_raft_metrics()
+        return .None
+    }
+
+    // #15: Execute deferred events BEFORE releasing buffered sends so any fault in a
+    // deferred step drops ALL outbound RPCs and replies for this batch!
+    for dev in move deferred_events {
+        let effs = rt.raft_step_only(dev)
+        let _ = rt.drive_raft_effects_capture(effs, now_ms, .None)
+        if rt.cluster.storage_fault is .Some(_) {
+            rt.cluster.pending_outbound.clear()
+            rt.sync_raft_metrics()
+            return .None
+        }
+    }
+
+    for item in move buffered_sends {
+        rt.enqueue_outbound(item.0, move item.1)
+    }
+
+    let is_leader_now = rt.can_accept_mutations()
+    if (should_reconcile || became_leader) && is_leader_now {
+        let _ = try {
+            let _ = rt.reconcile_minority_emergencies(now_ms)?
+            0u64
+        } catch {
+            triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => 0u64,
+        }
+    }
+
+    rt.sync_raft_metrics()
+    buffered_reply
+}
+
+pub fn Runtime.raft_tick(mut rt: Runtime, now_ms: i64) needs { std.sys.Fs } {
+    if !rt.config.cluster.enabled {
+        return
+    }
+    let effects = rt.raft_step_only(.Tick { now_ms })
+    rt.drive_raft_effects(effects, now_ms)
+}
+
+pub fn Runtime.handle_raft_rpc(
+    mut rt: Runtime,
+    from_node_id: u64,
+    msg: triage.raft.RaftMessage,
+    now_ms: i64,
+) -> Option<triage.raft.RaftMessage> needs { std.sys.Fs } {
+    if !rt.config.cluster.enabled {
+        return .None
+    }
+    let effects = rt.raft_step_only(.Message { from: from_node_id, msg: msg.clone() })
+    rt.drive_raft_effects_capture(move effects, now_ms, .Some(from_node_id))
+}
+
+pub fn Runtime.propose_raft_tracked(
+    mut rt: Runtime,
+    kind: str,
+    payload_json: str,
+    now_ms: i64,
+) -> Option<(u64, u64)> needs { std.sys.Fs } {
+    if !rt.config.cluster.enabled {
+        return .None
+    }
+    if !rt.can_accept_mutations() {
+        return .None
+    }
+    let prev_idx: u64 = match rt.raft_status() {
+        .Some(st) => st.last_log_index,
+        .None => return .None,
+    }
+    let effects = rt.raft_step_only(.Propose {
+        kind: kind.clone(),
+        payload_json: payload_json.clone(),
+    })
+    if effects.is_empty() {
+        return .None
+    }
+    rt.drive_raft_effects(effects, now_ms)
+    if rt.cluster.storage_fault is .Some(_) {
+        return .None
+    }
+    match rt.raft_status() {
+        .Some(st) if st.last_log_index > prev_idx => .Some((st.last_log_index, st.current_term)),
+        _ => .None,
+    }
+}
+
+pub fn Runtime.propose_raft(
+    mut rt: Runtime,
+    kind: str,
+    payload_json: str,
+    now_ms: i64,
+) -> bool needs { std.sys.Fs } {
+    rt.propose_raft_tracked(kind, payload_json, now_ms).is_some()
+}
+
+pub fn Runtime.propose_raft_plan_tracked(
+    mut rt: Runtime,
+    plan: triage.store.TxnPlan,
+    now_ms: i64,
+) -> Option<(u64, u64)> needs { std.sys.Fs } {
+    if !rt.config.cluster.enabled {
+        return .None
+    }
+    let payload = std.json.encode(plan)
+    rt.propose_raft_tracked("txn", payload, now_ms)
+}
+
+pub fn Runtime.propose_raft_plan(
+    mut rt: Runtime,
+    plan: triage.store.TxnPlan,
+    now_ms: i64,
+) -> bool needs { std.sys.Fs } {
+    rt.propose_raft_plan_tracked(plan, now_ms).is_some()
+}
+
+pub fn Runtime.propose_incident_state(mut rt: Runtime, incident_id: str, now_ms: i64) needs { std.sys.Fs } {
+    if !rt.config.cluster.enabled || !rt.raft_is_leader() || rt.is_degraded_minority() {
+        return
+    }
+    let inc_opt = try { rt.store.get_incident(incident_id.clone())? } catch {
+        triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => .None,
+    }
+    let .Some(inc) = inc_opt else { return }
+    let events = try { rt.store.list_incident_events(incident_id.clone())? } catch {
+        triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => [],
+    }
+    let run = try { rt.store.get_escalation_run_for_incident(incident_id.clone())? } catch {
+        triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => .None,
+    }
+    let attempts = try { rt.store.list_delivery_attempts(incident_id.clone())? } catch {
+        triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => [],
+    }
+    let plan = triage.store.TxnPlan {
+        kind: "incident",
+        incident: .Some(inc),
+        incident_events: events,
+        escalation_run: run,
+        delivery_attempts: attempts,
+        replicated_now_ms: now_ms,
+        ..triage.store.TxnPlan {}
+    }
+    let _ = rt.propose_raft_plan(plan, now_ms)
+}
+
+/// Replicates a completed mutating OperationRegistry operation through Raft on the leader.
+pub fn Runtime.replicate_operation(
+    mut rt: Runtime,
+    principal: Principal,
+    operation_id: str,
+    params_json: str,
+    result: OperationResult,
+    idempotency_key: Option<str>,
+    now_ms: i64,
+) needs { std.sys.Fs } {
+    if !rt.config.cluster.enabled || !rt.raft_is_leader() || rt.is_degraded_minority() {
+        return
+    }
+    let plan = triage.store.TxnPlan {
+        kind: "operation",
+        replicated_now_ms: now_ms,
+        ..triage.store.TxnPlan {}
+    }
+    let op_rep_id: str = match idempotency_key {
+        .Some(k) if !k.trim().is_empty() => "${operation_id}:${k.trim()}",
+        _ => rt.next_id("raftop", now_ms),
+    }
+    plan.replicated_op_id = .Some(op_rep_id.clone())
+    plan.replicated_actor = .Some(principal.actor.clone())
+    plan.replicated_subject = .Some(result.body_json.clone())
+    let rep_scopes: Vec<str> = []
+    for sc in principal.scopes {
+        rep_scopes.push(sc.as_str())
+    }
+    plan.replicated_scopes = rep_scopes
+    plan.replicated_payload_json = .Some(result.body_json.clone())
+    plan.replicated_idem_key = idempotency_key.clone()
+    // Copy the leader's persisted idempotency response when present.
+    if idempotency_key is .Some(ik) {
+        let rec_opt = try {
+            rt.store.get_idempotency(principal.owner_key(), operation_id.clone(), ik.trim())?
+        } catch {
+            triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => .None,
+        }
+        if rec_opt is .Some(rec) {
+            plan.idempotency = .Some(rec)
+        }
+    }
+
+    match operation_id {
+        "incidents_ack" | "incidents_resolve" => {
+            let inc_opt: Option<triage.core.Incident> = try {
+                Option.Some(std.json.decode<triage.core.Incident>(result.body_json.clone())?)
+            } catch {
+                std.json.Bad { .. } => .None,
+            }
+            if inc_opt is .Some(inc) {
+                plan.incident = .Some(inc)
+                let inc_id = match plan.incident {
+                    .Some(i) => i.id.clone(),
+                    .None => "",
+                }
+                if !inc_id.is_empty() {
+                    plan.incident_events = try { rt.store.list_incident_events(inc_id.clone())? } catch {
+                        triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => [],
+                    }
+                    plan.escalation_run = try { rt.store.get_escalation_run_for_incident(inc_id)? } catch {
+                        triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => .None,
+                    }
+                }
+            }
+        },
+        "incidents_mark_false_alarm" => {
+            let fa_opt: Option<FalseAlarmOutput> = try {
+                Option.Some(std.json.decode<FalseAlarmOutput>(result.body_json.clone())?)
+            } catch {
+                std.json.Bad { .. } => .None,
+            }
+            if fa_opt is .Some(fa) {
+                plan.incident = .Some(fa.incident.clone())
+                plan.incident_events = try { rt.store.list_incident_events(fa.incident.id.clone())? } catch {
+                    triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => [],
+                }
+                plan.escalation_run = try { rt.store.get_escalation_run_for_incident(fa.incident.id.clone())? } catch {
+                    triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => .None,
+                }
+                plan.delivery_attempts = try { rt.store.list_delivery_attempts(fa.incident.id.clone())? } catch {
+                    triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => [],
+                }
+            }
+        },
+        "incidents_add_note" => {
+            let ev_opt: Option<triage.core.IncidentEvent> = try {
+                Option.Some(std.json.decode<triage.core.IncidentEvent>(result.body_json.clone())?)
+            } catch {
+                std.json.Bad { .. } => .None,
+            }
+            if ev_opt is .Some(ev) {
+                plan.incident_events = [ev]
+            }
+        },
+        "incidents_escalate_now" => {
+            let detail_opt: Option<IncidentDetailOutput> = try {
+                Option.Some(std.json.decode<IncidentDetailOutput>(result.body_json.clone())?)
+            } catch {
+                std.json.Bad { .. } => .None,
+            }
+            if detail_opt is .Some(det) {
+                plan.incident = .Some(det.incident.clone())
+                plan.escalation_run = det.escalation_run.clone()
+                plan.delivery_attempts = det.delivery_attempts.clone()
+                plan.incident_events = try { rt.store.list_incident_events(det.incident.id.clone())? } catch {
+                    triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => [],
+                }
+            }
+        },
+        "contacts_create" | "contacts_update" => {
+            let c_opt: Option<triage.core.Contact> = try {
+                Option.Some(std.json.decode<triage.core.Contact>(result.body_json.clone())?)
+            } catch {
+                std.json.Bad { .. } => .None,
+            }
+            if c_opt is .Some(c) {
+                plan.contact = .Some(c)
+            }
+        },
+        "contacts_delete" => {
+            let id_opt: Option<DeleteByIdInput> = try {
+                Option.Some(std.json.decode<DeleteByIdInput>(params_json.clone())?)
+            } catch {
+                std.json.Bad { .. } => .None,
+            }
+            if id_opt is .Some(inp) {
+                plan.delete_entity = .Some("contact")
+                plan.delete_id = .Some(inp.id)
+            }
+        },
+        "contact_groups_create" => {
+            let g_opt: Option<triage.core.ContactGroup> = try {
+                Option.Some(std.json.decode<triage.core.ContactGroup>(result.body_json.clone())?)
+            } catch {
+                std.json.Bad { .. } => .None,
+            }
+            if g_opt is .Some(g) {
+                plan.contact_group = .Some(g)
+            }
+        },
+        "message_templates_create" | "message_templates_update" => {
+            let t_opt: Option<triage.core.MessageTemplate> = try {
+                Option.Some(std.json.decode<triage.core.MessageTemplate>(result.body_json.clone())?)
+            } catch {
+                std.json.Bad { .. } => .None,
+            }
+            if t_opt is .Some(t) {
+                plan.template = .Some(t)
+            }
+        },
+        "message_templates_delete" => {
+            let id_opt: Option<DeleteByIdInput> = try {
+                Option.Some(std.json.decode<DeleteByIdInput>(params_json.clone())?)
+            } catch {
+                std.json.Bad { .. } => .None,
+            }
+            if id_opt is .Some(inp) {
+                plan.delete_entity = .Some("template")
+                plan.delete_id = .Some(inp.id)
+            }
+        },
+        "escalation_paths_create" | "escalation_paths_update" => {
+            let p_opt: Option<triage.core.EscalationPath> = try {
+                Option.Some(std.json.decode<triage.core.EscalationPath>(result.body_json.clone())?)
+            } catch {
+                std.json.Bad { .. } => .None,
+            }
+            if p_opt is .Some(p) {
+                plan.escalation_path = .Some(p)
+            }
+        },
+        "escalation_paths_delete" => {
+            let id_opt: Option<DeleteByIdInput> = try {
+                Option.Some(std.json.decode<DeleteByIdInput>(params_json.clone())?)
+            } catch {
+                std.json.Bad { .. } => .None,
+            }
+            if id_opt is .Some(inp) {
+                plan.delete_entity = .Some("escalation_path")
+                plan.delete_id = .Some(inp.id)
+            }
+        },
+        "routing_rules_create" | "routing_rules_update" => {
+            let r_opt: Option<triage.core.RoutingRule> = try {
+                Option.Some(std.json.decode<triage.core.RoutingRule>(result.body_json.clone())?)
+            } catch {
+                std.json.Bad { .. } => .None,
+            }
+            if r_opt is .Some(r) {
+                plan.routing_rule = .Some(r)
+            }
+        },
+        "routing_rules_delete" => {
+            let id_opt: Option<DeleteByIdInput> = try {
+                Option.Some(std.json.decode<DeleteByIdInput>(params_json.clone())?)
+            } catch {
+                std.json.Bad { .. } => .None,
+            }
+            if id_opt is .Some(inp) {
+                plan.delete_entity = .Some("routing_rule")
+                plan.delete_id = .Some(inp.id)
+            }
+        },
+        "devices_register" => {
+            let inp_opt: Option<DeviceRegisterInput> = try {
+                Option.Some(std.json.decode<DeviceRegisterInput>(params_json.clone())?)
+            } catch {
+                std.json.Bad { .. } => .None,
+            }
+            if inp_opt is .Some(inp) {
+                let dev_opt = try { rt.store.get_device(inp.id.clone())? } catch {
+                    triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => .None,
+                }
+                if dev_opt is .Some(dev) {
+                    plan.device = .Some(dev)
+                }
+            }
+        },
+        "devices_unregister" => {
+            let out_opt: Option<OkDeletedOutput> = try {
+                Option.Some(std.json.decode<OkDeletedOutput>(result.body_json.clone())?)
+            } catch {
+                std.json.Bad { .. } => .None,
+            }
+            if out_opt is .Some(out) {
+                plan.delete_entity = .Some("device")
+                plan.delete_id = .Some(out.id)
+            }
+        },
+        "profile_update" => {
+            let p_opt: Option<UserProfile> = try {
+                Option.Some(std.json.decode<UserProfile>(result.body_json.clone())?)
+            } catch {
+                std.json.Bad { .. } => .None,
+            }
+            if p_opt is .Some(p) {
+                plan.user_profile = .Some(triage.store.UserProfileRecord {
+                    owner_key: p.owner_key,
+                    actor: p.actor,
+                    display_name: p.display_name,
+                    avatar_data_url: p.avatar_data_url,
+                    updated_at_ms: p.updated_at_ms,
+                })
+            }
+        },
+        "sources_config_update" => {
+            let inp_opt: Option<SourceConfigUpdateInput> = try {
+                Option.Some(std.json.decode<SourceConfigUpdateInput>(params_json.clone())?)
+            } catch {
+                std.json.Bad { .. } => .None,
+            }
+            if inp_opt is .Some(inp) {
+                let cfg_opt = try { rt.store.get_source_config(inp.source_type.clone(), inp.source_id.clone())? } catch {
+                    triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => .None,
+                }
+                if cfg_opt is .Some(cfg) {
+                    plan.source_config = .Some(cfg)
+                }
+            }
+        },
+        "sources_config_delete" => {
+            let inp_opt: Option<SourceKeyInput> = try {
+                Option.Some(std.json.decode<SourceKeyInput>(params_json.clone())?)
+            } catch {
+                std.json.Bad { .. } => .None,
+            }
+            if inp_opt is .Some(inp) {
+                plan.delete_entity = .Some("source_config")
+                plan.delete_id = .Some(inp.source_type)
+                plan.delete_secondary_id = .Some(inp.source_id)
+            }
+        },
+        "destinations_create" | "destinations_update" => {
+            let view_opt: Option<DestinationView> = try {
+                Option.Some(std.json.decode<DestinationView>(result.body_json.clone())?)
+            } catch {
+                std.json.Bad { .. } => .None,
+            }
+            if view_opt is .Some(view) {
+                let rec_opt = try { rt.store.get_destination(view.id.clone())? } catch {
+                    triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => .None,
+                }
+                if rec_opt is .Some(rec) {
+                    plan.destination = .Some(rec)
+                }
+            }
+        },
+        "destinations_delete" => {
+            let out_opt: Option<OkDeletedOutput> = try {
+                Option.Some(std.json.decode<OkDeletedOutput>(result.body_json.clone())?)
+            } catch {
+                std.json.Bad { .. } => .None,
+            }
+            if out_opt is .Some(out) {
+                plan.delete_entity = .Some("destination")
+                plan.delete_id = .Some(out.id)
+            }
+        },
+        "test_incidents_start" | "test_incidents_inject_signal" => {
+            let inc_opt: Option<triage.core.Incident> = try {
+                Option.Some(std.json.decode<triage.core.Incident>(result.body_json.clone())?)
+            } catch {
+                std.json.Bad { .. } => .None,
+            }
+            if inc_opt is .Some(inc) {
+                plan.incident = .Some(inc.clone())
+                plan.incident_events = try { rt.store.list_incident_events(inc.id.clone())? } catch {
+                    triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => [],
+                }
+                let target_inc_id = inc.id.clone()
+                plan.escalation_run = try { rt.store.get_escalation_run_for_incident(target_inc_id.clone())? } catch {
+                    triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => .None,
+                }
+                plan.delivery_attempts = try { rt.store.list_delivery_attempts(target_inc_id)? } catch {
+                    triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => [],
+                }
+            }
+        },
+        _ => {},
+    }
+
+    let _ = rt.propose_raft_plan(plan, now_ms)
+}
+
+// ---------------------------------------------------------------------------
+// Off-reactor Raft outbound RPC queue & workers
+// ---------------------------------------------------------------------------
+
+/// Non-blocking outbound Raft RPC dispatch queue.
+/// Production (`main.blood`) provides `RaftOutboundQueue.Live` backed by a
+/// pool of off-reactor OS worker tasks so the HTTP reactor NEVER blocks on
+/// peer-to-peer HTTP calls (preventing mutual reactor deadlocks).
+pub shareable service RaftOutboundQueue default RaftOutboundQueue.Noop {
+    fn enqueue(rpcs: Vec<OutboundRaftRpc>);
+    fn recv() -> Option<OutboundRaftRpc>;
+    fn close();
+}
+
+pub layer RaftOutboundQueue.Noop: RaftOutboundQueue {
+    fn enqueue(_rpcs: Vec<OutboundRaftRpc>) {}
+    fn recv() -> Option<OutboundRaftRpc> { .None }
+    fn close() {}
+}
+
+priv fn raft_out_ch_new() -> std.sync.Channel<OutboundRaftRpc> {
+    std.sync.Channel.new<OutboundRaftRpc>(512u64)
+}
+
+priv fn raft_out_ch_drop(move ch: std.sync.Channel<OutboundRaftRpc>) {
+    std.sync.Channel.release(move ch)
+}
+
+pub layer RaftOutboundQueue.Live: RaftOutboundQueue {
+    let ch: std.sync.Channel<OutboundRaftRpc> = raft_out_ch_new()
+    defer raft_out_ch_drop(move ch)
+
+    fn enqueue(rpcs: Vec<OutboundRaftRpc>) {
+        for rpc in rpcs {
+            let _ = std.sync.Channel.try_send(ch, rpc.clone())
+        }
+    }
+
+    fn recv() -> Option<OutboundRaftRpc> {
+        try { Option.Some(std.sync.Channel.recv(ch)?) } catch {
+            std.sync.ChannelClosed => .None,
+        }
+    }
+
+    fn close() {
+        std.sync.Channel.close(ch)
+    }
+}
+
+pub fn enqueue_raft_outbound_from_runtime(
+    runtime: view std.sync.Mutex<Runtime>,
+) needs { RaftOutboundQueue } {
+    let rpcs = runtime.with { mut rt => rt.take_pending_outbound() }
+    if !rpcs.is_empty() {
+        RaftOutboundQueue.enqueue(rpcs)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Peer-to-peer HTTP/HTTPS transport (runs strictly off-reactor & outside Mutex)
+// ---------------------------------------------------------------------------
+
+pub fn send_single_outbound_raft_rpc(
+    rpc: OutboundRaftRpc,
+) -> Option<RaftRpcReply> needs { http.Client } {
+    let path: str = match rpc.msg {
+        .RequestVote(_) => "/internal/raft/vote",
+        .AppendEntries(_) => "/internal/raft/append",
+        .InstallSnapshot(_) => "/internal/raft/snapshot",
+        _ => return .None,
+    }
+    let url = "${trim_trailing_slash(rpc.to_url.clone())}${path}"
+    let is_snapshot = match rpc.msg {
+        .InstallSnapshot(_) => true,
+        _ => false,
+    }
+    let body = std.json.encode(rpc.msg.clone())
+    let timeout = if is_snapshot {
+        http.ClientTimeout {
+            connect_ms: 1_500u64,
+            headers_ms: 8_000u64,
+            idle_ms: 8_000u64,
+            total_ms: 10_000u64,
+        }
+    } else {
+        http.ClientTimeout {
+            connect_ms: 400u64,
+            headers_ms: 800u64,
+            idle_ms: 800u64,
+            total_ms: 1_200u64,
+        }
+    }
+    let base = http.ClientRequest.post(url)
+        .with_json_body(body)
+        .with_timeout(timeout)
+    let with_auth = if !rpc.auth_token.trim().is_empty() {
+        try { base.clone().with_bearer(rpc.auth_token.trim())? } catch {
+            http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => base,
+        }
+    } else {
+        base
+    }
+    let req = try {
+        with_auth.clone().with_header("X-Triage-Node-Id", "${rpc.from_node_id}")?
+    } catch {
+        http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => with_auth,
+    }
+    let resp = try { http.Client.execute(req)? } catch {
+        err => {
+            let _ = err.describe()
+            return .None
+        },
+    }
+    if !resp.is_ok() {
+        return .None
+    }
+    let text = std.text.from_utf8_lossy(resp.body)
+    if text.trim().is_empty() {
+        return .None
+    }
+    let parsed: Option<Option<triage.raft.RaftMessage>> = try {
+        Option.Some(std.json.decode<Option<triage.raft.RaftMessage>>(text)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    match parsed {
+        .Some(.Some(reply)) => {
+            // #11: Enforce strict RPC request/reply direction & sender-ID correlation.
+            let valid_reply: bool = match (rpc.msg.clone(), reply.clone()) {
+                (.RequestVote(_), .RequestVoteReply(r)) => r.voter_id == rpc.to_node_id,
+                (.AppendEntries(_), .AppendEntriesReply(r)) => r.follower_id == rpc.to_node_id,
+                (.InstallSnapshot(_), .InstallSnapshotReply(r)) => r.follower_id == rpc.to_node_id,
+                _ => false,
+            }
+            if !valid_reply {
+                return .None
+            }
+            .Some(RaftRpcReply {
+                from_node_id: rpc.to_node_id,
+                msg: reply,
+            })
+        },
+        _ => .None,
+    }
+}
+
+pub fn send_outbound_raft_rpcs(
+    rpcs: Vec<OutboundRaftRpc>,
+) -> Vec<RaftRpcReply> needs { http.Client } {
+    let replies: Vec<RaftRpcReply> = []
+    for rpc in rpcs {
+        if send_single_outbound_raft_rpc(rpc) is .Some(reply) {
+            replies.push(reply)
+        }
+    }
+    replies
+}
+
+/// Off-reactor worker task consuming outbound Raft RPCs from `RaftOutboundQueue`,
+/// executing peer HTTP POSTs concurrently, feeding replies back into `Runtime`,
+/// and immediately enqueueing any follow-up RPCs.
+pub fn run_raft_outbound_worker(
+    runtime: view std.sync.Shared<std.sync.Mutex<Runtime>>,
+) needs { http.Client, http.SseHub, RaftOutboundQueue, std.sys.Fs, std.sys.Clock } {
+    loop {
+        let .Some(rpc) = RaftOutboundQueue.recv() else { break }
+        // #8/#14: Revalidate storage health IMMEDIATELY before sending an already-enqueued RPC
+        // so a faulted replica never transmits queued replies or proposals over the wire!
+        let faulted = std.sync.Shared.with_mutex(runtime, |mut rt| rt.cluster.storage_fault.is_some())
+        if faulted {
+            continue
+        }
+        if send_single_outbound_raft_rpc(rpc) is .Some(reply) {
+            let mono_ms = current_raft_mono_ms()
+            let (followups, events) = std.sync.Shared.with_mutex(runtime, |mut rt| {
+                let _ = rt.handle_raft_rpc(reply.from_node_id, reply.msg, mono_ms)
+                (rt.take_pending_outbound(), rt.drain_sse())
+            })
+            if !followups.is_empty() {
+                RaftOutboundQueue.enqueue(followups)
+            }
+            for ev in events {
+                let _ = http.SseHub.publish("events", http.SseFrame {
+                    event: ev.event.clone(),
+                    id: ev.id.clone(),
+                    data: ev.data.clone(),
+                })
+            }
+        }
+    }
+}
+
+/// Waits (on an off-reactor worker thread) until the exact `(target_index, target_term)`
+/// Raft proposal is both committed by a quorum AND durably applied to SQLite (C1).
+/// Rejects if leadership changes, a different term overwrites `target_index`, a
+/// Waits until the leader has durably applied all previously proposed entries in its log
+/// (`last_applied >= last_log_index`) before staging a new state-dependent proposal (#3).
+pub fn wait_for_leader_log_caught_up(
+    runtime: view std.sync.Mutex<Runtime>,
+    timeout_ms: u64,
+) -> bool needs { std.tasks.Tasks, std.sys.Clock } {
+    let deadline_ms = current_raft_mono_ms() + timeout_ms.to_i64()
+    loop {
+        let status: i32 = runtime.with { mut rt =>
+            if !rt.config.cluster.enabled {
+                return 1
+            }
+            if rt.cluster.storage_fault is .Some(_) {
+                return -1
+            }
+            match rt.raft_status() {
+                .Some(st) => {
+                    if st.role != .Leader || st.cluster_mode == .DegradedMinority {
+                        return 1
+                    }
+                    if st.last_applied >= st.last_log_index {
+                        return 1
+                    }
+                    0
+                },
+                .None => 1,
+            }
+        }
+        if status > 0 {
+            return true
+        }
+        if status < 0 {
+            return false
+        }
+        if current_raft_mono_ms() >= deadline_ms {
+            return false
+        }
+        let slept = try {
+            std.tasks.sleep(std.time.millis(5))?
+            true
+        } catch {
+            std.tasks.Cancelled => false,
+        }
+        if !slept {
+            return false
+        }
+    }
+}
+
+/// Waits until `(target_index, target_term)` is durably applied, returning the exact
+/// `RaftEntryApplyOutcome` recorded in `recent_waiter_outcomes` (immune to snapshot compaction: #3, #12).
+pub fn wait_for_raft_applied_outcome(
+    runtime: view std.sync.Mutex<Runtime>,
+    target_index: u64,
+    target_term: u64,
+    timeout_ms: u64,
+) -> RaftWaitOutcome needs { std.tasks.Tasks, std.sys.Clock } {
+    if target_index == 0u64 {
+        return .Applied(.Applied)
+    }
+    let start_ms = current_raft_mono_ms()
+    let deadline_ms = start_ms + timeout_ms.to_i64()
+    loop {
+        let outcome_opt: Option<RaftWaitOutcome> = runtime.with { mut rt =>
+            if !rt.config.cluster.enabled {
+                return .Some(.Applied(.Applied))
+            }
+            if rt.cluster.storage_fault is .Some(_) {
+                return .Some(.StorageFault)
+            }
+            // #12: Check compaction-immune recent_waiter_outcomes first!
+            if rt.cluster.recent_waiter_outcomes.lookup(target_index) is .Some((applied_term, ao)) {
+                if applied_term == target_term {
+                    return .Some(.Applied(ao))
+                }
+                return .Some(.LostLeadership)
+            }
+            if rt.cluster.applied_terms.lookup(target_index) is .Some(applied_term) {
+                if applied_term == target_term {
+                    return .Some(.Applied(.Applied))
+                }
+                return .Some(.LostLeadership)
+            }
+            match rt.raft_status() {
+                .Some(st) => {
+                    if st.last_applied >= target_index {
+                        return .Some(.LostLeadership)
+                    }
+                    if st.role != .Leader
+                        || st.current_term != target_term
+                        || st.cluster_mode == .DegradedMinority
+                    {
+                        return .Some(.LostLeadership)
+                    }
+                    .None
+                },
+                .None => .Some(.LostLeadership),
+            }
+        }
+        if outcome_opt is .Some(out) {
+            return out
+        }
+        if current_raft_mono_ms() >= deadline_ms {
+            return .Timeout
+        }
+        let slept = try {
+            std.tasks.sleep(std.time.millis(5))?
+            true
+        } catch {
+            std.tasks.Cancelled => false,
+        }
+        if !slept {
+            return .Timeout
+        }
+    }
+}
+
+pub fn wait_for_raft_applied(
+    runtime: view std.sync.Mutex<Runtime>,
+    target_index: u64,
+    target_term: u64,
+    timeout_ms: u64,
+) -> RaftApplyOutcome needs { std.tasks.Tasks, std.sys.Clock } {
+    match wait_for_raft_applied_outcome(runtime, target_index, target_term, timeout_ms) {
+        .Applied(_) => .Applied,
+        .LostLeadership => .LostLeadership,
+        .Timeout => .Timeout,
+        .StorageFault => .StorageFault,
+    }
+}
+
+pub fn wait_for_raft_commit(
+    runtime: view std.sync.Mutex<Runtime>,
+    target_index: u64,
+    timeout_ms: u64,
+) -> bool needs { std.tasks.Tasks, std.sys.Clock } {
+    let target_term = runtime.with { mut rt =>
+        match rt.raft_status() {
+            .Some(st) => st.current_term,
+            .None => 0u64,
+        }
+    }
+    wait_for_raft_applied(runtime, target_index, target_term, timeout_ms) == .Applied
+}
+
+pub fn send_raft_forward(
+    leader_url: str,
+    auth_token: str,
+    from_node_id: u64,
+    request: RaftForwardRequest,
+) -> Option<RaftForwardResponse> needs { http.Client } {
+    let clean = trim_trailing_slash(leader_url.trim())
+    if clean.is_empty() {
+        return .None
+    }
+    let url = "${clean}/internal/raft/forward"
+    let base = http.ClientRequest.post(url)
+        .with_json_body(std.json.encode(request))
+        .with_timeout(http.ClientTimeout {
+            connect_ms: 1_000u64,
+            headers_ms: 3_500u64,
+            idle_ms: 3_500u64,
+            total_ms: 5_000u64,
+        })
+    let with_auth = if !auth_token.trim().is_empty() {
+        try { base.clone().with_bearer(auth_token.trim())? } catch {
+            http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => base,
+        }
+    } else {
+        base
+    }
+    let req = try {
+        with_auth.clone().with_header("X-Triage-Node-Id", "${from_node_id}")?
+    } catch {
+        http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => with_auth,
+    }
+    let resp = try { http.Client.execute(req)? } catch {
+        err => {
+            let _ = err.describe()
+            return .None
+        },
+    }
+    let text = std.text.from_utf8_lossy(resp.body)
+    let replayed = match resp.headers.get("x-idempotency-replayed") {
+        .Some(v) => v.trim() == "true",
+        .None => false,
+    }
+    .Some(RaftForwardResponse {
+        status: resp.status,
+        body_json: text,
+        idempotency_replayed: replayed,
+    })
+}
+
+/// Submits a recovered follower's local unreconciled minority emergency records
+/// to the active Raft leader so they are durably reconciled through Raft (H8).
+pub fn send_minority_reconcile_to_leader(
+    leader_url: str,
+    auth_token: str,
+    from_node_id: u64,
+    records: Vec<triage.store.MinorityEmergencyRecord>,
+) -> bool needs { http.Client } {
+    let clean = trim_trailing_slash(leader_url.trim())
+    if clean.is_empty() || records.is_empty() {
+        return false
+    }
+    let url = "${clean}/internal/raft/reconcile-minority"
+    let payload = std.json.encode(MinorityReconcileRequest {
+        origin_node_id: from_node_id,
+        records: records.clone(),
+    })
+    let base = http.ClientRequest.post(url)
+        .with_json_body(payload)
+        .with_timeout(http.ClientTimeout {
+            connect_ms: 1_000u64,
+            headers_ms: 3_000u64,
+            idle_ms: 3_000u64,
+            total_ms: 4_000u64,
+        })
+    let with_auth = if !auth_token.trim().is_empty() {
+        try { base.clone().with_bearer(auth_token.trim())? } catch {
+            http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => base,
+        }
+    } else {
+        base
+    }
+    let req = try {
+        with_auth.clone().with_header("X-Triage-Node-Id", "${from_node_id}")?
+    } catch {
+        http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => with_auth,
+    }
+    let resp = try { http.Client.execute(req)? } catch {
+        err => {
+            let _ = err.describe()
+            return false
+        },
+    }
+    resp.is_ok()
+}
+
+pub fn flush_raft_outbound(
+    runtime: view std.sync.Mutex<Runtime>,
+    _max_rounds: u64,
+    _now_ms: i64,
+) needs { RaftOutboundQueue } {
+    enqueue_raft_outbound_from_runtime(runtime)
+}
+
+// ---------------------------------------------------------------------------
+// Fail-operational DEGRADED-MINORITY handling
+// ---------------------------------------------------------------------------
+
+pub fn is_minority_emergency_signal(sig: triage.core.Signal) -> bool {
+    sig.severity == .Critical
+        && !sig.is_test
+        && (sig.kind == .Trigger || sig.kind == .Update)
+}
+
+/// Plans a fail-operational DEGRADED-MINORITY emergency dispatch without writing the
+/// 5-minute deduplication record prematurely (so failed deliveries can be retried: H7).
+pub fn Runtime.plan_minority_emergency_checked(
+    mut rt: Runtime,
+    sig: triage.core.Signal,
+    now_ms: i64,
+) -> MinorityPlanOutcome needs { std.sys.Fs } fails { triage.store.Error } {
+    if !rt.config.cluster.enabled || !rt.is_degraded_minority() {
+        return .NotEligible
+    }
+    if !is_minority_emergency_signal(sig.clone()) {
+        return .NotEligible
+    }
+    if rt.store.has_recent_minority_emergency(
+        sig.source_type.clone(),
+        sig.correlation_key.clone(),
+        now_ms - 300_000,
+    )? {
+        return .Duplicate
+    }
+
+    let term_epoch = rt.raft_term_epoch()
+    let term = term_epoch.0
+    let epoch = term_epoch.1
+    let emergency_id = rt.next_id("minority", now_ms)
+    let inc_id = rt.next_id("minority_inc", now_ms)
+    let corr_cfg = triage.core.CorrelatorConfig {
+        correlation_window_ms: rt.config.default_correlation_window_ms,
+        grace_window_ms: 0,
+        requires_ack: true,
+        auto_resolve_on_clear: false,
+    }
+    let inc = triage.core.create_incident_from_signal(inc_id, sig.clone(), now_ms, corr_cfg, false, 1u32)
+    let contacts = rt.store.list_contacts()?
+    let groups = rt.store.list_contact_groups()?
+    let templates = rt.store.list_message_templates()?
+    let rules = rt.store.list_routing_rules()?
+    let min_of_day = minute_of_day_utc(now_ms)
+    let decision = triage.core.evaluate_routing(
+        rules,
+        sig.source_type.clone(),
+        sig.severity,
+        sig.attributes.clone(),
+        min_of_day,
+    )
+    let planned = match decision {
+        .Some(dec) => match rt.store.get_escalation_path(dec.escalation_path_id)? {
+            .Some(path) if !path.steps.is_empty() => {
+                let step = path.steps[0].clone()
+                rt.plan_step_dispatch(
+                    inc.clone(),
+                    emergency_id.clone(),
+                    step,
+                    0u64,
+                    contacts,
+                    groups,
+                    templates,
+                    "minority_emergency",
+                    term,
+                    epoch,
+                    now_ms,
+                )?
+            },
+            _ => PlannedStepOutput {},
+        },
+        .None => PlannedStepOutput {},
+    }
+    let channels: Vec<str> = []
+    for d in planned.dispatches {
+        if !channels.contains(d.channel.as_str()) {
+            channels.push(d.channel.as_str())
+        }
+    }
+    let rec = triage.store.MinorityEmergencyRecord {
+        id: emergency_id.clone(),
+        incident_id: inc.id.clone(),
+        source_type: sig.source_type.clone(),
+        correlation_key: sig.correlation_key.clone(),
+        severity: sig.severity.as_str(),
+        title: sig.title.clone(),
+        dispatched_channels_json: std.json.encode(channels),
+        created_at_ms: now_ms,
+        reconciled: false,
+        origin_node_id: rt.config.cluster.node_id,
+    }
+    .Planned(MinorityEmergencyPlan {
+        record: rec,
+        dispatches: planned.dispatches,
+        pre_failed_attempts: planned.pre_failed_attempts,
+        deliverable_count: planned.deliverable_count,
+        pre_failures_without_attempt: planned.pre_failures_without_attempt,
+        pre_successes: planned.pre_successes,
+        skipped_existing: planned.skipped_existing,
+    })
+}
+
+pub fn execute_minority_plan(
+    plan: MinorityEmergencyPlan,
+) -> MinorityEmergencyResult needs { http.Client } {
+    let results = execute_planned_dispatch_list(plan.dispatches)
+    MinorityEmergencyResult { plan: plan.clone(), results }
+}
+
+/// Persists redacted effect outcomes and records the 5-minute minority emergency log entry
+/// ONLY when at least one real provider delivery succeeded (`.Sent`, NEVER `.SkippedDryRun`: #9/H7/M1).
+/// Returns `(attempted, succeeded, failed, persist_ok)`.
+pub fn Runtime.commit_minority_emergency_counts(
+    mut rt: Runtime,
+    result: MinorityEmergencyResult,
+    now_ms: i64,
+) -> (u64, u64, u64, bool) needs { std.sys.Fs } {
+    let channels: Vec<str> = []
+    let pre_failed = result.plan.pre_failed_attempts.len() + result.plan.pre_failures_without_attempt
+    let attempted = result.results.len() + pre_failed
+    let succeeded = 0u64
+    let failed = pre_failed
+    let base_record = result.plan.record.clone()
+    let ledger_persist_ok = true
+    for res in result.results {
+        let d = res.dispatch.clone()
+        let ok = res.status == .Sent
+        let state = if ok { "done" } else { "failed" }
+        let safe_err = classify_delivery_error(res.error_message.clone())
+        let redacted = std.json.encode(RedactedEffectResult {
+            status: res.status.as_str(),
+            channel: d.channel.as_str(),
+            error_message: safe_err.clone(),
+            redirected: res.redirected,
+            invalid_token: res.invalid_token,
+            completed_at_ms: now_ms,
+        })
+        let finished_ok = try {
+            rt.store.finish_effect_with_gen(
+                d.idempotency_key.clone(),
+                d.fence_term,
+                d.fence_epoch,
+                d.reservation_gen,
+                state,
+                redacted,
+                now_ms,
+            )?
+        } catch {
+            triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => {
+                ledger_persist_ok = false
+                false
+            },
+        }
+        if !finished_ok {
+            ledger_persist_ok = false
+        }
+        if ok && !channels.contains(d.channel.as_str()) {
+            channels.push(d.channel.as_str())
+        }
+        push_bounded_dispatch(mut rt.recent_dispatches, DispatchedNotification {
+            channel: d.channel,
+            destination: if res.destination.is_empty() { d.destination_label.clone() } else { res.destination.clone() },
+            original_destination: if res.original_destination.is_empty() { d.destination_label.clone() } else { res.original_destination.clone() },
+            title: d.title.clone(),
+            body: if res.rendered_text.is_empty() { d.body.clone() } else { res.rendered_text.clone() },
+            is_test: d.is_test,
+            is_cancel: false,
+            dry_run: d.dry_run,
+            redirected: res.redirected,
+            status: res.status,
+            error: safe_err,
+        })
+        match res.status {
+            .Sent => {
+                rt.metrics.deliveries_sent.inc()
+                succeeded = succeeded + 1u64
+            },
+            .SkippedDryRun => {
+                // #9: Unconfigured APNs / mock SMS dry-run is NEVER counted as real emergency paging!
+                rt.metrics.deliveries_dry_run.inc()
+                failed = failed + 1u64
+            },
+            _ => {
+                rt.metrics.deliveries_failed.inc()
+                failed = failed + 1u64
+            },
+        }
+    }
+    let persist_ok = ledger_persist_ok
+    if succeeded > 0u64 {
+        let rec = base_record
+        rec.dispatched_channels_json = std.json.encode(channels)
+        rec.reconciled = false
+        let rec_ok = try {
+            rt.store.record_minority_emergency(rec)?
+            true
+        } catch {
+            triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => false,
+        }
+        if !rec_ok {
+            persist_ok = false
+        } else {
+            rt.metrics.minority_emergency_dispatches.inc()
+        }
+    }
+    (attempted, succeeded, failed, persist_ok)
+}
+
+/// Proposes durable Raft reconciliation entries for a batch of minority emergency records
+/// (from either the leader itself or a recovered follower: H8).
+/// Never marks records reconciled locally before Raft commits!
+pub fn Runtime.propose_minority_reconciliation_batch(
+    mut rt: Runtime,
+    records: Vec<triage.store.MinorityEmergencyRecord>,
+    now_ms: i64,
+) -> Option<(u64, u64)> needs { std.sys.Fs } {
+    if records.is_empty() || !rt.can_accept_mutations() {
+        return .None
+    }
+    let last_prop: Option<(u64, u64)> = .None
+    for rec in records {
+        let audit = triage.store.AuditEntry {
+            id: "minority_reconcile_${rec.id}",
+            operation_id: "minority_emergency_reconciled",
+            actor: "system:raft",
+            scope: "admin",
+            target_id: rec.incident_id.clone(),
+            outcome: "ok",
+            detail_json: std.json.encode(rec.clone()),
+            created_at_ms: now_ms,
+        }
+        let plan = triage.store.TxnPlan {
+            kind: "minority_reconcile",
+            audit: .Some(audit),
+            minority_record: .Some(rec.clone()),
+            minority_reconcile_id: .Some(rec.id.clone()),
+            replicated_now_ms: now_ms,
+            ..triage.store.TxnPlan {}
+        }
+        if rt.propose_raft_plan_tracked(plan, now_ms) is .Some(p) {
+            last_prop = .Some(p)
+        }
+    }
+    last_prop
+}
+
+pub fn Runtime.reconcile_minority_emergencies(
+    mut rt: Runtime,
+    now_ms: i64,
+) -> u64 needs { std.sys.Fs } fails { triage.store.Error } {
+    let pending = rt.store.list_unreconciled_minority_emergencies()?
+    if pending.is_empty() {
+        return 0u64
+    }
+    if rt.config.cluster.enabled {
+        if !rt.can_accept_mutations() {
+            return 0u64
+        }
+        let n = pending.len()
+        if rt.propose_minority_reconciliation_batch(pending, now_ms).is_some() {
+            return n
+        }
+        return 0u64
+    }
+    let count = 0u64
+    for rec in pending {
+        let audit = triage.store.AuditEntry {
+            id: "minority_reconcile_${rec.id}",
+            operation_id: "minority_emergency_reconciled",
+            actor: "system:raft",
+            scope: "admin",
+            target_id: rec.incident_id.clone(),
+            outcome: "ok",
+            detail_json: std.json.encode(rec.clone()),
+            created_at_ms: now_ms,
+        }
+        rt.store.append_audit(audit)?
+        rt.store.mark_minority_emergency_reconciled(rec.id.clone())?
+        count = count + 1u64
+    }
+    count
+}

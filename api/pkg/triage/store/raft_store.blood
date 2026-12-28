@@ -1,0 +1,2387 @@
+namespace triage.store
+
+// ---------------------------------------------------------------------------
+// Raft durable state, snapshots, minority emergencies and effect fencing
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show, std.Json)
+pub struct RaftMetaRecord {
+    pub current_term: u64 = 0u64,
+    pub voted_for: Option<u64> = .None,
+    pub snapshot_index: u64 = 0u64,
+    pub snapshot_term: u64 = 0u64,
+    pub applied_index: u64 = 0u64,
+    pub state_hash: str = "",
+    pub fence_epoch: u64 = 0u64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RaftLogEntryRecord {
+    pub idx: u64,
+    pub term: u64,
+    pub kind: str,
+    pub payload_json: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RaftSnapshotRecord {
+    pub idx: u64,
+    pub term: u64,
+    pub state_hash: str,
+    pub data_json: str,
+    pub created_at_ms: i64 = 0,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MinorityEmergencyRecord {
+    pub id: str,
+    pub incident_id: str,
+    pub source_type: str,
+    pub correlation_key: str,
+    pub severity: str,
+    pub title: str,
+    pub dispatched_channels_json: str = "[]",
+    pub created_at_ms: i64 = 0,
+    pub reconciled: bool = false,
+    pub origin_node_id: u64 = 0u64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct EffectFenceRecord {
+    pub ns: str,
+    pub incident_id: str,
+    pub max_term: u64 = 0u64,
+    pub max_epoch: u64 = 0u64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct EffectLedgerRecord {
+    pub idempotency_key: str,
+    pub ns: str,
+    pub incident_id: str,
+    pub term: u64 = 0u64,
+    pub epoch: u64 = 0u64,
+    pub state: str = "in_flight",
+    pub response_json: str = "",
+    pub updated_at_ms: i64 = 0,
+    pub in_flight_expires_at_ms: i64 = 0,
+}
+
+@derive(Eq, Show, std.Json)
+pub enum EffectFenceStatus {
+    Proceed,
+    Duplicate(str),
+    StaleFence { max_term: u64, max_epoch: u64 },
+    InFlight,
+}
+
+@derive(Copy, Eq, Show)
+pub enum RaftEntryApplyOutcome {
+    Applied,
+    Skipped,
+    DuplicateIdempotency,
+    OAuthCodeConsumed,
+}
+
+@derive(Copy, Eq, Show)
+priv enum ApplyOutcome {
+    Applied,
+    Skipped,
+    DuplicateIdempotency,
+    OAuthCodeConsumed,
+    NonContiguous { expected: u64, got: u64 },
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SharedIncidentContext {
+    pub source_type: str,
+    pub source_id: str,
+    pub incident_ids: Vec<str> = [],
+    pub state_json: str = "",
+    pub updated_at_ms: i64 = 0,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TxnPlan {
+    pub id: str = "",
+    pub kind: str = "noop",
+    pub incident: Option<triage.core.Incident> = .None,
+    pub extra_incidents: Vec<triage.core.Incident> = [],
+    pub incident_events: Vec<triage.core.IncidentEvent> = [],
+    pub escalation_run: Option<triage.core.EscalationRun> = .None,
+    pub extra_escalation_runs: Vec<triage.core.EscalationRun> = [],
+    pub escalation_run_require_active: bool = false,
+    pub delivery_attempts: Vec<triage.core.DeliveryAttempt> = [],
+    pub idempotency: Option<IdempotencyRecord> = .None,
+    pub update_idempotency: Option<IdempotencyRecord> = .None,
+    pub audit: Option<AuditEntry> = .None,
+    pub contact: Option<triage.core.Contact> = .None,
+    pub contact_group: Option<triage.core.ContactGroup> = .None,
+    pub device: Option<DeviceRecord> = .None,
+    pub template: Option<triage.core.MessageTemplate> = .None,
+    pub escalation_path: Option<triage.core.EscalationPath> = .None,
+    pub routing_rule: Option<triage.core.RoutingRule> = .None,
+    pub source_config: Option<SourceConfigRecord> = .None,
+    pub source_monitor: Option<SourceMonitorRecord> = .None,
+    pub source_state: Option<SourceStateRecord> = .None,
+    pub extra_source_states: Vec<SourceStateRecord> = [],
+    pub shared_incident_context: Option<SharedIncidentContext> = .None,
+    pub destination: Option<DestinationRecord> = .None,
+    pub user_profile: Option<UserProfileRecord> = .None,
+    pub effect_fences: Vec<EffectFenceRecord> = [],
+    pub effect_ledger: Vec<EffectLedgerRecord> = [],
+    pub oauth_client: Option<OAuthClientRecord> = .None,
+    pub oauth_auth_code: Option<OAuthCodeRecord> = .None,
+    pub oauth_access_token: Option<OAuthAccessTokenRecord> = .None,
+    pub minority_record: Option<MinorityEmergencyRecord> = .None,
+    pub minority_reconcile_id: Option<str> = .None,
+    pub delete_entity: Option<str> = .None,
+    pub delete_id: Option<str> = .None,
+    pub delete_secondary_id: Option<str> = .None,
+    pub delete_tertiary_id: Option<str> = .None,
+    pub replicated_op_id: Option<str> = .None,
+    pub replicated_actor: Option<str> = .None,
+    pub replicated_subject: Option<str> = .None,
+    pub replicated_target_id: Option<str> = .None,
+    pub replicated_scopes: Vec<str> = [],
+    pub replicated_payload_json: Option<str> = .None,
+    pub replicated_idem_key: Option<str> = .None,
+    pub replicated_now_ms: i64 = 0,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct LogicalSnapshotPayload {
+    pub incidents: Vec<triage.core.Incident> = [],
+    pub incident_events: Vec<triage.core.IncidentEvent> = [],
+    pub escalation_runs: Vec<triage.core.EscalationRun> = [],
+    pub delivery_attempts: Vec<triage.core.DeliveryAttempt> = [],
+    pub contacts: Vec<triage.core.Contact> = [],
+    pub contact_groups: Vec<triage.core.ContactGroup> = [],
+    pub devices: Vec<DeviceRecord> = [],
+    pub message_templates: Vec<triage.core.MessageTemplate> = [],
+    pub escalation_paths: Vec<triage.core.EscalationPath> = [],
+    pub routing_rules: Vec<triage.core.RoutingRule> = [],
+    pub source_configs: Vec<SourceConfigRecord> = [],
+    pub source_monitors: Vec<SourceMonitorRecord> = [],
+    pub source_states: Vec<SourceStateRecord> = [],
+    pub destinations: Vec<DestinationRecord> = [],
+    pub user_profiles: Vec<UserProfileRecord> = [],
+    pub idempotency_keys: Vec<IdempotencyRecord> = [],
+    pub audit_log: Vec<AuditEntry> = [],
+    pub effect_fences: Vec<EffectFenceRecord> = [],
+    pub effect_ledger: Vec<EffectLedgerRecord> = [],
+    pub oauth_clients: Vec<OAuthClientRecord> = [],
+    pub oauth_auth_codes: Vec<OAuthCodeRecord> = [],
+    pub oauth_access_tokens: Vec<OAuthAccessTokenRecord> = [],
+    pub reconciled_minority_emergencies: Vec<MinorityEmergencyRecord> = [],
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic hashing helpers
+// ---------------------------------------------------------------------------
+
+priv fn hex_digit(n: u64) -> str {
+    match n {
+        0u64 => "0",
+        1u64 => "1",
+        2u64 => "2",
+        3u64 => "3",
+        4u64 => "4",
+        5u64 => "5",
+        6u64 => "6",
+        7u64 => "7",
+        8u64 => "8",
+        9u64 => "9",
+        10u64 => "a",
+        11u64 => "b",
+        12u64 => "c",
+        13u64 => "d",
+        14u64 => "e",
+        _ => "f",
+    }
+}
+
+priv fn fnv1a_hex(input: str) -> str {
+    let h: u64 = 14695981039346656037u64
+    let prime: u64 = 1099511628211u64
+    for i in 0..input.len() {
+        h = (h ^ input.byte(i).to_u64()).wrapping_mul(prime)
+    }
+    let out = ""
+    for i in 0..16u64 {
+        let shift = (15u64 - i) * 4u64
+        let nib = (h >> shift) & 0xfu64
+        out.push(hex_digit(nib))
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Row-cell helpers used inside transactional helpers
+// ---------------------------------------------------------------------------
+
+priv fn cell_i64(rows: bsqlite.RowSet, row: u64, col: u64) -> i64 {
+    let .Some(cell) = rows.cell(row, col) else { return 0 }
+    if cell.is_null() { return 0 }
+    cell.as_i64() ?? 0
+}
+
+priv fn cell_str(rows: bsqlite.RowSet, row: u64, col: u64) -> str {
+    let .Some(cell) = rows.cell(row, col) else { return "" }
+    cell.as_str() ?? ""
+}
+
+// ---------------------------------------------------------------------------
+// Raft metadata & log
+// ---------------------------------------------------------------------------
+
+pub fn Store.load_raft_meta(mut store: Store) -> RaftMetaRecord needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(
+        mut store.db,
+        "SELECT current_term, voted_for, snapshot_index, snapshot_term, applied_index, state_hash, fence_epoch FROM raft_meta WHERE id = 1",
+        [],
+    )?
+    if rows.is_empty() {
+        return RaftMetaRecord {}
+    }
+    let voted_for: Option<u64> = match col_i64(rows, 0u64, 1u64) {
+        .Some(v) => .Some(v.to_u64()),
+        .None => .None,
+    }
+    RaftMetaRecord {
+        current_term: col_i64_req(rows, 0u64, 0u64)?.to_u64(),
+        voted_for,
+        snapshot_index: col_i64_req(rows, 0u64, 2u64)?.to_u64(),
+        snapshot_term: col_i64_req(rows, 0u64, 3u64)?.to_u64(),
+        applied_index: col_i64_req(rows, 0u64, 4u64)?.to_u64(),
+        state_hash: col_str(rows, 0u64, 5u64)?,
+        fence_epoch: col_i64_req(rows, 0u64, 6u64)?.to_u64(),
+    }
+}
+
+pub fn Store.save_raft_fence_epoch(mut store: Store, fence_epoch: u64) needs { std.sys.Fs } fails { Error } {
+    try {
+        store.db.transaction_immediate { mut tx =>
+            let _ = tx.exec("INSERT OR IGNORE INTO raft_meta (id) VALUES (1)")?
+            let _ = tx.exec_params(
+                "UPDATE raft_meta SET fence_epoch = MAX(fence_epoch, ?) WHERE id = 1",
+                [val_i64(fence_epoch.to_i64())],
+            )?
+        }?
+    } catch {
+        e => fail Error.Db(bsqlite.error_text(e)),
+    }
+}
+
+pub fn Store.save_raft_hard_state(
+    mut store: Store,
+    current_term: u64,
+    voted_for: Option<u64>,
+    snapshot_index: u64,
+    snapshot_term: u64,
+    state_hash: str,
+) needs { std.sys.Fs } fails { Error } {
+    let voted_val: bsqlite.OwnedVal = match voted_for {
+        .Some(v) => val_i64(v.to_i64()),
+        .None => .Null,
+    }
+    let _ = exec_params(
+        mut store.db,
+        "INSERT INTO raft_meta (id, current_term, voted_for, snapshot_index, snapshot_term, applied_index, state_hash) VALUES (1, ?, ?, ?, ?, 0, ?) ON CONFLICT(id) DO UPDATE SET current_term = excluded.current_term, voted_for = excluded.voted_for, snapshot_index = excluded.snapshot_index, snapshot_term = excluded.snapshot_term, state_hash = excluded.state_hash",
+        [
+            val_i64(current_term.to_i64()),
+            voted_val,
+            val_i64(snapshot_index.to_i64()),
+            val_i64(snapshot_term.to_i64()),
+            val_text(state_hash),
+        ],
+    )?
+}
+
+pub fn Store.append_raft_entries(
+    mut store: Store,
+    from_index: u64,
+    entries: Vec<RaftLogEntryRecord>,
+) needs { std.sys.Fs } fails { Error } {
+    try {
+        store.db.transaction_immediate { mut tx =>
+            let _ = tx.exec_params(
+                "DELETE FROM raft_log WHERE idx >= ?",
+                [val_i64(from_index.to_i64())],
+            )?
+            for i in 0..entries.len() {
+                let e = entries[i].clone()
+                let _ = tx.exec_params(
+                    "INSERT OR REPLACE INTO raft_log (idx, term, kind, payload_json) VALUES (?, ?, ?, ?)",
+                    [
+                        val_i64(e.idx.to_i64()),
+                        val_i64(e.term.to_i64()),
+                        val_text(e.kind),
+                        val_text(e.payload_json),
+                    ],
+                )?
+            }
+        }?
+    } catch {
+        e => fail Error.Db(bsqlite.error_text(e)),
+    }
+}
+
+pub fn Store.load_raft_entries(mut store: Store, from_index: u64) -> Vec<RaftLogEntryRecord> needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(
+        mut store.db,
+        "SELECT idx, term, kind, payload_json FROM raft_log WHERE idx >= ? ORDER BY idx ASC",
+        [val_i64(from_index.to_i64())],
+    )?
+    let out: Vec<RaftLogEntryRecord> = []
+    for i in 0..rows.len() {
+        out.push(RaftLogEntryRecord {
+            idx: col_i64_req(rows, i, 0u64)?.to_u64(),
+            term: col_i64_req(rows, i, 1u64)?.to_u64(),
+            kind: col_str(rows, i, 2u64)?,
+            payload_json: col_str(rows, i, 3u64)?,
+        })
+    }
+    out
+}
+
+pub fn Store.compact_raft_log(
+    mut store: Store,
+    snapshot_index: u64,
+    snapshot_term: u64,
+    state_hash: str,
+) needs { std.sys.Fs } fails { Error } {
+    try {
+        store.db.transaction_immediate { mut tx =>
+            let _ = tx.exec_params(
+                "INSERT INTO raft_meta (id, snapshot_index, snapshot_term, state_hash) VALUES (1, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET snapshot_index = excluded.snapshot_index, snapshot_term = excluded.snapshot_term, state_hash = excluded.state_hash",
+                [
+                    val_i64(snapshot_index.to_i64()),
+                    val_i64(snapshot_term.to_i64()),
+                    val_text(state_hash),
+                ],
+            )?
+            let _ = tx.exec_params(
+                "DELETE FROM raft_log WHERE idx <= ?",
+                [val_i64(snapshot_index.to_i64())],
+            )?
+        }?
+    } catch {
+        e => fail Error.Db(bsqlite.error_text(e)),
+    }
+}
+
+pub fn Store.mark_raft_applied_index(mut store: Store, idx: u64) needs { std.sys.Fs } fails { Error } {
+    let outcome = try {
+        store.db.transaction_immediate { mut tx =>
+            let _ = tx.exec("INSERT OR IGNORE INTO raft_meta (id) VALUES (1)")?
+            let applied = tx_applied_index(mut tx)?
+            if idx.to_i64() <= applied {
+                ApplyOutcome.Skipped
+            } else if idx.to_i64() > applied + 1 {
+                ApplyOutcome.NonContiguous { expected: (applied + 1).to_u64(), got: idx }
+            } else {
+                let _ = tx.exec_params(
+                    "UPDATE raft_meta SET applied_index = ? WHERE id = 1 AND applied_index < ?",
+                    [val_i64(idx.to_i64()), val_i64(idx.to_i64())],
+                )?
+                ApplyOutcome.Applied
+            }
+        }?
+    } catch {
+        e => fail Error.Db(bsqlite.error_text(e)),
+    }
+    match outcome {
+        .Applied | .Skipped | .DuplicateIdempotency | .OAuthCodeConsumed => {},
+        .NonContiguous { expected, got } => {
+            fail Error.Conflict("non-contiguous raft apply: expected ${expected}, got ${got}")
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Transactional domain upsert/insert helpers
+// ---------------------------------------------------------------------------
+
+priv fn insert_event_or_ignore_tx(mut tx: bsqlite.Database, ev: triage.core.IncidentEvent) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = tx.exec_params(
+        "INSERT OR IGNORE INTO incident_events (id, incident_id, event_type, actor, message, payload_json, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        [
+            val_text(ev.id),
+            val_text(ev.incident_id),
+            val_text(ev.event_type),
+            val_text(ev.actor),
+            val_text(ev.message),
+            val_text(ev.payload_json),
+            val_i64(ev.created_at_ms),
+        ],
+    )?
+}
+
+priv fn insert_audit_or_ignore_tx(mut tx: bsqlite.Database, entry: AuditEntry) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = tx.exec_params(
+        "INSERT OR IGNORE INTO audit_log (id, operation_id, actor, scope, target_id, idempotency_key, outcome, detail_json, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            val_text(entry.id),
+            val_text(entry.operation_id),
+            val_text(entry.actor),
+            val_text(entry.scope),
+            val_text(entry.target_id),
+            val_opt_text(entry.idempotency_key),
+            val_text(entry.outcome),
+            val_text(entry.detail_json),
+            val_i64(entry.created_at_ms),
+        ],
+    )?
+}
+
+priv fn insert_idempotency_or_ignore_tx(mut tx: bsqlite.Database, rec: IdempotencyRecord) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = tx.exec_params(
+        "INSERT OR IGNORE INTO idempotency_keys (actor, operation_id, key, request_hash, response_json, status_code, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        [
+            val_text(rec.actor),
+            val_text(rec.operation_id),
+            val_text(rec.key),
+            val_text(rec.request_hash),
+            val_text(rec.response_json),
+            val_i64(rec.status_code),
+            val_i64(rec.created_at_ms),
+        ],
+    )?
+}
+
+priv fn replace_idempotency_tx(mut tx: bsqlite.Database, rec: IdempotencyRecord) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = tx.exec_params(
+        "INSERT OR REPLACE INTO idempotency_keys (actor, operation_id, key, request_hash, response_json, status_code, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        [
+            val_text(rec.actor),
+            val_text(rec.operation_id),
+            val_text(rec.key),
+            val_text(rec.request_hash),
+            val_text(rec.response_json),
+            val_i64(rec.status_code),
+            val_i64(rec.created_at_ms),
+        ],
+    )?
+}
+
+priv fn upsert_delivery_attempt_tx(mut tx: bsqlite.Database, attempt: triage.core.DeliveryAttempt) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = tx.exec_params(
+        "INSERT OR REPLACE INTO delivery_attempts (id, incident_id, escalation_run_id, step_index, channel, contact_id, destination, template_id, cancel_template_id, destination_id, is_cancel, status, rendered_text, error_message, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            val_text(attempt.id),
+            val_text(attempt.incident_id),
+            val_text(attempt.escalation_run_id),
+            val_i64(attempt.step_index.to_i64()),
+            val_text(attempt.channel.as_str()),
+            val_text(attempt.contact_id),
+            val_text(attempt.destination),
+            val_text(attempt.template_id),
+            val_opt_text(attempt.cancel_template_id),
+            val_opt_text(attempt.destination_id),
+            val_bool(attempt.is_cancel),
+            val_text(attempt.status.as_str()),
+            val_text(attempt.rendered_text),
+            val_text(attempt.error_message),
+            val_i64(attempt.created_at_ms),
+        ],
+    )?
+}
+
+priv fn upsert_contact_tx(mut tx: bsqlite.Database, c: triage.core.Contact, now_ms: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = tx.exec_params(
+        "INSERT OR REPLACE INTO contacts (id, name, role, phone, push_enabled, sms_enabled, is_external, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            val_text(c.id),
+            val_text(c.name),
+            val_text(c.role),
+            val_text(c.phone),
+            val_bool(c.push_enabled),
+            val_bool(c.sms_enabled),
+            val_bool(c.is_external),
+            val_i64(now_ms),
+        ],
+    )?
+}
+
+priv fn upsert_contact_group_tx(mut tx: bsqlite.Database, g: triage.core.ContactGroup, now_ms: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let members_json = std.json.encode(g.member_contact_ids)
+    let _ = tx.exec_params(
+        "INSERT OR REPLACE INTO contact_groups (id, name, member_contact_ids_json, updated_at_ms) VALUES (?, ?, ?, ?)",
+        [val_text(g.id), val_text(g.name), val_text(members_json), val_i64(now_ms)],
+    )?
+}
+
+priv fn upsert_device_tx(mut tx: bsqlite.Database, d: DeviceRecord) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = tx.exec_params(
+        "INSERT OR REPLACE INTO devices (id, contact_id, owner_actor, name, platform, apns_token, environment, critical_alerts_enabled, live_activities_enabled, push_to_start_token, registered_at_ms, last_seen_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            val_text(d.id),
+            val_text(d.contact_id),
+            val_text(d.owner_actor),
+            val_text(d.name),
+            val_text(d.platform),
+            val_text(d.apns_token),
+            val_text(d.environment),
+            val_bool(d.critical_alerts_enabled),
+            val_bool(d.live_activities_enabled),
+            val_text(d.push_to_start_token),
+            val_i64(d.registered_at_ms),
+            val_i64(d.last_seen_at_ms),
+        ],
+    )?
+}
+
+priv fn upsert_message_template_tx(mut tx: bsqlite.Database, t: triage.core.MessageTemplate, now_ms: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = tx.exec_params(
+        "INSERT OR REPLACE INTO message_templates (id, name, channel, title_template, body_template, max_length, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        [
+            val_text(t.id),
+            val_text(t.name),
+            val_text(t.channel.as_str()),
+            val_text(t.title_template),
+            val_text(t.body_template),
+            val_i64(t.max_length.to_i64()),
+            val_i64(now_ms),
+        ],
+    )?
+}
+
+priv fn upsert_escalation_path_tx(mut tx: bsqlite.Database, path: triage.core.EscalationPath, now_ms: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = tx.exec_params(
+        "INSERT INTO escalation_paths (id, name, description, updated_at_ms) VALUES (?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET name = excluded.name, description = excluded.description, updated_at_ms = excluded.updated_at_ms",
+        [val_text(path.id), val_text(path.name), val_text(path.description), val_i64(now_ms)],
+    )?
+    let _ = tx.exec_params(
+        "DELETE FROM escalation_steps WHERE escalation_path_id = ?",
+        [val_text(path.id)],
+    )?
+    for i in 0..path.steps.len() {
+        let s = path.steps[i].clone()
+        let cids = std.json.encode(s.target_contact_ids)
+        let gids = std.json.encode(s.target_group_ids)
+        let rep_val: Option<i64> = match s.repeat_every_sec {
+            .Some(v) => .Some(v.to_i64()),
+            .None => .None,
+        }
+        let _ = tx.exec_params(
+            "INSERT INTO escalation_steps (escalation_path_id, step_index, delay_sec, channel, target_contact_ids_json, target_group_ids_json, template_id, repeat_every_sec, on_delivery_error, cancel_template_id, destination_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                val_text(path.id),
+                val_i64(i.to_i64()),
+                val_i64(s.delay_sec.to_i64()),
+                val_text(s.channel.as_str()),
+                val_text(cids),
+                val_text(gids),
+                val_text(s.template_id),
+                val_opt_i64(rep_val),
+                val_text(s.on_delivery_error.as_str()),
+                val_opt_text(s.cancel_template_id),
+                val_opt_text(s.destination_id),
+            ],
+        )?
+    }
+}
+
+priv fn upsert_routing_rule_tx(mut tx: bsqlite.Database, r: triage.core.RoutingRule, now_ms: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let min_sev: Option<str> = match r.min_severity {
+        .Some(s) => .Some(s.as_str()),
+        .None => .None,
+    }
+    let conds_json = std.json.encode(r.conditions)
+    let win_json: Option<str> = match r.time_window {
+        .Some(w) => .Some(std.json.encode(w)),
+        .None => .None,
+    }
+    let _ = tx.exec_params(
+        "INSERT OR REPLACE INTO routing_rules (id, name, priority, enabled, source_type, min_severity, conditions_json, time_window_json, escalation_path_id, grace_window_sec, requires_ack, auto_resolve_on_clear, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            val_text(r.id),
+            val_text(r.name),
+            val_i64(r.priority.to_i64()),
+            val_bool(r.enabled),
+            val_text(r.source_type),
+            val_opt_text(min_sev),
+            val_text(conds_json),
+            val_opt_text(win_json),
+            val_text(r.escalation_path_id),
+            val_i64(r.grace_window_sec.to_i64()),
+            val_bool(r.requires_ack),
+            val_bool(r.auto_resolve_on_clear),
+            val_i64(now_ms),
+        ],
+    )?
+}
+
+priv fn upsert_source_config_tx(mut tx: bsqlite.Database, config: SourceConfigRecord) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = tx.exec_params(
+        "INSERT OR REPLACE INTO sources_config (source_type, source_id, enabled, config_json, updated_at_ms) VALUES (?, ?, ?, ?, ?)",
+        [
+            val_text(config.source_type),
+            val_text(config.source_id),
+            val_bool(config.enabled),
+            val_text(config.config_json),
+            val_i64(config.updated_at_ms),
+        ],
+    )?
+}
+
+priv fn upsert_source_monitor_tx(mut tx: bsqlite.Database, rec: SourceMonitorRecord) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = tx.exec_params(
+        "INSERT OR REPLACE INTO source_monitors (id, source_type, source_id, name, enabled, interval_sec, for_consecutive, clear_after_misses, severity, title_template, summary_template, static_attributes_json, spec_json, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            val_text(rec.id),
+            val_text(rec.source_type),
+            val_text(rec.source_id),
+            val_text(rec.name),
+            val_bool(rec.enabled),
+            val_i64(rec.interval_sec),
+            val_i64(rec.for_consecutive),
+            val_i64(rec.clear_after_misses),
+            val_text(rec.severity),
+            val_text(rec.title_template),
+            val_text(rec.summary_template),
+            val_text(rec.static_attributes_json),
+            val_text(rec.spec_json),
+            val_i64(rec.updated_at_ms),
+        ],
+    )?
+}
+
+priv fn upsert_source_state_tx(mut tx: bsqlite.Database, rec: SourceStateRecord) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = tx.exec_params(
+        "INSERT OR REPLACE INTO source_states (source_type, source_id, state_key, state_json, updated_at_ms) VALUES (?, ?, ?, ?, ?)",
+        [
+            val_text(rec.source_type),
+            val_text(rec.source_id),
+            val_text(rec.state_key),
+            val_text(rec.state_json),
+            val_i64(rec.updated_at_ms),
+        ],
+    )?
+}
+
+priv fn upsert_destination_tx(mut tx: bsqlite.Database, rec: DestinationRecord) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = tx.exec_params(
+        "INSERT OR REPLACE INTO destinations (id, kind, name, enabled, config_json, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?)",
+        [
+            val_text(rec.id),
+            val_text(rec.kind),
+            val_text(rec.name),
+            val_bool(rec.enabled),
+            val_text(rec.config_json),
+            val_i64(rec.updated_at_ms),
+        ],
+    )?
+}
+
+priv fn upsert_user_profile_tx(mut tx: bsqlite.Database, rec: UserProfileRecord) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = tx.exec_params(
+        "INSERT INTO user_profiles (owner_key, actor, display_name, avatar_data_url, updated_at_ms) VALUES (?, ?, ?, ?, ?) ON CONFLICT(owner_key) DO UPDATE SET actor = excluded.actor, display_name = excluded.display_name, avatar_data_url = excluded.avatar_data_url, updated_at_ms = excluded.updated_at_ms",
+        [
+            val_text(rec.owner_key),
+            val_text(rec.actor),
+            val_text(rec.display_name),
+            val_text(rec.avatar_data_url),
+            val_i64(rec.updated_at_ms),
+        ],
+    )?
+}
+
+priv fn upsert_effect_fence_tx(mut tx: bsqlite.Database, rec: EffectFenceRecord) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = tx.exec_params(
+        "INSERT INTO effect_fences (ns, incident_id, max_term, max_epoch, canonical) VALUES (?, ?, ?, ?, 1) ON CONFLICT(ns, incident_id) DO UPDATE SET max_term = excluded.max_term, max_epoch = excluded.max_epoch, canonical = 1 WHERE excluded.max_term > effect_fences.max_term OR (excluded.max_term = effect_fences.max_term AND excluded.max_epoch >= effect_fences.max_epoch)",
+        [
+            val_text(rec.ns),
+            val_text(rec.incident_id),
+            val_i64(rec.max_term.to_i64()),
+            val_i64(rec.max_epoch.to_i64()),
+        ],
+    )?
+}
+
+priv fn local_fence_scope(ns: str, incident_id: str) -> str {
+    "${ns.len()}:${ns}:${incident_id}"
+}
+
+priv fn upsert_local_effect_fence_tx(
+    mut tx: bsqlite.Database,
+    ns: str,
+    incident_id: str,
+    max_term: u64,
+    max_epoch: u64,
+    updated_at_ms: i64,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let scope = local_fence_scope(ns, incident_id)
+    let _ = tx.exec_params(
+        "INSERT INTO local_effect_fences (scope, max_term, max_epoch, updated_at_ms) VALUES (?, ?, ?, ?) ON CONFLICT(scope) DO UPDATE SET max_term = excluded.max_term, max_epoch = excluded.max_epoch, updated_at_ms = excluded.updated_at_ms WHERE excluded.max_term > local_effect_fences.max_term OR (excluded.max_term = local_effect_fences.max_term AND excluded.max_epoch >= local_effect_fences.max_epoch)",
+        [
+            val_text(scope),
+            val_i64(max_term.to_i64()),
+            val_i64(max_epoch.to_i64()),
+            val_i64(updated_at_ms),
+        ],
+    )?
+}
+
+priv fn effective_effect_fence_tx(
+    mut tx: bsqlite.Database,
+    ns: str,
+    incident_id: str,
+) -> Option<(u64, u64)> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let found = false
+    let best_term: u64 = 0u64
+    let best_epoch: u64 = 0u64
+
+    let canon_rows = tx.query_params(
+        "SELECT max_term, max_epoch FROM effect_fences WHERE ns = ? AND incident_id = ?",
+        [val_text(ns), val_text(incident_id)],
+    )?
+    if !canon_rows.is_empty() {
+        best_term = cell_i64(canon_rows, 0u64, 0u64).to_u64()
+        best_epoch = cell_i64(canon_rows, 0u64, 1u64).to_u64()
+        found = true
+    }
+
+    let scope = local_fence_scope(ns, incident_id)
+    let local_rows = tx.query_params(
+        "SELECT max_term, max_epoch FROM local_effect_fences WHERE scope = ?",
+        [val_text(scope)],
+    )?
+    if !local_rows.is_empty() {
+        let lt = cell_i64(local_rows, 0u64, 0u64).to_u64()
+        let le = cell_i64(local_rows, 0u64, 1u64).to_u64()
+        if !found || lt > best_term || (lt == best_term && le > best_epoch) {
+            best_term = lt
+            best_epoch = le
+            found = true
+        }
+    }
+
+    if found {
+        .Some((best_term, best_epoch))
+    } else {
+        .None
+    }
+}
+
+priv fn upsert_effect_ledger_tx(mut tx: bsqlite.Database, rec: EffectLedgerRecord) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = tx.exec_params(
+        "INSERT INTO effect_ledger (idempotency_key, ns, incident_id, term, epoch, state, response_json, updated_at_ms, in_flight_expires_at_ms, canonical) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1) ON CONFLICT(idempotency_key) DO UPDATE SET ns = excluded.ns, incident_id = excluded.incident_id, term = excluded.term, epoch = excluded.epoch, state = excluded.state, response_json = excluded.response_json, updated_at_ms = excluded.updated_at_ms, in_flight_expires_at_ms = excluded.in_flight_expires_at_ms, canonical = 1 WHERE excluded.term > effect_ledger.term OR (excluded.term = effect_ledger.term AND excluded.epoch >= effect_ledger.epoch) OR effect_ledger.state != 'done'",
+        [
+            val_text(rec.idempotency_key),
+            val_text(rec.ns),
+            val_text(rec.incident_id),
+            val_i64(rec.term.to_i64()),
+            val_i64(rec.epoch.to_i64()),
+            val_text(rec.state),
+            val_text(rec.response_json),
+            val_i64(rec.updated_at_ms),
+            val_i64(rec.in_flight_expires_at_ms),
+        ],
+    )?
+}
+
+priv fn upsert_oauth_client_tx(mut tx: bsqlite.Database, c: OAuthClientRecord) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = tx.exec_params(
+        "INSERT OR REPLACE INTO oauth_clients (client_id, client_name, redirect_uris_json, grant_types_json, response_types_json, token_endpoint_auth_method, scope, issued_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            val_text(c.client_id),
+            val_text(c.client_name),
+            val_text(std.json.encode(c.redirect_uris)),
+            val_text(std.json.encode(c.grant_types)),
+            val_text(std.json.encode(c.response_types)),
+            val_text(c.token_endpoint_auth_method),
+            val_text(c.scope),
+            val_i64(c.issued_at_ms),
+        ],
+    )?
+}
+
+priv fn upsert_oauth_code_tx(mut tx: bsqlite.Database, rec: OAuthCodeRecord) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = tx.exec_params(
+        "INSERT OR REPLACE INTO oauth_codes (code_hash, client_id, redirect_uri, code_challenge, code_challenge_method, actor, subject, email, groups_json, scopes_json, expires_at_ms, consumed) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            val_text(rec.code_hash),
+            val_text(rec.client_id),
+            val_text(rec.redirect_uri),
+            val_text(rec.code_challenge),
+            val_text(rec.code_challenge_method),
+            val_text(rec.actor),
+            val_text(rec.subject),
+            val_text(rec.email),
+            val_text(std.json.encode(rec.groups)),
+            val_text(std.json.encode(rec.scopes)),
+            val_i64(rec.expires_at_ms),
+            val_bool(rec.consumed),
+        ],
+    )?
+}
+
+priv fn upsert_oauth_access_token_tx(mut tx: bsqlite.Database, rec: OAuthAccessTokenRecord) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = tx.exec_params(
+        "INSERT OR REPLACE INTO oauth_access_tokens (token_hash, client_id, actor, subject, email, groups_json, scopes_json, expires_at_ms, revoked) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            val_text(rec.token_hash),
+            val_text(rec.client_id),
+            val_text(rec.actor),
+            val_text(rec.subject),
+            val_text(rec.email),
+            val_text(std.json.encode(rec.groups)),
+            val_text(std.json.encode(rec.scopes)),
+            val_i64(rec.expires_at_ms),
+            val_bool(rec.revoked),
+        ],
+    )?
+}
+
+priv fn upsert_minority_emergency_tx(mut tx: bsqlite.Database, rec: MinorityEmergencyRecord) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = tx.exec_params(
+        "INSERT OR REPLACE INTO minority_emergency_log (id, incident_id, source_type, correlation_key, severity, title, dispatched_channels_json, created_at_ms, reconciled, origin_node_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            val_text(rec.id),
+            val_text(rec.incident_id),
+            val_text(rec.source_type),
+            val_text(rec.correlation_key),
+            val_text(rec.severity),
+            val_text(rec.title),
+            val_text(rec.dispatched_channels_json),
+            val_i64(rec.created_at_ms),
+            val_bool(rec.reconciled),
+            val_i64(rec.origin_node_id.to_i64()),
+        ],
+    )?
+}
+
+// ---------------------------------------------------------------------------
+// Atomic Raft log entry application
+// ---------------------------------------------------------------------------
+
+priv fn tx_applied_index(mut tx: bsqlite.Database) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = tx.query_params("SELECT applied_index FROM raft_meta WHERE id = 1", [])?
+    if rows.is_empty() {
+        return 0
+    }
+    cell_i64(rows, 0u64, 0u64)
+}
+
+priv fn tx_idempotency_exists(
+    mut tx: bsqlite.Database,
+    actor: str,
+    operation_id: str,
+    key: str,
+) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = tx.query_params(
+        "SELECT 1 FROM idempotency_keys WHERE actor = ? AND operation_id = ? AND key = ? LIMIT 1",
+        [val_text(actor), val_text(operation_id), val_text(key)],
+    )?
+    !rows.is_empty()
+}
+
+priv fn apply_plan_in_tx(mut tx: bsqlite.Database, idx: u64, plan: TxnPlan) -> ApplyOutcome needs { std.sys.Fs } fails { bsqlite.Error } {
+    let applied = tx_applied_index(mut tx)?
+    if idx.to_i64() <= applied {
+        return ApplyOutcome.Skipped
+    }
+    let expected_applied = applied + 1
+    if idx.to_i64() > expected_applied {
+        return ApplyOutcome.NonContiguous {
+            expected: expected_applied.to_u64(),
+            got: idx,
+        }
+    }
+    let now_ms = plan.replicated_now_ms
+
+    // Deterministic idempotency gate: a duplicate command proposal in the log must
+    // only advance applied_index, never overwrite already-committed domain state.
+    let duplicate_idempotency = false
+    if plan.idempotency.clone() is .Some(idem) {
+        if tx_idempotency_exists(mut tx, idem.actor, idem.operation_id, idem.key)? {
+            duplicate_idempotency = true
+        }
+    } else if plan.replicated_idem_key.clone() is .Some(rep_key) {
+        if plan.replicated_op_id.clone() is .Some(rep_op_id) {
+            let rep_actor = match plan.replicated_actor.clone() {
+                .Some(a) => a,
+                .None => "",
+            }
+            if tx_idempotency_exists(mut tx, rep_actor, rep_op_id, rep_key)? {
+                duplicate_idempotency = true
+            }
+        }
+    }
+    if duplicate_idempotency {
+        let _ = tx.exec_params(
+            "INSERT INTO raft_meta (id, applied_index) VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET applied_index = excluded.applied_index",
+            [val_i64(idx.to_i64())],
+        )?
+        return ApplyOutcome.DuplicateIdempotency
+    }
+
+    if plan.incident.clone() is .Some(inc) {
+        upsert_incident_tx(mut tx, inc)?
+    }
+    for i in 0..plan.extra_incidents.len() {
+        let inc = plan.extra_incidents[i].clone()
+        upsert_incident_tx(mut tx, inc)?
+    }
+    for i in 0..plan.incident_events.len() {
+        let ev = plan.incident_events[i].clone()
+        insert_event_or_ignore_tx(mut tx, ev)?
+    }
+    if plan.escalation_run.clone() is .Some(run) {
+        let allow_run_upsert = true
+        if plan.escalation_run_require_active {
+            let live_rows = tx.query_params(
+                "SELECT status FROM escalation_runs WHERE id = ?",
+                [val_text(run.id)],
+            )?
+            if live_rows.is_empty() {
+                allow_run_upsert = false
+            } else {
+                let live_status = cell_str(live_rows, 0u64, 0u64)
+                if live_status != "pending_grace" && live_status != "active" {
+                    allow_run_upsert = false
+                }
+            }
+        }
+        if allow_run_upsert {
+            let _ = tx.exec_params(
+                "UPDATE escalation_runs SET status = 'cancelled', next_step_due_at_ms = NULL, updated_at_ms = ? WHERE incident_id = ? AND id != ? AND status IN ('pending_grace', 'active')",
+                [val_i64(run.updated_at_ms), val_text(run.incident_id), val_text(run.id)],
+            )?
+            upsert_escalation_run_tx(mut tx, run)?
+        }
+    }
+    for i in 0..plan.extra_escalation_runs.len() {
+        let run = plan.extra_escalation_runs[i].clone()
+        let _ = tx.exec_params(
+            "UPDATE escalation_runs SET status = 'cancelled', next_step_due_at_ms = NULL, updated_at_ms = ? WHERE incident_id = ? AND id != ? AND status IN ('pending_grace', 'active')",
+            [val_i64(run.updated_at_ms), val_text(run.incident_id), val_text(run.id)],
+        )?
+        upsert_escalation_run_tx(mut tx, run)?
+    }
+    for i in 0..plan.delivery_attempts.len() {
+        let attempt = plan.delivery_attempts[i].clone()
+        upsert_delivery_attempt_tx(mut tx, attempt)?
+    }
+    if plan.idempotency.clone() is .Some(idem) {
+        insert_idempotency_or_ignore_tx(mut tx, idem)?
+    }
+    if plan.audit.clone() is .Some(a) {
+        insert_audit_or_ignore_tx(mut tx, a)?
+    }
+    if plan.contact.clone() is .Some(c) {
+        upsert_contact_tx(mut tx, c, now_ms)?
+    }
+    if plan.contact_group.clone() is .Some(g) {
+        upsert_contact_group_tx(mut tx, g, now_ms)?
+    }
+    if plan.device.clone() is .Some(d) {
+        if !d.apns_token.trim().is_empty() {
+            let _ = tx.exec_params(
+                "DELETE FROM devices WHERE apns_token = ? AND id != ?",
+                [val_text(d.apns_token), val_text(d.id)],
+            )?
+        }
+        upsert_device_tx(mut tx, d)?
+    }
+    if plan.template.clone() is .Some(t) {
+        upsert_message_template_tx(mut tx, t, now_ms)?
+    }
+    if plan.escalation_path.clone() is .Some(path) {
+        upsert_escalation_path_tx(mut tx, path, now_ms)?
+    }
+    if plan.routing_rule.clone() is .Some(r) {
+        upsert_routing_rule_tx(mut tx, r, now_ms)?
+    }
+    if plan.source_config.clone() is .Some(cfg) {
+        upsert_source_config_tx(mut tx, cfg)?
+    }
+    if plan.source_monitor.clone() is .Some(mon) {
+        upsert_source_monitor_tx(mut tx, mon)?
+    }
+    if plan.source_state.clone() is .Some(st) {
+        upsert_source_state_tx(mut tx, st)?
+    }
+    for i in 0..plan.extra_source_states.len() {
+        let st = plan.extra_source_states[i].clone()
+        upsert_source_state_tx(mut tx, st)?
+    }
+    if plan.shared_incident_context.clone() is .Some(sctx) {
+        for i in 0..sctx.incident_ids.len() {
+            let iid = sctx.incident_ids[i].clone()
+            upsert_source_state_tx(mut tx, SourceStateRecord {
+                source_type: sctx.source_type.clone(),
+                source_id: sctx.source_id.clone(),
+                state_key: "incident_ctx:${iid}",
+                state_json: sctx.state_json.clone(),
+                updated_at_ms: sctx.updated_at_ms,
+            })?
+        }
+    }
+    if plan.destination.clone() is .Some(dest) {
+        upsert_destination_tx(mut tx, dest)?
+    }
+    if plan.user_profile.clone() is .Some(profile) {
+        upsert_user_profile_tx(mut tx, profile)?
+    }
+    for i in 0..plan.effect_fences.len() {
+        let fence = plan.effect_fences[i].clone()
+        upsert_effect_fence_tx(mut tx, fence.clone())?
+        upsert_local_effect_fence_tx(mut tx, fence.ns, fence.incident_id, fence.max_term, fence.max_epoch, now_ms)?
+    }
+    for i in 0..plan.effect_ledger.len() {
+        let ledger = plan.effect_ledger[i].clone()
+        upsert_effect_ledger_tx(mut tx, ledger)?
+    }
+    if plan.oauth_client.clone() is .Some(c) {
+        upsert_oauth_client_tx(mut tx, c)?
+    }
+    if plan.oauth_auth_code.clone() is .Some(code) {
+        upsert_oauth_code_tx(mut tx, code)?
+    }
+    let oauth_code_consumed = false
+    if plan.oauth_access_token.clone() is .Some(tok) {
+        // Atomic authorization-code redemption: the token may only be issued when
+        // the code transitioned from unconsumed to consumed in this transaction.
+        let allow_token_insert = true
+        if plan.delete_entity.clone() is .Some("oauth_auth_code") {
+            if plan.delete_id.clone() is .Some(code_hash) {
+                let changed = tx.exec_params(
+                    "UPDATE oauth_codes SET consumed = 1 WHERE code_hash = ? AND consumed = 0",
+                    [val_text(code_hash)],
+                )?
+                if changed == 0 {
+                    allow_token_insert = false
+                    oauth_code_consumed = true
+                }
+            }
+        }
+        if allow_token_insert {
+            upsert_oauth_access_token_tx(mut tx, tok)?
+        }
+    }
+    if plan.minority_record.clone() is .Some(rec) {
+        upsert_minority_emergency_tx(mut tx, rec)?
+    }
+    if plan.minority_reconcile_id.clone() is .Some(mid) {
+        let _ = tx.exec_params(
+            "UPDATE minority_emergency_log SET reconciled = 1 WHERE id = ?",
+            [val_text(mid)],
+        )?
+    }
+
+    if plan.delete_entity.clone() is .Some(entity) {
+        if plan.delete_id.clone() is .Some(id) {
+            if entity == "contact" {
+                let _ = tx.exec_params("DELETE FROM contacts WHERE id = ?", [val_text(id)])?
+            } else if entity == "contact_group" {
+                let _ = tx.exec_params("DELETE FROM contact_groups WHERE id = ?", [val_text(id)])?
+            } else if entity == "device" {
+                let _ = tx.exec_params("DELETE FROM devices WHERE id = ?", [val_text(id)])?
+            } else if entity == "device_by_apns_token" {
+                let _ = tx.exec_params("DELETE FROM devices WHERE apns_token = ?", [val_text(id)])?
+            } else if entity == "template" {
+                let _ = tx.exec_params("DELETE FROM message_templates WHERE id = ?", [val_text(id)])?
+            } else if entity == "escalation_path" {
+                let _ = tx.exec_params("DELETE FROM escalation_paths WHERE id = ?", [val_text(id)])?
+            } else if entity == "routing_rule" {
+                let _ = tx.exec_params("DELETE FROM routing_rules WHERE id = ?", [val_text(id)])?
+            } else if entity == "destination" {
+                let _ = tx.exec_params("DELETE FROM destinations WHERE id = ?", [val_text(id)])?
+            } else if entity == "oauth_client" {
+                let _ = tx.exec_params("DELETE FROM oauth_clients WHERE client_id = ?", [val_text(id)])?
+            } else if entity == "oauth_auth_code" {
+                let _ = tx.exec_params("UPDATE oauth_codes SET consumed = 1 WHERE code_hash = ?", [val_text(id)])?
+            } else if entity == "oauth_access_token" {
+                let _ = tx.exec_params("UPDATE oauth_access_tokens SET revoked = 1 WHERE token_hash = ?", [val_text(id)])?
+            } else if entity == "source_config" {
+                if plan.delete_secondary_id.clone() is .Some(sid) {
+                    let _ = tx.exec_params(
+                        "DELETE FROM source_monitors WHERE source_type = ? AND source_id = ?",
+                        [val_text(id.clone()), val_text(sid.clone())],
+                    )?
+                    let _ = tx.exec_params(
+                        "DELETE FROM source_states WHERE source_type = ? AND source_id = ? AND state_key LIKE 'monitor:%'",
+                        [val_text(id.clone()), val_text(sid.clone())],
+                    )?
+                    let _ = tx.exec_params(
+                        "DELETE FROM sources_config WHERE source_type = ? AND source_id = ?",
+                        [val_text(id), val_text(sid)],
+                    )?
+                }
+            } else if entity == "source_monitor" {
+                if plan.delete_secondary_id.clone() is .Some(sid) {
+                    if plan.delete_tertiary_id.clone() is .Some(mid) {
+                        let _ = tx.exec_params(
+                            "DELETE FROM source_monitors WHERE source_type = ? AND source_id = ? AND id = ?",
+                            [val_text(id.clone()), val_text(sid.clone()), val_text(mid.clone())],
+                        )?
+                        let state_key = "monitor:${mid}"
+                        let _ = tx.exec_params(
+                            "DELETE FROM source_states WHERE source_type = ? AND source_id = ? AND state_key = ?",
+                            [val_text(id), val_text(sid), val_text(state_key)],
+                        )?
+                    }
+                }
+            } else if entity == "source_state" {
+                if plan.delete_secondary_id.clone() is .Some(sid) {
+                    if plan.delete_tertiary_id.clone() is .Some(skey) {
+                        let _ = tx.exec_params(
+                            "DELETE FROM source_states WHERE source_type = ? AND source_id = ? AND state_key = ?",
+                            [val_text(id), val_text(sid), val_text(skey)],
+                        )?
+                    }
+                }
+            }
+        }
+    }
+
+    if plan.replicated_op_id.clone() is .Some(op_id) {
+        let actor = match plan.replicated_actor.clone() {
+            .Some(a) => a,
+            .None => "",
+        }
+        let target_id = match plan.replicated_target_id.clone() {
+            .Some(t) => t,
+            .None => "",
+        }
+        let payload = match plan.replicated_payload_json.clone() {
+            .Some(p) => p,
+            .None => "{}",
+        }
+        let scope = std.text.join(plan.replicated_scopes.clone(), ",")
+        if plan.audit.clone() is .None {
+            let entry = AuditEntry {
+                id: op_id.clone(),
+                operation_id: op_id.clone(),
+                actor: actor.clone(),
+                scope,
+                target_id,
+                idempotency_key: plan.replicated_idem_key.clone(),
+                outcome: "ok",
+                detail_json: payload.clone(),
+                created_at_ms: now_ms,
+            }
+            insert_audit_or_ignore_tx(mut tx, entry)?
+        }
+        if plan.idempotency.clone() is .None {
+            if plan.replicated_idem_key.clone() is .Some(idem_key) {
+                let idem = IdempotencyRecord {
+                    key: idem_key,
+                    operation_id: op_id,
+                    actor: actor.clone(),
+                    request_hash: fnv1a_hex(payload.clone()),
+                    response_json: payload,
+                    status_code: 200,
+                    created_at_ms: now_ms,
+                }
+                insert_idempotency_or_ignore_tx(mut tx, idem)?
+            }
+        }
+    }
+
+    if plan.update_idempotency.clone() is .Some(idem) {
+        replace_idempotency_tx(mut tx, idem)?
+    }
+
+    let _ = tx.exec_params(
+        "INSERT INTO raft_meta (id, applied_index) VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET applied_index = excluded.applied_index",
+        [val_i64(idx.to_i64())],
+    )?
+    if oauth_code_consumed {
+        return ApplyOutcome.OAuthCodeConsumed
+    }
+    ApplyOutcome.Applied
+}
+
+pub fn Store.apply_raft_entry_outcome(
+    mut store: Store,
+    idx: u64,
+    plan: TxnPlan,
+) -> RaftEntryApplyOutcome needs { std.sys.Fs } fails { Error } {
+    let outcome = try {
+        store.db.transaction_immediate { mut tx =>
+            apply_plan_in_tx(mut tx, idx, plan)?
+        }?
+    } catch {
+        e => fail Error.Db(bsqlite.error_text(e)),
+    }
+    match outcome {
+        .Applied => RaftEntryApplyOutcome.Applied,
+        .Skipped => RaftEntryApplyOutcome.Skipped,
+        .DuplicateIdempotency => RaftEntryApplyOutcome.DuplicateIdempotency,
+        .OAuthCodeConsumed => RaftEntryApplyOutcome.OAuthCodeConsumed,
+        .NonContiguous { expected, got } => {
+            fail Error.Conflict("non-contiguous raft apply: expected ${expected}, got ${got}")
+        },
+    }
+}
+
+pub fn Store.apply_raft_entry(mut store: Store, idx: u64, plan: TxnPlan) -> bool needs { std.sys.Fs } fails { Error } {
+    match store.apply_raft_entry_outcome(idx, plan)? {
+        .Applied | .DuplicateIdempotency | .OAuthCodeConsumed => true,
+        .Skipped => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Logical snapshots
+// ---------------------------------------------------------------------------
+
+priv fn load_events_for_snapshot(mut db: bsqlite.Database) -> Vec<triage.core.IncidentEvent> needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(
+        mut db,
+        "SELECT id, incident_id, event_type, actor, message, payload_json, created_at_ms FROM incident_events ORDER BY id ASC",
+        [],
+    )?
+    let out: Vec<triage.core.IncidentEvent> = []
+    for i in 0..rows.len() {
+        out.push(triage.core.IncidentEvent {
+            id: col_str(rows, i, 0u64)?,
+            incident_id: col_str(rows, i, 1u64)?,
+            event_type: col_str(rows, i, 2u64)?,
+            actor: col_str(rows, i, 3u64)?,
+            message: col_str(rows, i, 4u64)?,
+            payload_json: col_str(rows, i, 5u64)?,
+            created_at_ms: col_i64_req(rows, i, 6u64)?,
+        })
+    }
+    out
+}
+
+priv fn load_runs_for_snapshot(mut db: bsqlite.Database) -> Vec<triage.core.EscalationRun> needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(
+        mut db,
+        "SELECT id, incident_id, escalation_path_id, status, current_step_index, next_step_due_at_ms, started_at_ms, updated_at_ms FROM escalation_runs ORDER BY id ASC",
+        [],
+    )?
+    let out: Vec<triage.core.EscalationRun> = []
+    for i in 0..rows.len() {
+        out.push(decode_escalation_run(rows, i)?)
+    }
+    out
+}
+
+priv fn load_attempts_for_snapshot(mut db: bsqlite.Database) -> Vec<triage.core.DeliveryAttempt> needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(
+        mut db,
+        "SELECT id, incident_id, escalation_run_id, step_index, channel, contact_id, destination, template_id, cancel_template_id, is_cancel, status, rendered_text, error_message, created_at_ms, destination_id FROM delivery_attempts ORDER BY id ASC",
+        [],
+    )?
+    let out: Vec<triage.core.DeliveryAttempt> = []
+    for i in 0..rows.len() {
+        let ch_s = col_str(rows, i, 4u64)?
+        let .Some(channel) = triage.core.channel_kind_from_str(ch_s) else {
+            fail Error.Decode("invalid channel: ${ch_s}")
+        }
+        let st_s = col_str(rows, i, 10u64)?
+        let .Some(status) = triage.core.delivery_status_from_str(st_s) else {
+            fail Error.Decode("invalid delivery status: ${st_s}")
+        }
+        out.push(triage.core.DeliveryAttempt {
+            id: col_str(rows, i, 0u64)?,
+            incident_id: col_str(rows, i, 1u64)?,
+            escalation_run_id: col_str(rows, i, 2u64)?,
+            step_index: col_i64_req(rows, i, 3u64)?.to_u32(),
+            channel,
+            contact_id: col_str(rows, i, 5u64)?,
+            destination: col_str(rows, i, 6u64)?,
+            template_id: col_str(rows, i, 7u64)?,
+            cancel_template_id: col_opt_str(rows, i, 8u64),
+            destination_id: col_opt_str(rows, i, 14u64),
+            is_cancel: col_bool(rows, i, 9u64),
+            status,
+            rendered_text: col_str(rows, i, 11u64)?,
+            error_message: col_str(rows, i, 12u64)?,
+            created_at_ms: col_i64_req(rows, i, 13u64)?,
+        })
+    }
+    out
+}
+
+priv fn load_contacts_for_snapshot(mut db: bsqlite.Database) -> Vec<triage.core.Contact> needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(
+        mut db,
+        "SELECT id, name, role, phone, push_enabled, sms_enabled, is_external FROM contacts ORDER BY id ASC",
+        [],
+    )?
+    let out: Vec<triage.core.Contact> = []
+    for i in 0..rows.len() {
+        out.push(triage.core.Contact {
+            id: col_str(rows, i, 0u64)?,
+            name: col_str(rows, i, 1u64)?,
+            role: col_str(rows, i, 2u64)?,
+            phone: col_str(rows, i, 3u64)?,
+            push_enabled: col_bool(rows, i, 4u64),
+            sms_enabled: col_bool(rows, i, 5u64),
+            is_external: col_bool(rows, i, 6u64),
+        })
+    }
+    out
+}
+
+priv fn load_contact_groups_for_snapshot(mut db: bsqlite.Database) -> Vec<triage.core.ContactGroup> needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(
+        mut db,
+        "SELECT id, name, member_contact_ids_json FROM contact_groups ORDER BY id ASC",
+        [],
+    )?
+    let out: Vec<triage.core.ContactGroup> = []
+    for i in 0..rows.len() {
+        let raw = col_str(rows, i, 2u64)?
+        let members: Vec<str> = try { std.json.decode<Vec<str>>(raw)? } catch {
+            std.json.Bad { .. } => fail Error.Decode("invalid member_contact_ids_json"),
+        }
+        out.push(triage.core.ContactGroup {
+            id: col_str(rows, i, 0u64)?,
+            name: col_str(rows, i, 1u64)?,
+            member_contact_ids: members,
+        })
+    }
+    out
+}
+
+priv fn load_devices_for_snapshot(mut db: bsqlite.Database) -> Vec<DeviceRecord> needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(
+        mut db,
+        "SELECT id, contact_id, owner_actor, name, platform, apns_token, environment, critical_alerts_enabled, live_activities_enabled, push_to_start_token, registered_at_ms, last_seen_at_ms FROM devices ORDER BY id ASC",
+        [],
+    )?
+    let out: Vec<DeviceRecord> = []
+    for i in 0..rows.len() {
+        out.push(DeviceRecord {
+            id: col_str(rows, i, 0u64)?,
+            contact_id: col_str(rows, i, 1u64)?,
+            owner_actor: col_str(rows, i, 2u64)?,
+            name: col_str(rows, i, 3u64)?,
+            platform: col_str(rows, i, 4u64)?,
+            apns_token: col_str(rows, i, 5u64)?,
+            environment: col_str(rows, i, 6u64)?,
+            critical_alerts_enabled: col_bool(rows, i, 7u64),
+            live_activities_enabled: col_bool(rows, i, 8u64),
+            push_to_start_token: col_str(rows, i, 9u64)?,
+            registered_at_ms: col_i64_req(rows, i, 10u64)?,
+            last_seen_at_ms: col_i64_req(rows, i, 11u64)?,
+        })
+    }
+    out
+}
+
+priv fn load_templates_for_snapshot(mut db: bsqlite.Database) -> Vec<triage.core.MessageTemplate> needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(
+        mut db,
+        "SELECT id, name, channel, title_template, body_template, max_length FROM message_templates ORDER BY id ASC",
+        [],
+    )?
+    let out: Vec<triage.core.MessageTemplate> = []
+    for i in 0..rows.len() {
+        let ch_s = col_str(rows, i, 2u64)?
+        let .Some(channel) = triage.core.channel_kind_from_str(ch_s) else {
+            fail Error.Decode("invalid template channel: ${ch_s}")
+        }
+        out.push(triage.core.MessageTemplate {
+            id: col_str(rows, i, 0u64)?,
+            name: col_str(rows, i, 1u64)?,
+            channel,
+            title_template: col_str(rows, i, 3u64)?,
+            body_template: col_str(rows, i, 4u64)?,
+            max_length: col_i64_req(rows, i, 5u64)?.to_u64(),
+        })
+    }
+    out
+}
+
+priv fn load_paths_for_snapshot(mut db: bsqlite.Database) -> Vec<triage.core.EscalationPath> needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(
+        mut db,
+        "SELECT id, name, description FROM escalation_paths ORDER BY id ASC",
+        [],
+    )?
+    let out: Vec<triage.core.EscalationPath> = []
+    for i in 0..rows.len() {
+        let pid = col_str(rows, i, 0u64)?
+        let steps = load_escalation_steps(mut db, pid)?
+        out.push(triage.core.EscalationPath {
+            id: pid,
+            name: col_str(rows, i, 1u64)?,
+            description: col_str(rows, i, 2u64)?,
+            steps,
+        })
+    }
+    out
+}
+
+priv fn load_rules_for_snapshot(mut db: bsqlite.Database) -> Vec<triage.core.RoutingRule> needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(
+        mut db,
+        "SELECT id, name, priority, enabled, source_type, min_severity, conditions_json, time_window_json, escalation_path_id, grace_window_sec, requires_ack, auto_resolve_on_clear FROM routing_rules ORDER BY id ASC",
+        [],
+    )?
+    let out: Vec<triage.core.RoutingRule> = []
+    for i in 0..rows.len() {
+        let min_sev: Option<triage.core.Severity> = match col_opt_str(rows, i, 5u64) {
+            .Some(s) => triage.core.severity_from_str(s),
+            .None => .None,
+        }
+        let conds_raw = col_str(rows, i, 6u64)?
+        let conditions: Vec<triage.core.AttributeCondition> = try { std.json.decode<Vec<triage.core.AttributeCondition>>(conds_raw)? } catch {
+            std.json.Bad { .. } => fail Error.Decode("invalid conditions_json"),
+        }
+        let time_window: Option<triage.core.TimeWindow> = match col_opt_str(rows, i, 7u64) {
+            .Some(raw) => try { .Some(std.json.decode<triage.core.TimeWindow>(raw)?) } catch {
+                std.json.Bad { .. } => fail Error.Decode("invalid time_window_json"),
+            },
+            .None => .None,
+        }
+        out.push(triage.core.RoutingRule {
+            id: col_str(rows, i, 0u64)?,
+            name: col_str(rows, i, 1u64)?,
+            priority: col_i64_req(rows, i, 2u64)?.to_i32(),
+            enabled: col_bool(rows, i, 3u64),
+            source_type: col_str(rows, i, 4u64)?,
+            min_severity: min_sev,
+            conditions,
+            time_window,
+            escalation_path_id: col_str(rows, i, 8u64)?,
+            grace_window_sec: col_i64_req(rows, i, 9u64)?.to_u64(),
+            requires_ack: col_bool(rows, i, 10u64),
+            auto_resolve_on_clear: col_bool(rows, i, 11u64),
+        })
+    }
+    out
+}
+
+priv fn load_source_configs_for_snapshot(mut db: bsqlite.Database) -> Vec<SourceConfigRecord> needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(
+        mut db,
+        "SELECT source_type, source_id, enabled, config_json, updated_at_ms FROM sources_config ORDER BY source_type ASC, source_id ASC",
+        [],
+    )?
+    let out: Vec<SourceConfigRecord> = []
+    for i in 0..rows.len() {
+        out.push(SourceConfigRecord {
+            source_type: col_str(rows, i, 0u64)?,
+            source_id: col_str(rows, i, 1u64)?,
+            enabled: col_bool(rows, i, 2u64),
+            config_json: col_str(rows, i, 3u64)?,
+            updated_at_ms: col_i64_req(rows, i, 4u64)?,
+        })
+    }
+    out
+}
+
+priv fn load_source_states_for_snapshot(mut db: bsqlite.Database) -> Vec<SourceStateRecord> needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(
+        mut db,
+        "SELECT source_type, source_id, state_key, state_json, updated_at_ms FROM source_states ORDER BY source_type ASC, source_id ASC, state_key ASC",
+        [],
+    )?
+    let out: Vec<SourceStateRecord> = []
+    for i in 0..rows.len() {
+        out.push(SourceStateRecord {
+            source_type: col_str(rows, i, 0u64)?,
+            source_id: col_str(rows, i, 1u64)?,
+            state_key: col_str(rows, i, 2u64)?,
+            state_json: col_str(rows, i, 3u64)?,
+            updated_at_ms: col_i64_req(rows, i, 4u64)?,
+        })
+    }
+    out
+}
+
+priv fn load_destinations_for_snapshot(mut db: bsqlite.Database) -> Vec<DestinationRecord> needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(
+        mut db,
+        "SELECT id, kind, name, enabled, config_json, updated_at_ms FROM destinations ORDER BY id ASC",
+        [],
+    )?
+    let out: Vec<DestinationRecord> = []
+    for i in 0..rows.len() {
+        out.push(DestinationRecord {
+            id: col_str(rows, i, 0u64)?,
+            kind: col_str(rows, i, 1u64)?,
+            name: col_str(rows, i, 2u64)?,
+            enabled: col_bool(rows, i, 3u64),
+            config_json: col_str(rows, i, 4u64)?,
+            updated_at_ms: col_i64_req(rows, i, 5u64)?,
+        })
+    }
+    out
+}
+
+priv fn load_source_monitors_for_snapshot(mut db: bsqlite.Database) -> Vec<SourceMonitorRecord> needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(
+        mut db,
+        "SELECT id, source_type, source_id, name, enabled, interval_sec, for_consecutive, clear_after_misses, severity, title_template, summary_template, static_attributes_json, spec_json, updated_at_ms FROM source_monitors ORDER BY source_type ASC, source_id ASC, id ASC",
+        [],
+    )?
+    let out: Vec<SourceMonitorRecord> = []
+    for i in 0..rows.len() {
+        out.push(SourceMonitorRecord {
+            id: col_str(rows, i, 0u64)?,
+            source_type: col_str(rows, i, 1u64)?,
+            source_id: col_str(rows, i, 2u64)?,
+            name: col_str(rows, i, 3u64)?,
+            enabled: col_bool(rows, i, 4u64),
+            interval_sec: col_i64_req(rows, i, 5u64)?,
+            for_consecutive: col_i64_req(rows, i, 6u64)?,
+            clear_after_misses: col_i64_req(rows, i, 7u64)?,
+            severity: col_str(rows, i, 8u64)?,
+            title_template: col_str(rows, i, 9u64)?,
+            summary_template: col_str(rows, i, 10u64)?,
+            static_attributes_json: col_str(rows, i, 11u64)?,
+            spec_json: col_str(rows, i, 12u64)?,
+            updated_at_ms: col_i64_req(rows, i, 13u64)?,
+        })
+    }
+    out
+}
+
+priv fn load_profiles_for_snapshot(mut db: bsqlite.Database) -> Vec<UserProfileRecord> needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(
+        mut db,
+        "SELECT owner_key, actor, display_name, avatar_data_url, updated_at_ms FROM user_profiles ORDER BY owner_key ASC",
+        [],
+    )?
+    let out: Vec<UserProfileRecord> = []
+    for i in 0..rows.len() {
+        out.push(UserProfileRecord {
+            owner_key: col_str(rows, i, 0u64)?,
+            actor: col_str(rows, i, 1u64)?,
+            display_name: col_str(rows, i, 2u64)?,
+            avatar_data_url: col_str(rows, i, 3u64)?,
+            updated_at_ms: col_i64_req(rows, i, 4u64)?,
+        })
+    }
+    out
+}
+
+priv fn load_idempotency_for_snapshot(mut db: bsqlite.Database) -> Vec<IdempotencyRecord> needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(
+        mut db,
+        "SELECT actor, operation_id, key, request_hash, response_json, status_code, created_at_ms FROM idempotency_keys ORDER BY actor ASC, operation_id ASC, key ASC",
+        [],
+    )?
+    let out: Vec<IdempotencyRecord> = []
+    for i in 0..rows.len() {
+        out.push(IdempotencyRecord {
+            actor: col_str(rows, i, 0u64)?,
+            operation_id: col_str(rows, i, 1u64)?,
+            key: col_str(rows, i, 2u64)?,
+            request_hash: col_str(rows, i, 3u64)?,
+            response_json: col_str(rows, i, 4u64)?,
+            status_code: col_i64_req(rows, i, 5u64)?,
+            created_at_ms: col_i64_req(rows, i, 6u64)?,
+        })
+    }
+    out
+}
+
+priv fn load_audit_for_snapshot(mut db: bsqlite.Database) -> Vec<AuditEntry> needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(
+        mut db,
+        "SELECT id, operation_id, actor, scope, target_id, idempotency_key, outcome, detail_json, created_at_ms FROM audit_log ORDER BY id ASC",
+        [],
+    )?
+    let out: Vec<AuditEntry> = []
+    for i in 0..rows.len() {
+        out.push(AuditEntry {
+            id: col_str(rows, i, 0u64)?,
+            operation_id: col_str(rows, i, 1u64)?,
+            actor: col_str(rows, i, 2u64)?,
+            scope: col_str(rows, i, 3u64)?,
+            target_id: col_str(rows, i, 4u64)?,
+            idempotency_key: col_opt_str(rows, i, 5u64),
+            outcome: col_str(rows, i, 6u64)?,
+            detail_json: col_str(rows, i, 7u64)?,
+            created_at_ms: col_i64_req(rows, i, 8u64)?,
+        })
+    }
+    out
+}
+
+priv fn load_effect_fences_for_snapshot(mut db: bsqlite.Database) -> Vec<EffectFenceRecord> needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(
+        mut db,
+        "SELECT ns, incident_id, max_term, max_epoch FROM effect_fences WHERE canonical = 1 ORDER BY ns ASC, incident_id ASC",
+        [],
+    )?
+    let out: Vec<EffectFenceRecord> = []
+    for i in 0..rows.len() {
+        out.push(EffectFenceRecord {
+            ns: col_str(rows, i, 0u64)?,
+            incident_id: col_str(rows, i, 1u64)?,
+            max_term: col_i64_req(rows, i, 2u64)?.to_u64(),
+            max_epoch: col_i64_req(rows, i, 3u64)?.to_u64(),
+        })
+    }
+    out
+}
+
+priv fn load_effect_ledger_for_snapshot(mut db: bsqlite.Database) -> Vec<EffectLedgerRecord> needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(
+        mut db,
+        "SELECT idempotency_key, ns, incident_id, term, epoch, state, response_json, updated_at_ms, in_flight_expires_at_ms FROM effect_ledger WHERE canonical = 1 AND state != 'in_flight' ORDER BY idempotency_key ASC",
+        [],
+    )?
+    let out: Vec<EffectLedgerRecord> = []
+    for i in 0..rows.len() {
+        out.push(EffectLedgerRecord {
+            idempotency_key: col_str(rows, i, 0u64)?,
+            ns: col_str(rows, i, 1u64)?,
+            incident_id: col_str(rows, i, 2u64)?,
+            term: col_i64_req(rows, i, 3u64)?.to_u64(),
+            epoch: col_i64_req(rows, i, 4u64)?.to_u64(),
+            state: col_str(rows, i, 5u64)?,
+            response_json: col_str(rows, i, 6u64)?,
+            updated_at_ms: col_i64_req(rows, i, 7u64)?,
+            in_flight_expires_at_ms: col_i64_req(rows, i, 8u64)?,
+        })
+    }
+    out
+}
+
+priv fn load_reconciled_minority_for_snapshot(mut db: bsqlite.Database) -> Vec<MinorityEmergencyRecord> needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(
+        mut db,
+        "SELECT id, incident_id, source_type, correlation_key, severity, title, dispatched_channels_json, created_at_ms, reconciled, origin_node_id FROM minority_emergency_log WHERE reconciled = 1 ORDER BY id ASC",
+        [],
+    )?
+    let out: Vec<MinorityEmergencyRecord> = []
+    for i in 0..rows.len() {
+        out.push(MinorityEmergencyRecord {
+            id: col_str(rows, i, 0u64)?,
+            incident_id: col_str(rows, i, 1u64)?,
+            source_type: col_str(rows, i, 2u64)?,
+            correlation_key: col_str(rows, i, 3u64)?,
+            severity: col_str(rows, i, 4u64)?,
+            title: col_str(rows, i, 5u64)?,
+            dispatched_channels_json: col_str(rows, i, 6u64)?,
+            created_at_ms: col_i64_req(rows, i, 7u64)?,
+            reconciled: col_bool(rows, i, 8u64),
+            origin_node_id: col_i64_req(rows, i, 9u64)?.to_u64(),
+        })
+    }
+    out
+}
+
+priv fn load_oauth_clients_for_snapshot(mut db: bsqlite.Database) -> Vec<OAuthClientRecord> needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(
+        mut db,
+        "SELECT client_id, client_name, redirect_uris_json, grant_types_json, response_types_json, token_endpoint_auth_method, scope, issued_at_ms FROM oauth_clients ORDER BY client_id ASC",
+        [],
+    )?
+    let out: Vec<OAuthClientRecord> = []
+    for i in 0..rows.len() {
+        let uris_raw = col_str(rows, i, 2u64)?
+        let redirect_uris: Vec<str> = try { std.json.decode<Vec<str>>(uris_raw)? } catch {
+            std.json.Bad { .. } => fail Error.Decode("invalid oauth_clients redirect_uris_json"),
+        }
+        let grants_raw = col_str(rows, i, 3u64)?
+        let grant_types: Vec<str> = try { std.json.decode<Vec<str>>(grants_raw)? } catch {
+            std.json.Bad { .. } => fail Error.Decode("invalid oauth_clients grant_types_json"),
+        }
+        let resps_raw = col_str(rows, i, 4u64)?
+        let response_types: Vec<str> = try { std.json.decode<Vec<str>>(resps_raw)? } catch {
+            std.json.Bad { .. } => fail Error.Decode("invalid oauth_clients response_types_json"),
+        }
+        out.push(OAuthClientRecord {
+            client_id: col_str(rows, i, 0u64)?,
+            client_name: col_str(rows, i, 1u64)?,
+            redirect_uris,
+            grant_types,
+            response_types,
+            token_endpoint_auth_method: col_str(rows, i, 5u64)?,
+            scope: col_str(rows, i, 6u64)?,
+            issued_at_ms: col_i64_req(rows, i, 7u64)?,
+        })
+    }
+    out
+}
+
+priv fn load_oauth_auth_codes_for_snapshot(mut db: bsqlite.Database) -> Vec<OAuthCodeRecord> needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(
+        mut db,
+        "SELECT code_hash, client_id, redirect_uri, code_challenge, code_challenge_method, actor, subject, email, groups_json, scopes_json, expires_at_ms, consumed FROM oauth_codes ORDER BY code_hash ASC",
+        [],
+    )?
+    let out: Vec<OAuthCodeRecord> = []
+    for i in 0..rows.len() {
+        let groups_raw = col_str(rows, i, 8u64)?
+        let groups: Vec<str> = try { std.json.decode<Vec<str>>(groups_raw)? } catch {
+            std.json.Bad { .. } => fail Error.Decode("invalid oauth_codes groups_json"),
+        }
+        let scopes_raw = col_str(rows, i, 9u64)?
+        let scopes: Vec<str> = try { std.json.decode<Vec<str>>(scopes_raw)? } catch {
+            std.json.Bad { .. } => fail Error.Decode("invalid oauth_codes scopes_json"),
+        }
+        out.push(OAuthCodeRecord {
+            code_hash: col_str(rows, i, 0u64)?,
+            client_id: col_str(rows, i, 1u64)?,
+            redirect_uri: col_str(rows, i, 2u64)?,
+            code_challenge: col_str(rows, i, 3u64)?,
+            code_challenge_method: col_str(rows, i, 4u64)?,
+            actor: col_str(rows, i, 5u64)?,
+            subject: col_str(rows, i, 6u64)?,
+            email: col_str(rows, i, 7u64)?,
+            groups,
+            scopes,
+            expires_at_ms: col_i64_req(rows, i, 10u64)?,
+            consumed: col_bool(rows, i, 11u64),
+        })
+    }
+    out
+}
+
+priv fn load_oauth_access_tokens_for_snapshot(mut db: bsqlite.Database) -> Vec<OAuthAccessTokenRecord> needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(
+        mut db,
+        "SELECT token_hash, client_id, actor, subject, email, groups_json, scopes_json, expires_at_ms, revoked FROM oauth_access_tokens ORDER BY token_hash ASC",
+        [],
+    )?
+    let out: Vec<OAuthAccessTokenRecord> = []
+    for i in 0..rows.len() {
+        let groups_raw = col_str(rows, i, 5u64)?
+        let groups: Vec<str> = try { std.json.decode<Vec<str>>(groups_raw)? } catch {
+            std.json.Bad { .. } => fail Error.Decode("invalid oauth_access_tokens groups_json"),
+        }
+        let scopes_raw = col_str(rows, i, 6u64)?
+        let scopes: Vec<str> = try { std.json.decode<Vec<str>>(scopes_raw)? } catch {
+            std.json.Bad { .. } => fail Error.Decode("invalid oauth_access_tokens scopes_json"),
+        }
+        out.push(OAuthAccessTokenRecord {
+            token_hash: col_str(rows, i, 0u64)?,
+            client_id: col_str(rows, i, 1u64)?,
+            actor: col_str(rows, i, 2u64)?,
+            subject: col_str(rows, i, 3u64)?,
+            email: col_str(rows, i, 4u64)?,
+            groups,
+            scopes,
+            expires_at_ms: col_i64_req(rows, i, 7u64)?,
+            revoked: col_bool(rows, i, 8u64),
+        })
+    }
+    out
+}
+
+pub fn Store.export_logical_snapshot(
+    mut store: Store,
+    last_idx: u64,
+    last_term: u64,
+    now_ms: i64,
+) -> RaftSnapshotRecord needs { std.sys.Fs } fails { Error } {
+    let incidents = {
+        let rows = query_sql(
+            mut store.db,
+            "SELECT ${INCIDENT_SELECT_COLS} FROM incidents ORDER BY id ASC",
+            [],
+        )?
+        let out: Vec<triage.core.Incident> = []
+        for i in 0..rows.len() {
+            out.push(decode_incident_row(rows, i)?)
+        }
+        out
+    }
+    let incident_events = load_events_for_snapshot(mut store.db)?
+    let escalation_runs = load_runs_for_snapshot(mut store.db)?
+    let delivery_attempts = load_attempts_for_snapshot(mut store.db)?
+    let contacts = load_contacts_for_snapshot(mut store.db)?
+    let contact_groups = load_contact_groups_for_snapshot(mut store.db)?
+    let devices = load_devices_for_snapshot(mut store.db)?
+    let message_templates = load_templates_for_snapshot(mut store.db)?
+    let escalation_paths = load_paths_for_snapshot(mut store.db)?
+    let routing_rules = load_rules_for_snapshot(mut store.db)?
+    let source_configs = load_source_configs_for_snapshot(mut store.db)?
+    let source_monitors = load_source_monitors_for_snapshot(mut store.db)?
+    let source_states = load_source_states_for_snapshot(mut store.db)?
+    let destinations = load_destinations_for_snapshot(mut store.db)?
+    let user_profiles = load_profiles_for_snapshot(mut store.db)?
+    let idempotency_keys = load_idempotency_for_snapshot(mut store.db)?
+    let audit_log = load_audit_for_snapshot(mut store.db)?
+    let effect_fences = load_effect_fences_for_snapshot(mut store.db)?
+    let effect_ledger = load_effect_ledger_for_snapshot(mut store.db)?
+    let oauth_clients = load_oauth_clients_for_snapshot(mut store.db)?
+    let oauth_auth_codes = load_oauth_auth_codes_for_snapshot(mut store.db)?
+    let oauth_access_tokens = load_oauth_access_tokens_for_snapshot(mut store.db)?
+    let reconciled_minority_emergencies = load_reconciled_minority_for_snapshot(mut store.db)?
+
+    let payload = LogicalSnapshotPayload {
+        incidents,
+        incident_events,
+        escalation_runs,
+        delivery_attempts,
+        contacts,
+        contact_groups,
+        devices,
+        message_templates,
+        escalation_paths,
+        routing_rules,
+        source_configs,
+        source_monitors,
+        source_states,
+        destinations,
+        user_profiles,
+        idempotency_keys,
+        audit_log,
+        effect_fences,
+        effect_ledger,
+        oauth_clients,
+        oauth_auth_codes,
+        oauth_access_tokens,
+        reconciled_minority_emergencies,
+    }
+    let data_json = std.json.encode(payload)
+    let state_hash = fnv1a_hex(data_json)
+    let snap = RaftSnapshotRecord {
+        idx: last_idx,
+        term: last_term,
+        state_hash,
+        data_json,
+        created_at_ms: now_ms,
+    }
+    let _ = exec_params(
+        mut store.db,
+        "INSERT OR REPLACE INTO raft_snapshots (idx, term, state_hash, data_json, created_at_ms) VALUES (?, ?, ?, ?, ?)",
+        [
+            val_i64(snap.idx.to_i64()),
+            val_i64(snap.term.to_i64()),
+            val_text(snap.state_hash),
+            val_text(snap.data_json),
+            val_i64(snap.created_at_ms),
+        ],
+    )?
+    exec_sql(
+        mut store.db,
+        "DELETE FROM raft_snapshots WHERE idx NOT IN (SELECT idx FROM raft_snapshots ORDER BY idx DESC LIMIT 2)",
+    )?
+    snap
+}
+
+pub fn Store.install_logical_snapshot(mut store: Store, snap: RaftSnapshotRecord) needs { std.sys.Fs } fails { Error } {
+    store.install_logical_snapshot_checked(snap, false)?
+}
+
+pub fn Store.install_logical_snapshot_checked(
+    mut store: Store,
+    snap: RaftSnapshotRecord,
+    retain_matching_suffix: bool,
+) needs { std.sys.Fs } fails { Error } {
+    let computed = fnv1a_hex(snap.data_json)
+    let expected = snap.state_hash.trim()
+    if expected.is_empty() || computed != snap.state_hash {
+        fail Error.Conflict("snapshot state_hash verification failed")
+    }
+    let current_meta = store.load_raft_meta()?
+    if snap.idx <= current_meta.applied_index {
+        fail Error.Conflict("snapshot rollback rejected: snap.idx <= applied_index")
+    }
+    let payload = try {
+        std.json.decode<LogicalSnapshotPayload>(snap.data_json)?
+    } catch {
+        std.json.Bad { .. } => fail Error.Decode("invalid snapshot data_json"),
+    }
+    try {
+        store.db.transaction_immediate { mut tx =>
+            let _ = tx.exec("DELETE FROM delivery_attempts")?
+            let _ = tx.exec("DELETE FROM escalation_runs")?
+            let _ = tx.exec("DELETE FROM incident_events")?
+            let _ = tx.exec("DELETE FROM incidents")?
+            let _ = tx.exec("DELETE FROM escalation_steps")?
+            let _ = tx.exec("DELETE FROM escalation_paths")?
+            let _ = tx.exec("DELETE FROM routing_rules")?
+            let _ = tx.exec("DELETE FROM contacts")?
+            let _ = tx.exec("DELETE FROM contact_groups")?
+            let _ = tx.exec("DELETE FROM devices")?
+            let _ = tx.exec("DELETE FROM message_templates")?
+            let _ = tx.exec("DELETE FROM sources_config")?
+            let _ = tx.exec("DELETE FROM source_monitors")?
+            let _ = tx.exec("DELETE FROM source_states")?
+            let _ = tx.exec("DELETE FROM destinations")?
+            let _ = tx.exec("DELETE FROM user_profiles")?
+            let _ = tx.exec("DELETE FROM idempotency_keys")?
+            let _ = tx.exec("DELETE FROM audit_log")?
+            let _ = tx.exec("DELETE FROM effect_fences")?
+            let _ = tx.exec("DELETE FROM local_effect_fences")?
+            let _ = tx.exec("DELETE FROM effect_ledger")?
+            let _ = tx.exec("DELETE FROM oauth_clients")?
+            let _ = tx.exec("DELETE FROM oauth_codes")?
+            let _ = tx.exec("DELETE FROM oauth_access_tokens")?
+            // Preserve unreconciled local minority emergencies while replacing
+            // canonical reconciled history from the snapshot.
+            let _ = tx.exec("DELETE FROM minority_emergency_log WHERE reconciled = 1")?
+
+            for i in 0..payload.incidents.len() {
+                let inc = payload.incidents[i].clone()
+                upsert_incident_tx(mut tx, inc)?
+            }
+            for i in 0..payload.incident_events.len() {
+                let ev = payload.incident_events[i].clone()
+                insert_event_or_ignore_tx(mut tx, ev)?
+            }
+            for i in 0..payload.escalation_runs.len() {
+                let run = payload.escalation_runs[i].clone()
+                upsert_escalation_run_tx(mut tx, run)?
+            }
+            for i in 0..payload.delivery_attempts.len() {
+                let attempt = payload.delivery_attempts[i].clone()
+                upsert_delivery_attempt_tx(mut tx, attempt)?
+            }
+            for i in 0..payload.contacts.len() {
+                let c = payload.contacts[i].clone()
+                upsert_contact_tx(mut tx, c, 0)?
+            }
+            for i in 0..payload.contact_groups.len() {
+                let g = payload.contact_groups[i].clone()
+                upsert_contact_group_tx(mut tx, g, 0)?
+            }
+            for i in 0..payload.devices.len() {
+                let d = payload.devices[i].clone()
+                upsert_device_tx(mut tx, d)?
+            }
+            for i in 0..payload.message_templates.len() {
+                let t = payload.message_templates[i].clone()
+                upsert_message_template_tx(mut tx, t, 0)?
+            }
+            for i in 0..payload.escalation_paths.len() {
+                let path = payload.escalation_paths[i].clone()
+                upsert_escalation_path_tx(mut tx, path, 0)?
+            }
+            for i in 0..payload.routing_rules.len() {
+                let r = payload.routing_rules[i].clone()
+                upsert_routing_rule_tx(mut tx, r, 0)?
+            }
+            for i in 0..payload.source_configs.len() {
+                let cfg = payload.source_configs[i].clone()
+                upsert_source_config_tx(mut tx, cfg)?
+            }
+            for i in 0..payload.source_monitors.len() {
+                let mon = payload.source_monitors[i].clone()
+                upsert_source_monitor_tx(mut tx, mon)?
+            }
+            for i in 0..payload.source_states.len() {
+                let st = payload.source_states[i].clone()
+                upsert_source_state_tx(mut tx, st)?
+            }
+            for i in 0..payload.destinations.len() {
+                let dest = payload.destinations[i].clone()
+                upsert_destination_tx(mut tx, dest)?
+            }
+            for i in 0..payload.user_profiles.len() {
+                let profile = payload.user_profiles[i].clone()
+                upsert_user_profile_tx(mut tx, profile)?
+            }
+            for i in 0..payload.idempotency_keys.len() {
+                let rec = payload.idempotency_keys[i].clone()
+                insert_idempotency_or_ignore_tx(mut tx, rec)?
+            }
+            for i in 0..payload.audit_log.len() {
+                let entry = payload.audit_log[i].clone()
+                insert_audit_or_ignore_tx(mut tx, entry)?
+            }
+            for i in 0..payload.effect_fences.len() {
+                let fence = payload.effect_fences[i].clone()
+                upsert_effect_fence_tx(mut tx, fence)?
+            }
+            for i in 0..payload.effect_ledger.len() {
+                let ledger = payload.effect_ledger[i].clone()
+                upsert_effect_ledger_tx(mut tx, ledger)?
+            }
+            for i in 0..payload.oauth_clients.len() {
+                let client = payload.oauth_clients[i].clone()
+                upsert_oauth_client_tx(mut tx, client)?
+            }
+            for i in 0..payload.oauth_auth_codes.len() {
+                let code = payload.oauth_auth_codes[i].clone()
+                upsert_oauth_code_tx(mut tx, code)?
+            }
+            for i in 0..payload.oauth_access_tokens.len() {
+                let tok = payload.oauth_access_tokens[i].clone()
+                upsert_oauth_access_token_tx(mut tx, tok)?
+            }
+            for i in 0..payload.reconciled_minority_emergencies.len() {
+                let rec = payload.reconciled_minority_emergencies[i].clone()
+                upsert_minority_emergency_tx(mut tx, rec)?
+            }
+
+            if retain_matching_suffix {
+                let _ = tx.exec_params(
+                    "DELETE FROM raft_log WHERE idx <= ?",
+                    [val_i64(snap.idx.to_i64())],
+                )?
+            } else {
+                let _ = tx.exec("DELETE FROM raft_log")?
+            }
+            let _ = tx.exec("INSERT OR IGNORE INTO raft_meta (id) VALUES (1)")?
+            let _ = tx.exec_params(
+                "UPDATE raft_meta SET snapshot_index = ?, snapshot_term = ?, applied_index = ?, state_hash = ? WHERE id = 1",
+                [
+                    val_i64(snap.idx.to_i64()),
+                    val_i64(snap.term.to_i64()),
+                    val_i64(snap.idx.to_i64()),
+                    val_text(snap.state_hash),
+                ],
+            )?
+            let _ = tx.exec_params(
+                "INSERT OR REPLACE INTO raft_snapshots (idx, term, state_hash, data_json, created_at_ms) VALUES (?, ?, ?, ?, ?)",
+                [
+                    val_i64(snap.idx.to_i64()),
+                    val_i64(snap.term.to_i64()),
+                    val_text(snap.state_hash),
+                    val_text(snap.data_json),
+                    val_i64(snap.created_at_ms),
+                ],
+            )?
+            let _ = tx.exec(
+                "DELETE FROM raft_snapshots WHERE idx NOT IN (SELECT idx FROM raft_snapshots ORDER BY idx DESC LIMIT 2)",
+            )?
+        }?
+    } catch {
+        e => fail Error.Db(bsqlite.error_text(e)),
+    }
+}
+
+pub fn Store.load_latest_raft_snapshot(mut store: Store) -> Option<RaftSnapshotRecord> needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(
+        mut store.db,
+        "SELECT idx, term, state_hash, data_json, created_at_ms FROM raft_snapshots ORDER BY idx DESC LIMIT 1",
+        [],
+    )?
+    if rows.is_empty() {
+        return .None
+    }
+    .Some(RaftSnapshotRecord {
+        idx: col_i64_req(rows, 0u64, 0u64)?.to_u64(),
+        term: col_i64_req(rows, 0u64, 1u64)?.to_u64(),
+        state_hash: col_str(rows, 0u64, 2u64)?,
+        data_json: col_str(rows, 0u64, 3u64)?,
+        created_at_ms: col_i64_req(rows, 0u64, 4u64)?,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Minority emergency log
+// ---------------------------------------------------------------------------
+
+pub fn Store.record_minority_emergency(
+    mut store: Store,
+    rec: MinorityEmergencyRecord,
+) needs { std.sys.Fs } fails { Error } {
+    let _ = exec_params(
+        mut store.db,
+        "INSERT OR REPLACE INTO minority_emergency_log (id, incident_id, source_type, correlation_key, severity, title, dispatched_channels_json, created_at_ms, reconciled, origin_node_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            val_text(rec.id),
+            val_text(rec.incident_id),
+            val_text(rec.source_type),
+            val_text(rec.correlation_key),
+            val_text(rec.severity),
+            val_text(rec.title),
+            val_text(rec.dispatched_channels_json),
+            val_i64(rec.created_at_ms),
+            val_bool(rec.reconciled),
+            val_i64(rec.origin_node_id.to_i64()),
+        ],
+    )?
+}
+
+pub fn Store.list_unreconciled_minority_emergencies(mut store: Store) -> Vec<MinorityEmergencyRecord> needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(
+        mut store.db,
+        "SELECT id, incident_id, source_type, correlation_key, severity, title, dispatched_channels_json, created_at_ms, reconciled, origin_node_id FROM minority_emergency_log WHERE reconciled = 0 ORDER BY created_at_ms ASC, id ASC",
+        [],
+    )?
+    let out: Vec<MinorityEmergencyRecord> = []
+    for i in 0..rows.len() {
+        out.push(MinorityEmergencyRecord {
+            id: col_str(rows, i, 0u64)?,
+            incident_id: col_str(rows, i, 1u64)?,
+            source_type: col_str(rows, i, 2u64)?,
+            correlation_key: col_str(rows, i, 3u64)?,
+            severity: col_str(rows, i, 4u64)?,
+            title: col_str(rows, i, 5u64)?,
+            dispatched_channels_json: col_str(rows, i, 6u64)?,
+            created_at_ms: col_i64_req(rows, i, 7u64)?,
+            reconciled: col_bool(rows, i, 8u64),
+            origin_node_id: col_i64_req(rows, i, 9u64)?.to_u64(),
+        })
+    }
+    out
+}
+
+pub fn Store.mark_minority_emergency_reconciled(mut store: Store, id: str) needs { std.sys.Fs } fails { Error } {
+    let _ = exec_params(
+        mut store.db,
+        "UPDATE minority_emergency_log SET reconciled = 1 WHERE id = ?",
+        [val_text(id)],
+    )?
+}
+
+pub fn Store.has_recent_minority_emergency(
+    mut store: Store,
+    source_type: str,
+    correlation_key: str,
+    since_ms: i64,
+) -> bool needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(
+        mut store.db,
+        "SELECT 1 FROM minority_emergency_log WHERE source_type = ? AND correlation_key = ? AND created_at_ms >= ? LIMIT 1",
+        [val_text(source_type), val_text(correlation_key), val_i64(since_ms)],
+    )?
+    !rows.is_empty()
+}
+
+// ---------------------------------------------------------------------------
+// Effect fencing & idempotent effect ledger
+// ---------------------------------------------------------------------------
+
+priv fn begin_effect_in_tx(
+    mut tx: bsqlite.Database,
+    idempotency_key: str,
+    ns: str,
+    incident_id: str,
+    term: u64,
+    epoch: u64,
+    reservation_gen: u64,
+    now_ms: i64,
+    ttl_ms: i64,
+) -> EffectFenceStatus needs { std.sys.Fs } fails { bsqlite.Error } {
+    let ledger = tx.query_params(
+        "SELECT state, response_json, in_flight_expires_at_ms FROM effect_ledger WHERE idempotency_key = ?",
+        [val_text(idempotency_key)],
+    )?
+    if !ledger.is_empty() {
+        let state = cell_str(ledger, 0u64, 0u64)
+        if state == "done" {
+            return EffectFenceStatus.Duplicate(cell_str(ledger, 0u64, 1u64))
+        }
+        if state == "in_flight" {
+            let expires = cell_i64(ledger, 0u64, 2u64)
+            if expires > 0 && now_ms < expires {
+                return EffectFenceStatus.InFlight
+            }
+        }
+    }
+
+    if effective_effect_fence_tx(mut tx, ns, incident_id)? is .Some((max_term, max_epoch)) {
+        if term < max_term || (term == max_term && epoch < max_epoch) {
+            return EffectFenceStatus.StaleFence { max_term, max_epoch }
+        }
+    }
+
+    upsert_local_effect_fence_tx(mut tx, ns, incident_id, term, epoch, now_ms)?
+    let expires_at_ms = now_ms + ttl_ms
+    let _ = tx.exec_params(
+        "INSERT OR REPLACE INTO effect_ledger (idempotency_key, ns, incident_id, term, epoch, reservation_gen, state, response_json, updated_at_ms, in_flight_expires_at_ms, canonical) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)",
+        [
+            val_text(idempotency_key),
+            val_text(ns),
+            val_text(incident_id),
+            val_i64(term.to_i64()),
+            val_i64(epoch.to_i64()),
+            val_i64(reservation_gen.to_i64()),
+            val_text("in_flight"),
+            val_text(""),
+            val_i64(now_ms),
+            val_i64(expires_at_ms),
+        ],
+    )?
+    EffectFenceStatus.Proceed
+}
+
+pub fn Store.check_and_begin_effect(
+    mut store: Store,
+    idempotency_key: str,
+    ns: str,
+    incident_id: str,
+    term: u64,
+    epoch: u64,
+    now_ms: i64,
+) -> EffectFenceStatus needs { std.sys.Fs } fails { Error } {
+    store.check_and_begin_effect_with_ttl(
+        idempotency_key,
+        ns,
+        incident_id,
+        term,
+        epoch,
+        now_ms,
+        30_000,
+    )?
+}
+
+pub fn Store.check_and_begin_effect_with_ttl(
+    mut store: Store,
+    idempotency_key: str,
+    ns: str,
+    incident_id: str,
+    term: u64,
+    epoch: u64,
+    now_ms: i64,
+    ttl_ms: i64,
+) -> EffectFenceStatus needs { std.sys.Fs } fails { Error } {
+    store.check_and_begin_effect_with_gen(
+        idempotency_key,
+        ns,
+        incident_id,
+        term,
+        epoch,
+        0u64,
+        now_ms,
+        ttl_ms,
+    )?
+}
+
+pub fn Store.check_and_begin_effect_with_gen(
+    mut store: Store,
+    idempotency_key: str,
+    ns: str,
+    incident_id: str,
+    term: u64,
+    epoch: u64,
+    reservation_gen: u64,
+    now_ms: i64,
+    ttl_ms: i64,
+) -> EffectFenceStatus needs { std.sys.Fs } fails { Error } {
+    try {
+        store.db.transaction_immediate { mut tx =>
+            begin_effect_in_tx(
+                mut tx,
+                idempotency_key,
+                ns,
+                incident_id,
+                term,
+                epoch,
+                reservation_gen,
+                now_ms,
+                ttl_ms,
+            )?
+        }?
+    } catch {
+        e => fail Error.Db(bsqlite.error_text(e)),
+    }
+}
+
+pub fn Store.release_effect_reservation(
+    mut store: Store,
+    idempotency_key: str,
+    term: u64,
+    epoch: u64,
+) needs { std.sys.Fs } fails { Error } {
+    let _ = exec_params(
+        mut store.db,
+        "DELETE FROM effect_ledger WHERE idempotency_key = ? AND state = 'in_flight' AND term = ? AND epoch = ?",
+        [
+            val_text(idempotency_key),
+            val_i64(term.to_i64()),
+            val_i64(epoch.to_i64()),
+        ],
+    )?
+}
+
+pub fn Store.release_effect_reservation_fenced(
+    mut store: Store,
+    idempotency_key: str,
+    term: u64,
+    epoch: u64,
+) -> bool needs { std.sys.Fs } fails { Error } {
+    let changed = exec_params(
+        mut store.db,
+        "DELETE FROM effect_ledger WHERE idempotency_key = ? AND state = 'in_flight' AND term = ? AND epoch = ?",
+        [
+            val_text(idempotency_key),
+            val_i64(term.to_i64()),
+            val_i64(epoch.to_i64()),
+        ],
+    )?
+    changed > 0
+}
+
+pub fn Store.release_effect_reservation_with_gen(
+    mut store: Store,
+    idempotency_key: str,
+    term: u64,
+    epoch: u64,
+    reservation_gen: u64,
+) -> bool needs { std.sys.Fs } fails { Error } {
+    let changed = exec_params(
+        mut store.db,
+        "DELETE FROM effect_ledger WHERE idempotency_key = ? AND term = ? AND epoch = ? AND reservation_gen = ? AND state = 'in_flight'",
+        [
+            val_text(idempotency_key),
+            val_i64(term.to_i64()),
+            val_i64(epoch.to_i64()),
+            val_i64(reservation_gen.to_i64()),
+        ],
+    )?
+    changed > 0
+}
+
+pub fn Store.finish_effect(
+    mut store: Store,
+    idempotency_key: str,
+    state: str,
+    response_json: str,
+    now_ms: i64,
+) needs { std.sys.Fs } fails { Error } {
+    let _ = exec_params(
+        mut store.db,
+        "UPDATE effect_ledger SET state = ?, response_json = ?, updated_at_ms = ?, in_flight_expires_at_ms = 0 WHERE idempotency_key = ?",
+        [
+            val_text(state),
+            val_text(response_json),
+            val_i64(now_ms),
+            val_text(idempotency_key),
+        ],
+    )?
+}
+
+pub fn Store.finish_effect_fenced(
+    mut store: Store,
+    idempotency_key: str,
+    term: u64,
+    epoch: u64,
+    state: str,
+    response_json: str,
+    now_ms: i64,
+) -> bool needs { std.sys.Fs } fails { Error } {
+    let changed = exec_params(
+        mut store.db,
+        "UPDATE effect_ledger SET state = ?, response_json = ?, updated_at_ms = ?, in_flight_expires_at_ms = 0 WHERE idempotency_key = ? AND term = ? AND epoch = ? AND state = 'in_flight'",
+        [
+            val_text(state),
+            val_text(response_json),
+            val_i64(now_ms),
+            val_text(idempotency_key),
+            val_i64(term.to_i64()),
+            val_i64(epoch.to_i64()),
+        ],
+    )?
+    changed > 0
+}
+
+pub fn Store.finish_effect_with_gen(
+    mut store: Store,
+    idempotency_key: str,
+    term: u64,
+    epoch: u64,
+    reservation_gen: u64,
+    state: str,
+    response_json: str,
+    now_ms: i64,
+) -> bool needs { std.sys.Fs } fails { Error } {
+    let changed = exec_params(
+        mut store.db,
+        "UPDATE effect_ledger SET state = ?, response_json = ?, updated_at_ms = ?, in_flight_expires_at_ms = 0 WHERE idempotency_key = ? AND term = ? AND epoch = ? AND reservation_gen = ? AND state = 'in_flight'",
+        [
+            val_text(state),
+            val_text(response_json),
+            val_i64(now_ms),
+            val_text(idempotency_key),
+            val_i64(term.to_i64()),
+            val_i64(epoch.to_i64()),
+            val_i64(reservation_gen.to_i64()),
+        ],
+    )?
+    changed > 0
+}

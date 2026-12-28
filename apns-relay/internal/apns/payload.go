@@ -35,14 +35,20 @@ const (
 type SendRequest struct {
 	DeviceToken string `json:"device_token,omitempty"`
 	// APNSToken and Token are accepted as aliases for device_token.
-	APNSToken         string `json:"apns_token,omitempty"`
-	Token             string `json:"token,omitempty"`
-	Environment       string `json:"environment,omitempty"`
-	PushType          string `json:"push_type,omitempty"`
-	Title             string `json:"title,omitempty"`
-	Subtitle          string `json:"subtitle,omitempty"`
-	Body              string `json:"body,omitempty"`
-	IncidentID        string `json:"incident_id,omitempty"`
+	APNSToken   string `json:"apns_token,omitempty"`
+	Token       string `json:"token,omitempty"`
+	Environment string `json:"environment,omitempty"`
+	PushType    string `json:"push_type,omitempty"`
+	Title       string `json:"title,omitempty"`
+	Subtitle    string `json:"subtitle,omitempty"`
+	Body        string `json:"body,omitempty"`
+	IncidentID  string `json:"incident_id,omitempty"`
+	// FenceToken carries the optional delivery fence "<term>:<epoch>" when not
+	// provided via the X-Triage-Fence header.
+	FenceToken string `json:"fence_token,omitempty"`
+	// IdempotencyKey carries the optional delivery idempotency key when not
+	// provided via the Idempotency-Key header.
+	IdempotencyKey    string `json:"idempotency_key,omitempty"`
 	DeviceID          string `json:"device_id,omitempty"`
 	SourceType        string `json:"source_type,omitempty"`
 	Severity          string `json:"severity,omitempty"`

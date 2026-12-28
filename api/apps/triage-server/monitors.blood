@@ -784,9 +784,40 @@ priv struct MonitorScheduleEntry {
     pub fingerprint: str,
 }
 
+priv fn send_monitor_result_backpressured(
+    snapshot_box: view std.sync.Mutex<MonitorPollerSnapshot>,
+    expected_ver: u64,
+    result_sink: view std.sync.Sink<MonitorPollResult>,
+    move result: MonitorPollResult,
+    cancel: std.tasks.CancelToken,
+) -> bool needs { std.tasks.Tasks } {
+    let pending = result
+    while !cancel.is_cancelled() {
+        let live_ver = snapshot_box.with { s => s.config_ver }
+        if live_ver != expected_ver {
+            return true
+        }
+        match std.sync.Sink.try_send(result_sink, move pending) {
+            .Ok(_) => return true,
+            .Err(.Closed { item: _ }) => return false,
+            .Err(.Full { item }) => {
+                pending = item
+                let _ = try {
+                    std.tasks.sleep(std.time.millis(25))?
+                    true
+                } catch {
+                    std.tasks.Cancelled => return false,
+                }
+            },
+        }
+    }
+    false
+}
+
 /// Runs the generic source monitor poller until the enclosing task scope is cancelled.
-/// Reads the current job snapshot from `snapshot_box` on every tick and emits poll results
-/// non-blockingly on `result_sink` (dropping results if the bounded channel is full).
+/// Reads the current job snapshot from `snapshot_box` on every tick, rechecks `config_ver`
+/// before each upstream query so leader demotion or config reloads abort remaining jobs
+/// immediately, and emits poll results with cancellation-aware bounded backpressure.
 /// Hot reloads preserve schedules for unchanged jobs and reset only added/modified jobs.
 pub fn run_monitor_poller_loop(
     snapshot_box: view std.sync.Mutex<MonitorPollerSnapshot>,
@@ -824,6 +855,15 @@ pub fn run_monitor_poller_loop(
         }
         let now_mono_ms = monitor_mono_ms()
         for job in snap.jobs {
+            if cancel.is_cancelled() {
+                return
+            }
+            // Recheck snapshot version before each upstream query so demotion or config
+            // reload immediately stops any remaining jobs in this pass.
+            let live_ver = snapshot_box.with { s => s.config_ver }
+            if live_ver != snap.config_ver {
+                break
+            }
             if !job.monitor.enabled {
                 continue
             }
@@ -870,10 +910,8 @@ pub fn run_monitor_poller_loop(
                 polled_at_ms,
                 outcome,
             }
-            match std.sync.Sink.try_send(result_sink, move result) {
-                .Ok(_) => {},
-                .Err(.Closed { item: _ }) => return,
-                .Err(.Full { item: _ }) => {},
+            if !send_monitor_result_backpressured(snapshot_box, snap.config_ver, result_sink, move result, cancel) {
+                return
             }
         }
         let _ = try {
