@@ -547,6 +547,12 @@ func buildAlertPayload(req SendRequest, critical bool) (map[string]any, map[stri
 	}
 	if req.IncidentID != "" {
 		aps["thread-id"] = req.IncidentID
+		// Allow an opt-in on-device Notification Service Extension to fetch Frigate
+		// camera snapshots directly from the local Triage server without ever sending
+		// media or URLs through APNs.
+		if strings.ToLower(strings.TrimSpace(req.SourceType)) == "frigate" {
+			aps["mutable-content"] = 1
+		}
 	}
 
 	step, err := normalizeEscalationStep(req.EscalationStep)

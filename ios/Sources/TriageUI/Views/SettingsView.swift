@@ -91,6 +91,22 @@ public struct SettingsView: View {
             SectionTitle(L("Paging this phone"))
             Card(padding: 0) { PushStatusRows(push: push) }
             ContactPicker(session: session, push: push)
+            Card {
+                VStack(alignment: .leading, spacing: 8) {
+                    Toggle(
+                        L("Camera snapshots in notifications"),
+                        isOn: Binding(
+                            get: { session.pushSnapshotsEnabled },
+                            set: { session.setPushSnapshotsEnabled($0) }
+                        )
+                    )
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(TriageTheme.text)
+                    Text(L("Off by default. When enabled, this phone fetches Frigate snapshots directly from your Triage server over your local network or VPN. Images never travel through Apple’s servers."))
+                        .font(.footnote)
+                        .foregroundStyle(TriageTheme.textSecondary)
+                }
+            }
             LeftoverNotices(push: push)
             if case .failed(let message) = push.state { Notice(message: message) }
             if !push.permissions.isDetermined {

@@ -92,30 +92,50 @@ public struct KeychainError: Error, Equatable, LocalizedError {
     public var errorDescription: String? { L("The sign-in could not be stored securely (\(Int(status))).") }
 }
 
-/// Keychain-backed session, readable after first unlock so lock-screen actions work while the phone is
-/// locked, and never synced or restored to another device.
+/// Keychain-backed session, readable after first unlock so lock-screen actions and notification
+/// extensions work while the phone is locked, and never synced or restored to another device.
 public struct KeychainCredentialStore: CredentialStore {
     private let service: String
     private let account = "session"
+    private let accessGroup: String?
     private let allowInsecureLoopbackHTTP: Bool
 
-    public init(service: String = "triage.session", allowInsecureLoopbackHTTP: Bool = false) {
+    public init(
+        service: String = "triage.session",
+        accessGroup: String? = nil,
+        allowInsecureLoopbackHTTP: Bool = false
+    ) {
         self.service = service
+        let cleanGroup = accessGroup?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.accessGroup = (cleanGroup?.isEmpty == false) ? cleanGroup : nil
         self.allowInsecureLoopbackHTTP = allowInsecureLoopbackHTTP
     }
 
-    private var query: [CFString: Any] {
-        [kSecClass: kSecClassGenericPassword, kSecAttrService: service, kSecAttrAccount: account]
+    private func query(accessGroup group: String?) -> [CFString: Any] {
+        var dict: [CFString: Any] = [
+            kSecClass: kSecClassGenericPassword,
+            kSecAttrService: service,
+            kSecAttrAccount: account,
+        ]
+        if let group {
+            dict[kSecAttrAccessGroup] = group
+        }
+        return dict
     }
 
-    public func load() throws -> StoredSession? {
-        var lookup = query
+    private func loadRaw(accessGroup group: String?) throws -> Data? {
+        var lookup = query(accessGroup: group)
         lookup[kSecReturnData] = true
         lookup[kSecMatchLimit] = kSecMatchLimitOne
         var item: CFTypeRef?
         let status = SecItemCopyMatching(lookup as CFDictionary, &item)
         if status == errSecItemNotFound { return nil }
         guard status == errSecSuccess, let data = item as? Data else { throw KeychainError(status: status) }
+        return data
+    }
+
+    public func load() throws -> StoredSession? {
+        guard let data = try loadRaw(accessGroup: accessGroup) else { return nil }
         let decoder = JSONDecoder()
         decoder.userInfo[.allowInsecureLoopbackHTTP] = allowInsecureLoopbackHTTP
         return try decoder.decode(StoredSession.self, from: data)
@@ -127,15 +147,19 @@ public struct KeychainCredentialStore: CredentialStore {
             kSecValueData: data,
             kSecAttrAccessible: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
         ]
-        var status = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
+        let primaryQuery = query(accessGroup: accessGroup)
+        var status = SecItemUpdate(primaryQuery as CFDictionary, attributes as CFDictionary)
         if status == errSecItemNotFound {
-            status = SecItemAdd(query.merging(attributes) { $1 } as CFDictionary, nil)
+            status = SecItemAdd(primaryQuery.merging(attributes) { $1 } as CFDictionary, nil)
+            if status == errSecDuplicateItem {
+                status = SecItemUpdate(primaryQuery as CFDictionary, attributes as CFDictionary)
+            }
         }
         guard status == errSecSuccess else { throw KeychainError(status: status) }
     }
 
     public func clear() throws {
-        let status = SecItemDelete(query as CFDictionary)
+        let status = SecItemDelete(query(accessGroup: accessGroup) as CFDictionary)
         guard status == errSecSuccess || status == errSecItemNotFound else { throw KeychainError(status: status) }
     }
 }

@@ -53,10 +53,14 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
             )
         }
         #endif
+        let sharedDefaults = TriageSharedConfig.sharedDefaults()
+        let credentials = KeychainCredentialStore(accessGroup: TriageSharedConfig.keychainAccessGroup())
         return (
             TriageSession(
+                credentials: credentials,
                 pushSystem: .live(supportsCriticalAlerts: AppDelegate.supportsCriticalAlerts),
-                environment: AppDelegate.apnsEnvironment
+                environment: AppDelegate.apnsEnvironment,
+                sharedDefaults: sharedDefaults
             ),
             false
         )

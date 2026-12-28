@@ -51,6 +51,9 @@ public final class TriageSession {
     private var signingOut: Task<Void, any Error>?
     /// Checks on the server while the app is closed, if turned on.
     public let backgroundHealth: BackgroundHealthChecker
+    /// Opt-in flag controlling whether the Notification Service Extension fetches local Frigate snapshots
+    /// directly from the Triage server when a push arrives. Defaults to `false`.
+    public private(set) var pushSnapshotsEnabled: Bool
     /// Incident ids on the navigation stack.
     public var path: [String] = []
 
@@ -110,6 +113,7 @@ public final class TriageSession {
     private let network: any NetworkPathMonitoring
     private let environment: APNsEnvironment
     private let defaults: UserDefaults
+    private let sharedDefaults: UserDefaults
     private let device: DeviceState
     private let allowInsecureLoopbackHTTP: Bool
     /// The refresh that ``principal`` comes from, as numbered by the current `PushRegistration`.
@@ -134,6 +138,7 @@ public final class TriageSession {
         backgroundHealth: BackgroundHealthSystem = .live(),
         environment: APNsEnvironment = .production,
         defaults: UserDefaults = .standard,
+        sharedDefaults: UserDefaults? = nil,
         allowInsecureLoopbackHTTP: Bool = false
     ) {
         let credentials = credentials ?? KeychainCredentialStore(allowInsecureLoopbackHTTP: allowInsecureLoopbackHTTP)
@@ -145,9 +150,12 @@ public final class TriageSession {
         self.backgroundHealth = BackgroundHealthChecker(system: backgroundHealth, defaults: defaults)
         self.environment = environment
         self.defaults = defaults
+        let resolvedShared = sharedDefaults ?? defaults
+        self.sharedDefaults = resolvedShared
         device = DeviceState(defaults: defaults)
         self.allowInsecureLoopbackHTTP = allowInsecureLoopbackHTTP
         isSetUp = defaults.bool(forKey: Self.setUpKey)
+        pushSnapshotsEnabled = TriageSharedConfig.isPushSnapshotsEnabled(in: resolvedShared)
         restore()
     }
 
@@ -161,7 +169,12 @@ public final class TriageSession {
         else { return }
         var session = stored
         if hasStaleWatchdog(session.identity) { session.watchdog = nil }
+        let savedState = TriageSharedConfig.loadExtensionState(in: sharedDefaults)
+        pushSnapshotsEnabled = savedState?.sessionID == session.sessionID
+            && savedState?.serverURL == session.server.baseURL.absoluteString
+            && savedState?.snapshotsEnabled == true
         connect(session)
+        syncSharedExtensionAccount()
     }
 
     // MARK: Watchdog
@@ -365,6 +378,28 @@ public final class TriageSession {
         backgroundHealth.setEnabled(isEnabled, isSignedIn: connected != nil)
     }
 
+    /// Opt-in control for fetching local Frigate snapshots in the Notification Service Extension.
+    /// Scoped strictly to the currently active session and reset on sign-out or account switch.
+    public func setPushSnapshotsEnabled(_ isEnabled: Bool) {
+        pushSnapshotsEnabled = isEnabled
+        syncSharedExtensionAccount()
+    }
+
+    private func syncSharedExtensionAccount() {
+        guard let connected else {
+            TriageSharedConfig.saveExtensionState(nil, in: sharedDefaults)
+            return
+        }
+        let state = SharedExtensionState(
+            sessionID: connected.identity.sessionID,
+            serverURL: connected.identity.serverURL.absoluteString,
+            deviceID: device.deviceID,
+            actor: device.owner?.account ?? principal?.actor ?? "",
+            snapshotsEnabled: pushSnapshotsEnabled
+        )
+        TriageSharedConfig.saveExtensionState(state, in: sharedDefaults)
+    }
+
     /// Call when the app goes to the background, which is when iOS starts to count.
     public func scheduleBackgroundHealthCheck() {
         // Before the first unlock nobody knows whether someone is signed in. Then what is scheduled stays.
@@ -538,11 +573,14 @@ public final class TriageSession {
         device.owner = owner
         principal = me
         connect(session)
+        syncSharedExtensionAccount()
         connected?.health.recordContact()
     }
 
     private func forgetDevice() {
         device.reset()
+        pushSnapshotsEnabled = false
+        TriageSharedConfig.saveExtensionState(nil, in: sharedDefaults)
         pushSystem.stopNotifications()
         path = []
     }

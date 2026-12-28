@@ -606,6 +606,67 @@ func TestPrivacyRejectsMediaFieldsAndURLs(t *testing.T) {
 		}
 	})
 
+	t.Run("frigate alerts set mutable-content without leaking media fields", func(t *testing.T) {
+		for _, pushType := range []string{PushTypeAlert, PushTypeCritical} {
+			prepared, err := client.Prepare(SendRequest{
+				DeviceToken: "tok",
+				PushType:    pushType,
+				Title:       "Person at front entrance",
+				Body:        "Detected near porch",
+				IncidentID:  "inc_fr_1",
+				SourceType:  "frigate",
+				Severity:    "critical",
+			})
+			if err != nil {
+				t.Fatalf("prepare frigate %s: %v", pushType, err)
+			}
+			payload := decodePayload(t, prepared.Body)
+			aps := payload["aps"].(map[string]any)
+			if got, ok := aps["mutable-content"].(float64); !ok || got != 1 {
+				t.Fatalf("expected mutable-content=1 for frigate %s, got %#v", pushType, aps["mutable-content"])
+			}
+			if payload["source_type"] != "frigate" {
+				t.Fatalf("expected source_type=frigate, got %#v", payload["source_type"])
+			}
+		}
+
+		amPrepared, err := client.Prepare(SendRequest{
+			DeviceToken: "tok",
+			PushType:    PushTypeAlert,
+			Title:       "Disk pressure",
+			Body:        "93% full",
+			IncidentID:  "inc_am_1",
+			SourceType:  "alertmanager",
+			Severity:    "high",
+		})
+		if err != nil {
+			t.Fatalf("prepare alertmanager alert: %v", err)
+		}
+		amPayload := decodePayload(t, amPrepared.Body)
+		amAps := amPayload["aps"].(map[string]any)
+		if _, exists := amAps["mutable-content"]; exists {
+			t.Fatalf("did not expect mutable-content on alertmanager push: %v", amAps)
+		}
+
+		// Frigate push without incident_id (e.g. generic test push) must NOT set mutable-content
+		noIDPrepared, err := client.Prepare(SendRequest{
+			DeviceToken: "tok",
+			PushType:    PushTypeAlert,
+			Title:       "Test push",
+			Body:        "Checking notification delivery",
+			SourceType:  "frigate",
+			Severity:    "info",
+		})
+		if err != nil {
+			t.Fatalf("prepare frigate without incident_id: %v", err)
+		}
+		noIDPayload := decodePayload(t, noIDPrepared.Body)
+		noIDAps := noIDPayload["aps"].(map[string]any)
+		if _, exists := noIDAps["mutable-content"]; exists {
+			t.Fatalf("did not expect mutable-content when incident_id is empty: %v", noIDAps)
+		}
+	})
+
 	t.Run("strict alert construction never forwards extra fields", func(t *testing.T) {
 		req, err := DecodeSendRequest([]byte(`{
 			"device_token":"tok",
