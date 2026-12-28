@@ -7,7 +7,10 @@ export default defineConfig(({ mode }) => {
   const env = loadEnv(mode, process.cwd(), "TRIAGE_");
   const target = env.TRIAGE_API_URL || "http://localhost:8080";
   const proxy = Object.fromEntries(
-    ["/api", "/events", "/mcp", "/healthz", "/metrics", "/sources"].map((path) => [path, { target, changeOrigin: true }]),
+    ["/api", "/events", "/mcp", "/oauth", "/.well-known", "/healthz", "/metrics", "/sources"].map((path) => [
+      path,
+      { target, changeOrigin: true },
+    ]),
   );
   return {
     plugins: [react(), tailwindcss()],

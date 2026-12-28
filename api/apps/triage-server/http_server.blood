@@ -110,6 +110,34 @@ priv fn json_response(status: u16, body: str, cors_origin: str = "") -> http.Res
     }
 }
 
+priv fn is_browser_html_authorize_request(req: http.Request) -> bool {
+    if req.header("Authorization") is .Some(_) {
+        return false
+    }
+    match req.header("Accept") {
+        .Some(a) => a.contains("text/html"),
+        .None => false,
+    }
+}
+
+priv fn prefers_json_response(req: http.Request) -> bool {
+    match req.header("Accept") {
+        .Some(a) => a.contains("application/json") && !a.contains("text/html"),
+        .None => false,
+    }
+}
+
+priv fn sanitize_location_query(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0u64..raw.len() {
+        let b = raw.byte(i)
+        if b != 13u8 && b != 10u8 {
+            out.push_byte(b)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
 priv fn req_body_str(req: http.Request) -> str {
     let bytes = req.body_bytes()
     if bytes.is_empty() {
@@ -1162,6 +1190,20 @@ pub layer TriageExchange(runtime: view std.sync.Mutex<Runtime>): http.Exchange n
             return .Reply(http.Response.bytes(200u16, ack_bytes).with_content_type("application/octet-stream"))
         }
 
+        // Browser navigation to GET /oauth/authorize (no Authorization header, Accept includes text/html):
+        // Redirect to the Web SPA consent route (`/#/oauth/authorize?...`), which handles OIDC sign-in
+        // (preserving the hash query across the IdP redirect) and renders the explicit consent screen.
+        if meta.route_id == R_OAUTH_AUTHORIZE && is_browser_html_authorize_request(req) {
+            let q = sanitize_location_query(std.text.from_utf8_lossy(req.query()))
+            let target = if q.is_empty() { "/#/oauth/authorize" } else { "/#/oauth/authorize?${q}" }
+            return .Reply(
+                http.Response.empty(302u16)
+                    .with_header("Location", target)
+                    .with_header("Cache-Control", "no-store")
+                    .with_header("Vary", "Accept, Authorization")
+            )
+        }
+
         // Authenticate all protected endpoints
         let principal = try { auth_request_with_runtime(runtime, req, now_ms)? } catch {
             AuthError.Unauthenticated => {
@@ -1178,14 +1220,19 @@ pub layer TriageExchange(runtime: view std.sync.Mutex<Runtime>): http.Exchange n
         if meta.route_id == R_OAUTH_AUTHORIZE {
             let q = std.text.from_utf8_lossy(req.query())
             let (st, body) = runtime.with { mut rt => handle_oauth_authorize_prompt(mut rt, principal, q, now_ms) }
-            return .Reply(json_response(st, body, cors).with_header("Cache-Control", "no-store"))
+            return .Reply(json_response(st, body, cors).with_header("Cache-Control", "no-store").with_header("Vary", "Accept, Authorization"))
         }
 
         if meta.route_id == R_OAUTH_AUTHORIZE_POST {
             let ct = req.header("Content-Type")
             let body = req_body_str(req)
+            let wants_json = prefers_json_response(req)
             let (st, loc_opt, resp_body) = runtime.with { mut rt => handle_oauth_authorize_decision(mut rt, principal, ct, body, now_ms) }
             if loc_opt is .Some(loc) {
+                if wants_json {
+                    let payload = std.json.encode(OAuthAuthorizeRedirect { redirect_to: loc })
+                    return .Reply(json_response(200u16, payload, cors).with_header("Cache-Control", "no-store").with_header("Vary", "Accept"))
+                }
                 return .Reply(http.Response.empty(st).with_header("Location", loc).with_header("Cache-Control", "no-store"))
             }
             return .Reply(json_response(st, resp_body, cors).with_header("Cache-Control", "no-store"))

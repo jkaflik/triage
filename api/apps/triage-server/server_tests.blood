@@ -271,16 +271,78 @@ test "MCP OAuth 2.1 Dynamic Client Registration, explicit consent, RFC 7636 S256
             let reg = std.json.decode<OAuthRegisterResponse>(body_str(r_reg))?
             assert reg.client_id.starts_with("triage_dcr_")
 
-            // 3. GET /oauth/authorize MUST NOT auto-redirect; returns explicit consent challenge
+            // 3. Browser GET /oauth/authorize (Accept: text/html, no Authorization) redirects to SPA consent UI;
+            //    programmatic unauthenticated GET still returns 401; authenticated GET returns consent challenge.
             let auth_url = "/oauth/authorize?response_type=code&client_id=${reg.client_id}&redirect_uri=http%3A%2F%2F127.0.0.1%3A43123%2Fcallback&code_challenge=${rfc_expected}&code_challenge_method=S256&state=a%26b"
+            let r_browser = srv.call(
+                http.TestReq.get(auth_url)
+                    .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+            )
+            assert r_browser.status == 302u16
+            let browser_loc = header_val(r_browser, "Location") ?? ""
+            assert browser_loc.starts_with("/#/oauth/authorize?")
+            assert browser_loc.contains("client_id=${reg.client_id}")
+            assert browser_loc.contains("state=a%26b")
+            assert header_val(r_browser, "Cache-Control") == .Some("no-store")
+
+            let r_unauth_api = srv.call(
+                http.TestReq.get(auth_url).header("Accept", "application/json")
+            )
+            assert r_unauth_api.status == 401u16
+
             let r_prompt = srv.call(
                 http.TestReq.get(auth_url)
+                    .header("Accept", "application/json")
                     .header("X-Auth-Request-User", "alice")
                     .header("X-Auth-Request-Groups", "triage-admins")
             )
             assert r_prompt.status == 200u16
             let consent = std.json.decode<OAuthConsentChallenge>(body_str(r_prompt))?
             assert consent.consent_nonce.starts_with("triage_consent_")
+
+            // 3b. SPA POST /oauth/authorize with Accept: application/json returns 200 { redirect_to } on deny
+            let r_prompt_deny = srv.call(
+                http.TestReq.get(auth_url)
+                    .header("Accept", "application/json")
+                    .header("X-Auth-Request-User", "alice")
+                    .header("X-Auth-Request-Groups", "triage-admins")
+            )
+            assert r_prompt_deny.status == 200u16
+            let consent_deny = std.json.decode<OAuthConsentChallenge>(body_str(r_prompt_deny))?
+            let r_deny_json = srv.call(
+                http.TestReq.post("/oauth/authorize")
+                    .header("Accept", "application/json")
+                    .header("X-Auth-Request-User", "alice")
+                    .header("X-Auth-Request-Groups", "triage-admins")
+                    .body_json("{\"consent_nonce\":\"${consent_deny.consent_nonce}\",\"decision\":\"deny\"}")
+            )
+            assert r_deny_json.status == 200u16
+            assert header_val(r_deny_json, "Cache-Control") == .Some("no-store")
+            let deny_redir = std.json.decode<OAuthAuthorizeRedirect>(body_str(r_deny_json))?
+            assert deny_redir.redirect_to.contains("error=access_denied")
+            assert deny_redir.redirect_to.contains("state=a%26b")
+
+            // 3c. SPA POST /oauth/authorize with Accept: application/json returns 200 { redirect_to } on approve too
+            let r_prompt_ok_json = srv.call(
+                http.TestReq.get(auth_url)
+                    .header("Accept", "application/json")
+                    .header("X-Auth-Request-User", "alice")
+                    .header("X-Auth-Request-Groups", "triage-admins")
+            )
+            assert r_prompt_ok_json.status == 200u16
+            let consent_ok_json = std.json.decode<OAuthConsentChallenge>(body_str(r_prompt_ok_json))?
+            let r_approve_json = srv.call(
+                http.TestReq.post("/oauth/authorize")
+                    .header("Accept", "application/json")
+                    .header("X-Auth-Request-User", "alice")
+                    .header("X-Auth-Request-Groups", "triage-admins")
+                    .body_json("{\"consent_nonce\":\"${consent_ok_json.consent_nonce}\",\"decision\":\"approve\"}")
+            )
+            assert r_approve_json.status == 200u16
+            assert header_val(r_approve_json, "Cache-Control") == .Some("no-store")
+            let ok_redir = std.json.decode<OAuthAuthorizeRedirect>(body_str(r_approve_json))?
+            assert ok_redir.redirect_to.contains("code=triage_code_")
+            assert ok_redir.redirect_to.contains("state=a%26b")
 
             // 4. POST /oauth/authorize with explicit approval from same user issues code + URL-encoded state
             let r_approve = srv.call(

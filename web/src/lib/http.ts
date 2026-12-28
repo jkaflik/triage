@@ -80,6 +80,7 @@ export class HttpTransport implements Transport {
 
   async send(req: ApiRequest) {
     const headers = await this.headers();
+    headers.Accept = "application/json";
     if (req.body !== undefined) headers["Content-Type"] = "application/json";
     if (req.idempotencyKey) headers["Idempotency-Key"] = req.idempotencyKey;
     let res: Response;
@@ -246,8 +247,16 @@ export class ApiClient {
 
   private unwrap<T>({ status, body }: { status: number; body: unknown }): T {
     if (status >= 200 && status < 300) return body as T;
-    const { error, message } = (body ?? {}) as { error?: string; message?: string };
+    const { error, message, error_description } = (body ?? {}) as {
+      error?: string;
+      message?: string;
+      error_description?: string;
+    };
     if (status === 401) this.onDenied(status);
-    throw new ApiError(status, error ?? "error", message ?? tStatic("http.statusError", { status: String(status) }));
+    throw new ApiError(
+      status,
+      error ?? "error",
+      message ?? error_description ?? tStatic("http.statusError", { status: String(status) }),
+    );
   }
 }

@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import type { ReactNode } from "react";
+import { useSyncExternalStore, type ReactNode } from "react";
 import { Toaster } from "sonner";
 import { Link, Redirect, Route, Router, Switch } from "wouter";
 import { useHashLocation } from "wouter/use-hash-location";
@@ -14,6 +14,7 @@ import { ContactsPage } from "@/pages/contacts";
 import { DestinationsPage } from "@/pages/destinations";
 import { IncidentPage } from "@/pages/incident";
 import { IncidentsPage } from "@/pages/incidents";
+import { extractOAuthAuthorizeQuery, OAuthAuthorizePage } from "@/pages/oauth-authorize";
 import { PathPage, PathsPage } from "@/pages/paths";
 import { RoutingPage } from "@/pages/routing";
 import { SignInPage } from "@/pages/sign-in";
@@ -54,9 +55,21 @@ function RequireAdmin({ children }: { children: ReactNode }) {
   );
 }
 
+function subscribeHash(callback: () => void) {
+  window.addEventListener("hashchange", callback);
+  return () => window.removeEventListener("hashchange", callback);
+}
+
+function getHash() {
+  return typeof window === "undefined" ? "" : window.location.hash;
+}
+
 function Screens() {
   const { state } = useSession();
   const { t } = useI18n();
+  const hash = useSyncExternalStore(subscribeHash, getHash, () => "");
+  const oauthQuery = extractOAuthAuthorizeQuery(hash);
+
   if (state.phase === "boot") {
     return (
       <div className="grid min-h-dvh place-items-center" role="status" aria-label={t("common.loading")}>
@@ -64,7 +77,19 @@ function Screens() {
       </div>
     );
   }
-  if (state.phase === "signin") return <SignInPage config={state.config} problem={state.problem} detail={state.detail} />;
+  if (state.phase === "signin") {
+    return (
+      <SignInPage
+        config={state.config}
+        problem={state.problem}
+        detail={state.detail}
+        oauthAuthorize={oauthQuery !== null && !state.manualSignOut}
+      />
+    );
+  }
+  if (oauthQuery !== null) {
+    return <OAuthAuthorizePage rawQuery={oauthQuery} />;
+  }
   return (
     <Shell>
       <Switch>

@@ -24,7 +24,7 @@ export type SignInProblem = "unreachable" | "expired" | "rejected" | "sso";
 
 export type SessionState =
   | { phase: "boot" }
-  | { phase: "signin"; config: AuthConfig | null; problem?: SignInProblem; detail?: string }
+  | { phase: "signin"; config: AuthConfig | null; problem?: SignInProblem; detail?: string; manualSignOut?: boolean }
   | { phase: "ready"; client: ApiClient; me: Principal; sessionId: string | null };
 
 interface SessionActions {
@@ -181,6 +181,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   const bootId = useRef(0);
   const lastConfigRef = useRef<AuthConfig | null>(null);
   const revalidatorRef = useRef<IdentityRevalidator | null>(null);
+  const suppressAutoSsoRef = useRef(false);
   const activeRef = useRef<{ sessionId: string | null; identity: string | null }>({
     sessionId: null,
     identity: null,
@@ -331,7 +332,12 @@ export function SessionProvider({ children }: { children: ReactNode }) {
         activeRef.current = { sessionId: null, identity: null };
         queryClient.clear();
         const isNew = Boolean(bearer) || isSsoReturn;
-        setState({ phase: "signin", config, problem: status === 403 || isNew ? "rejected" : saved ? "expired" : undefined });
+        setState({
+          phase: "signin",
+          config,
+          problem: status === 403 || isNew ? "rejected" : saved ? "expired" : undefined,
+          manualSignOut: suppressAutoSsoRef.current,
+        });
       }
     },
     [disposeRevalidator, queryClient],
@@ -352,6 +358,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       setBaseUrlState(nextBaseUrl);
       activeRef.current = { sessionId: null, identity: null };
       const nextCreds = readCredentials(apiOrigin(nextBaseUrl));
+      suppressAutoSsoRef.current = !nextCreds;
       // Immediately leave `"ready"` before clearing queries and re-bootstrapping so stale UI never renders.
       setState(nextStateForStorageChange(nextCreds, lastConfigRef.current));
       queryClient.clear();
@@ -365,11 +372,16 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     () => ({
       state,
       baseUrl,
-      signInWithToken: (token: string, remember: boolean) => boot({ token, remember }),
+      signInWithToken: (token: string, remember: boolean) => {
+        suppressAutoSsoRef.current = false;
+        return boot({ token, remember });
+      },
       signInWithSso: async () => {
+        suppressAutoSsoRef.current = false;
         if (state.phase === "signin" && state.config) await startSignIn(state.config, apiOrigin(baseUrl));
       },
       startDemo: () => {
+        suppressAutoSsoRef.current = false;
         sessionStorage.setItem(DEMO_KEY, "1");
         disposeRevalidator();
         activeRef.current = { sessionId: null, identity: null };
@@ -378,13 +390,14 @@ export function SessionProvider({ children }: { children: ReactNode }) {
         void boot();
       },
       signOut: () => {
+        suppressAutoSsoRef.current = true;
         sessionStorage.removeItem(DEMO_KEY);
         disposeRevalidator();
         clearCredentials();
         activeRef.current = { sessionId: null, identity: null };
         setState(nextStateForStorageChange(null, lastConfigRef.current));
         queryClient.clear();
-        if (window.location.search) window.history.replaceState(null, "", window.location.pathname);
+        if (window.location.search) window.history.replaceState(null, "", window.location.pathname + window.location.hash);
         void boot();
       },
       setBaseUrl: (url: string) => {

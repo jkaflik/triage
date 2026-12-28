@@ -1,6 +1,6 @@
 import { cn } from "cn";
 import { ChevronDownIcon, KeyRoundIcon, LogInIcon, PlayIcon, RefreshCwIcon } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { SwitchField, TextField } from "@/components/forms";
 import { Logo } from "@/components/shell";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -51,7 +51,17 @@ function LocaleToggle() {
   );
 }
 
-export function SignInPage({ config, problem, detail }: { config: AuthConfig | null; problem?: SignInProblem; detail?: string }) {
+export function SignInPage({
+  config,
+  problem,
+  detail,
+  oauthAuthorize = false,
+}: {
+  config: AuthConfig | null;
+  problem?: SignInProblem;
+  detail?: string;
+  oauthAuthorize?: boolean;
+}) {
   const { baseUrl, setBaseUrl, signInWithToken, signInWithSso, startDemo, retry } = useSession();
   const { t } = useI18n();
   const [token, setToken] = useState("");
@@ -60,9 +70,33 @@ export function SignInPage({ config, problem, detail }: { config: AuthConfig | n
   const [ssoError, setSsoError] = useState<string | null>(null);
   const [showTokenForm, setShowTokenForm] = useState(false);
   const [url, setUrl] = useState(baseUrl);
+  const autoSsoStarted = useRef(false);
 
   const ssoEnabled = Boolean(config?.enabled);
   const tokenFormOpen = !ssoEnabled || showTokenForm;
+
+  // When arriving from an MCP/OAuth `/oauth/authorize` browser redirect with OIDC enabled
+  // and no prior sign-in failure, immediately continue to the identity provider so the user
+  // lands straight back on the OAuth consent screen after signing in.
+  useEffect(() => {
+    if (!oauthAuthorize || !ssoEnabled || problem || autoSsoStarted.current) return;
+    autoSsoStarted.current = true;
+    setBusy("sso");
+    setSsoError(null);
+    void signInWithSso().catch((error: unknown) => {
+      setSsoError((error as Error).message);
+      setBusy(null);
+    });
+  }, [oauthAuthorize, ssoEnabled, problem, signInWithSso]);
+
+  if (oauthAuthorize && ssoEnabled && !problem && !ssoError && busy === "sso") {
+    return (
+      <main className="flex min-h-dvh flex-col items-center justify-center gap-3 bg-background px-6 text-sm text-muted-foreground" role="status">
+        <Spinner className="size-5" />
+        <span>{t("oauth.redirectingToSignIn")}</span>
+      </main>
+    );
+  }
   const notice = ssoError
     ? { title: t(PROBLEM_KEYS.sso.title), text: ssoError }
     : problem && {
