@@ -1,16 +1,46 @@
-# Triage
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/logo-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/logo-light.svg" />
+    <img src="docs/assets/logo-light.svg" alt="Triage" height="56" />
+  </picture>
+</p>
 
-Self-hosted, open-source incident response and escalation platform inspired by [incident.io](https://incident.io), built in [Blood](https://github.com/anomalyco/blood) with a native iOS app, Web console, MCP interface, and offline-capable Hardware SMS fallback.
+<p align="center">
+  <strong>Self-hosted, open-source incident response and escalation platform.</strong><br />
+  Inspired by <a href="https://incident.io">incident.io</a> — built in <a href="https://github.com/anomalyco/blood">Blood</a> with a native SwiftUI iOS app, React Web console, unified HTTP + MCP API, and offline-capable Hardware SMS fallback.
+</p>
+
+<p align="center">
+  <img src="docs/screenshots/hero.png" alt="Triage Web Console and Native iOS App" width="100%" />
+</p>
 
 ## Highlights
 
 - **Source-agnostic core (`SourceAdapter`)** — Normalizes incoming signals (`TRIGGER`, `UPDATE`, `CLEAR`, `SUPPRESS`) and drives two-way lifecycle callbacks (`on_ack`, `on_false_alarm`, `on_resolve`).
-  - Built-in adapters: **Prometheus Alertmanager** (v4 webhook, fingerprint deduplication, Silence management) and **Frigate NVR** (MQTT/HTTP correlation, optional alarm panel fail-safe cache, authenticated local camera snapshot/stream proxy).
-- **Configurable escalation engine** — Rule-based routing and multi-step escalation paths (`ios_push` → `ios_critical` → `hardware_sms`) with persistent schedules, crash-safe recovery, and automatic cancellation SMS on false alarms.
-- **Native iOS app (`ios/`)** — Direct APNs delivery (`time-sensitive` and Critical Alerts that bypass Silent/Focus modes), lock-screen actions, Live Activities, OIDC PKCE login, and local-only camera viewing.
+  - **Prometheus Alertmanager** — v4 webhook ingestion, fingerprint deduplication, Silence management, and integrated **PromQL chart & table context** queried directly against your local Prometheus.
+  - **Frigate NVR** — MQTT/HTTP event correlation, optional alarm panel fail-safe cache, and authenticated local camera snapshot/live MJPEG proxy.
+- **Configurable escalation engine** — Rule-based routing and multi-step escalation paths (`iOS Push` → `iOS Critical Alert` → `Hardware SMS`) with persistent schedules, crash-safe recovery, and automatic cancellation SMS on false alarms.
+- **Native iOS app (`ios/`)** — Direct APNs delivery (`time-sensitive` and Critical Alerts that bypass Silent/Focus modes), lock-screen actions, Live Activities, Swift Charts PromQL view, OIDC PKCE login, and local-only camera viewing.
 - **Offline Hardware SMS fallback** — Local LTE/2G gateway support (HTTP HiLink / AT modems) with two-way SMS ACK and hard `test_redirect_phone` drill isolation so critical alerts still reach responders when internet connectivity is down.
-- **Unified HTTP + MCP API with OIDC & OAuth 2.1 DCR** — Every business operation is registered once (`OperationRegistry`) and served over both `/api/*` and `/mcp` with identical validation, scopes, actor-scoped idempotency, and audit logging. Supports OIDC (verified via audited Go JWKS relay) and MCP OAuth 2.1 Dynamic Client Registration (RFC 9728 / RFC 8414 / RFC 7591 + PKCE S256).
+- **Unified HTTP + MCP API with OIDC & OAuth 2.1 DCR** — Every business operation is registered once (`OperationRegistry`) and served identically over `/api/*` and `/mcp` with shared validation, scopes, actor-scoped idempotency, and audit logging (RFC 9728 / RFC 8414 / RFC 7591 + PKCE S256).
 - **Privacy by design** — Outbound APNs and SMS payloads contain text only; camera snapshots and live streams never leave your private network.
+
+## Screenshots
+
+### Web Console
+
+| Incident Console | Alertmanager PromQL Chart |
+| :---: | :---: |
+| ![Incident Console](docs/screenshots/web-incidents.png) | ![Alertmanager PromQL Chart](docs/screenshots/web-incident-promql.png) |
+| **Frigate Security Incident & Local Camera** | **Escalation Paths** |
+| ![Frigate Security Incident](docs/screenshots/web-incident-frigate.png) | ![Escalation Paths](docs/screenshots/web-escalations.png) |
+
+### Native iOS App
+
+| Incident List | Alertmanager PromQL (Swift Charts) | Frigate Security & Camera |
+| :---: | :---: | :---: |
+| <img src="docs/screenshots/ios-incidents.png" alt="iOS Incident List" width="260" /> | <img src="docs/screenshots/ios-incident-promql.png" alt="iOS Alertmanager PromQL" width="260" /> | <img src="docs/screenshots/ios-incident-frigate.png" alt="iOS Frigate Incident" width="260" /> |
 
 ## Repository Structure
 
@@ -21,7 +51,9 @@ triage/
 ├── watchdog/      # External Dead Man's Switch monitor (Go)
 ├── web/           # Web management console (React 19 + Vite + Tailwind v4 + shadcn/ui)
 ├── ios/           # Native SwiftUI iOS application (SwiftPM packages + XcodeGen project)
-└── deploy/        # Generic Dockerfiles and Helm charts (triage + triage-watchdog)
+├── deploy/        # Generic Dockerfiles and Helm charts (triage + triage-watchdog)
+├── scripts/       # Reproducible tooling (including README screenshot generator)
+└── docs/          # Brand assets and generated README screenshots
 ```
 
 ## Development
@@ -65,6 +97,17 @@ swift test
 ```sh
 helm lint deploy/chart/triage
 helm lint deploy/chart/triage-watchdog
+```
+
+### Regenerating README Screenshots
+
+All screenshots are generated reproducibly against a local mock Triage server using synthetic data (no backend or private deployment required):
+
+```sh
+./scripts/generate-screenshots.sh          # Web + iOS Simulator + Hero composite
+./scripts/generate-screenshots.sh --web    # Web console only (requires Node 22+ and Chrome/Chromium)
+./scripts/generate-screenshots.sh --ios    # iOS Simulator only (requires Xcode and XcodeGen)
+./scripts/generate-screenshots.sh --hero   # Recompose hero.png from existing captures
 ```
 
 ## License

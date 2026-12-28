@@ -1,0 +1,991 @@
+#!/usr/bin/env node
+/**
+ * Shared local mock Triage API + static Web console server for reproducible README screenshots.
+ * Serves both the built Web UI (`web/dist`) and the exact JSON/SSE/media API used by Web & iOS,
+ * using strictly synthetic, generic open-source data (no private hosts, names, or credentials).
+ */
+import http from "node:http";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(__dirname, "../..");
+const WEB_DIST = path.join(REPO_ROOT, "web/dist");
+const ASSETS_DIR = path.join(__dirname, "assets");
+const OPERATIONS_JSON = path.join(REPO_ROOT, "web/src/demo/operations.json");
+
+const PORT = Number(process.env.MOCK_PORT || 0);
+const HOST = "127.0.0.1";
+
+const MIME = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "application/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".woff2": "font/woff2",
+  ".json": "application/json; charset=utf-8",
+};
+
+const frontEntranceJpg = fs.readFileSync(path.join(ASSETS_DIR, "front-entrance.jpg"));
+const drivewayJpg = fs.readFileSync(path.join(ASSETS_DIR, "driveway.jpg"));
+const operations = JSON.parse(fs.readFileSync(OPERATIONS_JSON, "utf8"));
+
+function buildDataset(now) {
+  const min = 60_000;
+  const hour = 3_600_000;
+  const day = 86_400_000;
+
+  const profiles = [
+    { owner_key: "jan.kowalski", actor: "jan.kowalski", display_name: "Jan Kowalski", avatar_data_url: "", updated_at_ms: now - 3 * day },
+    { owner_key: "anna.nowak", actor: "anna.nowak", display_name: "Anna Nowak", avatar_data_url: "", updated_at_ms: now - 8 * day },
+    { owner_key: "piotr.zielinski", actor: "piotr.zielinski", display_name: "Piotr Zieliński", avatar_data_url: "", updated_at_ms: now - 14 * day },
+  ];
+
+  const contacts = [
+    { id: "jan.kowalski", name: "Jan Kowalski", role: "Primary on-call", phone: "+15550100", push_enabled: true, sms_enabled: true, is_external: false },
+    { id: "anna.nowak", name: "Anna Nowak", role: "Secondary on-call", phone: "+15550101", push_enabled: true, sms_enabled: true, is_external: false },
+    { id: "piotr.zielinski", name: "Piotr Zieliński", role: "Facilities lead", phone: "+15550102", push_enabled: true, sms_enabled: true, is_external: false },
+    { id: "security-desk", name: "Security desk", role: "On-site responder", phone: "+15550110", push_enabled: false, sms_enabled: true, is_external: true },
+    { id: "neighbour-contact", name: "Next-door contact", role: "External contact", phone: "+15550111", push_enabled: false, sms_enabled: true, is_external: true },
+  ];
+
+  const groups = [
+    { id: "responders", name: "Responders", member_contact_ids: ["jan.kowalski", "anna.nowak"] },
+    { id: "on-site-help", name: "On-site help", member_contact_ids: ["security-desk", "neighbour-contact"] },
+  ];
+
+  const templates = [
+    { id: "push-standard", name: "Standard push", channel: "IosPush", title_template: "[{{severity}}] {{title}}", body_template: "{{summary}} Open Triage to respond.", max_length: 240 },
+    { id: "push-critical", name: "Critical push", channel: "IosCritical", title_template: "Unacknowledged: {{title}}", body_template: "{{summary}} Repeats until acknowledged.", max_length: 240 },
+    { id: "sms-page", name: "SMS escalation", channel: "HardwareSms", title_template: "", body_template: "TRIAGE {{severity}}: {{title}}. {{summary}} Ref {{incident_id}}", max_length: 320 },
+    { id: "sms-help", name: "SMS to on-site help", channel: "HardwareSms", title_template: "", body_template: "Please check the site: {{title}} ({{attr.camera}}). You will receive a follow-up SMS if cancelled.", max_length: 320 },
+    { id: "sms-cancel", name: "SMS false alarm", channel: "HardwareSms", title_template: "", body_template: "FALSE ALARM: {{title}}. No action needed, thank you.", max_length: 160 },
+  ];
+
+  const escalationPaths = [
+    {
+      id: "site-security",
+      name: "Site security",
+      description: "Immediate push, Critical Alert bypass at +60s, then offline Hardware SMS.",
+      steps: [
+        { step_index: 0, delay_sec: 0, channel: "IosPush", template_id: "push-standard", target_contact_ids: ["jan.kowalski"], target_group_ids: [], on_delivery_error: "AdvanceImmediately" },
+        { step_index: 1, delay_sec: 60, channel: "IosCritical", template_id: "push-critical", target_contact_ids: [], target_group_ids: ["responders"], on_delivery_error: "AdvanceImmediately" },
+        { step_index: 2, delay_sec: 180, channel: "HardwareSms", template_id: "sms-page", cancel_template_id: "sms-cancel", destination_id: "sms-primary", target_contact_ids: [], target_group_ids: ["responders"], on_delivery_error: "AdvanceImmediately" },
+        { step_index: 3, delay_sec: 480, channel: "HardwareSms", template_id: "sms-help", cancel_template_id: "sms-cancel", destination_id: "sms-primary", target_contact_ids: [], target_group_ids: ["on-site-help"], on_delivery_error: "WaitNormal", repeat_every_sec: 900 },
+      ],
+    },
+    {
+      id: "infrastructure",
+      name: "Infrastructure",
+      description: "Production monitoring alerts with delayed Hardware SMS fallback.",
+      steps: [
+        { step_index: 0, delay_sec: 0, channel: "IosPush", template_id: "push-standard", target_contact_ids: ["jan.kowalski"], target_group_ids: [], on_delivery_error: "AdvanceImmediately" },
+        { step_index: 1, delay_sec: 300, channel: "IosCritical", template_id: "push-critical", target_contact_ids: [], target_group_ids: ["responders"], on_delivery_error: "AdvanceImmediately" },
+        { step_index: 2, delay_sec: 900, channel: "HardwareSms", template_id: "sms-page", destination_id: "sms-primary", target_contact_ids: ["anna.nowak"], target_group_ids: [], on_delivery_error: "WaitNormal" },
+      ],
+    },
+    {
+      id: "daytime-notice",
+      name: "Daytime notice",
+      description: "Single quiet push for non-urgent daytime events.",
+      steps: [
+        { step_index: 0, delay_sec: 0, channel: "IosPush", template_id: "push-standard", target_contact_ids: ["piotr.zielinski"], target_group_ids: [], on_delivery_error: "WaitNormal" },
+      ],
+    },
+  ];
+
+  const routingRules = [
+    { id: "person-at-night", name: "Person on site at night", priority: 10, enabled: true, source_type: "frigate", min_severity: "High", conditions: [{ key: "label", op: "Equals", value: "person", values: [] }, { key: "camera", op: "InList", value: "", values: ["front-entrance", "driveway", "loading-dock"] }], time_window: { start_minute: 1260, end_minute: 360 }, escalation_path_id: "site-security", grace_window_sec: 30, requires_ack: true, auto_resolve_on_clear: true },
+    { id: "critical-anything", name: "Any critical signal", priority: 20, enabled: true, source_type: "", min_severity: "Critical", conditions: [], escalation_path_id: "site-security", grace_window_sec: 0, requires_ack: true, auto_resolve_on_clear: true },
+    { id: "monitoring", name: "Monitoring alerts", priority: 50, enabled: true, source_type: "alertmanager", min_severity: "Warning", conditions: [], escalation_path_id: "infrastructure", grace_window_sec: 0, requires_ack: true, auto_resolve_on_clear: false },
+    { id: "camera-daytime", name: "Camera activity by day", priority: 80, enabled: true, source_type: "frigate", conditions: [], escalation_path_id: "daytime-notice", grace_window_sec: 60, requires_ack: false, auto_resolve_on_clear: true },
+  ];
+
+  const devices = [
+    { id: "dev-jan-iphone", contact_id: "jan.kowalski", name: "Jan's iPhone", platform: "ios", environment: "production", critical_alerts_enabled: true, live_activities_enabled: true, registered_at_ms: now - 40 * day, last_seen_at_ms: now - 2 * min },
+    { id: "dev-anna-iphone", contact_id: "anna.nowak", name: "Anna's iPhone", platform: "ios", environment: "production", critical_alerts_enabled: true, live_activities_enabled: true, registered_at_ms: now - 31 * day, last_seen_at_ms: now - 18 * min },
+  ];
+
+  const destinations = [
+    {
+      id: "sms-primary",
+      kind: "hardware_sms",
+      name: "Primary LTE SMS gateway",
+      enabled: true,
+      sms: {
+        mode: "hilink",
+        gateway_url: "http://192.0.2.1",
+        test_redirect_phone: "+15550199",
+        test_prefix: "[TEST] ",
+        auth_username: "admin",
+        has_auth_secret: true,
+        auth_header: "Authorization",
+        from_number: "",
+        device_path: "",
+        baud_rate: 115200,
+      },
+      updated_at_ms: now - 12 * day,
+      effective_test_redirect_configured: true,
+    },
+  ];
+
+  const sources = [
+    {
+      source_type: "alertmanager",
+      source_id: "default",
+      enabled: true,
+      config: {
+        alertmanager_url: "http://alertmanager.monitoring.svc.cluster.local:9093",
+        prometheus_url: "http://prometheus.monitoring.svc.cluster.local:9090",
+        troubleshoot_url_template: "https://runbooks.example.com/alerts/{{alertname}}",
+      },
+      updated_at_ms: now - 4 * day,
+    },
+    {
+      source_type: "frigate",
+      source_id: "default",
+      enabled: true,
+      config: {
+        frigate_url: "http://frigate.security.svc.cluster.local:5000",
+        mqtt_broker: "mqtt://mosquitto.security.svc.cluster.local:1883",
+        mqtt_topic_prefix: "frigate",
+        correlation_scope: "camera",
+        grace_window_sec: 30,
+      },
+      updated_at_ms: now - 6 * day,
+    },
+  ];
+
+  const sourceHealth = [
+    { source_type: "alertmanager", source_id: "default", healthy: true, message: "Webhook active · Prometheus 3.16 connected", last_signal_at_ms: now - 3 * min },
+    { source_type: "frigate", source_id: "default", healthy: true, message: "MQTT subscribed · 3 cameras reachable", last_signal_at_ms: now - 1 * min },
+  ];
+
+  const diskExpr = '100 - (node_filesystem_avail_bytes{mountpoint="/var/lib/postgresql"} / node_filesystem_size_bytes{mountpoint="/var/lib/postgresql"}) * 100';
+  const latencyExpr = 'histogram_quantile(0.99, sum by (le, service) (rate(http_request_duration_seconds_bucket{service="checkout-api"}[5m]))) * 1000';
+  const upsExpr = 'nut_battery_charge_percent{ups="rack-primary"}';
+
+  const incidents = [
+    {
+      id: "inc_front_entrance",
+      source_type: "frigate",
+      source_id: "default",
+      correlation_key: "frigate:front-entrance",
+      title: "Person at front entrance",
+      summary: "Person detected near the front door while armed away (confidence 94%).",
+      severity: "Critical",
+      status: "New",
+      activity_state: "Live",
+      requires_ack: true,
+      is_test: false,
+      dry_run: false,
+      auto_resolve_on_clear: true,
+      time_scale: 1,
+      escalation_path_id: "site-security",
+      routing_rule_id: "person-at-night",
+      grace_until_ms: null,
+      attributes: {
+        camera: "front-entrance",
+        cameras: "front-entrance, driveway",
+        label: "person",
+        zones: "porch, walkway",
+        score: "0.94",
+        alarm_state: "armed_away",
+      },
+      evidence_refs: [
+        { kind: "camera_snapshot", id: "evt-20417", label: "Front entrance", local_path: "/sources/frigate/events/evt-20417/snapshot.jpg" },
+        { kind: "camera_snapshot", id: "evt-20418", label: "Driveway", local_path: "/sources/frigate/events/evt-20418/snapshot.jpg" },
+        { kind: "camera_live", id: "front-entrance", label: "Front entrance LIVE", local_path: "/sources/frigate/cameras/front-entrance/stream" },
+      ],
+      signal_count: 3,
+      created_at_ms: now - 2 * min - 15_000,
+      updated_at_ms: now - 35_000,
+      last_signal_at_ms: now - 35_000,
+      acked_at_ms: null,
+      acked_by: null,
+      closed_at_ms: null,
+      closed_by: null,
+    },
+    {
+      id: "inc_disk_pressure",
+      source_type: "alertmanager",
+      source_id: "default",
+      correlation_key: "alertmanager:disk-prod-db-02",
+      title: "Filesystem 93% full on prod-db-02",
+      summary: "PostgreSQL data volume on prod-db-02 exceeded the 90% critical threshold.",
+      severity: "High",
+      status: "Acked",
+      activity_state: "Live",
+      requires_ack: true,
+      is_test: false,
+      dry_run: false,
+      auto_resolve_on_clear: false,
+      time_scale: 1,
+      escalation_path_id: "infrastructure",
+      routing_rule_id: "monitoring",
+      grace_until_ms: null,
+      attributes: {
+        alertname: "NodeFilesystemAlmostOutOfSpace",
+        instance: "prod-db-02.example.com",
+        namespace: "databases",
+        mountpoint: "/var/lib/postgresql",
+        severity: "high",
+        expr: diskExpr,
+        generator_url: `https://prometheus.example.com/graph?g0.expr=${encodeURIComponent(diskExpr)}&g0.tab=0`,
+      },
+      evidence_refs: [],
+      signal_count: 4,
+      created_at_ms: now - 26 * min,
+      updated_at_ms: now - 6 * min,
+      last_signal_at_ms: now - 6 * min,
+      acked_at_ms: now - 21 * min,
+      acked_by: "jan.kowalski",
+      closed_at_ms: null,
+      closed_by: null,
+    },
+    {
+      id: "inc_api_latency",
+      source_type: "alertmanager",
+      source_id: "default",
+      correlation_key: "alertmanager:checkout-latency",
+      title: "Checkout API p99 latency above 800ms",
+      summary: "Sustained p99 latency spike on checkout-api in eu-west-1 for 5m.",
+      severity: "Warning",
+      status: "New",
+      activity_state: "Live",
+      requires_ack: true,
+      is_test: false,
+      dry_run: false,
+      auto_resolve_on_clear: true,
+      time_scale: 1,
+      escalation_path_id: "infrastructure",
+      routing_rule_id: "monitoring",
+      grace_until_ms: null,
+      attributes: {
+        alertname: "CheckoutApiHighLatency",
+        service: "checkout-api",
+        region: "eu-west-1",
+        severity: "warning",
+        expr: latencyExpr,
+        generator_url: `https://prometheus.example.com/graph?g0.expr=${encodeURIComponent(latencyExpr)}&g0.tab=0`,
+      },
+      evidence_refs: [],
+      signal_count: 2,
+      created_at_ms: now - 8 * min,
+      updated_at_ms: now - 2 * min,
+      last_signal_at_ms: now - 2 * min,
+      acked_at_ms: null,
+      acked_by: null,
+      closed_at_ms: null,
+      closed_by: null,
+    },
+    {
+      id: "inc_ups_battery",
+      source_type: "alertmanager",
+      source_id: "default",
+      correlation_key: "alertmanager:ups-battery",
+      title: "Rack UPS switched to battery power",
+      summary: "Mains power briefly dropped; utility power restored after 4 minutes.",
+      severity: "High",
+      status: "Resolved",
+      activity_state: "Quiet",
+      requires_ack: true,
+      is_test: false,
+      dry_run: false,
+      auto_resolve_on_clear: true,
+      time_scale: 1,
+      escalation_path_id: "infrastructure",
+      routing_rule_id: "monitoring",
+      grace_until_ms: null,
+      attributes: {
+        alertname: "UpsOnBattery",
+        ups: "rack-primary",
+        severity: "high",
+        expr: upsExpr,
+        generator_url: `https://prometheus.example.com/graph?g0.expr=${encodeURIComponent(upsExpr)}&g0.tab=0`,
+      },
+      evidence_refs: [],
+      signal_count: 2,
+      created_at_ms: now - 58 * min,
+      updated_at_ms: now - 52 * min,
+      last_signal_at_ms: now - 54 * min,
+      acked_at_ms: now - 56 * min,
+      acked_by: "jan.kowalski",
+      closed_at_ms: now - 52 * min,
+      closed_by: "jan.kowalski",
+    },
+    {
+      id: "inc_loading_dock",
+      source_type: "frigate",
+      source_id: "default",
+      correlation_key: "frigate:loading-dock",
+      title: "Person at loading dock",
+      summary: "Scheduled parcel delivery confirmed as false alarm; cancellation SMS sent.",
+      severity: "High",
+      status: "FalseAlarm",
+      activity_state: "Quiet",
+      requires_ack: true,
+      is_test: false,
+      dry_run: false,
+      auto_resolve_on_clear: true,
+      time_scale: 1,
+      escalation_path_id: "site-security",
+      routing_rule_id: "person-at-night",
+      grace_until_ms: null,
+      attributes: {
+        camera: "loading-dock",
+        label: "person",
+        zones: "loading-dock",
+        score: "0.91",
+      },
+      evidence_refs: [
+        { kind: "camera_snapshot", id: "evt-20418", label: "Loading dock", local_path: "/sources/frigate/events/evt-20418/snapshot.jpg" },
+      ],
+      signal_count: 2,
+      created_at_ms: now - 3 * hour - 12 * min,
+      updated_at_ms: now - 3 * hour - 8 * min,
+      last_signal_at_ms: now - 3 * hour - 10 * min,
+      acked_at_ms: now - 3 * hour - 9 * min,
+      acked_by: "anna.nowak",
+      closed_at_ms: now - 3 * hour - 8 * min,
+      closed_by: "anna.nowak",
+    },
+  ];
+
+  // Wire contract: EscalationRun { id, incident_id, escalation_path_id, status, current_step_index, next_step_due_at_ms, started_at_ms, updated_at_ms }
+  const escalationRuns = {
+    inc_front_entrance: {
+      id: "run_front_entrance",
+      incident_id: "inc_front_entrance",
+      escalation_path_id: "site-security",
+      status: "Active",
+      current_step_index: 2,
+      next_step_due_at_ms: now + 45_000,
+      started_at_ms: now - 2 * min - 15_000,
+      updated_at_ms: now - 1 * min - 15_000,
+    },
+    inc_disk_pressure: {
+      id: "run_disk_pressure",
+      incident_id: "inc_disk_pressure",
+      escalation_path_id: "infrastructure",
+      status: "Acked",
+      current_step_index: 1,
+      next_step_due_at_ms: null,
+      started_at_ms: now - 26 * min,
+      updated_at_ms: now - 21 * min,
+    },
+    inc_api_latency: {
+      id: "run_api_latency",
+      incident_id: "inc_api_latency",
+      escalation_path_id: "infrastructure",
+      status: "Active",
+      current_step_index: 1,
+      next_step_due_at_ms: now + 2 * min + 15_000,
+      started_at_ms: now - 8 * min,
+      updated_at_ms: now - 8 * min + 700,
+    },
+    inc_ups_battery: {
+      id: "run_ups_battery",
+      incident_id: "inc_ups_battery",
+      escalation_path_id: "infrastructure",
+      status: "Completed",
+      current_step_index: 1,
+      next_step_due_at_ms: null,
+      started_at_ms: now - 58 * min,
+      updated_at_ms: now - 52 * min,
+    },
+    inc_loading_dock: {
+      id: "run_loading_dock",
+      incident_id: "inc_loading_dock",
+      escalation_path_id: "site-security",
+      status: "Cancelled",
+      current_step_index: 2,
+      next_step_due_at_ms: null,
+      started_at_ms: now - 3 * hour - 12 * min,
+      updated_at_ms: now - 3 * hour - 8 * min,
+    },
+  };
+
+  // Wire contract: DeliveryAttempt { id, incident_id, escalation_run_id, step_index, channel, contact_id, destination, template_id, cancel_template_id, is_cancel, status, rendered_text, error_message, created_at_ms }
+  const deliveryAttempts = {
+    inc_front_entrance: [
+      {
+        id: "del_1",
+        incident_id: "inc_front_entrance",
+        escalation_run_id: "run_front_entrance",
+        step_index: 0,
+        channel: "IosPush",
+        contact_id: "jan.kowalski",
+        destination: "Jan's iPhone",
+        template_id: "push-standard",
+        cancel_template_id: null,
+        is_cancel: false,
+        status: "Sent",
+        rendered_text: "[Critical] Person at front entrance — Open Triage to respond.",
+        error_message: "",
+        created_at_ms: now - 2 * min - 14_000,
+      },
+      {
+        id: "del_2",
+        incident_id: "inc_front_entrance",
+        escalation_run_id: "run_front_entrance",
+        step_index: 1,
+        channel: "IosCritical",
+        contact_id: "jan.kowalski",
+        destination: "Jan's iPhone",
+        template_id: "push-critical",
+        cancel_template_id: null,
+        is_cancel: false,
+        status: "Sent",
+        rendered_text: "Unacknowledged: Person at front entrance — Repeats until acknowledged.",
+        error_message: "",
+        created_at_ms: now - 1 * min - 15_000,
+      },
+      {
+        id: "del_3",
+        incident_id: "inc_front_entrance",
+        escalation_run_id: "run_front_entrance",
+        step_index: 1,
+        channel: "IosCritical",
+        contact_id: "anna.nowak",
+        destination: "Anna's iPhone",
+        template_id: "push-critical",
+        cancel_template_id: null,
+        is_cancel: false,
+        status: "Sent",
+        rendered_text: "Unacknowledged: Person at front entrance — Repeats until acknowledged.",
+        error_message: "",
+        created_at_ms: now - 1 * min - 15_000,
+      },
+    ],
+    inc_disk_pressure: [
+      {
+        id: "del_4",
+        incident_id: "inc_disk_pressure",
+        escalation_run_id: "run_disk_pressure",
+        step_index: 0,
+        channel: "IosPush",
+        contact_id: "jan.kowalski",
+        destination: "Jan's iPhone",
+        template_id: "push-standard",
+        cancel_template_id: null,
+        is_cancel: false,
+        status: "Sent",
+        rendered_text: "[High] Filesystem 93% full on prod-db-02 — Open Triage to respond.",
+        error_message: "",
+        created_at_ms: now - 26 * min + 800,
+      },
+    ],
+    inc_api_latency: [
+      {
+        id: "del_5",
+        incident_id: "inc_api_latency",
+        escalation_run_id: "run_api_latency",
+        step_index: 0,
+        channel: "IosPush",
+        contact_id: "jan.kowalski",
+        destination: "Jan's iPhone",
+        template_id: "push-standard",
+        cancel_template_id: null,
+        is_cancel: false,
+        status: "Sent",
+        rendered_text: "[Warning] Checkout API p99 latency above 800ms — Open Triage to respond.",
+        error_message: "",
+        created_at_ms: now - 8 * min + 700,
+      },
+    ],
+    inc_loading_dock: [
+      {
+        id: "del_6",
+        incident_id: "inc_loading_dock",
+        escalation_run_id: "run_loading_dock",
+        step_index: 2,
+        channel: "HardwareSms",
+        contact_id: "security-desk",
+        destination: "+15550110",
+        template_id: "sms-cancel",
+        cancel_template_id: null,
+        is_cancel: true,
+        status: "Sent",
+        rendered_text: "FALSE ALARM: Person at loading dock. No action needed, thank you.",
+        error_message: "",
+        created_at_ms: now - 3 * hour - 8 * min + 1400,
+      },
+    ],
+  };
+
+  // Wire contract: IncidentEvent { id, incident_id, event_type, actor, message, payload_json, created_at_ms }
+  const timelines = {
+    inc_front_entrance: [
+      {
+        id: "ev_1",
+        incident_id: "inc_front_entrance",
+        event_type: "incident_created",
+        actor: "frigate/default",
+        message: "Person detected on front-entrance (score 0.94, zone: porch)",
+        payload_json: JSON.stringify({ summary: "Person detected near the front door while armed away (confidence 94%)." }),
+        created_at_ms: now - 2 * min - 15_000,
+      },
+      {
+        id: "ev_2",
+        incident_id: "inc_front_entrance",
+        event_type: "escalation_step_executed",
+        actor: "escalation",
+        message: "Step 1 executed via IosPush",
+        payload_json: JSON.stringify({ step_index: 0, channel: "IosPush", failed: false }),
+        created_at_ms: now - 2 * min - 14_000,
+      },
+      {
+        id: "ev_3",
+        incident_id: "inc_front_entrance",
+        event_type: "signal_update",
+        actor: "frigate/default",
+        message: "Person still present near front entrance; snapshot updated",
+        payload_json: "{}",
+        created_at_ms: now - 1 * min - 30_000,
+      },
+      {
+        id: "ev_4",
+        incident_id: "inc_front_entrance",
+        event_type: "escalation_step_executed",
+        actor: "escalation",
+        message: "Step 2 executed via IosCritical",
+        payload_json: JSON.stringify({ step_index: 1, channel: "IosCritical", failed: false }),
+        created_at_ms: now - 1 * min - 15_000,
+      },
+      {
+        id: "ev_5",
+        incident_id: "inc_front_entrance",
+        event_type: "signal_update",
+        actor: "frigate/default",
+        message: "Correlated activity on secondary camera driveway",
+        payload_json: "{}",
+        created_at_ms: now - 35_000,
+      },
+    ],
+    inc_disk_pressure: [
+      {
+        id: "ev_10",
+        incident_id: "inc_disk_pressure",
+        event_type: "incident_created",
+        actor: "alertmanager/default",
+        message: "NodeFilesystemAlmostOutOfSpace firing on prod-db-02.example.com",
+        payload_json: JSON.stringify({ summary: "PostgreSQL data volume on prod-db-02 exceeded the 90% critical threshold." }),
+        created_at_ms: now - 26 * min,
+      },
+      {
+        id: "ev_11",
+        incident_id: "inc_disk_pressure",
+        event_type: "escalation_step_executed",
+        actor: "escalation",
+        message: "Step 1 executed via IosPush",
+        payload_json: JSON.stringify({ step_index: 0, channel: "IosPush", failed: false }),
+        created_at_ms: now - 26 * min + 800,
+      },
+      {
+        id: "ev_12",
+        incident_id: "inc_disk_pressure",
+        event_type: "incident_acked",
+        actor: "jan.kowalski",
+        message: "Acknowledged by jan.kowalski",
+        payload_json: "{}",
+        created_at_ms: now - 21 * min,
+      },
+      {
+        id: "ev_13",
+        incident_id: "inc_disk_pressure",
+        event_type: "operator_note",
+        actor: "jan.kowalski",
+        message: "Paused bulk backfill job and triggered pg_archivecleanup; usage stabilizing at 93.4%.",
+        payload_json: "{}",
+        created_at_ms: now - 11 * min,
+      },
+    ],
+    inc_api_latency: [
+      {
+        id: "ev_20",
+        incident_id: "inc_api_latency",
+        event_type: "incident_created",
+        actor: "alertmanager/default",
+        message: "CheckoutApiHighLatency firing (p99 = 842ms)",
+        payload_json: JSON.stringify({ summary: "Sustained p99 latency spike on checkout-api in eu-west-1 for 5m." }),
+        created_at_ms: now - 8 * min,
+      },
+      {
+        id: "ev_21",
+        incident_id: "inc_api_latency",
+        event_type: "escalation_step_executed",
+        actor: "escalation",
+        message: "Step 1 executed via IosPush",
+        payload_json: JSON.stringify({ step_index: 0, channel: "IosPush", failed: false }),
+        created_at_ms: now - 8 * min + 700,
+      },
+    ],
+    inc_ups_battery: [
+      {
+        id: "ev_30",
+        incident_id: "inc_ups_battery",
+        event_type: "incident_created",
+        actor: "alertmanager/default",
+        message: "UpsOnBattery firing (rack-primary)",
+        payload_json: "{}",
+        created_at_ms: now - 58 * min,
+      },
+      {
+        id: "ev_31",
+        incident_id: "inc_ups_battery",
+        event_type: "incident_acked",
+        actor: "jan.kowalski",
+        message: "Acknowledged by jan.kowalski",
+        payload_json: "{}",
+        created_at_ms: now - 56 * min,
+      },
+      {
+        id: "ev_32",
+        incident_id: "inc_ups_battery",
+        event_type: "incident_resolved",
+        actor: "jan.kowalski",
+        message: "Resolved by jan.kowalski: Mains power restored; battery charging back to 100%",
+        payload_json: "{}",
+        created_at_ms: now - 52 * min,
+      },
+    ],
+    inc_loading_dock: [
+      {
+        id: "ev_40",
+        incident_id: "inc_loading_dock",
+        event_type: "incident_created",
+        actor: "frigate/default",
+        message: "Person detected on loading-dock (score 0.91)",
+        payload_json: "{}",
+        created_at_ms: now - 3 * hour - 12 * min,
+      },
+      {
+        id: "ev_41",
+        incident_id: "inc_loading_dock",
+        event_type: "incident_false_alarm",
+        actor: "anna.nowak",
+        message: "Marked as false alarm by anna.nowak: Scheduled parcel delivery",
+        payload_json: "{}",
+        created_at_ms: now - 3 * hour - 8 * min,
+      },
+      {
+        id: "ev_42",
+        incident_id: "inc_loading_dock",
+        event_type: "false_alarm_cancels_dispatched",
+        actor: "escalation",
+        message: "Sent 1 Hardware SMS cancellation",
+        payload_json: "{}",
+        created_at_ms: now - 3 * hour - 8 * min + 1400,
+      },
+    ],
+  };
+
+  function makePromqlResponse(incident, range = "1h") {
+    const durMap = { "15m": 900, "1h": 3600, "6h": 21600, "24h": 86400 };
+    const stepMap = { "15m": 15, "1h": 60, "6h": 300, "24h": 900 };
+    const validRange = durMap[range] ? range : "1h";
+    const durSec = durMap[validRange];
+    const stepSec = stepMap[validRange];
+    const nowSec = Math.floor(now / 1000);
+    const isClosed = incident.status === "Resolved" || incident.status === "FalseAlarm";
+    const endSec = isClosed && incident.closed_at_ms ? Math.min(nowSec, Math.floor(incident.closed_at_ms / 1000) + 300) : nowSec;
+    const startSec = endSec - durSec;
+
+    const buildSeries = (defs) => {
+      const series = defs.map((def, idx) => {
+        const points = [];
+        const total = Math.max(2, Math.floor((endSec - startSec) / stepSec));
+        for (let i = 0; i <= total; i++) {
+          const ts = startSec + i * stepSec;
+          const frac = i / total;
+          const val = Math.round(def.fn(frac, i) * 100) / 100;
+          points.push({ ts_ms: ts * 1000, value: val });
+        }
+        const latest = points[points.length - 1];
+        return {
+          id: String(idx),
+          label: def.label,
+          metric: def.metric,
+          matched_incident: def.matched,
+          match_score: def.matched ? 10 : 0,
+          latest_value: latest.value,
+          latest_at_ms: latest.ts_ms,
+          points,
+        };
+      });
+      const instant = series.map((s) => ({
+        label: s.label,
+        metric: s.metric,
+        matched_incident: s.matched_incident,
+        match_score: s.match_score,
+        value: s.latest_value,
+        timestamp_ms: s.latest_at_ms,
+      }));
+      return {
+        ok: true,
+        configured: true,
+        incident_id: incident.id,
+        expr: incident.attributes.expr || "",
+        generator_url: incident.attributes.generator_url || "",
+        range: validRange,
+        window_mode: isClosed ? "frozen" : "live",
+        start_ms: startSec * 1000,
+        end_ms: endSec * 1000,
+        step_sec: stepSec,
+        opened_at_ms: incident.created_at_ms,
+        resolved_at_ms: incident.closed_at_ms ?? null,
+        truncated_series: 0,
+        series,
+        instant,
+        error: "",
+      };
+    };
+
+    if (incident.id === "inc_disk_pressure") {
+      return buildSeries([
+        {
+          label: "prod-db-02 · /var/lib/postgresql",
+          metric: { instance: "prod-db-02.example.com", mountpoint: "/var/lib/postgresql" },
+          matched: true,
+          fn: (f) => {
+            const ramp = f < 0.45 ? 81.2 + f * 15.5 : 88.2 + Math.pow((f - 0.45) / 0.55, 0.75) * 5.2;
+            const wave = Math.sin(f * 19) * 0.25 + Math.cos(f * 7) * 0.15;
+            return Math.min(93.8, ramp + wave);
+          },
+        },
+        {
+          label: "prod-db-01 · /var/lib/postgresql",
+          metric: { instance: "prod-db-01.example.com", mountpoint: "/var/lib/postgresql" },
+          matched: false,
+          fn: (f) => 68.4 + f * 1.1 + Math.sin(f * 13 + 1.2) * 0.4,
+        },
+        {
+          label: "prod-db-03 · /var/lib/postgresql",
+          metric: { instance: "prod-db-03.example.com", mountpoint: "/var/lib/postgresql" },
+          matched: false,
+          fn: (f) => 62.1 + f * 0.6 + Math.cos(f * 11 + 0.4) * 0.35,
+        },
+      ]);
+    }
+
+    return buildSeries([
+      {
+        label: "checkout-api · eu-west-1",
+        metric: { service: "checkout-api", region: "eu-west-1" },
+        matched: true,
+        fn: (f) => (f < 0.72 ? 210 + Math.sin(f * 18) * 18 : 240 + ((f - 0.72) / 0.28) * 630 + Math.sin(f * 31) * 25),
+      },
+      {
+        label: "checkout-api · us-east-1",
+        metric: { service: "checkout-api", region: "us-east-1" },
+        matched: false,
+        fn: (f) => 195 + Math.cos(f * 14) * 14,
+      },
+    ]);
+  }
+
+  return {
+    me: {
+      actor: "jan.kowalski",
+      email: "jan.kowalski@example.com",
+      groups: ["triage-admins"],
+      scopes: ["Admin"],
+      role: "admin",
+      auth_method: "api_token",
+      profile: profiles[0],
+      eligible_contacts: contacts.filter((c) => !c.is_external),
+      watchdog: null,
+    },
+    profiles,
+    contacts,
+    groups,
+    templates,
+    escalationPaths,
+    routingRules,
+    devices,
+    destinations,
+    sources,
+    sourceHealth,
+    incidents,
+    escalationRuns,
+    deliveryAttempts,
+    timelines,
+    makePromqlResponse,
+    smsStatus: {
+      configured: true,
+      mode: "hilink",
+      healthy: true,
+      signal_strength: 86,
+      network_name: "LTE Home Carrier",
+      sim_status: "ready",
+      last_checked_at_ms: now - 25_000,
+    },
+    audit: [
+      { id: "aud_1", operation_id: "incidents_ack", actor: "jan.kowalski", target: "inc_disk_pressure", result: "ok", idempotency_key: "idem-01", created_at_ms: now - 21 * min },
+      { id: "aud_2", operation_id: "incidents_mark_false_alarm", actor: "anna.nowak", target: "inc_loading_dock", result: "ok", idempotency_key: "idem-02", created_at_ms: now - 3 * hour - 8 * min },
+    ],
+  };
+}
+
+let data = buildDataset(Date.now());
+
+function sendJson(res, status, payload) {
+  const body = JSON.stringify(payload);
+  res.writeHead(status, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Cache-Control": "no-store",
+    "Content-Length": Buffer.byteLength(body),
+  });
+  res.end(body);
+}
+
+const server = http.createServer((req, res) => {
+  const url = new URL(req.url || "/", `http://${HOST}`);
+  const p = url.pathname;
+
+  if (p === "/__mock/reset-clock" && req.method === "POST") {
+    data = buildDataset(Date.now());
+    return sendJson(res, 200, { ok: true });
+  }
+  if (p === "/healthz") return sendJson(res, 200, { status: "ok" });
+  if (p === "/api/auth/config") return sendJson(res, 200, { oidc_enabled: false, api_token_enabled: true });
+  if (p === "/api/auth/me") return sendJson(res, 200, data.me);
+  if (p === "/api/profile") return sendJson(res, 200, data.profiles[0]);
+  if (p === "/api/profiles") return sendJson(res, 200, data.profiles);
+  if (p === "/api/contacts") return sendJson(res, 200, data.contacts);
+  if (p === "/api/contact-groups" || p === "/api/groups") return sendJson(res, 200, data.groups);
+  if (p === "/api/templates") return sendJson(res, 200, data.templates);
+  if (p === "/api/escalation-paths") return sendJson(res, 200, data.escalationPaths);
+  if (p === "/api/routing-rules") return sendJson(res, 200, data.routingRules);
+  if (p === "/api/destinations") return sendJson(res, 200, data.destinations);
+  if (p === "/api/sources") return sendJson(res, 200, data.sources);
+  if (p === "/api/sources/status" || p === "/api/sources/health") return sendJson(res, 200, data.sourceHealth);
+  if (p === "/api/sms/status") return sendJson(res, 200, data.smsStatus);
+  if (p === "/api/audit") return sendJson(res, 200, data.audit);
+  if (p === "/api/operations") return sendJson(res, 200, operations);
+
+  if (p === "/api/devices" && req.method === "POST") {
+    return sendJson(res, 200, data.devices[0]);
+  }
+  if (p.startsWith("/api/devices/") && (req.method === "PUT" || req.method === "DELETE")) {
+    return sendJson(res, 200, data.devices[0]);
+  }
+  if (p === "/api/devices") {
+    const contactId = url.searchParams.get("contact_id");
+    const list = contactId ? data.devices.filter((d) => d.contact_id === contactId) : data.devices;
+    return sendJson(res, 200, list);
+  }
+
+  if (p === "/api/incidents") {
+    const statusParam = (url.searchParams.get("status") || "").toLowerCase();
+    const includeTest = url.searchParams.get("include_test") !== "false";
+    let list = data.incidents.filter((i) => includeTest || !i.is_test);
+    if (statusParam) {
+      const map = { new: "New", acked: "Acked", resolved: "Resolved", false_alarm: "FalseAlarm", suppressed: "Suppressed" };
+      const wanted = map[statusParam] || statusParam;
+      list = list.filter((i) => i.status === wanted);
+    }
+    return sendJson(res, 200, list);
+  }
+
+  const mTimeline = /^\/api\/incidents\/([^/]+)\/timeline$/.exec(p);
+  if (mTimeline) {
+    return sendJson(res, 200, data.timelines[mTimeline[1]] || []);
+  }
+
+  const mIncident = /^\/api\/incidents\/([^/]+)$/.exec(p);
+  if (mIncident) {
+    const inc = data.incidents.find((i) => i.id === mIncident[1]);
+    if (!inc) return sendJson(res, 404, { error: "not_found", message: "Incident not found" });
+    return sendJson(res, 200, {
+      incident: inc,
+      escalation_run: data.escalationRuns[inc.id] || null,
+      delivery_attempts: data.deliveryAttempts[inc.id] || [],
+    });
+  }
+
+  const mPromql = /^\/sources\/alertmanager\/incidents\/([^/]+)\/promql$/.exec(p);
+  if (mPromql) {
+    const inc = data.incidents.find((i) => i.id === mPromql[1]);
+    if (!inc || inc.source_type !== "alertmanager") {
+      return sendJson(res, 400, { error: "invalid_source", message: "PromQL is only available for Alertmanager incidents" });
+    }
+    return sendJson(res, 200, data.makePromqlResponse(inc, url.searchParams.get("range") || "1h"));
+  }
+
+  if (p === "/sources/frigate/cameras") {
+    return sendJson(res, 200, { configured: true, cameras: ["front-entrance", "driveway", "loading-dock"] });
+  }
+
+  const mEventSnap = /^\/sources\/frigate\/events\/([^/]+)\/snapshot\.jpg$/.exec(p);
+  if (mEventSnap) {
+    const img = mEventSnap[1] === "evt-20418" ? drivewayJpg : frontEntranceJpg;
+    res.writeHead(200, { "Content-Type": "image/jpeg", "Cache-Control": "no-store", "Content-Length": img.length });
+    return res.end(img);
+  }
+
+  const mCamSnap = /^\/sources\/frigate\/cameras\/([^/]+)\/snapshot\.jpg$/.exec(p);
+  if (mCamSnap) {
+    const img = mCamSnap[1] === "driveway" ? drivewayJpg : frontEntranceJpg;
+    res.writeHead(200, { "Content-Type": "image/jpeg", "Cache-Control": "no-store", "Content-Length": img.length });
+    return res.end(img);
+  }
+
+  const mCamStream = /^\/sources\/frigate\/cameras\/([^/]+)\/stream$/.exec(p);
+  if (mCamStream) {
+    const img = mCamStream[1] === "driveway" ? drivewayJpg : frontEntranceJpg;
+    const boundary = "triageframe";
+    res.writeHead(200, {
+      "Content-Type": `multipart/x-mixed-replace; boundary=${boundary}`,
+      "Cache-Control": "no-store",
+    });
+    const writeFrame = () => {
+      res.write(`--${boundary}\r\nContent-Type: image/jpeg\r\nContent-Length: ${img.length}\r\n\r\n`);
+      res.write(img);
+      res.write("\r\n");
+    };
+    writeFrame();
+    const timer = setInterval(writeFrame, 1000);
+    req.on("close", () => clearInterval(timer));
+    return;
+  }
+
+  if (p === "/events") {
+    res.writeHead(200, {
+      "Content-Type": "text/event-stream",
+      "Cache-Control": "no-cache",
+      Connection: "keep-alive",
+    });
+    res.write(": connected\n\n");
+    const timer = setInterval(() => res.write(": keepalive\n\n"), 15_000);
+    req.on("close", () => clearInterval(timer));
+    return;
+  }
+
+  // Static Web console assets from web/dist
+  const relPath = p === "/" ? "index.html" : p.replace(/^\/+/, "");
+  const filePath = path.join(WEB_DIST, relPath);
+  if (filePath.startsWith(WEB_DIST) && fs.existsSync(filePath) && fs.statSync(filePath).isFile()) {
+    const ext = path.extname(filePath).toLowerCase();
+    res.writeHead(200, { "Content-Type": MIME[ext] || "application/octet-stream" });
+    return fs.createReadStream(filePath).pipe(res);
+  }
+  const indexHtml = path.join(WEB_DIST, "index.html");
+  if (fs.existsSync(indexHtml)) {
+    res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+    return fs.createReadStream(indexHtml).pipe(res);
+  }
+
+  sendJson(res, 404, { error: "not_found", message: "Route not found" });
+});
+
+server.listen(PORT, HOST, () => {
+  const addr = server.address();
+  const actualPort = typeof addr === "object" && addr ? addr.port : PORT;
+  console.log(`MOCK_SERVER_READY http://${HOST}:${actualPort}`);
+});
