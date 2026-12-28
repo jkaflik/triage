@@ -7,6 +7,7 @@ import { ACTOR_TOKEN, ActorMention, interpolateActor } from "@/components/actor"
 import { Countdown, EscalationLadder, escalationState, useStepSummary } from "@/components/escalation";
 import { ActivityIndicator, SeverityLabel, StatusBadge, TestBadge, TimeAgo } from "@/components/incident-badges";
 import { IncidentCameraMedia } from "@/components/incident-camera-media";
+import { IncidentPromqlCard } from "@/components/incident-promql-card";
 import { CommandButton, CopyButton, EmptyState, Facts, Loaded, Page, Panel, Picker } from "@/components/kit";
 import { Timeline } from "@/components/timeline";
 import { Badge } from "@/components/ui/badge";
@@ -19,6 +20,7 @@ import { isClosed, planCancels } from "@/lib/domain";
 import { actorLabel, duration, formatNumber, fullTime, listOf, sourceLabel } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
 import { partitionIncidentAttributes } from "@/lib/incident-attributes";
+import { hasPromqlTrigger } from "@/lib/promql";
 import { refreshIncident, storeIncident, useCommand, useDirectory, useIncident, useOperations, useRules, useTimeline, useTroubleshootUrl } from "@/lib/queries";
 import { useCan, useIsAdmin } from "@/lib/session";
 import type { FalseAlarmResult, Incident, IncidentDetail } from "@/lib/types";
@@ -524,6 +526,7 @@ function IncidentView({ detail }: { detail: IncidentDetail }) {
       <div className="grid items-start gap-x-10 gap-y-8 lg:grid-cols-[minmax(0,1fr)_21rem]">
         <div className="flex min-w-0 flex-col gap-8">
           {showCamera && <IncidentCameraMedia incident={incident} />}
+          {hasPromqlTrigger(incident) && <IncidentPromqlCard incident={incident} />}
           <Loaded query={timeline}>
             {(events) => <Timeline events={events} attempts={detail.delivery_attempts} composer={<NoteComposer incidentId={incident.id} />} />}
           </Loaded>

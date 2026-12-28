@@ -1,5 +1,6 @@
 import { tStatic } from "./i18n";
 import { SseParser } from "./sse";
+import type { PrometheusTestResult, PromqlIncidentResponse, PromqlRange } from "./types";
 
 export type ConnectionState = "live" | "reconnecting" | "demo";
 
@@ -194,6 +195,35 @@ export class ApiClient {
   /** Runs a one-shot read-only discovery probe with no idempotency key and no automatic retry. */
   async probe<T>(path: string, body: unknown): Promise<T> {
     return this.unwrap<T>(await this.transport.send({ method: "POST", path, body }));
+  }
+
+  /** Scoped Alertmanager incident PromQL query for the requested time range. */
+  getIncidentPromql(id: string, range: PromqlRange): Promise<PromqlIncidentResponse> {
+    return this.query<PromqlIncidentResponse>(
+      `/sources/alertmanager/incidents/${encodeURIComponent(id)}/promql?range=${encodeURIComponent(range)}`,
+    );
+  }
+
+  /** Probes a candidate Prometheus base URL without saving it. */
+  async testPrometheus(prometheusUrl: string): Promise<PrometheusTestResult> {
+    const answer = await this.transport.send({
+      method: "POST",
+      path: "/api/sources/alertmanager/prometheus/test",
+      body: { prometheus_url: prometheusUrl },
+    });
+    // Policy rejections answer 400 with the canonical probe result instead of an ApiError body.
+    if (answer.status === 400 && answer.body && typeof answer.body === "object") {
+      const candidate = answer.body as Partial<PrometheusTestResult>;
+      if (candidate.ok === false && typeof candidate.error === "string") {
+        return {
+          ok: false,
+          prometheus_url: typeof candidate.prometheus_url === "string" ? candidate.prometheus_url : "",
+          version: typeof candidate.version === "string" ? candidate.version : "",
+          error: candidate.error,
+        };
+      }
+    }
+    return this.unwrap<PrometheusTestResult>(answer);
   }
 
   /**

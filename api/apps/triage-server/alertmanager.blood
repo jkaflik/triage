@@ -159,7 +159,33 @@ pub fn parse_alertmanager_webhook(
 @derive(Eq, Show, std.Json)
 pub struct AlertmanagerSourceConfig {
     pub alertmanager_url: str = "",
+    pub prometheus_url: str = "",
     pub troubleshoot_url: str = "",
+}
+
+/// Resolves whether the Alertmanager source is enabled and its effective Prometheus query URL,
+/// preferring an enabled `sources_config("alertmanager", "default")` entry over the runtime env fallback.
+pub fn resolve_alertmanager_prometheus_url(
+    mut store: triage.store.Store,
+    fallback_prometheus_url: str,
+) -> (bool, str) needs { std.sys.Fs } {
+    let rec = try { store.get_source_config("alertmanager", "default")? } catch {
+        triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => .None,
+    }
+    match rec {
+        .Some(cfg) if !cfg.enabled => (false, ""),
+        .Some(cfg) => {
+            let parsed = try { std.json.decode<AlertmanagerSourceConfig>(cfg.config_json)? } catch {
+                std.json.Bad { .. } => AlertmanagerSourceConfig {},
+            }
+            if !parsed.prometheus_url.trim().is_empty() {
+                (true, parsed.prometheus_url.trim())
+            } else {
+                (true, fallback_prometheus_url.trim())
+            }
+        },
+        .None => (true, fallback_prometheus_url.trim()),
+    }
 }
 
 /// Resolves effective Alertmanager and troubleshoot URLs, preferring an enabled

@@ -8,6 +8,7 @@ import { pathsReferencingDestination } from "@/lib/destinations";
 import { evaluateRouting, isClosed, minuteOfDayUtc, planCancels, renderTemplate, resolveStepTargets, sanitizePlainText, scaledDelayMs, severityRank, snake } from "@/lib/domain";
 import { ApiError, type ApiRequest, type StreamHandlers, type Transport } from "@/lib/http";
 import { tStatic } from "@/lib/i18n";
+import { extractIncidentPromql } from "@/lib/promql";
 import type {
   AuditEntry,
   ChannelKind,
@@ -26,6 +27,12 @@ import type {
   MessageTemplate,
   MqttDiscoverResult,
   OperationSpec,
+  PrometheusTestResult,
+  PromqlIncidentResponse,
+  PromqlInstantRow,
+  PromqlPoint,
+  PromqlRange,
+  PromqlSeries,
   RoutingRule,
   Severity,
   SignalKind,
@@ -54,6 +61,228 @@ const DEMO_FRIGATE_DISCOVERY = {
 
 function escapeXml(value: string): string {
   return value.replace(/[<>&'"]/g, (char) => ({ "<": "&lt;", ">": "&gt;", "&": "&amp;", "'": "&apos;", '"': "&quot;" })[char] ?? char);
+}
+
+function normalizePrometheusUrl(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed || /[\s\x00-\x1f\x7f]/.test(trimmed)) return null;
+  try {
+    const url = new URL(trimmed);
+    if (url.protocol !== "http:" && url.protocol !== "https:") return null;
+    if (!url.hostname || url.username || url.password || url.search || url.hash) return null;
+    return trimmed.replace(/\/+$/, "");
+  } catch {
+    return null;
+  }
+}
+
+function stableHash(input: string): number {
+  let hash = 2166136261;
+  for (let i = 0; i < input.length; i++) {
+    hash ^= input.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return hash >>> 0;
+}
+
+function round3(value: number): number {
+  return Math.round(value * 1000) / 1000;
+}
+
+interface DemoMetricProfile {
+  matched: { label: string; metric: Record<string, string>; base: number; drift: number; amp: number };
+  secondary: { label: string; metric: Record<string, string>; base: number; drift: number; amp: number }[];
+}
+
+function demoMetricProfile(incident: Incident, expr: string): DemoMetricProfile {
+  const attrs = incident.attributes ?? {};
+  const name = `${attrs.alertname ?? ""} ${incident.title} ${expr}`.toLowerCase();
+  if (name.includes("filesystem") || name.includes("disk")) {
+    const instance = attrs.instance || "node-b.example.com";
+    const mountpoint = attrs.mountpoint || "/var/lib/data";
+    return {
+      matched: {
+        label: `${instance} · ${mountpoint}`,
+        metric: { __name__: "node_filesystem_usage_percent", instance, mountpoint },
+        base: 92.4,
+        drift: -4.1,
+        amp: 0.35,
+      },
+      secondary: [
+        {
+          label: "node-a.example.com · /var/lib/data",
+          metric: { __name__: "node_filesystem_usage_percent", instance: "node-a.example.com", mountpoint: "/var/lib/data" },
+          base: 63.8,
+          drift: 1.2,
+          amp: 0.45,
+        },
+        {
+          label: "node-c.example.com · /var/lib/data",
+          metric: { __name__: "node_filesystem_usage_percent", instance: "node-c.example.com", mountpoint: "/var/lib/data" },
+          base: 71.5,
+          drift: -0.8,
+          amp: 0.3,
+        },
+      ],
+    };
+  }
+  if (name.includes("temperature") || name.includes("cooling") || name.includes("server room")) {
+    const room = attrs.room || "server-room";
+    const sensor = attrs.sensor || "temp-2";
+    return {
+      matched: {
+        label: `${room} · ${sensor}`,
+        metric: { __name__: "room_temperature_celsius", room, sensor },
+        base: 31.2,
+        drift: -4.0,
+        amp: 0.22,
+      },
+      secondary: [
+        {
+          label: `${room} · temp-1`,
+          metric: { __name__: "room_temperature_celsius", room, sensor: "temp-1" },
+          base: 27.8,
+          drift: -0.7,
+          amp: 0.15,
+        },
+        {
+          label: "office · temp-1",
+          metric: { __name__: "room_temperature_celsius", room: "office", sensor: "temp-1" },
+          base: 24.1,
+          drift: 0.2,
+          amp: 0.12,
+        },
+      ],
+    };
+  }
+  if (name.includes("ssl") || name.includes("certificate")) {
+    const instance = attrs.instance || "status.example.com";
+    return {
+      matched: {
+        label: instance,
+        metric: { __name__: "ssl_certificate_days_remaining", instance },
+        base: 5.9,
+        drift: -0.25,
+        amp: 0.02,
+      },
+      secondary: [
+        {
+          label: "docs.example.com",
+          metric: { __name__: "ssl_certificate_days_remaining", instance: "docs.example.com" },
+          base: 42.4,
+          drift: -0.1,
+          amp: 0.03,
+        },
+        {
+          label: "api.example.com",
+          metric: { __name__: "ssl_certificate_days_remaining", instance: "api.example.com" },
+          base: 64.2,
+          drift: -0.05,
+          amp: 0.02,
+        },
+      ],
+    };
+  }
+  const seed = stableHash(incident.correlation_key || incident.id);
+  const instance = attrs.instance || attrs.service || "primary";
+  const metricName = attrs.alertname || "incident_metric";
+  const base = 18 + (seed % 45);
+  return {
+    matched: {
+      label: instance,
+      metric: { __name__: metricName, instance },
+      base,
+      drift: ((seed % 17) - 8) * 0.25,
+      amp: 0.8 + (seed % 5) * 0.3,
+    },
+    secondary: [
+      {
+        label: `${instance}-secondary`,
+        metric: { __name__: metricName, instance: `${instance}-secondary` },
+        base: base * 0.72,
+        drift: 0.6,
+        amp: 0.5,
+      },
+      {
+        label: `${instance}-standby`,
+        metric: { __name__: metricName, instance: `${instance}-standby` },
+        base: base * 0.58,
+        drift: -0.4,
+        amp: 0.35,
+      },
+    ],
+  };
+}
+
+function demoSeriesPoints(
+  startSec: number,
+  endSec: number,
+  stepSec: number,
+  base: number,
+  drift: number,
+  amp: number,
+  phase: number,
+  freq: number,
+): PromqlPoint[] {
+  const span = Math.max(1, endSec - startSec);
+  const count = Math.min(240, Math.max(2, Math.floor((endSec - startSec) / stepSec) + 1));
+  const points: PromqlPoint[] = [];
+  for (let i = 0; i < count; i++) {
+    const ts = i === count - 1 ? endSec : Math.min(endSec, startSec + i * stepSec);
+    const ratio = (ts - startSec) / span;
+    const value = base + drift * ratio + amp * Math.sin(ratio * Math.PI * 2 * freq + phase);
+    points.push({ ts_ms: ts * 1_000, value: round3(Math.max(0, value)) });
+  }
+  return points;
+}
+
+function demoPromqlSeries(
+  incident: Incident,
+  expr: string,
+  startSec: number,
+  endSec: number,
+  stepSec: number,
+): { series: PromqlSeries[]; instant: PromqlInstantRow[] } {
+  const profile = demoMetricProfile(incident, expr);
+  const seed = stableHash(`${incident.id}:${expr}`);
+  const definitions = [
+    { ...profile.matched, matched: true, score: 6 },
+    ...profile.secondary.map((entry) => ({ ...entry, matched: false, score: 0 })),
+  ];
+  const series: PromqlSeries[] = definitions.map((definition, index) => {
+    const points = demoSeriesPoints(
+      startSec,
+      endSec,
+      stepSec,
+      definition.base,
+      definition.drift,
+      definition.amp,
+      0.4 + ((seed >> (index * 3)) % 9) * 0.35,
+      1.2 + (index % 3) * 0.35,
+    );
+    const latest = points.at(-1);
+    return {
+      id: String(index),
+      label: definition.label,
+      metric: definition.metric,
+      matched_incident: definition.matched,
+      match_score: definition.score,
+      latest_value: latest?.value ?? null,
+      latest_at_ms: latest?.ts_ms ?? null,
+      points,
+    };
+  });
+  const instant: PromqlInstantRow[] = series
+    .filter((item) => item.latest_value !== null && item.latest_at_ms !== null)
+    .map((item) => ({
+      label: item.label,
+      metric: item.metric,
+      matched_incident: item.matched_incident,
+      match_score: item.match_score,
+      value: item.latest_value as number,
+      timestamp_ms: item.latest_at_ms as number,
+    }));
+  return { series, instant };
 }
 
 /** Self-contained placeholder SVG used only by the in-browser demo for Frigate media paths. */
@@ -177,6 +406,7 @@ export class DemoServer {
         enabled: true,
         config_json: JSON.stringify({
           alertmanager_url: "http://alertmanager.example.com:9093",
+          prometheus_url: "http://prometheus.example.com:9090",
           troubleshoot_url: "https://runbooks.example.com",
         }),
         updated_at_ms: now - 20 * 86_400_000,
@@ -627,6 +857,8 @@ export class DemoServer {
   private seed(now: number) {
     const min = 60_000;
     const hour = 60 * min;
+    const generatorUrl = (expr: string) =>
+      `http://prometheus.example.com:9090/graph?g0.expr=${encodeURIComponent(expr)}&g0.tab=0`;
     const script: [number, (t: number) => void][] = [];
     const at = (ago: number, run: (t: number) => void) => script.push([now - ago, run]);
     let last: Record<string, string> = {};
@@ -651,7 +883,17 @@ export class DemoServer {
         this.log(op, actor, inc.id, "ok", t);
       });
 
-    open("cert-expiry", 150 * hour, { source_type: "alertmanager", severity: "Warning", title: "Certificate expires in 6 days", summary: "status.example.com renews manually.", attributes: { alertname: "CertificateExpiry", instance: "status.example.com" } });
+    open("cert-expiry", 150 * hour, {
+      source_type: "alertmanager",
+      severity: "Warning",
+      title: "Certificate expires in 6 days",
+      summary: "status.example.com renews manually.",
+      attributes: {
+        alertname: "CertificateExpiry",
+        instance: "status.example.com",
+        generator_url: generatorUrl('(probe_ssl_earliest_cert_expiry{instance="status.example.com"} - time()) / 86400'),
+      },
+    });
     act("cert-expiry", 149.8 * hour, "ack", "primary-on-call");
     act("cert-expiry", 146 * hour, "resolve", "primary-on-call", "Renewed and deployed.");
 
@@ -663,7 +905,18 @@ export class DemoServer {
     open("yard-motion", 74 * hour, { source_type: "frigate", severity: "Info", title: "Vehicle in yard", summary: "Parked for two minutes.", attributes: { camera: "yard", label: "car", zones: "yard" } });
     signal("yard-motion", 74 * hour - 20_000, "Suppress", "Known vehicle");
 
-    open("queue-depth", 51 * hour, { source_type: "alertmanager", severity: "High", title: "Job queue is not draining", summary: "12,400 jobs waiting, normally under 200.", attributes: { alertname: "QueueBacklog", service: "worker", queue: "email" } });
+    open("queue-depth", 51 * hour, {
+      source_type: "alertmanager",
+      severity: "High",
+      title: "Job queue is not draining",
+      summary: "12,400 jobs waiting, normally under 200.",
+      attributes: {
+        alertname: "QueueBacklog",
+        service: "worker",
+        queue: "email",
+        generator_url: generatorUrl('rate(jobs_processed_total{service="worker",queue="email"}[5m])'),
+      },
+    });
     act("queue-depth", 51 * hour - 4 * min, "ack", "secondary-on-call");
     signal("queue-depth", 51 * hour - 12 * min, "Clear", "Queue drained");
     act("queue-depth", 51 * hour - 30 * min, "resolve", "secondary-on-call", "Restarted two stuck workers.");
@@ -675,12 +928,38 @@ export class DemoServer {
     act("drill-weekly", 5 * hour - 40_000, "ack", "primary-on-call");
     act("drill-weekly", 5 * hour - 2 * min, "resolve", "primary-on-call", "Drill complete.");
 
-    open("disk-node-b", 96 * min, { source_type: "alertmanager", severity: "Warning", title: "Disk 91% full on node-b", summary: "Full in about 9 hours at the current rate.", attributes: { alertname: "DiskWillFill", instance: "node-b.example.com", mountpoint: "/var/lib/data", troubleshoot_url: "https://dashboards.example.com/d/disk" } });
+    open("disk-node-b", 96 * min, {
+      source_type: "alertmanager",
+      severity: "Warning",
+      title: "Disk 91% full on node-b",
+      summary: "Full in about 9 hours at the current rate.",
+      attributes: {
+        alertname: "DiskWillFill",
+        instance: "node-b.example.com",
+        mountpoint: "/var/lib/data",
+        troubleshoot_url: "https://dashboards.example.com/d/disk",
+        generator_url: generatorUrl(
+          '100 * (1 - node_filesystem_avail_bytes{instance="node-b.example.com",mountpoint="/var/lib/data"} / node_filesystem_size_bytes{instance="node-b.example.com",mountpoint="/var/lib/data"})',
+        ),
+      },
+    });
     act("disk-node-b", 90 * min, "ack", "secondary-on-call");
     act("disk-node-b", 84 * min, "note", "secondary-on-call", "Old build artefacts. Pruning them now and watching the trend.");
     signal("disk-node-b", 83 * min, "Update", "Disk 88% full on node-b", { summary: "Falling: 88% now, was 91%." });
 
-    open("cooling", 14 * min, { source_type: "alertmanager", severity: "High", title: "Server room at 31 °C", summary: "Cooling unit 2 stopped reporting.", attributes: { alertname: "RoomTemperatureHigh", room: "server-room", sensor: "temp-2", severity: "high" } });
+    open("cooling", 14 * min, {
+      source_type: "alertmanager",
+      severity: "High",
+      title: "Server room at 31 °C",
+      summary: "Cooling unit 2 stopped reporting.",
+      attributes: {
+        alertname: "RoomTemperatureHigh",
+        room: "server-room",
+        sensor: "temp-2",
+        severity: "high",
+        generator_url: generatorUrl('room_temperature_celsius{room="server-room",sensor="temp-2"}'),
+      },
+    });
     signal("cooling", 5 * min, "Clear", "Temperature back under 28 °C");
 
     open("front-person", 2.1 * min, {
@@ -777,6 +1056,78 @@ export class DemoServer {
     };
   }
 
+  private promqlForIncident(id: string, rawRange: string, now: number): Answer {
+    const incident = this.incidents.get(id);
+    if (!incident) return fail(404, "not_found", tStatic("demo.errIncidentNotFound"));
+    if (incident.source_type !== "alertmanager") {
+      return fail(400, "invalid_source", "PromQL queries are only supported for Alertmanager incidents");
+    }
+    const source = this.sources.find((item) => item.source_type === "alertmanager" && item.source_id === "default");
+    if (source && !source.enabled) return fail(403, "source_disabled", "Alertmanager source is disabled");
+    let prometheusUrl = "";
+    try {
+      const parsed = JSON.parse(source?.config_json ?? "{}") as { prometheus_url?: unknown };
+      if (typeof parsed.prometheus_url === "string") prometheusUrl = parsed.prometheus_url.trim();
+    } catch {
+      prometheusUrl = "";
+    }
+    const expr = extractIncidentPromql(incident) ?? "";
+    const generatorUrl = incident.attributes.generator_url ?? "";
+    const range: PromqlRange = rawRange === "15m" || rawRange === "1h" || rawRange === "6h" || rawRange === "24h" ? rawRange : "1h";
+    const durationSec = { "15m": 900, "1h": 3_600, "6h": 21_600, "24h": 86_400 }[range];
+    const nowSec = Math.floor(now / 1_000);
+    const createdSec = incident.created_at_ms > 0 ? Math.floor(incident.created_at_ms / 1_000) : nowSec;
+    const closed = isClosed(incident.status);
+    let windowMode: "live" | "frozen" = "live";
+    let startSec = 0;
+    let endSec = 0;
+    if (!closed) {
+      endSec = nowSec;
+      startSec = endSec > durationSec ? endSec - durationSec : 0;
+    } else {
+      windowMode = "frozen";
+      const resolvedMs =
+        incident.closed_at_ms && incident.closed_at_ms > 0
+          ? incident.closed_at_ms
+          : incident.last_signal_at_ms > incident.created_at_ms
+            ? incident.last_signal_at_ms
+            : incident.created_at_ms;
+      const rawAnchorEnd = Math.floor(resolvedMs / 1_000);
+      const anchorEnd = Math.max(rawAnchorEnd, createdSec);
+      const incidentSpan = anchorEnd - createdSec;
+      const padAfter =
+        incidentSpan <= durationSec
+          ? Math.min(Math.floor((durationSec - incidentSpan) / 3), 900)
+          : Math.min(Math.floor(durationSec / 4), 900);
+      endSec = Math.min(nowSec, anchorEnd + padAfter);
+      startSec = endSec > durationSec ? endSec - durationSec : 0;
+    }
+    const span = endSec > startSec ? endSec - startSec : durationSec;
+    const rawStep = Math.floor(span / 120);
+    const stepSec = rawStep < 15 ? 15 : rawStep;
+    const base: PromqlIncidentResponse = {
+      ok: true,
+      configured: Boolean(prometheusUrl),
+      incident_id: incident.id,
+      expr,
+      generator_url: generatorUrl,
+      range,
+      window_mode: windowMode,
+      start_ms: startSec * 1_000,
+      end_ms: endSec * 1_000,
+      step_sec: stepSec,
+      opened_at_ms: incident.created_at_ms,
+      resolved_at_ms: incident.closed_at_ms ?? null,
+      truncated_series: 0,
+      series: [],
+      instant: [],
+      error: "",
+    };
+    if (!prometheusUrl || !expr) return ok(base);
+    const demo = demoPromqlSeries(incident, expr, startSec, endSec, stepSec);
+    return ok({ ...base, ...demo } satisfies PromqlIncidentResponse);
+  }
+
   private log(operation: string, actor: string, target: string, outcome: string, now: number, key?: string) {
     const spec = operations.find((o) => o.operation_id === operation);
     this.audit.unshift({
@@ -797,6 +1148,33 @@ export class DemoServer {
     const url = new URL(req.path, "http://demo.invalid");
     if (url.pathname === "/api/operations") return ok(operations);
     if (url.pathname === "/api/audit") return ok(this.audit.slice(0, 100));
+    if (url.pathname === "/api/sources/alertmanager/prometheus/test") {
+      if (req.method !== "POST") return fail(404, "not_found", tStatic("demo.errRouteNotFound"));
+      const body = (req.body ?? {}) as Body;
+      const raw = typeof body.prometheus_url === "string" ? body.prometheus_url : "";
+      const base = normalizePrometheusUrl(raw);
+      if (!base) {
+        return ok({
+          ok: false,
+          prometheus_url: "",
+          version: "",
+          error: "Invalid Prometheus URL: expected http:// or https:// without credentials or query parameters",
+        } satisfies PrometheusTestResult);
+      }
+      return ok({ ok: true, prometheus_url: base, version: "2.53.1", error: "" } satisfies PrometheusTestResult);
+    }
+    if (url.pathname.startsWith("/sources/alertmanager/incidents/") && url.pathname.endsWith("/promql")) {
+      if (req.method !== "GET") return fail(404, "not_found", tStatic("demo.errRouteNotFound"));
+      const match = /^\/sources\/alertmanager\/incidents\/([^/]+)\/promql$/.exec(url.pathname);
+      if (!match) return fail(404, "not_found", tStatic("demo.errRouteNotFound"));
+      let incidentId = match[1]!;
+      try {
+        incidentId = decodeURIComponent(incidentId);
+      } catch {
+        return fail(404, "not_found", tStatic("demo.errRouteNotFound"));
+      }
+      return this.promqlForIncident(incidentId, url.searchParams.get("range") ?? "1h", now);
+    }
     if (url.pathname === "/api/sources/frigate/mqtt/discover") {
       if (req.method !== "POST") return fail(404, "not_found", tStatic("demo.errRouteNotFound"));
       const body = (req.body ?? {}) as Body;

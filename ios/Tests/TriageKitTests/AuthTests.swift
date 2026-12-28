@@ -428,6 +428,94 @@ private let identity = SessionIdentity(server: server, sessionID: "s1")
         await #expect(throws: OIDCError.tokenExchangeFailed("oidc_exchange_disabled")) { try await refresh(503, "oidc_exchange_disabled") }
     }
 
+    @Test func serverModeRefreshPreservesRotatedTokenWhenJWKSIsUnreachable() async throws {
+        var stored = session(expiresIn: -1)
+        guard case .oidc(var tokens) = stored.credential else { return }
+        tokens.exchangeMode = .server
+        stored.credential = .oidc(tokens)
+        let signer = TestSigner.es256()
+        let idToken = try signer.token(claims(nonce: nil, expiresAt: 5000))
+        let store = InMemoryCredentialStore(try JSONDecoder().decode(StoredSession.self, from: JSONEncoder().encode(stored)))
+        let transport = MockTransport([
+            .json(200, #"{"id_token":"\#(idToken)","refresh_token":"r2"}"#),
+            .failure(.timedOut),
+        ])
+        #expect(try await provider(stored, vault(store), transport).accessToken() == idToken)
+        guard case .oidc(let saved)? = store.load()?.credential else { Issue.record("session lost"); return }
+        #expect(saved.refreshToken == "r2" && saved.bearerToken == idToken)
+
+        // Still rejects wrong subject even when JWKS is unreachable in server mode!
+        let wrongSubToken = try signer.token(claims(nonce: nil, expiresAt: 5000).merging(["sub": "other-user"]) { $1 })
+        let badTransport = MockTransport([
+            .json(200, #"{"id_token":"\#(wrongSubToken)","refresh_token":"r3"}"#),
+            .failure(.cannotFindHost),
+        ])
+        await #expect(throws: OIDCError.invalidIDToken(.subject)) {
+            _ = try await OIDCClient(identity: identity, transport: badTransport, now: { [now] in now }).refresh(stored)
+        }
+    }
+
+    @Test func serverModeRefreshRejectsNonConnectivityJWKSFailuresAndDirectModeRejectsTimeout() async throws {
+        let signer = TestSigner.es256()
+        let idToken = try signer.token(claims(nonce: nil, expiresAt: 5000))
+
+        func makeSession(mode: TokenExchangeMode, jwksURI: URL? = metadata.jwksURI) -> StoredSession {
+            var stored = session(expiresIn: -1)
+            guard case .oidc(var tokens) = stored.credential else { return stored }
+            tokens.exchangeMode = mode
+            tokens.jwksURI = jwksURI
+            stored.credential = .oidc(tokens)
+            return stored
+        }
+
+        // Missing jwksURI in server mode must NOT fall back.
+        let missingJWKSTransport = MockTransport([.json(200, #"{"id_token":"\#(idToken)","refresh_token":"r2"}"#)])
+        await #expect(throws: OIDCError.invalidIDToken(.keysUnavailable)) {
+            _ = try await OIDCClient(identity: identity, transport: missingJWKSTransport, now: { [now] in now })
+                .refresh(makeSession(mode: .server, jwksURI: nil))
+        }
+
+        // Malformed JWKS JSON (HTTP 200) in server mode must NOT fall back.
+        let malformedJWKSTransport = MockTransport([
+            .json(200, #"{"id_token":"\#(idToken)","refresh_token":"r2"}"#),
+            .json(200, "{not-json"),
+        ])
+        await #expect(throws: OIDCError.invalidIDToken(.keysUnavailable)) {
+            _ = try await OIDCClient(identity: identity, transport: malformedJWKSTransport, now: { [now] in now })
+                .refresh(makeSession(mode: .server))
+        }
+
+        // HTTP 500 from JWKS endpoint in server mode must NOT fall back.
+        let http500Transport = MockTransport([
+            .json(200, #"{"id_token":"\#(idToken)","refresh_token":"r2"}"#),
+            .json(500, #"{"error":"internal"}"#),
+        ])
+        await #expect(throws: OIDCError.invalidIDToken(.keysUnavailable)) {
+            _ = try await OIDCClient(identity: identity, transport: http500Transport, now: { [now] in now })
+                .refresh(makeSession(mode: .server))
+        }
+
+        // TLS trust failure in server mode must NOT fall back.
+        let tlsTransport = MockTransport([
+            .json(200, #"{"id_token":"\#(idToken)","refresh_token":"r2"}"#),
+            .failure(.serverCertificateUntrusted),
+        ])
+        await #expect(throws: OIDCError.invalidIDToken(.keysUnavailable)) {
+            _ = try await OIDCClient(identity: identity, transport: tlsTransport, now: { [now] in now })
+                .refresh(makeSession(mode: .server))
+        }
+
+        // Direct mode with transient timeout must NOT fall back.
+        let directTimeoutTransport = MockTransport([
+            .json(200, #"{"id_token":"\#(idToken)","refresh_token":"r2"}"#),
+            .failure(.timedOut),
+        ])
+        await #expect(throws: OIDCError.invalidIDToken(.keysUnavailable)) {
+            _ = try await OIDCClient(identity: identity, transport: directTimeoutTransport, now: { [now] in now })
+                .refresh(makeSession(mode: .direct))
+        }
+    }
+
     @Test func rejectedAPITokenNeedsSignIn() async throws {
         await #expect(throws: TriageAPIError.unauthenticated) {
             try await makeClient(MockTransport([.json(401, "{}")])).fetchMe()

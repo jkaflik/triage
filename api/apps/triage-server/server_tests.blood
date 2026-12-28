@@ -70,6 +70,8 @@ test "HTTP and MCP OperationRegistry parity, actor-scoped idempotency, webhook a
             http.DnsLookup,
             http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
             http.SseHub.None,
+            std.tasks.PoolTasks,
+            PrometheusQueryState.Empty,
             TriageExchange(mtx),
         } {
             let srv = http.TestServer.new()?
@@ -238,6 +240,8 @@ test "MCP OAuth 2.1 Dynamic Client Registration, explicit consent, RFC 7636 S256
             http.DnsLookup,
             http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
             http.SseHub.None,
+            std.tasks.PoolTasks,
+            PrometheusQueryState.Empty,
             TriageExchange(mtx),
         } {
             let srv = http.TestServer.new()?
@@ -841,6 +845,8 @@ test "RBAC admin vs responder, eligible_contacts, device contact validation, tok
             http.DnsLookup,
             http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
             http.SseHub.None,
+            std.tasks.PoolTasks,
+            PrometheusQueryState.Empty,
             TriageExchange(shared),
         } {
             let srv = http.TestServer.new()?
@@ -1236,6 +1242,8 @@ test "API-to-relay OIDC exchange and refresh forward credentials, payloads, and 
         provide {
             http.Client.Stub(move stub_cfg),
             http.SseHub.None,
+            std.tasks.PoolTasks,
+            PrometheusQueryState.Empty,
             TriageExchange(shared),
         } {
             let srv = http.TestServer.new()?
@@ -1353,6 +1361,8 @@ test "watchdog public discovery on /api/auth/me, HTTPS heartbeat relay routing, 
         provide {
             http.Client.Stub(move stub_cfg),
             http.SseHub.None,
+            std.tasks.PoolTasks,
+            PrometheusQueryState.Empty,
             TriageExchange(shared),
         } {
             let srv = http.TestServer.new()?
@@ -1981,6 +1991,8 @@ test "POST /api/sources/frigate/mqtt/discover enforces ConfigWrite RBAC and reje
             http.DnsLookup,
             http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
             http.SseHub.None,
+            std.tasks.PoolTasks,
+            PrometheusQueryState.Empty,
             TriageExchange(mtx),
         } {
             let srv = http.TestServer.new()?
@@ -2877,6 +2889,8 @@ test "Frigate templates, multi-camera correlation, API discovery, cameras list, 
         provide {
             http.Client.Stub(move stub_cfg),
             http.SseHub.None,
+            std.tasks.PoolTasks,
+            PrometheusQueryState.Empty,
             TriageExchange(runtime),
         } {
             let srv = http.TestServer.new()?
@@ -3330,8 +3344,9 @@ test "Live PipeLane MJPEG streaming scrubs upstream headers/statuses (H4) and Wo
             http.ClientFetch(client_cfg),
             http.SseHub.Memory(http.SseHubConfig {}),
             FrigateMediaState.Memory(initial_media),
+            PrometheusQueryState.Memory,
             http.PipeLane.Live(pipe_cfg),
-            TriageDiscoveryWorker("https://console.example.com", [], ["127.0.0.1"]),
+            TriageDiscoveryWorker("https://console.example.com", [], ["127.0.0.1"], ["127.0.0.1"]),
             TriageExchange(runtime),
             TestStopTicker(stop_flag),
         } {
@@ -3465,6 +3480,554 @@ test "Live PipeLane MJPEG streaming scrubs upstream headers/statuses (H4) and Wo
                     assert serve_ok
                     let passed_all = client_ok.with { mut ok => ok }
                     assert passed_all
+                }
+            }
+        }
+    }
+}
+
+test "Alertmanager PromQL extraction, window math, fail-closed host policy, test probe, and incident query" {
+    provide { std.sys.Host } {
+        // 1. Unit checks: URL decoding & g0.expr / expr extraction
+        let gen_url = "https://prometheus.example.com/graph?g0.expr=%28up%7Bjob%3D%22api%22%7D+%3D%3D+0%29&g0.tab=1"
+        assert extract_promql_from_generator_url(gen_url) == .Some("(up{job=\"api\"} == 0)")
+        assert extract_promql_from_generator_url("https://vm.example.com/vmui?expr=rate%28http_errors%5B5m%5D%29%3E0#graph") == .Some("rate(http_errors[5m])>0")
+        assert extract_promql_from_generator_url("https://prometheus.example.com/graph?g0.tab=1") is .None
+
+        // 2. Unit checks: window computation (live vs frozen)
+        let now_ms: i64 = 1_798_425_600_000
+        let opened_ms: i64 = now_ms - 600_000
+        let (r_live, m_live, s_live, e_live, st_live) = compute_promql_window(opened_ms, opened_ms, .None, false, "1h", now_ms)
+        assert r_live == "1h" && m_live == "live" && e_live == now_ms / 1_000 && s_live == e_live - 3_600 && st_live == 30
+
+        let old_opened: i64 = now_ms - 86_400_000
+        let old_closed: i64 = old_opened + 300_000
+        let (r_frz, m_frz, s_frz, e_frz, st_frz) = compute_promql_window(old_opened, old_closed, .Some(old_closed), true, "15m", now_ms)
+        assert r_frz == "15m" && m_frz == "frozen" && s_frz <= old_opened / 1_000 && e_frz >= old_closed / 1_000 && st_frz >= 15
+
+        // 50-minute closed incident viewed with a 1-hour range MUST keep BOTH opening and resolution inside [start, end]
+        let long_opened: i64 = now_ms - 86_400_000
+        let long_closed: i64 = long_opened + 3_000_000 // 50 minutes
+        let (r_50, m_50, s_50, e_50, _) = compute_promql_window(long_opened, long_closed, .Some(long_closed), true, "1h", now_ms)
+        assert r_50 == "1h" && m_50 == "frozen" && s_50 <= long_opened / 1_000 && e_50 >= long_closed / 1_000
+
+        // 3. Unit checks: fail-closed Prometheus host allowlist
+        assert !is_prometheus_host_allowed("prometheus.example.com", [])
+        assert is_prometheus_host_allowed("prometheus.example.com", ["*"])
+        assert is_prometheus_host_allowed("PROMETHEUS.EXAMPLE.COM", ["prometheus.example.com"])
+        assert !is_prometheus_host_allowed("169.254.169.254", ["prometheus.example.com"])
+
+        // 4. HTTP integration with stubbed Prometheus upstream
+        let dir = std.r#test.TempDir.with_prefix("triage-promql-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+        let base_cfg = test_config(db_path)
+        let cfg = RuntimeConfig {
+            prometheus_allowed_hosts: ["prometheus.example.local"],
+            ..base_cfg
+        }
+        let rt = Runtime.open(cfg)?
+        let am_labels: Map<str, str> = Map.new()
+        am_labels.insert("alertname", "KubeDaemonSetRolloutStuck")
+        am_labels.insert("namespace", "monitoring")
+        am_labels.insert("daemonset", "otel-collector")
+        am_labels.insert("severity", "warning")
+        let hook = AlertmanagerWebhook {
+            status: "firing",
+            receiver: "triage",
+            alerts: [
+                AlertmanagerAlert {
+                    status: "firing",
+                    labels: am_labels,
+                    annotations: Map.new(),
+                    startsAt: "2026-12-28T01:39:29Z",
+                    generatorURL: "https://prometheus.example.com/graph?g0.expr=kube_daemonset_status_number_unavailable%3E0&g0.tab=1",
+                    fingerprint: "fp-promql-1",
+                },
+            ],
+        }
+        let sigs = parse_alertmanager_webhook(hook, "default", now_ms - 120_000)
+        let runtime = std.sync.Mutex.new(move rt)
+        defer {
+            let inner = std.sync.Mutex.into_inner(move runtime)
+            Runtime.close(move inner)
+        }
+        let am_inc_id: str = runtime.with { mut r =>
+            let res = try { r.ingest_signal(sigs[0u64].clone(), now_ms - 120_000, false, 1u32)? } catch {
+                triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => return "",
+            }
+            match res {
+                .Created(inc) => inc.id.clone(),
+                _ => "",
+            }
+        }
+        assert !am_inc_id.is_empty()
+
+        // Also create a non-Alertmanager incident to verify 400 rejection
+        let fr_sig = triage.core.Signal {
+            source_type: "frigate",
+            source_id: "default",
+            correlation_key: "cam:front_gate",
+            kind: .Trigger,
+            severity: .High,
+            title: "Person detected",
+            occurred_at_ms: now_ms - 60_000,
+        }
+        let fr_inc_id: str = runtime.with { mut r =>
+            let res = try { r.ingest_signal(fr_sig.clone(), now_ms - 60_000, false, 1u32)? } catch {
+                triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => return "",
+            }
+            match res {
+                .Created(inc) => inc.id.clone(),
+                _ => "",
+            }
+        }
+        assert !fr_inc_id.is_empty()
+
+        let stub_cfg = http.ClientStubConfig {
+            routes: [
+                http.StubRoute {
+                    method: .Some(.Get),
+                    matcher: .Exact { path: "/api/v1/status/buildinfo" },
+                    reply: .Ok {
+                        status: 200u16,
+                        headers: http.ClientHeaders.new(),
+                        body: std.bytes.of_str("{\"status\":\"success\",\"data\":{\"version\":\"2.55.1\"}}"),
+                    },
+                },
+                http.StubRoute {
+                    method: .Some(.Post),
+                    matcher: .Exact { path: "/api/v1/query_range" },
+                    reply: .Ok {
+                        status: 200u16,
+                        headers: http.ClientHeaders.new(),
+                        body: std.bytes.of_str("{\"status\":\"success\",\"data\":{\"resultType\":\"matrix\",\"result\":[{\"metric\":{\"namespace\":\"other\",\"daemonset\":\"node-agent\"},\"values\":[[1798425400,\"1\"],[1798425500,\"NaN\"]]},{\"metric\":{\"namespace\":\"monitoring\",\"daemonset\":\"otel-collector\"},\"values\":[[1798425400,\"2\"],[1798425500,\"3\"]]}]}}"),
+                    },
+                },
+                http.StubRoute {
+                    method: .Some(.Post),
+                    matcher: .Exact { path: "/api/v1/query" },
+                    reply: .Ok {
+                        status: 200u16,
+                        headers: http.ClientHeaders.new(),
+                        body: std.bytes.of_str("{\"status\":\"success\",\"data\":{\"resultType\":\"vector\",\"result\":[{\"metric\":{\"namespace\":\"monitoring\",\"daemonset\":\"otel-collector\"},\"value\":[1798425500,\"3\"]}]}}"),
+                    },
+                },
+            ],
+        }
+
+        provide {
+            http.Client.Stub(move stub_cfg),
+            http.SseHub.None,
+            std.tasks.PoolTasks,
+            PrometheusQueryState.Memory,
+            TriageExchange(runtime),
+        } {
+            let srv = http.TestServer.new()?
+
+            // Unconfigured returns 200 with configured=false and extracted expr
+            let r_unconf = srv.call(
+                http.TestReq.get("/sources/alertmanager/incidents/${am_inc_id}/promql?range=1h")
+                    .bearer("tok-viewer")
+            )
+            assert r_unconf.status == 200u16
+            let unconf_out = std.json.decode<PromqlIncidentResponse>(body_str(r_unconf))?
+            assert unconf_out.ok
+            assert !unconf_out.configured
+            assert unconf_out.expr == "kube_daemonset_status_number_unavailable>0"
+
+            // Non-Alertmanager incident rejected with 400
+            let r_wrong_src = srv.call(
+                http.TestReq.get("/sources/alertmanager/incidents/${fr_inc_id}/promql")
+                    .bearer("tok-viewer")
+            )
+            assert r_wrong_src.status == 400u16
+
+            // Unknown incident returns 404
+            let r_missing = srv.call(
+                http.TestReq.get("/sources/alertmanager/incidents/inc_does_not_exist/promql")
+                    .bearer("tok-viewer")
+            )
+            assert r_missing.status == 404u16
+
+            // Untrusted Prometheus host rejected on both save and test (400)
+            let r_save_bad = srv.call(
+                http.TestReq.put("/api/sources/alertmanager/default/config")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "am-prom-bad")
+                    .body_json(std.json.encode(SourceConfigUpdateInput {
+                        source_type: "alertmanager",
+                        source_id: "default",
+                        enabled: true,
+                        config_json: "{\"alertmanager_url\":\"http://alertmanager.example.local:9093\",\"prometheus_url\":\"http://169.254.169.254:9090\"}",
+                    }))
+            )
+            assert r_save_bad.status == 400u16
+
+            let r_test_bad = srv.call(
+                http.TestReq.post("/api/sources/alertmanager/prometheus/test")
+                    .bearer("tok-admin")
+                    .body_json("{\"prometheus_url\":\"http://169.254.169.254:9090\"}")
+            )
+            assert r_test_bad.status == 400u16
+
+            // Viewer lacks ConfigWrite scope for Prometheus test (403)
+            let r_test_forbid = srv.call(
+                http.TestReq.post("/api/sources/alertmanager/prometheus/test")
+                    .bearer("tok-viewer")
+                    .body_json("{\"prometheus_url\":\"http://prometheus.example.local:9090\"}")
+            )
+            assert r_test_forbid.status == 403u16
+
+            // Allowed Prometheus host succeeds on test and returns version
+            let r_test_ok = srv.call(
+                http.TestReq.post("/api/sources/alertmanager/prometheus/test")
+                    .bearer("tok-admin")
+                    .body_json("{\"prometheus_url\":\"http://prometheus.example.local:9090\"}")
+            )
+            assert r_test_ok.status == 200u16
+            let test_res = std.json.decode<PrometheusTestResult>(body_str(r_test_ok))?
+            assert test_res.ok
+            assert test_res.version == "2.55.1"
+
+            // Save allowed prometheus_url on alertmanager/default
+            let r_save_ok = srv.call(
+                http.TestReq.put("/api/sources/alertmanager/default/config")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "am-prom-ok")
+                    .body_json(std.json.encode(SourceConfigUpdateInput {
+                        source_type: "alertmanager",
+                        source_id: "default",
+                        enabled: true,
+                        config_json: "{\"alertmanager_url\":\"http://alertmanager.example.local:9093\",\"prometheus_url\":\"http://prometheus.example.local:9090\"}",
+                    }))
+            )
+            assert r_save_ok.status == 200u16
+
+            // Query incident PromQL: incident series sorted first + matched_incident=true, NaN filtered, instant row populated
+            let r_q = srv.call(
+                http.TestReq.get("/sources/alertmanager/incidents/${am_inc_id}/promql?range=6h")
+                    .bearer("tok-viewer")
+            )
+            assert r_q.status == 200u16
+            let q_out = std.json.decode<PromqlIncidentResponse>(body_str(r_q))?
+            assert q_out.ok
+            assert q_out.configured
+            assert q_out.range == "6h"
+            assert q_out.series.len() == 2u64
+            assert q_out.series[0u64].matched_incident
+            assert q_out.series[0u64].label == "monitoring · otel-collector"
+            assert q_out.series[0u64].points.len() == 2u64
+            assert !q_out.series[1u64].matched_incident
+            assert q_out.series[1u64].points.len() == 1u64 // NaN dropped!
+            assert q_out.instant.len() == 1u64
+            assert q_out.instant[0u64].matched_incident
+            assert q_out.instant[0u64].value == 3.0
+
+            // HTTPS Prometheus URL must be rejected (plain local http:// only; no unaudited Blood TLS)
+            let r_https_test = srv.call(
+                http.TestReq.post("/api/sources/alertmanager/prometheus/test")
+                    .bearer("tok-admin")
+                    .body_json("{\"prometheus_url\":\"https://prometheus.example.local:9090\"}")
+            )
+            assert r_https_test.status == 400u16
+            let r_https_save = srv.call(
+                http.TestReq.put("/api/sources/alertmanager/default/config")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "am-prom-https")
+                    .body_json(std.json.encode(SourceConfigUpdateInput {
+                        source_type: "alertmanager",
+                        source_id: "default",
+                        enabled: true,
+                        config_json: "{\"alertmanager_url\":\"http://alertmanager.example.com:9093\",\"prometheus_url\":\"https://prometheus.example.local:9090\"}",
+                    }))
+            )
+            assert r_https_save.status == 400u16
+
+            // Simulator / test incident MUST NOT trigger queries against production Prometheus
+            let test_sig = triage.core.Signal {
+                source_type: "alertmanager",
+                source_id: "default",
+                correlation_key: "fp-sim-1",
+                kind: .Trigger,
+                severity: .Warning,
+                title: "SimAlert",
+                attributes: am_inc_attrs_with_promql(),
+                occurred_at_ms: now_ms - 30_000,
+                is_test: true,
+            }
+            let sim_inc_id: str = runtime.with { mut r =>
+                let res = try { r.ingest_signal(test_sig.clone(), now_ms - 30_000, false, 1u32)? } catch {
+                    triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => return "",
+                }
+                match res {
+                    .Created(inc) => inc.id.clone(),
+                    _ => "",
+                }
+            }
+            assert !sim_inc_id.is_empty()
+            let r_sim = srv.call(
+                http.TestReq.get("/sources/alertmanager/incidents/${sim_inc_id}/promql?range=1h")
+                    .bearer("tok-viewer")
+            )
+            assert r_sim.status == 200u16
+            let sim_out = std.json.decode<PromqlIncidentResponse>(body_str(r_sim))?
+            assert sim_out.ok && !sim_out.configured && sim_out.series.is_empty()
+        }
+
+        // 5. Unit checks: contradictory single series MUST NOT be highlighted (score=0, mismatches>0)
+        let contra_inc: Map<str, str> = Map.new()
+        contra_inc.insert("namespace", "monitoring")
+        contra_inc.insert("service", "api")
+        contra_inc.insert("pod", "api-1")
+        let contra_json = "{\"status\":\"success\",\"data\":{\"resultType\":\"matrix\",\"result\":[{\"metric\":{\"namespace\":\"monitoring\",\"service\":\"api\",\"pod\":\"api-2\"},\"values\":[[1798425400,\"1\"]]}]}}"
+        let (contra_series, contra_trunc, contra_err) = parse_prometheus_range_json(contra_json, contra_inc)
+        assert contra_err.is_empty() && contra_trunc == 0u64 && contra_series.len() == 1u64
+        assert !contra_series[0u64].matched_incident
+
+        // 6. Unit checks: high-cardinality bounded top-K parsing (300 series -> max 12 kept, matched #1)
+        let hc_inc: Map<str, str> = Map.new()
+        hc_inc.insert("namespace", "prod")
+        hc_inc.insert("pod", "target-pod")
+        let hc_json = "{\"status\":\"success\",\"data\":{\"resultType\":\"matrix\",\"result\":["
+        for i in 0u64..200u64 {
+            if i > 0u64 { hc_json.push(",") }
+            if i == 199u64 {
+                hc_json.push("{\"metric\":{\"namespace\":\"prod\",\"pod\":\"target-pod\"},\"values\":[[1798425400,\"9\"]]}")
+            } else {
+                hc_json.push("{\"metric\":{\"namespace\":\"other\",\"pod\":\"pod-${i}\"},\"values\":[[1798425400,\"1\"]]}")
+            }
+        }
+        hc_json.push("]}}")
+        let (hc_series, hc_trunc, hc_err) = parse_prometheus_range_json(hc_json, hc_inc)
+        assert hc_err.is_empty()
+        assert hc_series.len() == 12u64
+        assert hc_trunc == 188u64
+        assert hc_series[0u64].matched_incident
+        assert hc_series[0u64].label == "prod · target-pod"
+
+        // 7. Probe requires /api/v1/query to succeed (buildinfo 200 + query 500 => ok=false)
+        let probe_stub = http.ClientStubConfig {
+            routes: [
+                http.StubRoute {
+                    method: .Some(.Get),
+                    matcher: .Exact { path: "/api/v1/status/buildinfo" },
+                    reply: .Ok {
+                        status: 200u16,
+                        headers: http.ClientHeaders.new(),
+                        body: std.bytes.of_str("{\"status\":\"success\",\"data\":{\"version\":\"2.55.1\"}}"),
+                    },
+                },
+                http.StubRoute {
+                    method: .Some(.Post),
+                    matcher: .Exact { path: "/api/v1/query" },
+                    reply: .Ok {
+                        status: 500u16,
+                        headers: http.ClientHeaders.new(),
+                        body: std.bytes.of_str("{\"status\":\"error\"}"),
+                    },
+                },
+            ],
+        }
+        provide {
+            http.Client.Stub(move probe_stub),
+            std.tasks.PoolTasks,
+        } {
+            let pr = test_prometheus_connection(
+                PrometheusTestInput { prometheus_url: "http://prometheus.example.com:9090" },
+                ["prometheus.example.com"],
+            )
+            assert !pr.ok
+        }
+    }
+}
+
+priv fn am_inc_attrs_with_promql() -> Map<str, str> {
+    let m: Map<str, str> = Map.new()
+    m.insert("promql", "up == 0")
+    m.insert("namespace", "monitoring")
+    m
+}
+
+test "live WorkerPool PromQL executes query_range and instant query concurrently with 15s cache" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("triage-live-promql-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+
+        let up_listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer { std.sys.Net.close_quiet(move up_listener) }
+        let up_port = std.sys.Net.local_port(up_listener)?
+
+        let srv_listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer { std.sys.Net.close_quiet(move srv_listener) }
+        let srv_port = std.sys.Net.local_port(srv_listener)?
+
+        let base_cfg = test_config(db_path)
+        let cfg = RuntimeConfig {
+            prometheus_url: "http://127.0.0.1:${up_port}",
+            prometheus_allowed_hosts: ["127.0.0.1"],
+            ..base_cfg
+        }
+        let rt = Runtime.open(cfg)?
+        let runtime = std.sync.Mutex.new(move rt)
+        defer {
+            let inner = std.sync.Mutex.into_inner(move runtime)
+            Runtime.close(move inner)
+        }
+
+        let now_ms = current_wall_ms()
+        let am_labels: Map<str, str> = Map.new()
+        am_labels.insert("alertname", "HighErrorRate")
+        am_labels.insert("namespace", "payments")
+        am_labels.insert("service", "checkout")
+        let hook = AlertmanagerWebhook {
+            status: "firing",
+            alerts: [
+                AlertmanagerAlert {
+                    status: "firing",
+                    labels: am_labels,
+                    startsAt: "2026-12-28T01:00:00Z",
+                    generatorURL: "https://prometheus.example.com/graph?g0.expr=up%3D%3D0",
+                    fingerprint: "fp-live-prom",
+                },
+            ],
+        }
+        let sigs = parse_alertmanager_webhook(hook, "default", now_ms - 60_000)
+        let inc_id: str = runtime.with { mut r =>
+            let res = try { r.ingest_signal(sigs[0u64].clone(), now_ms - 60_000, false, 1u32)? } catch {
+                triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => return "",
+            }
+            match res {
+                .Created(inc) => inc.id.clone(),
+                _ => "",
+            }
+        }
+        assert !inc_id.is_empty()
+
+        let stop_flag = std.sync.Mutex.new(false)
+        defer { let _ = std.sync.Mutex.into_inner(move stop_flag) }
+        let hits = std.sync.Mutex.new(0u64)
+        defer { let _ = std.sync.Mutex.into_inner(move hits) }
+        let overlap_proved = std.sync.Mutex.new(false)
+        defer { let _ = std.sync.Mutex.into_inner(move overlap_proved) }
+        let client_ok = std.sync.Mutex.new(false)
+        defer { let _ = std.sync.Mutex.into_inner(move client_ok) }
+
+        let client_cfg = http.ClientFetchConfig {
+            allow_http: true,
+            allow_private_ips: true,
+        }
+        let pipe_cfg = http.PipeConfig {
+            client: http.ClientReactorConfig { allow_http: true, allow_private_ips: true },
+            max_in_flight: 4u64,
+        }
+
+        provide {
+            http.DnsLookup,
+            http.ClientFetch(client_cfg),
+            http.SseHub.Memory(http.SseHubConfig {}),
+            FrigateMediaState.Empty,
+            PrometheusQueryState.Memory,
+            http.PipeLane.Live(pipe_cfg),
+            TriageDiscoveryWorker("https://console.example.com", [], [], ["127.0.0.1"]),
+            TriageExchange(runtime),
+            TestStopTicker(stop_flag),
+        } {
+            let worker_pool = http.WorkerPool.new(http.WorkerConfig {
+                offload: http.OffloadOptions { max_in_flight: 4u64, retry_after_secs: .Some(1u64) },
+                workers: 2u64,
+            })?
+            defer { http.WorkerPool.release(move worker_pool) }
+
+            provide {
+                http.WorkerLane.FromPool(worker_pool),
+            } {
+                scope {
+                    // Upstream accepts BOTH /api/v1/query_range and /api/v1/query concurrently BEFORE replying to the first.
+                    // If the worker executed sequentially, accept(2nd) would never arrive before client timeout!
+                    let up_task = fork {
+                        for _ in 0u64..1u64 {
+                            let c1 = try { std.sys.Net.accept(up_listener)? } catch { std.sys.IoError { .. } => break () }
+                            defer { std.sys.Net.close_quiet(move c1) }
+                            let b1 = std.bytes.Bytes.with_capacity(2048u64)
+                            let _ = try { std.sys.Net.recv_upto(c1, mut b1, 2048u64)? } catch { std.sys.IoError { .. } => 0u64 }
+                            let t1 = std.text.from_utf8_lossy(b1.view_of())
+
+                            let c2 = try { std.sys.Net.accept(up_listener)? } catch { std.sys.IoError { .. } => break () }
+                            defer { std.sys.Net.close_quiet(move c2) }
+                            let b2 = std.bytes.Bytes.with_capacity(2048u64)
+                            let _ = try { std.sys.Net.recv_upto(c2, mut b2, 2048u64)? } catch { std.sys.IoError { .. } => 0u64 }
+                            let t2 = std.text.from_utf8_lossy(b2.view_of())
+
+                            // Both sockets were open simultaneously!
+                            let _ = overlap_proved.with { mut ov => ov = true; true }
+                            let _ = hits.with { mut h => h = h + 2u64; true }
+
+                            let range_reply = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"status\":\"success\",\"data\":{\"resultType\":\"matrix\",\"result\":[{\"metric\":{\"namespace\":\"payments\",\"service\":\"checkout\"},\"values\":[[1798425400,\"0\"],[1798425460,\"0\"]]}]}}"
+                            let instant_reply = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"status\":\"success\",\"data\":{\"resultType\":\"vector\",\"result\":[{\"metric\":{\"namespace\":\"payments\",\"service\":\"checkout\"},\"value\":[1798425460,\"0\"]}]}}"
+
+                            let r1 = if t1.contains("/api/v1/query_range") { range_reply.clone() } else { instant_reply.clone() }
+                            let r2 = if t2.contains("/api/v1/query_range") { range_reply.clone() } else { instant_reply.clone() }
+                            let _ = try { std.sys.Net.send(c1, std.bytes.of_str(r1))?; true } catch { std.sys.IoError { .. } => false }
+                            let _ = try { std.sys.Net.send(c2, std.bytes.of_str(r2))?; true } catch { std.sys.IoError { .. } => false }
+                        }
+                    }
+
+                    let worker_task = fork {
+                        let pool_ref = http.WorkerPool.share(worker_pool)
+                        defer { http.WorkerPool.release(move pool_ref) }
+                        http.WorkerPool.run(pool_ref)
+                    }
+
+                    let client_task = fork {
+                        // First request uses env TRIAGE_PROMETHEUS_URL fallback and runs both PromQL endpoints in parallel
+                        let r1 = raw_http_exchange(
+                            srv_port,
+                            "GET /sources/alertmanager/incidents/${inc_id}/promql?range=1h HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer tok-viewer\r\nConnection: close\r\n\r\n",
+                        )
+                        // Second identical request within 15s hits cache (0 extra upstream connections!)
+                        let r2 = raw_http_exchange(
+                            srv_port,
+                            "GET /sources/alertmanager/incidents/${inc_id}/promql?range=1h HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer tok-viewer\r\nConnection: close\r\n\r\n",
+                        )
+                        let h = hits.with { mut n => n }
+                        let ov = overlap_proved.with { mut b => b }
+                        let pending_after = PrometheusQueryState.pending_count()
+                        let ok = r1.starts_with("HTTP/1.1 200")
+                            && r1.contains("\"configured\":true")
+                            && r1.contains("payments")
+                            && r2.starts_with("HTTP/1.1 200")
+                            && r2.contains("payments")
+                            && ov
+                            && h == 2u64
+                            && pending_after == 0u64
+                        let _ = client_ok.with { mut flag => flag = ok; true }
+                        let _ = stop_flag.with { mut b => b = true; true }
+                    }
+
+                    let opts = http.ServeOptions {
+                        addr: http.LOOPBACK,
+                        tick_ms: .Some(25u64),
+                        drain_ms: 200u64,
+                    }
+                    let serve_ok = try {
+                        http.serve_exchange_on(srv_listener, opts)?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false,
+                        e => {
+                            let _ = e
+                            false
+                        },
+                    }
+                    http.WorkerPool.close(worker_pool)
+                    std.tasks.Task.join_ok(move client_task)
+                    std.tasks.Task.join_ok(move up_task)
+                    std.tasks.Task.cancel(move worker_task)
+                    assert serve_ok
+                    let passed = client_ok.with { mut ok => ok }
+                    assert passed
                 }
             }
         }

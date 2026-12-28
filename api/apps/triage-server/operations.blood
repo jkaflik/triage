@@ -522,6 +522,26 @@ pub fn list_operations() -> Vec<OperationSpec> {
             worker_only: true,
         },
         OperationSpec {
+            operation_id: "sources_alertmanager_prometheus_test",
+            description: "Test connectivity to a local HTTP Prometheus-compatible PromQL endpoint.",
+            http_method: "POST",
+            http_path: "/api/sources/alertmanager/prometheus/test",
+            required_scope: .ConfigWrite,
+            is_command: false,
+            input_schema_json: "{\"type\":\"object\",\"required\":[\"prometheus_url\"],\"properties\":{\"prometheus_url\":{\"type\":\"string\"}}}",
+            worker_only: true,
+        },
+        OperationSpec {
+            operation_id: "sources_alertmanager_promql",
+            description: "Query bounded PromQL time-series and instant values for an Alertmanager incident.",
+            http_method: "GET",
+            http_path: "/sources/alertmanager/incidents/:id/promql",
+            required_scope: .IncidentsRead,
+            is_command: false,
+            input_schema_json: "{\"type\":\"object\",\"required\":[\"incident_id\"],\"properties\":{\"incident_id\":{\"type\":\"string\"},\"range\":{\"type\":\"string\"}}}",
+            worker_only: true,
+        },
+        OperationSpec {
             operation_id: "sources_config_get",
             description: "Get configuration for a specific alert source.",
             http_method: "GET",
@@ -717,7 +737,13 @@ priv fn ok_json<T: std.Json>(status: u16, value: T) -> OperationResult {
 
 /// Validates a source configuration payload. Returns an empty string when valid,
 /// otherwise a client-facing validation error message.
-priv fn validate_source_config(source_type: str, source_id: str, config_json: str, frigate_allowed_hosts: [str] = []) -> str {
+priv fn validate_source_config(
+    source_type: str,
+    source_id: str,
+    config_json: str,
+    frigate_allowed_hosts: [str] = [],
+    prometheus_allowed_hosts: [str] = [],
+) -> str {
     if !is_safe_slug(source_type) || !is_safe_slug(source_id) {
         return "source_type and source_id must match [a-z0-9_-] and be at most 64 characters"
     }
@@ -735,13 +761,20 @@ priv fn validate_source_config(source_type: str, source_id: str, config_json: st
     if source_type == "alertmanager" {
         for i in 0..keys.len() {
             let k = keys[i].clone()
-            if k == "alertmanager_url" || k == "troubleshoot_url" {
+            if k == "alertmanager_url" || k == "troubleshoot_url" || k == "prometheus_url" {
                 match values[i].clone() {
                     .Str { value } => {
                         if !value.trim().is_empty() {
                             if k == "alertmanager_url" {
                                 if !is_valid_http_url(value, false) {
                                     return "alertmanager_url must use plain http:// on the local network/cluster"
+                                }
+                            } else if k == "prometheus_url" {
+                                let .Some(host) = extract_prometheus_http_host(value) else {
+                                    return "prometheus_url must use plain http:// on the local network/cluster without credentials, query parameters, or control characters"
+                                }
+                                if !is_prometheus_host_allowed(host, prometheus_allowed_hosts) {
+                                    return "prometheus_url host is not allowed by TRIAGE_PROMETHEUS_ALLOWED_HOSTS"
                                 }
                             } else if !is_valid_http_url(value, true) {
                                 return "troubleshoot_url must be a valid http:// or https:// URL without credentials or control characters"
@@ -1477,11 +1510,10 @@ priv fn dispatch_op_inner(
             }
             (ok_json(200u16, healths), "")
         },
-        "sources_frigate_discover" | "sources_frigate_cameras" => {
-            // Never execute blocking Frigate HTTP probes synchronously under the runtime mutex;
-            // HTTP `/api/sources/frigate/discover`, `/sources/frigate/cameras`, and `/api/ops/sources_frigate_*`
-            // are routed directly through the bounded off-reactor `WorkerPool`.
-            (err_result(400u16, "worker_only_operation", "This Frigate network operation must be invoked via its dedicated off-reactor HTTP route"), "frigate:default")
+        "sources_frigate_discover" | "sources_frigate_cameras" | "sources_alertmanager_prometheus_test" | "sources_alertmanager_promql" => {
+            // Never execute blocking upstream HTTP probes synchronously under the runtime mutex;
+            // these operations are routed directly through the bounded off-reactor `WorkerPool`.
+            (err_result(400u16, "worker_only_operation", "This network operation must be invoked via its dedicated off-reactor HTTP route"), "sources")
         },
         "sources_config_get" => {
             let input = try { std.json.decode<SourceKeyInput>(params_json)? } catch {
@@ -1496,7 +1528,13 @@ priv fn dispatch_op_inner(
             let input = try { std.json.decode<SourceConfigUpdateInput>(params_json)? } catch {
                 std.json.Bad { .. } => return (err_result(400u16, "invalid_input", "Invalid JSON for sources_config_update"), ""),
             }
-            let validation_err = validate_source_config(input.source_type, input.source_id, input.config_json, rt.config.frigate_allowed_hosts)
+            let validation_err = validate_source_config(
+                input.source_type,
+                input.source_id,
+                input.config_json,
+                rt.config.frigate_allowed_hosts,
+                rt.config.prometheus_allowed_hosts,
+            )
             if !validation_err.is_empty() {
                 return (err_result(400u16, "invalid_input", validation_err), "${input.source_type}:${input.source_id}")
             }

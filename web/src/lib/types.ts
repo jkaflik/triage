@@ -217,6 +217,59 @@ export interface FrigateCamerasResult {
   cameras: string[];
 }
 
+export type PromqlRange = "15m" | "1h" | "6h" | "24h";
+
+export interface PromqlPoint {
+  ts_ms: number;
+  value: number;
+}
+
+export interface PromqlSeries {
+  id: string;
+  label: string;
+  metric: Record<string, string>;
+  matched_incident: boolean;
+  match_score: number;
+  latest_value: number | null;
+  latest_at_ms: number | null;
+  points: PromqlPoint[];
+}
+
+export interface PromqlInstantRow {
+  label: string;
+  metric: Record<string, string>;
+  matched_incident: boolean;
+  match_score: number;
+  value: number;
+  timestamp_ms: number;
+}
+
+export interface PromqlIncidentResponse {
+  ok: boolean;
+  configured: boolean;
+  incident_id: string;
+  expr: string;
+  generator_url: string;
+  range: PromqlRange;
+  window_mode: "live" | "frozen";
+  start_ms: number;
+  end_ms: number;
+  step_sec: number;
+  opened_at_ms: number;
+  resolved_at_ms: number | null;
+  truncated_series: number;
+  series: PromqlSeries[];
+  instant: PromqlInstantRow[];
+  error: string;
+}
+
+export interface PrometheusTestResult {
+  ok: boolean;
+  prometheus_url: string;
+  version: string;
+  error: string;
+}
+
 export interface Device {
   id: string;
   contact_id: string;

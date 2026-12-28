@@ -189,6 +189,13 @@ public struct TriageAPIClient: Sendable {
         try await get(["api", "incidents", incidentID, "timeline"])
     }
 
+    public func fetchIncidentPromql(incidentID: String, range: PromqlRange = .h1) async throws -> PromqlIncidentResponse {
+        try await get(
+            ["sources", "alertmanager", "incidents", incidentID, "promql"],
+            query: [URLQueryItem(name: "range", value: range.rawValue)]
+        )
+    }
+
     @discardableResult
     public func ack(incidentID: String, note: String = "", key: IdempotencyKey? = nil) async throws -> Incident {
         try await command("POST", ["api", "incidents", incidentID, "ack"], body: NoteBody(note), key: key)

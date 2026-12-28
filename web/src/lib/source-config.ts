@@ -15,6 +15,7 @@ export function sourceKindOf(sourceType: string): SourceKind {
 export interface AlertmanagerDraft {
   kind: "alertmanager";
   alertmanager_url: string;
+  prometheus_url: string;
   troubleshoot_url: string;
   /** Preserved from existing configs; the webhook endpoint is documented read-only in the UI. */
   webhook_path: string;
@@ -71,7 +72,7 @@ export const FRIGATE_DEFAULTS = {
   summary_template: "",
 } as const;
 
-const ALERTMANAGER_KEYS = new Set(["alertmanager_url", "troubleshoot_url", "webhook_path", "base_url"]);
+const ALERTMANAGER_KEYS = new Set(["alertmanager_url", "prometheus_url", "troubleshoot_url", "webhook_path", "base_url"]);
 const FRIGATE_KEYS = new Set([
   "base_url",
   "go2rtc_url",
@@ -126,7 +127,7 @@ function extrasOf(object: Record<string, unknown>, known: Set<string>): Record<s
 }
 
 export function emptyAlertmanagerDraft(): AlertmanagerDraft {
-  return { kind: "alertmanager", alertmanager_url: "", troubleshoot_url: "", webhook_path: "", extra: {} };
+  return { kind: "alertmanager", alertmanager_url: "", prometheus_url: "", troubleshoot_url: "", webhook_path: "", extra: {} };
 }
 
 export function emptyFrigateDraft(): FrigateDraft {
@@ -174,6 +175,7 @@ export function parseSourceConfig(sourceType: string, configJson: string): Sourc
       return {
         kind: "alertmanager",
         alertmanager_url: str(object.alertmanager_url) || str(object.base_url),
+        prometheus_url: str(object.prometheus_url),
         troubleshoot_url: str(object.troubleshoot_url),
         webhook_path: str(object.webhook_path),
         extra: extrasOf(object, ALERTMANAGER_KEYS),
@@ -244,6 +246,7 @@ export function cleanTags(values: string[]): string[] {
 export function serializeSourceConfig(draft: SourceConfigDraft): string {
   if (draft.kind === "alertmanager") {
     const out: Record<string, unknown> = { ...draft.extra, alertmanager_url: draft.alertmanager_url.trim() };
+    if (draft.prometheus_url.trim()) out.prometheus_url = draft.prometheus_url.trim();
     if (draft.troubleshoot_url.trim()) out.troubleshoot_url = draft.troubleshoot_url.trim();
     if (draft.webhook_path.trim()) out.webhook_path = draft.webhook_path.trim();
     return JSON.stringify(out);
@@ -295,6 +298,7 @@ export type SourceConfigIssueCode =
 
 export interface SourceConfigIssues {
   alertmanager_url?: SourceConfigIssueCode;
+  prometheus_url?: SourceConfigIssueCode;
   troubleshoot_url?: SourceConfigIssueCode;
   base_url?: SourceConfigIssueCode;
   go2rtc_url?: SourceConfigIssueCode;
@@ -325,6 +329,20 @@ export function isHttpUrlValue(value: string): boolean {
 export function isFrigateBaseUrlValue(value: string): boolean {
   const url = parseHttpUrl(value);
   return url !== null && !url.username && !url.password && !url.search && !url.hash;
+}
+
+/** Prometheus connection probes accept only a bare http base URL without credentials, query or hash. */
+export function isPrometheusBaseUrlValue(value: string): boolean {
+  const url = parseHttpUrl(value);
+  return url !== null && url.protocol === "http:" && !url.username && !url.password && !url.search && !url.hash;
+}
+
+function prometheusUrlIssue(value: string): SourceConfigIssueCode | undefined {
+  const issue = urlIssue(value, { requireHttp: true });
+  if (issue) return issue;
+  const url = parseHttpUrl(value);
+  if (url && (url.search || url.hash)) return "invalid_url";
+  return undefined;
 }
 
 function urlIssue(value: string, options?: { requireHttp?: boolean }): SourceConfigIssueCode | undefined {
@@ -381,6 +399,7 @@ export function sourceConfigIssues(draft: SourceConfigDraft): SourceConfigIssues
   if (draft.kind === "alertmanager") {
     if (!draft.alertmanager_url.trim()) issues.alertmanager_url = "required";
     else issues.alertmanager_url = urlIssue(draft.alertmanager_url, { requireHttp: true });
+    if (draft.prometheus_url.trim()) issues.prometheus_url = prometheusUrlIssue(draft.prometheus_url);
     if (draft.troubleshoot_url.trim()) issues.troubleshoot_url = urlIssue(draft.troubleshoot_url);
     return issues;
   }

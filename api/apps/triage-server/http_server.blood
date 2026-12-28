@@ -94,6 +94,9 @@ priv const R_FRIGATE_CAMERAS: u32 = 121u32
 priv const R_FRIGATE_EVENT_SNAPSHOT: u32 = 122u32
 priv const R_OPS_FRIGATE_DISCOVER: u32 = 123u32
 priv const R_OPS_FRIGATE_CAMERAS: u32 = 124u32
+priv const R_ALERTMANAGER_PROMQL: u32 = 125u32
+priv const R_ALERTMANAGER_PROM_TEST: u32 = 126u32
+priv const R_OPS_ALERTMANAGER_PROM_TEST: u32 = 127u32
 
 priv fn json_response(status: u16, body: str, cors_origin: str = "") -> http.Response {
     let r = http.Response.text(status, body.clone())
@@ -296,6 +299,12 @@ pub fn register_triage_routes(mut b: http.RouterBuilder) fails { http.RouteConfl
         R_OPS_FRIGATE_CAMERAS,
         http.BodyPlan.Worker { max_bytes: .Some(256u64) },
     )?
+    b.add_with_plan(
+        .Post,
+        "/api/ops/sources_alertmanager_prometheus_test",
+        R_OPS_ALERTMANAGER_PROM_TEST,
+        http.BodyPlan.Worker { max_bytes: .Some(4096u64) },
+    )?
     b.add(.Post, "/api/ops/{operation_id}", R_GENERIC_OP)?
     b.add(.Get, "/api/profile", R_PROFILE_GET)?
     b.add(.Put, "/api/profile", R_PROFILE_UPDATE)?
@@ -351,6 +360,12 @@ pub fn register_triage_routes(mut b: http.RouterBuilder) fails { http.RouteConfl
         R_FRIGATE_DISCOVER,
         http.BodyPlan.Worker { max_bytes: .Some(8192u64) },
     )?
+    b.add_with_plan(
+        .Post,
+        "/api/sources/alertmanager/prometheus/test",
+        R_ALERTMANAGER_PROM_TEST,
+        http.BodyPlan.Worker { max_bytes: .Some(4096u64) },
+    )?
     b.add(.Get, "/api/sources/{type}/{id}/config", R_SOURCES_CFG_GET)?
     b.add(.Put, "/api/sources/{type}/{id}/config", R_SOURCES_CFG_PUT)?
     b.add(.Delete, "/api/sources/{type}/{id}/config", R_SOURCES_CFG_DELETE)?
@@ -397,6 +412,12 @@ pub fn register_triage_routes(mut b: http.RouterBuilder) fails { http.RouteConfl
         .Get,
         "/sources/frigate/events/{event_id}/snapshot.jpg",
         R_FRIGATE_EVENT_SNAPSHOT,
+        http.BodyPlan.Worker { max_bytes: .Some(0u64) },
+    )?
+    b.add_with_plan(
+        .Get,
+        "/sources/alertmanager/incidents/{id}/promql",
+        R_ALERTMANAGER_PROMQL,
         http.BodyPlan.Worker { max_bytes: .Some(0u64) },
     )?
 
@@ -601,19 +622,154 @@ priv fn execute_frigate_snapshot_worker(
     .Reply(base_resp)
 }
 
+pub fn execute_prometheus_test_body(
+    body: str,
+    cors: str,
+    allowed_hosts: [str],
+) -> http.Outcome needs { http.Client } {
+    let input = try { std.json.decode<PrometheusTestInput>(body)? } catch {
+        std.json.Bad { .. } => return .Reply(
+            json_response(400u16, "{\"error\":\"invalid_input\",\"message\":\"Invalid JSON for Prometheus connection test\"}", cors)
+                .with_header("Cache-Control", "no-store")
+        ),
+    }
+    let result = test_prometheus_connection(input, allowed_hosts)
+    let status: u16 = if !result.ok
+        && (result.error.starts_with("Invalid Prometheus URL")
+            || result.error.starts_with("Prometheus host is not allowed"))
+    {
+        400u16
+    } else {
+        200u16
+    }
+    .Reply(
+        json_response(status, std.json.encode(result), cors)
+            .with_header("Cache-Control", "no-store")
+    )
+}
+
+pub fn execute_prometheus_test_body_concurrent(
+    body: str,
+    cors: str,
+    allowed_hosts: [str],
+) -> http.Outcome needs { std.tasks.Tasks, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let input = try { std.json.decode<PrometheusTestInput>(body)? } catch {
+        std.json.Bad { .. } => return .Reply(
+            json_response(400u16, "{\"error\":\"invalid_input\",\"message\":\"Invalid JSON for Prometheus connection test\"}", cors)
+                .with_header("Cache-Control", "no-store")
+        ),
+    }
+    let result = test_prometheus_connection_concurrent(input, allowed_hosts)
+    let status: u16 = if !result.ok
+        && (result.error.starts_with("Invalid Prometheus URL")
+            || result.error.starts_with("Prometheus host is not allowed"))
+    {
+        400u16
+    } else {
+        200u16
+    }
+    .Reply(
+        json_response(status, std.json.encode(result), cors)
+            .with_header("Cache-Control", "no-store")
+    )
+}
+
+priv fn build_promql_pending_job(
+    runtime: view std.sync.Mutex<Runtime>,
+    inc_id: str,
+    range_key: str,
+    now_ms: i64,
+) -> (u16, str, Option<PromqlPendingJob>) needs { std.sys.Fs } {
+    runtime.with { mut rt =>
+        let (enabled, prom_url) = resolve_alertmanager_prometheus_url(mut rt.store, rt.config.prometheus_url)
+        if !enabled {
+            return (403u16, "{\"error\":\"source_disabled\",\"message\":\"Alertmanager source is disabled\"}", .None)
+        }
+        let inc_opt = try { rt.store.get_incident(inc_id)? } catch {
+            triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => .None,
+        }
+        let .Some(inc) = inc_opt else {
+            return (404u16, "{\"error\":\"not_found\",\"message\":\"Incident not found\"}", .None)
+        }
+        if inc.source_type != "alertmanager" {
+            return (400u16, "{\"error\":\"invalid_source\",\"message\":\"PromQL queries are only supported for Alertmanager incidents\"}", .None)
+        }
+        // Never allow simulator/test incidents to trigger arbitrary expressions against production Prometheus.
+        if inc.is_test {
+            let (canonical_range, window_mode, start_sec, end_sec, step_sec) = compute_promql_window(
+                inc.created_at_ms,
+                inc.last_signal_at_ms,
+                inc.closed_at_ms,
+                inc.status.is_terminal(),
+                range_key,
+                now_ms,
+            )
+            let resp = PromqlIncidentResponse {
+                ok: true,
+                configured: false,
+                incident_id: inc.id.clone(),
+                expr: "",
+                generator_url: "",
+                range: canonical_range,
+                window_mode,
+                start_ms: start_sec * 1_000,
+                end_ms: end_sec * 1_000,
+                step_sec,
+                opened_at_ms: inc.created_at_ms,
+                resolved_at_ms: inc.closed_at_ms,
+            }
+            return (200u16, std.json.encode(resp), .None)
+        }
+        let expr = extract_promql_from_incident(inc) ?? ""
+        let generator_url = inc.attributes.lookup("generator_url") ?? ""
+        let closed = inc.status.is_terminal()
+        let job = PromqlPendingJob {
+            incident_id: inc.id.clone(),
+            prometheus_url: prom_url,
+            expr,
+            generator_url,
+            range_key: range_key.clone(),
+            created_at_ms: inc.created_at_ms,
+            last_signal_at_ms: inc.last_signal_at_ms,
+            resolved_at_ms: inc.closed_at_ms,
+            is_closed: closed,
+            incident_attributes: inc.attributes.clone(),
+            staged_at_ms: now_ms,
+        }
+        (200u16, "", .Some(job))
+    }
+}
+
 /// Bounded off-reactor worker handler for blocking network probe and snapshot routes (`BodyPlan.Worker`).
 /// Authentication and RBAC scope authorization are enforced up front in `TriageExchange.check_head`.
 pub layer TriageDiscoveryWorker(
     cors: str,
     mqtt_allowed_hosts: Vec<str>,
     frigate_allowed_hosts: Vec<str>,
-): http.WorkerHandler needs { http.Client, FrigateMediaState, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } {
+    prometheus_allowed_hosts: Vec<str>,
+): http.WorkerHandler needs { http.Client, FrigateMediaState, PrometheusQueryState, std.tasks.Tasks, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         if meta.route_id == R_FRIGATE_MQTT_DISCOVER {
             return execute_frigate_mqtt_discover_body(req_body_str(req), cors, mqtt_allowed_hosts)
         }
         if meta.route_id == R_FRIGATE_DISCOVER || meta.route_id == R_OPS_FRIGATE_DISCOVER {
             return execute_frigate_discover_body(req_body_str(req), cors, frigate_allowed_hosts)
+        }
+        if meta.route_id == R_ALERTMANAGER_PROM_TEST || meta.route_id == R_OPS_ALERTMANAGER_PROM_TEST {
+            return execute_prometheus_test_body_concurrent(req_body_str(req), cors, prometheus_allowed_hosts)
+        }
+        if meta.route_id == R_ALERTMANAGER_PROMQL {
+            let .Some(job) = PrometheusQueryState.take_job(meta.request_id) else {
+                return .Reply(
+                    json_response(404u16, "{\"error\":\"not_found\",\"message\":\"Incident query context expired\"}", cors)
+                        .with_header("Cache-Control", "no-store")
+                )
+            }
+            let result = execute_promql_incident_job_concurrent(job, prometheus_allowed_hosts, current_wall_ms())
+            return .Reply(
+                json_response(200u16, std.json.encode(result), cors)
+                    .with_header("Cache-Control", "no-store")
+            )
         }
         if meta.route_id == R_FRIGATE_CAMERAS || meta.route_id == R_OPS_FRIGATE_CAMERAS {
             return execute_frigate_cameras_worker(cors)
@@ -626,7 +782,7 @@ pub layer TriageDiscoveryWorker(
     }
 }
 
-pub layer TriageExchange(runtime: view std.sync.Mutex<Runtime>): http.Exchange needs { http.SseHub, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll } {
+pub layer TriageExchange(runtime: view std.sync.Mutex<Runtime>): http.Exchange needs { http.SseHub, http.Client, PrometheusQueryState, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         register_triage_routes(mut b)?
     }
@@ -635,10 +791,13 @@ pub layer TriageExchange(runtime: view std.sync.Mutex<Runtime>): http.Exchange n
         let is_worker_config = meta.route_id == R_FRIGATE_MQTT_DISCOVER
             || meta.route_id == R_FRIGATE_DISCOVER
             || meta.route_id == R_OPS_FRIGATE_DISCOVER
+            || meta.route_id == R_ALERTMANAGER_PROM_TEST
+            || meta.route_id == R_OPS_ALERTMANAGER_PROM_TEST
         let is_worker_media = meta.route_id == R_FRIGATE_CAMERAS
             || meta.route_id == R_OPS_FRIGATE_CAMERAS
             || meta.route_id == R_FRIGATE_CAM_SNAPSHOT
             || meta.route_id == R_FRIGATE_EVENT_SNAPSHOT
+            || meta.route_id == R_ALERTMANAGER_PROMQL
         if is_worker_config || is_worker_media {
             let now_ms = current_wall_ms()
             let cors = runtime.with { mut rt => rt.config.auth.cors_allowed_origin.clone() }
@@ -663,6 +822,21 @@ pub layer TriageExchange(runtime: view std.sync.Mutex<Runtime>): http.Exchange n
                     json_response(403u16, "{\"error\":\"forbidden\",\"message\":\"Missing incidents:read scope\"}", cors)
                         .with_header("Cache-Control", "no-store")
                 )
+            }
+            if meta.route_id == R_ALERTMANAGER_PROMQL {
+                let inc_id = req.param(0u64) ?? ""
+                let range_key = query_param_str(req, "range") ?? "1h"
+                let (st, reply_json, job_opt) = build_promql_pending_job(runtime, inc_id, range_key, now_ms)
+                let .Some(job) = job_opt else {
+                    return .Reply(json_response(st, reply_json, cors).with_header("Cache-Control", "no-store"))
+                }
+                if !PrometheusQueryState.put_job(meta.request_id, job, now_ms) {
+                    return .Reply(
+                        json_response(503u16, "{\"error\":\"overloaded\",\"message\":\"PromQL query queue is full; retry shortly\"}", cors)
+                            .with_header("Cache-Control", "no-store")
+                            .with_header("Retry-After", "1")
+                    )
+                }
             }
         }
         .Proceed
@@ -1049,6 +1223,35 @@ pub layer TriageExchange(runtime: view std.sync.Mutex<Runtime>): http.Exchange n
             return execute_frigate_discover_body(req_body_str(req), cors, allowed)
         }
 
+        if meta.route_id == R_ALERTMANAGER_PROM_TEST || meta.route_id == R_OPS_ALERTMANAGER_PROM_TEST {
+            if !principal.has_scope(.ConfigWrite) {
+                return .Reply(
+                    json_response(403u16, "{\"error\":\"forbidden\",\"message\":\"Missing config:write scope\"}", cors)
+                        .with_header("Cache-Control", "no-store")
+                )
+            }
+            let allowed = runtime.with { mut rt => rt.config.prometheus_allowed_hosts.clone() }
+            return execute_prometheus_test_body(req_body_str(req), cors, allowed)
+        }
+
+        if meta.route_id == R_ALERTMANAGER_PROMQL {
+            if !principal.has_scope(.IncidentsRead) {
+                return .Reply(json_response(403u16, "{\"error\":\"forbidden\",\"message\":\"Missing incidents:read scope\"}", cors))
+            }
+            let inc_id = req.param(0u64) ?? ""
+            let range_key = query_param_str(req, "range") ?? "1h"
+            let (st, err_json, job_opt) = build_promql_pending_job(runtime, inc_id, range_key, now_ms)
+            let .Some(job) = job_opt else {
+                return .Reply(json_response(st, err_json, cors).with_header("Cache-Control", "no-store"))
+            }
+            let allowed = runtime.with { mut rt => rt.config.prometheus_allowed_hosts.clone() }
+            let result = execute_promql_incident_job(job, allowed, now_ms)
+            return .Reply(
+                json_response(200u16, std.json.encode(result), cors)
+                    .with_header("Cache-Control", "no-store")
+            )
+        }
+
         if meta.route_id == R_FRIGATE_CAMERAS || meta.route_id == R_OPS_FRIGATE_CAMERAS {
             if !principal.has_scope(.IncidentsRead) {
                 return .Reply(json_response(403u16, "{\"error\":\"forbidden\",\"message\":\"Missing incidents:read scope\"}", cors))
@@ -1373,6 +1576,9 @@ pub layer TriageExchange(runtime: view std.sync.Mutex<Runtime>): http.Exchange n
         }
         if meta.route_id == R_EVENTS {
             http.SseHub.unsubscribe_all(meta.conn_id)
+        }
+        if meta.route_id == R_ALERTMANAGER_PROMQL {
+            PrometheusQueryState.drop_job(meta.request_id)
         }
     }
 }

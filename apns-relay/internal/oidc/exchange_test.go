@@ -1082,3 +1082,67 @@ func TestExchangerRejectsSecretEchoInTokenResponse(t *testing.T) {
 		})
 	}
 }
+
+func TestExchangerUpstreamTransientStatusMapping(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0).UTC()
+	cases := []struct {
+		name           string
+		upstreamStatus int
+		upstreamBody   map[string]string
+		wantStatus     int
+		wantCode       string
+	}{
+		{
+			name:           "408 request timeout maps to transient 502",
+			upstreamStatus: http.StatusRequestTimeout,
+			upstreamBody:   map[string]string{"error": "temporarily_unavailable"},
+			wantStatus:     http.StatusBadGateway,
+			wantCode:       "temporarily_unavailable",
+		},
+		{
+			name:           "429 too many requests maps to transient 502",
+			upstreamStatus: http.StatusTooManyRequests,
+			upstreamBody:   map[string]string{"error": "rate_limited"},
+			wantStatus:     http.StatusBadGateway,
+			wantCode:       "upstream_error",
+		},
+		{
+			name:           "503 service unavailable maps to transient 502",
+			upstreamStatus: http.StatusServiceUnavailable,
+			upstreamBody:   map[string]string{"error": "temporarily_unavailable"},
+			wantStatus:     http.StatusBadGateway,
+			wantCode:       "temporarily_unavailable",
+		},
+		{
+			name:           "400 invalid_grant maps to permanent 400",
+			upstreamStatus: http.StatusBadRequest,
+			upstreamBody:   map[string]string{"error": "invalid_grant"},
+			wantStatus:     http.StatusBadRequest,
+			wantCode:       "invalid_grant",
+		},
+		{
+			name:           "401 unauthorized maps to 400",
+			upstreamStatus: http.StatusUnauthorized,
+			upstreamBody:   map[string]string{"error": "invalid_client"},
+			wantStatus:     http.StatusBadRequest,
+			wantCode:       "invalid_client",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			provider := newExchangeTestProvider(t)
+			exchanger := newExchangeTestExchanger(t, provider, now, nil)
+			provider.setTokenResponse(tc.upstreamStatus, tc.upstreamBody)
+
+			_, exchangeErr := exchanger.Refresh(context.Background(), "refresh-token-1")
+			if exchangeErr == nil {
+				t.Fatalf("expected error for upstream status %d", tc.upstreamStatus)
+			}
+			if exchangeErr.StatusCode != tc.wantStatus || exchangeErr.Code != tc.wantCode {
+				t.Fatalf("upstream %d: expected %d/%s, got %d/%s (%s)",
+					tc.upstreamStatus, tc.wantStatus, tc.wantCode, exchangeErr.StatusCode, exchangeErr.Code, exchangeErr.Reason)
+			}
+		})
+	}
+}

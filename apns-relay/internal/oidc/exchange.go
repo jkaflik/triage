@@ -347,7 +347,7 @@ func (e *Exchanger) upstreamError(statusCode int, body []byte) *ExchangeError {
 	}
 
 	relayStatus := http.StatusBadGateway
-	if statusCode >= 400 && statusCode < 500 {
+	if statusCode >= 400 && statusCode < 500 && statusCode != http.StatusRequestTimeout && statusCode != http.StatusTooManyRequests {
 		relayStatus = http.StatusBadRequest
 	}
 	return &ExchangeError{

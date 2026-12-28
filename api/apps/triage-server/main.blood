@@ -30,6 +30,7 @@ pub fn load_config_from_env() -> (u16, RuntimeConfig) needs { std.sys.Env } {
     let db_path = env_or("TRIAGE_DB_PATH", "triage.db")
     let public_base_url = env_or("TRIAGE_PUBLIC_BASE_URL", "http://localhost:${port}")
     let alertmanager_url = env_or("TRIAGE_ALERTMANAGER_URL", "")
+    let prometheus_url = env_or("TRIAGE_PROMETHEUS_URL", "")
     let troubleshoot_url = env_or("TRIAGE_TROUBLESHOOT_URL", "")
     let tokens_raw = env_or("TRIAGE_API_TOKENS", "")
     let webhook_token = env_or("TRIAGE_WEBHOOK_TOKEN", "")
@@ -63,6 +64,7 @@ pub fn load_config_from_env() -> (u16, RuntimeConfig) needs { std.sys.Env } {
     let mqtt_client_id = env_or("TRIAGE_MQTT_CLIENT_ID", "triage-server")
     let mqtt_allowed_hosts = parse_csv_list(env_or("TRIAGE_MQTT_ALLOWED_HOSTS", ""))
     let frigate_allowed_hosts = parse_csv_list(env_or("TRIAGE_FRIGATE_ALLOWED_HOSTS", ""))
+    let prometheus_allowed_hosts = parse_csv_list(env_or("TRIAGE_PROMETHEUS_ALLOWED_HOSTS", ""))
 
     let cfg = RuntimeConfig {
         db_path,
@@ -93,6 +95,7 @@ pub fn load_config_from_env() -> (u16, RuntimeConfig) needs { std.sys.Env } {
         sms_gateway_url: sms_url,
         sms_gateway_mode: sms_mode,
         alertmanager_url,
+        prometheus_url,
         troubleshoot_url,
         watchdog_url,
         watchdog_public_url,
@@ -109,6 +112,7 @@ pub fn load_config_from_env() -> (u16, RuntimeConfig) needs { std.sys.Env } {
         },
         mqtt_allowed_hosts,
         frigate_allowed_hosts,
+        prometheus_allowed_hosts,
         enable_stream_pipe: true,
     }
     (port, cfg)
@@ -140,6 +144,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net,
     let discover_cors = rt.config.auth.cors_allowed_origin.clone()
     let discover_allowed_hosts = rt.config.mqtt_allowed_hosts.clone()
     let discover_frigate_allowed_hosts = rt.config.frigate_allowed_hosts.clone()
+    let discover_prometheus_allowed_hosts = rt.config.prometheus_allowed_hosts.clone()
     let initial_media_snap = FrigateMediaSnapshot {
         enabled: f_en,
         config: f_cfg.clone(),
@@ -192,8 +197,9 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net,
             http.ClientFetch(client_cfg),
             http.SseHub.Memory(http.SseHubConfig {}),
             FrigateMediaState.Memory(initial_media_snap),
+            PrometheusQueryState.Memory,
             http.PipeLane.Live(pipe_cfg),
-            TriageDiscoveryWorker(discover_cors, discover_allowed_hosts, discover_frigate_allowed_hosts),
+            TriageDiscoveryWorker(discover_cors, discover_allowed_hosts, discover_frigate_allowed_hosts, discover_prometheus_allowed_hosts),
             TriageExchange(runtime),
             TriageTicker(runtime, mqtt_ch, mqtt_ack_ch, mqtt_cfg_box),
         } {

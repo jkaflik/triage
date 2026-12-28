@@ -3,10 +3,11 @@ import { describe, expect, it, vi } from "vitest";
 import { tagSuggestions } from "@/components/forms";
 import { renderAttributeTemplate } from "@/lib/domain";
 import { emptyAlertmanagerDraft, emptyCustomDraft, emptyFrigateDraft, isFrigateBaseUrlValue } from "@/lib/source-config";
-import type { FrigateDiscoverResult, MqttDiscoverResult } from "@/lib/types";
+import type { FrigateDiscoverResult, MqttDiscoverResult, PrometheusTestResult } from "@/lib/types";
 import {
   FRIGATE_DISCOVERY_INITIAL_STATE,
   FRIGATE_MQTT_INITIAL_STATE,
+  PROMETHEUS_TEST_INITIAL_STATE,
   SourceConfigFields,
   addDisarmedProfile,
   frigateDiscoveryReducer,
@@ -18,8 +19,10 @@ import {
   mqttProfileValue,
   mqttSubscriptionPreview,
   mqttTopicPrefix,
+  prometheusTestReducer,
   runFrigateDiscovery,
   runFrigateMqttDiscovery,
+  runPrometheusTest,
   selectDiscoveredMqttTopic,
   selectMqttPrefix,
 } from "./sources";
@@ -60,6 +63,11 @@ describe("structured source forms", () => {
       />,
     );
     expect(html).toContain("Alertmanager URL");
+    expect(html).toContain("Prometheus URL (optional)");
+    expect(html).toContain("http://prometheus.example.com:9090");
+    expect(html).toContain("Internal http:// address on your local cluster or LAN.");
+    expect(html).toContain("Use plain HTTP without user:pass@ credentials.");
+    expect(html).toContain("Test connection");
     expect(html).toContain("Troubleshoot URL (optional)");
     expect(html).toContain("https://triage.example.com/webhooks/alertmanager");
     expect(html).toContain("receivers:");
@@ -550,6 +558,99 @@ describe("structured source forms", () => {
     expect(isFrigateBaseUrlValue("https://user:pass@nvr.example.com")).toBe(false);
     expect(isFrigateBaseUrlValue("https://nvr.example.com?token=x")).toBe(false);
     expect(isFrigateBaseUrlValue("")).toBe(false);
+  });
+
+  it("tests the optional Alertmanager Prometheus URL and shows inline success or failure feedback", async () => {
+    const draft = {
+      ...emptyAlertmanagerDraft(),
+      alertmanager_url: "http://alertmanager.example.com:9093",
+      prometheus_url: "http://prometheus.example.com:9090",
+    };
+    const success: PrometheusTestResult = {
+      ok: true,
+      prometheus_url: "http://prometheus.example.com:9090",
+      version: "2.55.1",
+      error: "",
+    };
+    const probe = vi.fn().mockResolvedValue(success);
+    let state = prometheusTestReducer(PROMETHEUS_TEST_INITIAL_STATE, { type: "testStarted", testId: 1 });
+    expect(state.testing).toBe(true);
+    const action = await runPrometheusTest(
+      probe,
+      "http://prometheus.example.com:9090",
+      "Could not reach Prometheus",
+      1,
+    );
+    expect(probe).toHaveBeenCalledWith("http://prometheus.example.com:9090");
+    state = prometheusTestReducer(state, action);
+    expect(state).toMatchObject({ testing: false, error: "", result: success });
+    expect(prometheusTestReducer(state, { type: "testFailed", message: "Stale", testId: 0 })).toBe(state);
+    expect(prometheusTestReducer(state, { type: "urlEdited" })).toMatchObject({
+      testing: false,
+      error: "",
+      result: null,
+      testId: 2,
+    });
+
+    const html = renderToStaticMarkup(
+      <SourceConfigFields
+        draft={draft}
+        onChange={() => {}}
+        webhookBaseUrl="https://triage.example.com"
+        testPrometheus={probe}
+        prometheusTestInitialState={state}
+      />,
+    );
+    expect(html).toContain('id="alertmanager-prometheus-url"');
+    expect(html).toContain('placeholder="http://prometheus.example.com:9090"');
+    expect(html).toContain("Connected to Prometheus");
+    expect(html).toContain("2.55.1");
+    expect(html).toContain("http://prometheus.example.com:9090");
+    expect(html).toContain('role="status"');
+
+    const errorHtml = renderToStaticMarkup(
+      <SourceConfigFields
+        draft={draft}
+        onChange={() => {}}
+        webhookBaseUrl="https://triage.example.com"
+        testPrometheus={probe}
+        prometheusTestInitialState={{ error: "Connection refused", testId: 1 }}
+      />,
+    );
+    expect(errorHtml).toContain("Could not reach Prometheus");
+    expect(errorHtml).toContain("Connection refused");
+    expect(errorHtml).toContain('role="alert"');
+
+    const httpsHtml = renderToStaticMarkup(
+      <SourceConfigFields
+        draft={{
+          ...emptyAlertmanagerDraft(),
+          alertmanager_url: "http://alertmanager.example.com:9093",
+          prometheus_url: "https://prometheus.example.com:9090",
+        }}
+        onChange={() => {}}
+        webhookBaseUrl="https://triage.example.com"
+        errors={{ prometheus_url: "http_required" }}
+        testPrometheus={probe}
+      />,
+    );
+    expect(httpsHtml).toContain("Use an http:// address. Local services stay on your local cluster or LAN.");
+    expect(httpsHtml).toContain('aria-invalid="true"');
+
+    expect(
+      await runPrometheusTest(
+        vi.fn().mockResolvedValue({ ...success, ok: false, error: "Connection refused" }),
+        draft.prometheus_url,
+        "Fallback",
+        2,
+      ),
+    ).toEqual({ type: "testFailed", message: "Connection refused", testId: 2 });
+    expect(
+      await runPrometheusTest(vi.fn().mockRejectedValue(new Error("Network down")), draft.prometheus_url, "Fallback", 3),
+    ).toEqual({ type: "testFailed", message: "Network down", testId: 3 });
+    expect(
+      await runPrometheusTest(vi.fn().mockResolvedValue({ ...success, ok: false, error: "" }), draft.prometheus_url, "Fallback", 4),
+    ).toEqual({ type: "testFailed", message: "Fallback", testId: 4 });
   });
 
   it("renders custom webhook key-value rows without raw JSON", () => {

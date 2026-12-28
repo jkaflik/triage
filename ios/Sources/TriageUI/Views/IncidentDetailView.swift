@@ -56,6 +56,7 @@ public struct IncidentDetailView: View {
                     }
                 }
                 EvidenceSection(incident: incident, media: store.media) { openCamera = $0 }
+                if incident.hasPromqlTrigger { PromqlCardView(incident: incident, api: store.api) }
                 if incident.isAlertmanager { AlertContextSection(incident: incident) { silence(incident, for: $0) } }
                 if let context {
                     if !context.deliveries.isEmpty { DeliverySection(deliveries: context.deliveries) }

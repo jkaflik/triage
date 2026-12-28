@@ -55,6 +55,44 @@ describe("ApiClient", () => {
     expect(requests[0]).toMatchObject({ method: "POST", path: "/api/sources/frigate/discover", body: {} });
     expect(requests[0]!.idempotencyKey).toBeUndefined();
   });
+
+  it("queries incident PromQL and probes Prometheus without idempotency keys", async () => {
+    const { api, requests } = client([
+      () => ({ status: 200, body: { ok: true } }),
+      () => ({ status: 200, body: { ok: true, version: "2.55.1" } }),
+    ]);
+    await api.getIncidentPromql("inc/1", "6h");
+    await api.testPrometheus("http://prometheus.example.com:9090");
+    expect(requests).toEqual([
+      { method: "GET", path: "/sources/alertmanager/incidents/inc%2F1/promql?range=6h" },
+      {
+        method: "POST",
+        path: "/api/sources/alertmanager/prometheus/test",
+        body: { prometheus_url: "http://prometheus.example.com:9090" },
+      },
+    ]);
+    expect(requests[1]!.idempotencyKey).toBeUndefined();
+  });
+
+  it("returns canonical Prometheus policy failures from a 400 probe answer", async () => {
+    const { api } = client([
+      () => ({
+        status: 400,
+        body: {
+          ok: false,
+          prometheus_url: "",
+          version: "",
+          error: "Prometheus host is not allowed by TRIAGE_PROMETHEUS_ALLOWED_HOSTS",
+        },
+      }),
+    ]);
+    await expect(api.testPrometheus("http://192.0.2.10:9090")).resolves.toEqual({
+      ok: false,
+      prometheus_url: "",
+      version: "",
+      error: "Prometheus host is not allowed by TRIAGE_PROMETHEUS_ALLOWED_HOSTS",
+    });
+  });
 });
 
 describe("raw media transport", () => {

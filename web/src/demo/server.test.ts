@@ -9,6 +9,7 @@ import type {
   Incident,
   MqttDiscoverResult,
   Principal,
+  PromqlIncidentResponse,
   RoutingRule,
   SourceConfig,
   UserProfile,
@@ -408,5 +409,86 @@ describe("demo server profile and destination support", () => {
     );
     expect(lastEnded.id).toBe(first.id);
     expect(lastEnded.activity_state).toBe("Quiet");
+  });
+
+  it("serves demo Alertmanager PromQL series, instant rows and Prometheus test probes", async () => {
+    const incidents = await api.query<Incident[]>("/api/incidents?include_test=true");
+    const liveIncident = incidents.find((item) => item.source_type === "alertmanager" && item.title.includes("Disk"));
+    expect(liveIncident).toBeTruthy();
+
+    const live = await api.getIncidentPromql(liveIncident!.id, "1h");
+    expect(live).toMatchObject({
+      ok: true,
+      configured: true,
+      incident_id: liveIncident!.id,
+      range: "1h",
+      window_mode: "live",
+    });
+    expect(live.expr).toContain("node_filesystem_avail_bytes");
+    expect(live.generator_url).toContain("prometheus.example.com");
+    expect(live.series.length).toBeGreaterThan(1);
+    expect(live.series[0]!.matched_incident).toBe(true);
+    expect(live.series[0]!.points.length).toBeGreaterThan(1);
+    expect(live.series[1]!.matched_incident).toBe(false);
+    expect(live.instant[0]!.matched_incident).toBe(true);
+    expect(live.instant.length).toBe(live.series.length);
+    expect(live.step_sec).toBeGreaterThanOrEqual(15);
+    expect(live.end_ms).toBeGreaterThan(live.start_ms);
+    expect(live.opened_at_ms).toBeGreaterThan(0);
+
+    const closedIncident = incidents.find((item) => item.title.includes("Certificate expires"));
+    expect(closedIncident).toBeTruthy();
+    const frozen = await api.query<PromqlIncidentResponse>(
+      `/sources/alertmanager/incidents/${encodeURIComponent(closedIncident!.id)}/promql?range=15m`,
+    );
+    expect(frozen.range).toBe("15m");
+    expect(frozen.window_mode).toBe("frozen");
+    expect(frozen.resolved_at_ms).not.toBeNull();
+    expect(frozen.series[0]!.matched_incident).toBe(true);
+
+    const fallbackRange = await api.query<PromqlIncidentResponse>(
+      `/sources/alertmanager/incidents/${encodeURIComponent(liveIncident!.id)}/promql?range=bogus`,
+    );
+    expect(fallbackRange.range).toBe("1h");
+
+    const frigateIncident = incidents.find((item) => item.source_type === "frigate");
+    expect(frigateIncident).toBeTruthy();
+    await expect(api.getIncidentPromql(frigateIncident!.id, "1h")).rejects.toMatchObject({ status: 400 });
+    await expect(api.getIncidentPromql("inc_missing", "1h")).rejects.toMatchObject({ status: 404 });
+
+    const tested = await api.testPrometheus("http://prometheus.example.com:9090/");
+    expect(tested).toEqual({
+      ok: true,
+      prometheus_url: "http://prometheus.example.com:9090",
+      version: "2.53.1",
+      error: "",
+    });
+    const rejected = await api.testPrometheus("http://user:pass@prometheus.example.com:9090");
+    expect(rejected.ok).toBe(false);
+    expect(rejected.error).toContain("Invalid Prometheus URL");
+    const queryRejected = await api.testPrometheus("http://prometheus.example.com:9090?tenant=1");
+    expect(queryRejected.ok).toBe(false);
+
+    const original = (await api.query<SourceConfig[]>("/api/sources")).find(
+      (item) => item.source_type === "alertmanager" && item.source_id === "default",
+    );
+    try {
+      await api.command<SourceConfig>("PUT", "/api/sources/alertmanager/default/config", {
+        enabled: true,
+        config_json: JSON.stringify({ alertmanager_url: "http://alertmanager.example.com:9093" }),
+      });
+      const unconfigured = await api.getIncidentPromql(liveIncident!.id, "1h");
+      expect(unconfigured).toMatchObject({ ok: true, configured: false });
+      expect(unconfigured.expr).toContain("node_filesystem_avail_bytes");
+      expect(unconfigured.series).toEqual([]);
+      expect(unconfigured.instant).toEqual([]);
+    } finally {
+      if (original) {
+        await api.command<SourceConfig>("PUT", "/api/sources/alertmanager/default/config", {
+          enabled: original.enabled,
+          config_json: original.config_json,
+        });
+      }
+    }
   });
 });

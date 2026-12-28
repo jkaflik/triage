@@ -3,6 +3,7 @@ import {
   emptyAlertmanagerDraft,
   emptyCustomDraft,
   emptyFrigateDraft,
+  isPrometheusBaseUrlValue,
   parseSourceConfig,
   serializeSourceConfig,
   sourceConfigIssues,
@@ -26,6 +27,35 @@ describe("structured source config", () => {
     const legacy = parseSourceConfig("alertmanager", JSON.stringify({ base_url: "https://am.example.com", webhook_path: "/custom-path" }));
     expect(legacy).toMatchObject({ alertmanager_url: "https://am.example.com", webhook_path: "/custom-path" });
     expect(serializeSourceConfig(legacy)).toBe(JSON.stringify({ alertmanager_url: "https://am.example.com", webhook_path: "/custom-path" }));
+  });
+
+  it("parses and serializes the optional Alertmanager Prometheus URL", () => {
+    expect(emptyAlertmanagerDraft()).toMatchObject({ prometheus_url: "" });
+    expect(parseSourceConfig("alertmanager", JSON.stringify({}))).toMatchObject({ prometheus_url: "" });
+    const draft = parseSourceConfig(
+      "alertmanager",
+      JSON.stringify({
+        alertmanager_url: "http://alertmanager.example.com:9093",
+        prometheus_url: " http://prometheus.example.com:9090 ",
+        legacy_flag: true,
+      }),
+    );
+    expect(draft).toMatchObject({
+      kind: "alertmanager",
+      alertmanager_url: "http://alertmanager.example.com:9093",
+      prometheus_url: " http://prometheus.example.com:9090 ",
+    });
+    const serialized = JSON.parse(serializeSourceConfig(draft)) as Record<string, unknown>;
+    expect(serialized).toMatchObject({
+      legacy_flag: true,
+      alertmanager_url: "http://alertmanager.example.com:9093",
+      prometheus_url: "http://prometheus.example.com:9090",
+    });
+    const blank = JSON.parse(
+      serializeSourceConfig({ ...emptyAlertmanagerDraft(), alertmanager_url: "http://alertmanager.example.com:9093", prometheus_url: "   " }),
+    ) as Record<string, unknown>;
+    expect(blank).not.toHaveProperty("prometheus_url");
+    expect(parseSourceConfig("alertmanager", JSON.stringify({ prometheus_url: 123 }))).toMatchObject({ prometheus_url: "" });
   });
 
   it("parses Frigate configs with defaults and clamps scores", () => {
@@ -212,6 +242,58 @@ describe("structured source config", () => {
     expect(
       sourceConfigIssues({ ...emptyAlertmanagerDraft(), alertmanager_url: "http://am.example.com:9093", troubleshoot_url: "https://runbooks.example.com" }),
     ).toEqual({});
+    expect(
+      sourceConfigIssues({
+        ...emptyAlertmanagerDraft(),
+        alertmanager_url: "http://am.example.com:9093",
+        prometheus_url: "http://prometheus.example.com:9090",
+      }),
+    ).toEqual({});
+    expect(
+      sourceConfigIssues({
+        ...emptyAlertmanagerDraft(),
+        alertmanager_url: "http://am.example.com:9093",
+        prometheus_url: "http://prometheus.example.com/prometheus",
+      }),
+    ).toEqual({});
+    expect(
+      sourceConfigIssues({
+        ...emptyAlertmanagerDraft(),
+        alertmanager_url: "http://am.example.com:9093",
+        prometheus_url: "https://prometheus.example.com/prometheus",
+      }),
+    ).toEqual({ prometheus_url: "http_required" });
+    expect(
+      sourceConfigIssues({ ...emptyAlertmanagerDraft(), alertmanager_url: "http://am.example.com:9093", prometheus_url: "not-a-url" }),
+    ).toEqual({ prometheus_url: "invalid_url" });
+    expect(
+      sourceConfigIssues({
+        ...emptyAlertmanagerDraft(),
+        alertmanager_url: "http://am.example.com:9093",
+        prometheus_url: "ftp://prometheus.example.com:9090",
+      }),
+    ).toEqual({ prometheus_url: "invalid_url" });
+    expect(
+      sourceConfigIssues({
+        ...emptyAlertmanagerDraft(),
+        alertmanager_url: "http://am.example.com:9093",
+        prometheus_url: "http://user:pass@prometheus.example.com:9090",
+      }),
+    ).toEqual({ prometheus_url: "credentials_not_allowed" });
+    expect(
+      sourceConfigIssues({
+        ...emptyAlertmanagerDraft(),
+        alertmanager_url: "http://am.example.com:9093",
+        prometheus_url: "http://prometheus.example.com:9090?tenant=1",
+      }),
+    ).toEqual({ prometheus_url: "invalid_url" });
+    expect(isPrometheusBaseUrlValue("hips://prometheus.example.com")).toBe(false);
+    expect(isPrometheusBaseUrlValue("http://prometheus.example.com:9090")).toBe(true);
+    expect(isPrometheusBaseUrlValue("http://prometheus.example.com/prometheus")).toBe(true);
+    expect(isPrometheusBaseUrlValue("https://prometheus.example.com/prometheus")).toBe(false);
+    expect(isPrometheusBaseUrlValue("http://user:pass@prometheus.example.com")).toBe(false);
+    expect(isPrometheusBaseUrlValue("http://prometheus.example.com?x=1")).toBe(false);
+    expect(isPrometheusBaseUrlValue("http://prometheus.example.com#graph")).toBe(false);
 
     const frigate = { ...emptyFrigateDraft(), base_url: "https://nvr.example.com", min_score: 1.4 };
     expect(sourceConfigIssues(frigate)).toEqual({ min_score: "out_of_range" });

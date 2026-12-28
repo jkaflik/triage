@@ -22,6 +22,8 @@ import type {
   MqttDiscoverResult,
   OperationSpec,
   Principal,
+  PrometheusTestResult,
+  PromqlRange,
   RoutingRule,
   SourceConfig,
   SourceHealth,
@@ -32,6 +34,7 @@ export const keys = {
   incidents: ["incidents"] as const,
   incident: (id: string) => ["incident", id] as const,
   timeline: (id: string) => ["timeline", id] as const,
+  promql: (id: string, range: PromqlRange) => ["incident-promql", id, range] as const,
 };
 
 /** Event streams drop silently on some networks, so polling always runs, faster while disconnected. */
@@ -113,6 +116,29 @@ export function useTimeline(id: string) {
       return events.sort((a, b) => a.created_at_ms - b.created_at_ms || sequence(a.id) - sequence(b.id));
     },
     refetchInterval: pollEvery(useConnection()),
+  });
+}
+
+/** Incident-scoped PromQL visualization data. Active live windows poll; closed windows stay frozen. */
+export function useIncidentPromql(incidentId: string, range: PromqlRange, enabled: boolean) {
+  const { client } = useApi();
+  const canRead = useCan("incidents:read");
+  return useQuery({
+    queryKey: keys.promql(incidentId, range),
+    queryFn: () => client.getIncidentPromql(incidentId, range),
+    enabled: enabled && canRead,
+    staleTime: 15_000,
+    retry: false,
+    refetchInterval: (query) =>
+      query.state.data?.configured && query.state.data.window_mode === "live" ? 30_000 : false,
+  });
+}
+
+/** Tests a Prometheus base URL before saving the Alertmanager source config. */
+export function useTestPrometheus() {
+  const { client } = useApi();
+  return useMutation({
+    mutationFn: (prometheusUrl: string): Promise<PrometheusTestResult> => client.testPrometheus(prometheusUrl),
   });
 }
 
@@ -327,6 +353,7 @@ export function storeIncident(queryClient: QueryClient, incident: Incident) {
 export function refreshIncident(queryClient: QueryClient, id: string) {
   void queryClient.invalidateQueries({ queryKey: keys.incident(id) });
   void queryClient.invalidateQueries({ queryKey: keys.timeline(id) });
+  void queryClient.invalidateQueries({ queryKey: ["incident-promql", id] });
 }
 
 /**

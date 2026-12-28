@@ -1,0 +1,1192 @@
+namespace triage.server
+
+// Generic Prometheus / PromQL query proxy for Alertmanager incident trigger visualization.
+// Enforces fail-closed operator destination policy (TRIAGE_PROMETHEUS_ALLOWED_HOSTS),
+// plain local http:// only (no unaudited pre-alpha Blood TLS), off-reactor execution on
+// http.WorkerPool with truly concurrent query_range + instant query via structured tasks,
+// incident-scoped expressions (no arbitrary ad-hoc PromQL, no simulator/test queries),
+// bounded top-K parsing, strict timeouts/bounds, and short in-memory caching.
+
+priv const PROMQL_CACHE_TTL_MS: i64 = 15_000
+priv const PROMQL_CACHE_MAX_ENTRIES: u64 = 32u64
+priv const PROMQL_PENDING_TTL_MS: i64 = 30_000
+priv const PROMQL_MAX_PENDING_JOBS: u64 = 64u64
+priv const PROMQL_MAX_EXPR_BYTES: u64 = 4_096u64
+priv const PROMQL_MAX_SERIES: u64 = 12u64
+priv const PROMQL_MAX_INSTANT_ROWS: u64 = 24u64
+priv const PROMQL_MAX_SCAN_SERIES: u64 = 256u64
+priv const PROMQL_MAX_POINTS_PER_SERIES: u64 = 180u64
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct PromqlPoint {
+    pub ts_ms: i64,
+    pub value: f64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PromqlSeries {
+    pub id: str,
+    pub label: str,
+    pub metric: Map<str, str> = Map.new(),
+    pub matched_incident: bool = false,
+    pub match_score: i64 = 0,
+    pub latest_value: Option<f64> = .None,
+    pub latest_at_ms: Option<i64> = .None,
+    pub points: Vec<PromqlPoint> = [],
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PromqlInstantRow {
+    pub label: str,
+    pub metric: Map<str, str> = Map.new(),
+    pub matched_incident: bool = false,
+    pub match_score: i64 = 0,
+    pub value: f64,
+    pub timestamp_ms: i64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PromqlIncidentResponse {
+    pub ok: bool,
+    pub configured: bool,
+    pub incident_id: str,
+    pub expr: str = "",
+    pub generator_url: str = "",
+    pub range: str = "1h",
+    pub window_mode: str = "live",
+    pub start_ms: i64 = 0,
+    pub end_ms: i64 = 0,
+    pub step_sec: i64 = 30,
+    pub opened_at_ms: i64 = 0,
+    pub resolved_at_ms: Option<i64> = .None,
+    pub truncated_series: u64 = 0u64,
+    pub series: Vec<PromqlSeries> = [],
+    pub instant: Vec<PromqlInstantRow> = [],
+    pub error: str = "",
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PrometheusTestInput {
+    pub prometheus_url: str = "",
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PrometheusTestResult {
+    pub ok: bool,
+    pub prometheus_url: str = "",
+    pub version: str = "",
+    pub error: str = "",
+}
+
+@derive(Eq, Show)
+pub struct PromqlPendingJob {
+    pub incident_id: str,
+    pub prometheus_url: str,
+    pub expr: str,
+    pub generator_url: str,
+    pub range_key: str,
+    pub created_at_ms: i64,
+    pub last_signal_at_ms: i64,
+    pub resolved_at_ms: Option<i64>,
+    pub is_closed: bool,
+    pub incident_attributes: Map<str, str>,
+    pub staged_at_ms: i64,
+}
+
+@derive(Eq, Show)
+pub struct PromqlCacheEntry {
+    pub key: str,
+    pub cached_at_ms: i64,
+    pub response: PromqlIncidentResponse,
+}
+
+priv struct PrometheusStateBox {
+    pub jobs: Map<u64, PromqlPendingJob> = Map.new(),
+    pub cache: Vec<PromqlCacheEntry> = [],
+}
+
+pub shareable service PrometheusQueryState default PrometheusQueryState.Empty {
+    fn put_job(req_id: u64, job: PromqlPendingJob, now_ms: i64) -> bool;
+    fn take_job(req_id: u64) -> Option<PromqlPendingJob>;
+    fn drop_job(req_id: u64);
+    fn pending_count() -> u64;
+    fn cached_result(key: str, now_ms: i64) -> Option<PromqlIncidentResponse>;
+    fn put_cached_result(key: str, response: PromqlIncidentResponse, now_ms: i64);
+}
+
+pub layer PrometheusQueryState.Empty: PrometheusQueryState {
+    fn put_job(_req_id: u64, _job: PromqlPendingJob, _now_ms: i64) -> bool { true }
+    fn take_job(_req_id: u64) -> Option<PromqlPendingJob> { .None }
+    fn drop_job(_req_id: u64) {}
+    fn pending_count() -> u64 { 0u64 }
+    fn cached_result(_key: str, _now_ms: i64) -> Option<PromqlIncidentResponse> { .None }
+    fn put_cached_result(_key: str, _response: PromqlIncidentResponse, _now_ms: i64) {}
+}
+
+priv fn prom_state_box_new() -> std.sync.Mutex<PrometheusStateBox> {
+    std.sync.Mutex.new(PrometheusStateBox {})
+}
+
+priv fn prom_state_box_drop(move box_state: std.sync.Mutex<PrometheusStateBox>) {
+    let _ = std.sync.Mutex.into_inner(move box_state)
+}
+
+pub layer PrometheusQueryState.Memory: PrometheusQueryState {
+    let box_state: std.sync.Mutex<PrometheusStateBox> = prom_state_box_new()
+    defer prom_state_box_drop(move box_state)
+
+    fn put_job(req_id: u64, job: PromqlPendingJob, now_ms: i64) -> bool {
+        box_state.with { mut b =>
+            // Evict any abandoned pending jobs older than 30s
+            let stale: Vec<u64> = []
+            for entry in b.jobs.entries() {
+                if (now_ms - entry.1.staged_at_ms) > PROMQL_PENDING_TTL_MS {
+                    stale.push(entry.0)
+                }
+            }
+            for sk in stale {
+                let _ = b.jobs.remove(sk)
+            }
+            if !b.jobs.contains(req_id) && b.jobs.len() >= PROMQL_MAX_PENDING_JOBS {
+                return false
+            }
+            b.jobs.insert(req_id, job.clone())
+            true
+        }
+    }
+
+    fn take_job(req_id: u64) -> Option<PromqlPendingJob> {
+        box_state.with { mut b => b.jobs.remove(req_id) }
+    }
+
+    fn drop_job(req_id: u64) {
+        let _ = box_state.with { mut b =>
+            let _ = b.jobs.remove(req_id)
+            true
+        }
+    }
+
+    fn pending_count() -> u64 {
+        box_state.with { mut b => b.jobs.len() }
+    }
+
+    fn cached_result(key: str, now_ms: i64) -> Option<PromqlIncidentResponse> {
+        box_state.with { mut b =>
+            for entry in b.cache {
+                if entry.key == key && (now_ms - entry.cached_at_ms) >= 0 && (now_ms - entry.cached_at_ms) <= PROMQL_CACHE_TTL_MS {
+                    return .Some(entry.response.clone())
+                }
+            }
+            .None
+        }
+    }
+
+    fn put_cached_result(key: str, response: PromqlIncidentResponse, now_ms: i64) {
+        let _ = box_state.with { mut b =>
+            let kept: Vec<PromqlCacheEntry> = []
+            for entry in b.cache {
+                if entry.key != key && (now_ms - entry.cached_at_ms) >= 0 && (now_ms - entry.cached_at_ms) <= PROMQL_CACHE_TTL_MS {
+                    kept.push(entry.clone())
+                }
+            }
+            let trimmed_start: u64 = if kept.len() >= PROMQL_CACHE_MAX_ENTRIES {
+                kept.len() - (PROMQL_CACHE_MAX_ENTRIES - 1u64)
+            } else {
+                0u64
+            }
+            let next_cache: Vec<PromqlCacheEntry> = []
+            for idx in trimmed_start..kept.len() {
+                next_cache.push(kept[idx].clone())
+            }
+            next_cache.push(PromqlCacheEntry { key: key.clone(), cached_at_ms: now_ms, response: response.clone() })
+            b.cache = next_cache
+            true
+        }
+    }
+}
+
+/// Checks operator-configured Prometheus HTTP destination policy (fail-closed by default):
+/// - If `allowed_hosts` is empty, denies all hosts.
+/// - If `allowed_hosts` contains `"*"`, explicit unrestricted opt-in is enabled.
+/// - Otherwise requires a case-insensitive exact match against `allowed_hosts`.
+pub fn is_prometheus_host_allowed(host: str, allowed_hosts: [str]) -> bool {
+    let target = std.text.ascii_lower_str(host.trim())
+    if target.is_empty() || allowed_hosts.is_empty() {
+        return false
+    }
+    for entry in allowed_hosts {
+        let allowed = std.text.ascii_lower_str(entry.trim())
+        if allowed == "*" || (!allowed.is_empty() && target == allowed) {
+            return true
+        }
+    }
+    false
+}
+
+/// Extracts the validated host from a plain local `http://` Prometheus URL (rejecting `https://`
+/// so Blood's unaudited pre-alpha TLS stack is never invoked for direct Prometheus queries).
+pub fn extract_prometheus_http_host(raw: str) -> Option<str> {
+    let trimmed = raw.trim()
+    if !trimmed.starts_with("http://") {
+        return .None
+    }
+    extract_frigate_url_host(trimmed)
+}
+
+/// Validates a Prometheus base URL (plain `http://` on local network/cluster, no credentials/query/fragment/control bytes)
+/// and enforces fail-closed `TRIAGE_PROMETHEUS_ALLOWED_HOSTS` policy.
+pub fn validate_prometheus_base_url(raw: str, allowed_hosts: [str]) -> Option<str> {
+    let .Some(host) = extract_prometheus_http_host(raw) else {
+        return .None
+    }
+    if !is_prometheus_host_allowed(host, allowed_hosts) {
+        return .None
+    }
+    .Some(trim_trailing_slash(raw.trim()))
+}
+
+priv fn prom_hex_nibble(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 {
+        return .Some(b - 48u8)
+    }
+    if b >= 65u8 && b <= 70u8 {
+        return .Some(b - 55u8)
+    }
+    if b >= 97u8 && b <= 102u8 {
+        return .Some(b - 87u8)
+    }
+    .None
+}
+
+/// Decodes application/x-www-form-urlencoded / query string percent escapes (`+` -> space, `%XX`).
+pub fn percent_decode_form(raw: str) -> str {
+    let out: Vec<u8> = []
+    let n = raw.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = raw.byte(i)
+        if b == 43u8 { // '+'
+            out.push(32u8)
+            i += 1u64
+            continue
+        }
+        if b == 37u8 && i + 2u64 < n { // '%'
+            if prom_hex_nibble(raw.byte(i + 1u64)) is .Some(hi) {
+                if prom_hex_nibble(raw.byte(i + 2u64)) is .Some(lo) {
+                    out.push((hi << 4u8) | lo)
+                    i += 3u64
+                    continue
+                }
+            }
+        }
+        out.push(b)
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn sanitize_promql_expr(raw: str) -> Option<str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || trimmed.len() > PROMQL_MAX_EXPR_BYTES {
+        return .None
+    }
+    for i in 0u64..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b < 32u8 && b != 9u8 && b != 10u8 && b != 13u8 {
+            return .None
+        }
+        if b == 127u8 {
+            return .None
+        }
+    }
+    .Some(trimmed)
+}
+
+/// Extracts and decodes the PromQL expression (`g0.expr` or `expr`) from an Alertmanager `generatorURL`.
+pub fn extract_promql_from_generator_url(generator_url: str) -> Option<str> {
+    let trimmed = generator_url.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let q_idx: Option<u64> = for i in 0u64..trimmed.len() {
+        if trimmed.byte(i) == 63u8 { // '?'
+            break .Some(i)
+        }
+    } else {
+        .None
+    }
+    let .Some(qi) = q_idx else {
+        return .None
+    }
+    let after_q = trimmed[qi + 1u64..trimmed.len()].clone()
+    let hash_idx: u64 = for i in 0u64..after_q.len() {
+        if after_q.byte(i) == 35u8 { // '#'
+            break i
+        }
+    } else {
+        after_q.len()
+    }
+    let query = after_q[0u64..hash_idx].clone()
+    let fallback_expr: Option<str> = .None
+    for part in query.split("&") {
+        if part.starts_with("g0.expr=") {
+            let decoded = percent_decode_form(part[8u64..part.len()].clone())
+            if sanitize_promql_expr(decoded) is .Some(expr) {
+                return .Some(expr)
+            }
+        } else if part.starts_with("expr=") && fallback_expr is .None {
+            let decoded = percent_decode_form(part[5u64..part.len()].clone())
+            fallback_expr = sanitize_promql_expr(decoded)
+        }
+    }
+    fallback_expr
+}
+
+/// Extracts a PromQL expression from an incident's explicit `promql`/`expr` attributes or `generator_url`.
+pub fn extract_promql_from_incident(inc: triage.core.Incident) -> Option<str> {
+    if inc.attributes.lookup("promql") is .Some(v) {
+        if sanitize_promql_expr(v) is .Some(expr) {
+            return .Some(expr)
+        }
+    }
+    if inc.attributes.lookup("expr") is .Some(v) {
+        if sanitize_promql_expr(v) is .Some(expr) {
+            return .Some(expr)
+        }
+    }
+    if inc.attributes.lookup("generator_url") is .Some(gen_url) {
+        return extract_promql_from_generator_url(gen_url)
+    }
+    .None
+}
+
+/// Normalizes a requested PromQL window range (`15m`, `1h`, `6h`, `24h`) into `(canonical_label, duration_sec)`.
+pub fn normalize_promql_range(raw: str) -> (str, i64) {
+    match raw.trim() {
+        "15m" => ("15m", 900),
+        "6h" => ("6h", 21_600),
+        "24h" => ("24h", 86_400),
+        _ => ("1h", 3_600),
+    }
+}
+
+/// Computes `(canonical_range, window_mode, start_sec, end_sec, step_sec)` for an incident PromQL query.
+/// Open incidents query up to `now_ms`; closed incidents freeze around the incident's active span.
+pub fn compute_promql_window(
+    created_at_ms: i64,
+    last_signal_at_ms: i64,
+    resolved_at_ms: Option<i64>,
+    is_closed: bool,
+    range_key: str,
+    now_ms: i64,
+) -> (str, str, i64, i64, i64) {
+    let (canonical, dur_sec) = normalize_promql_range(range_key)
+    let now_sec = if now_ms > 0 { now_ms / 1_000 } else { 0 }
+    let created_sec = if created_at_ms > 0 { created_at_ms / 1_000 } else { now_sec }
+
+    let (mode, start_sec, end_sec) = if !is_closed {
+        let end_s = now_sec
+        let start_s = if end_s > dur_sec { end_s - dur_sec } else { 0 }
+        ("live", start_s, end_s)
+    } else {
+        let resolved_ms = match resolved_at_ms {
+            .Some(r) if r > 0 => r,
+            _ => if last_signal_at_ms > created_at_ms { last_signal_at_ms } else { created_at_ms },
+        }
+        let raw_anchor_end = resolved_ms / 1_000
+        let anchor_end = if raw_anchor_end >= created_sec { raw_anchor_end } else { created_sec }
+        let incident_span = anchor_end - created_sec
+        let pad_after = if incident_span <= dur_sec {
+            let spare = dur_sec - incident_span
+            if spare / 3 < 900 { spare / 3 } else { 900 }
+        } else {
+            if dur_sec / 4 < 900 { dur_sec / 4 } else { 900 }
+        }
+        let end_s = anchor_end + pad_after
+        if end_s > now_sec {
+            end_s = now_sec
+        }
+        let start_s = if end_s > dur_sec { end_s - dur_sec } else { 0 }
+        ("frozen", start_s, end_s)
+    }
+
+    let span = if end_sec > start_sec { end_sec - start_sec } else { dur_sec }
+    let raw_step = span / 120
+    let step_sec = if raw_step < 15 { 15 } else { raw_step }
+    (canonical, mode, start_sec, end_sec, step_sec)
+}
+
+priv fn is_finite_f64(v: f64) -> bool {
+    v == v && v < 1.0e308 && v > -1.0e308
+}
+
+priv fn parse_prom_number(v: std.json.Value) -> Option<f64> {
+    match v {
+        .Str { value } => {
+            let t = value.trim()
+            if t.is_empty() {
+                return .None
+            }
+            let parsed = try { std.num.parse_f64(t)? } catch { std.Malformed { .. } => return .None }
+            if is_finite_f64(parsed) { .Some(parsed) } else { .None }
+        },
+        .Number { value } => {
+            let parsed = try { std.num.parse_f64(value.text)? } catch { std.Malformed { .. } => return .None }
+            if is_finite_f64(parsed) { .Some(parsed) } else { .None }
+        },
+        _ => .None,
+    }
+}
+
+priv fn parse_prom_ts_ms(v: std.json.Value) -> Option<i64> {
+    let .Some(secs) = parse_prom_number(v) else {
+        return .None
+    }
+    if secs < 0.0 || secs > 4.0e12 {
+        return .None
+    }
+    .Some((secs * 1000.0).to_i64())
+}
+
+priv fn parse_prom_metric_map(v: Option<std.json.Value>) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    if v is .Some(.Object { keys, values }) {
+        for i in 0u64..keys.len() {
+            if values[i] is .Str { value } {
+                out.insert(keys[i].clone(), value.clone())
+            }
+        }
+    }
+    out
+}
+
+priv fn is_ignored_match_label(key: str) -> bool {
+    key == "__name__"
+        || key == "alertname"
+        || key == "severity"
+        || key == "alertmanager_status"
+        || key == "alertmanager_starts_at"
+        || key == "fingerprint"
+        || key == "generator_url"
+        || key == "receiver"
+        || key == "prometheus"
+        || key == "endpoint"
+}
+
+priv fn is_prom_identity_key(k: str) -> bool {
+    k == "namespace" || k == "daemonset" || k == "deployment" || k == "statefulset"
+        || k == "cronjob" || k == "job_name" || k == "pod" || k == "container"
+        || k == "node" || k == "cluster" || k == "service" || k == "job"
+        || k == "instance" || k == "device" || k == "mountpoint" || k == "host"
+}
+
+priv fn prom_join_strs(parts: Vec<str>, sep: str) -> str {
+    let out = ""
+    for i in 0u64..parts.len() {
+        if i > 0u64 {
+            out.push(sep)
+        }
+        out.push(parts[i])
+    }
+    out
+}
+
+/// Scores how well a Prometheus metric labelset matches an Alertmanager incident's attributes.
+/// Returns `(matched_incident, score, mismatches)`.
+pub fn score_metric_against_incident(metric: Map<str, str>, incident_attrs: Map<str, str>) -> (bool, i64, i64) {
+    let matches: i64 = 0
+    let mismatches: i64 = 0
+    for entry in metric.entries() {
+        let k = entry.0.clone()
+        let v = entry.1.trim()
+        if is_ignored_match_label(k) || v.is_empty() {
+            continue
+        }
+        if incident_attrs.lookup(k) is .Some(inc_val) {
+            let iv = inc_val.trim()
+            if iv.is_empty() {
+                continue
+            }
+            let weight: i64 = if is_prom_identity_key(k) { 3 } else { 1 }
+            if v == iv {
+                matches += weight
+            } else {
+                mismatches += weight
+            }
+        }
+    }
+    let matched = matches > 0 && mismatches == 0
+    let score = matches - mismatches * 2
+    (matched, score, mismatches)
+}
+
+/// Builds a concise, human-readable label for a Prometheus series from its highest-signal labels.
+pub fn format_metric_label(metric: Map<str, str>, fallback_idx: u64) -> str {
+    let priority: [str] = [
+        "namespace", "daemonset", "deployment", "statefulset", "pod",
+        "container", "service", "node", "instance", "job", "device", "mountpoint", "host",
+    ]
+    let parts: Vec<str> = []
+    for k in priority {
+        if parts.len() >= 3u64 {
+            break
+        }
+        if metric.lookup(k) is .Some(v) {
+            let tv = v.trim()
+            if !tv.is_empty() && !parts.contains(tv) {
+                parts.push(tv)
+            }
+        }
+    }
+    if !parts.is_empty() {
+        return prom_join_strs(parts, " · ")
+    }
+    if metric.lookup("__name__") is .Some(name) {
+        if !name.trim().is_empty() {
+            return name.trim()
+        }
+    }
+    // Fall back to first two sorted key=value pairs
+    let keys: Vec<str> = []
+    for entry in metric.entries() {
+        if !entry.1.trim().is_empty() {
+            keys.push(entry.0.clone())
+        }
+    }
+    sort_strings_lex(mut keys)
+    let kv_parts: Vec<str> = []
+    for k in keys {
+        if kv_parts.len() >= 2u64 {
+            break
+        }
+        if metric.lookup(k) is .Some(v) {
+            kv_parts.push("${k}=${v.trim()}")
+        }
+    }
+    if !kv_parts.is_empty() {
+        return prom_join_strs(kv_parts, ", ")
+    }
+    "series-${fallback_idx + 1u64}"
+}
+
+priv fn rank_before(a_matched: bool, a_score: i64, a_label: str, b_matched: bool, b_score: i64, b_label: str) -> bool {
+    (a_matched && !b_matched)
+        || (a_matched == b_matched && a_score > b_score)
+        || (a_matched == b_matched && a_score == b_score && a_label < b_label)
+}
+
+priv fn insert_bounded_series(mut top: Vec<PromqlSeries>, move item: PromqlSeries, limit: u64) -> bool {
+    let n = top.len()
+    if n >= limit {
+        let last = top[n - 1u64].clone()
+        if !rank_before(item.matched_incident, item.match_score, item.label, last.matched_incident, last.match_score, last.label) {
+            return false
+        }
+    }
+    let pos: u64 = 0u64
+    while pos < n {
+        let cur = top[pos].clone()
+        if rank_before(item.matched_incident, item.match_score, item.label, cur.matched_incident, cur.match_score, cur.label) {
+            break
+        }
+        pos += 1u64
+    }
+    if n < limit {
+        top.push(item.clone())
+        let k = n
+        while k > pos {
+            top[k] = top[k - 1u64].clone()
+            k -= 1u64
+        }
+        top[pos] = move item
+        return true
+    }
+    // Shift down within fixed bound `limit`, evicting tail
+    let k = limit - 1u64
+    while k > pos {
+        top[k] = top[k - 1u64].clone()
+        k -= 1u64
+    }
+    top[pos] = move item
+    true
+}
+
+priv fn insert_bounded_instant(mut top: Vec<PromqlInstantRow>, move item: PromqlInstantRow, limit: u64) -> bool {
+    let n = top.len()
+    if n >= limit {
+        let last = top[n - 1u64].clone()
+        if !rank_before(item.matched_incident, item.match_score, item.label, last.matched_incident, last.match_score, last.label) {
+            return false
+        }
+    }
+    let pos: u64 = 0u64
+    while pos < n {
+        let cur = top[pos].clone()
+        if rank_before(item.matched_incident, item.match_score, item.label, cur.matched_incident, cur.match_score, cur.label) {
+            break
+        }
+        pos += 1u64
+    }
+    if n < limit {
+        top.push(item.clone())
+        let k = n
+        while k > pos {
+            top[k] = top[k - 1u64].clone()
+            k -= 1u64
+        }
+        top[pos] = move item
+        return true
+    }
+    let k = limit - 1u64
+    while k > pos {
+        top[k] = top[k - 1u64].clone()
+        k -= 1u64
+    }
+    top[pos] = move item
+    true
+}
+
+priv fn prom_json_obj_get(keys: buf<str>, values: buf<std.json.Value>, target: str) -> Option<std.json.Value> {
+    for i in 0u64..keys.len() {
+        if keys[i] == target {
+            return .Some(values[i].clone())
+        }
+    }
+    .None
+}
+
+/// Parses a Prometheus `/api/v1/query_range` JSON response using bounded top-K selection (no O(n^2) sort).
+/// Returns `(series, truncated_count, error_message)`.
+pub fn parse_prometheus_range_json(
+    raw_json: str,
+    incident_attrs: Map<str, str>,
+) -> (Vec<PromqlSeries>, u64, str) {
+    let parsed = try { std.json.decode<std.json.Value>(raw_json)? } catch {
+        std.json.Bad { .. } => return ([], 0u64, "Prometheus returned invalid JSON"),
+    }
+    let .Object { keys: rkeys, values: rvals } = parsed else {
+        return ([], 0u64, "Prometheus returned unexpected JSON payload")
+    }
+    let status = match prom_json_obj_get(rkeys, rvals, "status") {
+        .Some(.Str { value }) => value,
+        _ => "",
+    }
+    if status != "success" {
+        let err_msg = match prom_json_obj_get(rkeys, rvals, "error") {
+            .Some(.Str { value }) if !value.trim().is_empty() => value.trim(),
+            _ => "Prometheus query_range failed",
+        }
+        return ([], 0u64, err_msg)
+    }
+    let .Some(.Object { keys: dkeys, values: dvals }) = prom_json_obj_get(rkeys, rvals, "data") else {
+        return ([], 0u64, "Prometheus response missing data object")
+    }
+    let result_type = match prom_json_obj_get(dkeys, dvals, "resultType") {
+        .Some(.Str { value }) => value,
+        _ => "",
+    }
+    let .Some(result_val) = prom_json_obj_get(dkeys, dvals, "result") else {
+        return ([], 0u64, "")
+    }
+
+    let top: Vec<PromqlSeries> = []
+    let valid_total: u64 = 0u64
+    let unscanned_excess: u64 = 0u64
+    let single_mismatches: i64 = 0
+
+    if result_type == "matrix" {
+        if result_val is .List { items } {
+            let total_items = items.len()
+            let scan_limit = if total_items > PROMQL_MAX_SCAN_SERIES { PROMQL_MAX_SCAN_SERIES } else { total_items }
+            if total_items > PROMQL_MAX_SCAN_SERIES {
+                unscanned_excess = total_items - PROMQL_MAX_SCAN_SERIES
+            }
+            for idx in 0u64..scan_limit {
+                let .Object { keys: skeys, values: svals } = items[idx].clone() else {
+                    continue
+                }
+                let metric = parse_prom_metric_map(prom_json_obj_get(skeys, svals, "metric"))
+                let (matched, score, mismatches) = score_metric_against_incident(metric, incident_attrs)
+                let label = format_metric_label(metric, idx)
+
+                // Fast-reject low-ranked series BEFORE parsing their point arrays once top-K is full
+                if top.len() >= PROMQL_MAX_SERIES {
+                    let tail = top[top.len() - 1u64].clone()
+                    if !rank_before(matched, score, label, tail.matched_incident, tail.match_score, tail.label) {
+                        if prom_json_obj_get(skeys, svals, "values") is .Some(.List { items: pairs }) {
+                            if pairs.len() > 0u64 {
+                                valid_total += 1u64
+                            }
+                        }
+                        continue
+                    }
+                }
+
+                let points: Vec<PromqlPoint> = []
+                if prom_json_obj_get(skeys, svals, "values") is .Some(.List { items: pairs }) {
+                    for pi in 0u64..pairs.len() {
+                        if points.len() >= PROMQL_MAX_POINTS_PER_SERIES {
+                            break
+                        }
+                        if pairs[pi] is .List { items: kv } {
+                            if kv.len() >= 2u64 {
+                                if parse_prom_ts_ms(kv[0u64].clone()) is .Some(ts_ms) {
+                                    if parse_prom_number(kv[1u64].clone()) is .Some(val) {
+                                        points.push(PromqlPoint { ts_ms, value: val })
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if points.is_empty() {
+                    continue
+                }
+                valid_total += 1u64
+                if valid_total == 1u64 {
+                    single_mismatches = mismatches
+                }
+                let last_pt = points[points.len() - 1u64]
+                let _ = insert_bounded_series(
+                    mut top,
+                    PromqlSeries {
+                        id: "${idx}",
+                        label,
+                        metric,
+                        matched_incident: matched,
+                        match_score: score,
+                        latest_value: .Some(last_pt.value),
+                        latest_at_ms: .Some(last_pt.ts_ms),
+                        points,
+                    },
+                    PROMQL_MAX_SERIES,
+                )
+            }
+        }
+    } else if result_type == "scalar" {
+        if result_val is .List { items: kv } {
+            if kv.len() >= 2u64 {
+                if parse_prom_ts_ms(kv[0u64].clone()) is .Some(ts_ms) {
+                    if parse_prom_number(kv[1u64].clone()) is .Some(val) {
+                        valid_total = 1u64
+                        single_mismatches = 0
+                        top.push(PromqlSeries {
+                            id: "0",
+                            label: "scalar",
+                            metric: Map.new(),
+                            matched_incident: true,
+                            match_score: 1,
+                            latest_value: .Some(val),
+                            latest_at_ms: .Some(ts_ms),
+                            points: [PromqlPoint { ts_ms, value: val }],
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    // Only highlight a lone series when it has ZERO contradictory labels against incident attributes
+    if valid_total == 1u64 && unscanned_excess == 0u64 && top.len() == 1u64 && single_mismatches == 0 {
+        top[0u64].matched_incident = true
+    }
+
+    let truncated_scanned: u64 = if valid_total > top.len() { valid_total - top.len() } else { 0u64 }
+    let truncated = truncated_scanned + unscanned_excess
+    let out: Vec<PromqlSeries> = []
+    for i in 0u64..top.len() {
+        let s = top[i].clone()
+        out.push(PromqlSeries { id: "${i}", ..s })
+    }
+    (out, truncated, "")
+}
+
+/// Parses a Prometheus `/api/v1/query` instant JSON response using bounded top-K selection.
+pub fn parse_prometheus_instant_json(
+    raw_json: str,
+    incident_attrs: Map<str, str>,
+) -> Vec<PromqlInstantRow> {
+    let parsed = try { std.json.decode<std.json.Value>(raw_json)? } catch {
+        std.json.Bad { .. } => return [],
+    }
+    let .Object { keys: rkeys, values: rvals } = parsed else {
+        return []
+    }
+    let status = match prom_json_obj_get(rkeys, rvals, "status") {
+        .Some(.Str { value }) => value,
+        _ => "",
+    }
+    if status != "success" {
+        return []
+    }
+    let .Some(.Object { keys: dkeys, values: dvals }) = prom_json_obj_get(rkeys, rvals, "data") else {
+        return []
+    }
+    let result_type = match prom_json_obj_get(dkeys, dvals, "resultType") {
+        .Some(.Str { value }) => value,
+        _ => "",
+    }
+    let .Some(result_val) = prom_json_obj_get(dkeys, dvals, "result") else {
+        return []
+    }
+
+    let top: Vec<PromqlInstantRow> = []
+    let valid_total: u64 = 0u64
+    let single_mismatches: i64 = 0
+
+    if result_type == "vector" {
+        if result_val is .List { items } {
+            let scan_limit = if items.len() > PROMQL_MAX_SCAN_SERIES { PROMQL_MAX_SCAN_SERIES } else { items.len() }
+            for idx in 0u64..scan_limit {
+                let .Object { keys: skeys, values: svals } = items[idx].clone() else {
+                    continue
+                }
+                let metric = parse_prom_metric_map(prom_json_obj_get(skeys, svals, "metric"))
+                if prom_json_obj_get(skeys, svals, "value") is .Some(.List { items: kv }) {
+                    if kv.len() >= 2u64 {
+                        if parse_prom_ts_ms(kv[0u64].clone()) is .Some(ts_ms) {
+                            if parse_prom_number(kv[1u64].clone()) is .Some(val) {
+                                let (matched, score, mismatches) = score_metric_against_incident(metric, incident_attrs)
+                                valid_total += 1u64
+                                if valid_total == 1u64 {
+                                    single_mismatches = mismatches
+                                }
+                                let _ = insert_bounded_instant(
+                                    mut top,
+                                    PromqlInstantRow {
+                                        label: format_metric_label(metric, idx),
+                                        metric,
+                                        matched_incident: matched,
+                                        match_score: score,
+                                        value: val,
+                                        timestamp_ms: ts_ms,
+                                    },
+                                    PROMQL_MAX_INSTANT_ROWS,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else if result_type == "scalar" {
+        if result_val is .List { items: kv } {
+            if kv.len() >= 2u64 {
+                if parse_prom_ts_ms(kv[0u64].clone()) is .Some(ts_ms) {
+                    if parse_prom_number(kv[1u64].clone()) is .Some(val) {
+                        valid_total = 1u64
+                        single_mismatches = 0
+                        top.push(PromqlInstantRow {
+                            label: "scalar",
+                            metric: Map.new(),
+                            matched_incident: true,
+                            match_score: 1,
+                            value: val,
+                            timestamp_ms: ts_ms,
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    if valid_total == 1u64 && top.len() == 1u64 && single_mismatches == 0 {
+        top[0u64].matched_incident = true
+    }
+    top
+}
+
+priv fn make_prometheus_form_request(url: str, form_body: str) -> http.ClientRequest {
+    let base = http.ClientRequest.post(url)
+        .with_text_body(form_body)
+        .with_timeout(http.ClientTimeout { connect_ms: 1_500u64, headers_ms: 4_000u64, idle_ms: 4_000u64, total_ms: 5_000u64 })
+    let with_ct = try { base.with_header("Content-Type", "application/x-www-form-urlencoded")? } catch {
+        http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => http.ClientRequest.post(url).with_text_body(form_body),
+    }
+    http.ClientRequest {
+        max_response_bytes: 2_097_152u64,
+        ..with_ct
+    }
+}
+
+priv fn execute_single_prom_req(req: http.ClientRequest) -> Option<(bool, str)> needs { http.Client } {
+    try {
+        let resp = http.Client.execute(req)?
+        .Some((resp.is_ok(), std.text.from_utf8_lossy(resp.body)))
+    } catch {
+        err => {
+            let _ = err.describe()
+            .None
+        },
+    }
+}
+
+/// Runs two Prometheus HTTP requests truly concurrently on separate tasks with per-task `http.ClientFetch`
+/// instances (working around Blood v0.0.25 `ClientFetch.execute_all` sequential execution).
+priv fn execute_prom_pair_concurrent(
+    req_a: http.ClientRequest,
+    req_b: http.ClientRequest,
+) -> (Option<(bool, str)>, Option<(bool, str)>) needs { std.tasks.Tasks, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let out_a: Option<(bool, str)> = .None
+    let out_b: Option<(bool, str)> = .None
+    scope {
+        let ta = fork {
+            let cfg_a = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+            provide { http.DnsLookup, http.ClientFetch(cfg_a) } {
+                execute_single_prom_req(req_a)
+            }
+        }
+        let tb = fork {
+            let cfg_b = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+            provide { http.DnsLookup, http.ClientFetch(cfg_b) } {
+                execute_single_prom_req(req_b)
+            }
+        }
+        out_a = std.tasks.Task.join_ok(move ta)
+        out_b = std.tasks.Task.join_ok(move tb)
+    }
+    (out_a, out_b)
+}
+
+priv fn build_prometheus_test_result(
+    base: str,
+    info_res: Option<(bool, str)>,
+    query_res: Option<(bool, str)>,
+) -> PrometheusTestResult {
+    let version: str = ""
+    if info_res is .Some((true, text)) {
+        if try { std.json.decode<std.json.Value>(text)? } catch { std.json.Bad { .. } => .Null } is .Object { keys: rkeys, values: rvals } {
+            if prom_json_obj_get(rkeys, rvals, "status") is .Some(.Str { value: "success" }) {
+                if prom_json_obj_get(rkeys, rvals, "data") is .Some(.Object { keys: dkeys, values: dvals }) {
+                    if prom_json_obj_get(dkeys, dvals, "version") is .Some(.Str { value: v }) {
+                        version = v.trim()
+                    }
+                }
+            }
+        }
+    }
+
+    let query_ok = false
+    if query_res is .Some((true, text)) {
+        if try { std.json.decode<std.json.Value>(text)? } catch { std.json.Bad { .. } => .Null } is .Object { keys: rkeys, values: rvals } {
+            if prom_json_obj_get(rkeys, rvals, "status") is .Some(.Str { value: "success" }) {
+                query_ok = true
+            }
+        }
+    }
+
+    if query_ok {
+        return PrometheusTestResult {
+            ok: true,
+            prometheus_url: base.clone(),
+            version,
+            error: "",
+        }
+    }
+
+    PrometheusTestResult {
+        ok: false,
+        prometheus_url: base.clone(),
+        version: "",
+        error: "Could not evaluate PromQL via /api/v1/query",
+    }
+}
+
+priv fn validate_prometheus_test_input(input: PrometheusTestInput, allowed_hosts: [str]) -> Result<str, PrometheusTestResult> {
+    let .Some(base) = validate_prometheus_base_url(input.prometheus_url, allowed_hosts) else {
+        let err_msg = if extract_prometheus_http_host(input.prometheus_url) is .Some(_) {
+            "Prometheus host is not allowed by TRIAGE_PROMETHEUS_ALLOWED_HOSTS"
+        } else {
+            "Invalid Prometheus URL: expected plain http:// on the local network/cluster without credentials or query parameters"
+        }
+        return .Err(PrometheusTestResult {
+            ok: false,
+            prometheus_url: "",
+            version: "",
+            error: err_msg,
+        })
+    }
+    .Ok(base)
+}
+
+priv fn make_prometheus_test_requests(base: str) -> (http.ClientRequest, http.ClientRequest) {
+    let info_req = http.ClientRequest {
+        max_response_bytes: 65_536u64,
+        ..http.ClientRequest.get("${base}/api/v1/status/buildinfo")
+            .with_timeout(http.ClientTimeout { connect_ms: 1_500u64, headers_ms: 3_000u64, idle_ms: 3_000u64, total_ms: 4_000u64 })
+    }
+    let query_req = make_prometheus_form_request("${base}/api/v1/query", "query=1&timeout=3s")
+    (info_req, query_req)
+}
+
+/// Tests connectivity to a Prometheus-compatible HTTP API using the provided `http.Client` (used in stub tests).
+/// Requires `POST /api/v1/query` (`query=1`) to succeed; `/api/v1/status/buildinfo` is optional version enrichment.
+pub fn test_prometheus_connection(
+    input: PrometheusTestInput,
+    allowed_hosts: [str],
+) -> PrometheusTestResult needs { http.Client } {
+    let base = match validate_prometheus_test_input(input, allowed_hosts) {
+        .Ok(b) => b,
+        .Err(res) => return res,
+    }
+    let (info_req, query_req) = make_prometheus_test_requests(base)
+    let info_res = execute_single_prom_req(info_req)
+    let query_res = execute_single_prom_req(query_req)
+    build_prometheus_test_result(base, info_res, query_res)
+}
+
+/// Tests connectivity to a Prometheus-compatible HTTP API with truly concurrent `buildinfo` + `query` requests.
+pub fn test_prometheus_connection_concurrent(
+    input: PrometheusTestInput,
+    allowed_hosts: [str],
+) -> PrometheusTestResult needs { std.tasks.Tasks, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let base = match validate_prometheus_test_input(input, allowed_hosts) {
+        .Ok(b) => b,
+        .Err(res) => return res,
+    }
+    let (info_req, query_req) = make_prometheus_test_requests(base)
+    let (info_res, query_res) = execute_prom_pair_concurrent(info_req, query_req)
+    build_prometheus_test_result(base, info_res, query_res)
+}
+
+priv fn finalize_promql_incident_response(
+    job: PromqlPendingJob,
+    base_unconfigured: PromqlIncidentResponse,
+    cache_key: str,
+    range_res: Option<(bool, str)>,
+    instant_res: Option<(bool, str)>,
+    now_ms: i64,
+) -> PromqlIncidentResponse needs { PrometheusQueryState } {
+    let .Some((_, rtxt)) = range_res else {
+        return PromqlIncidentResponse {
+            ok: false,
+            configured: true,
+            error: "Could not reach Prometheus API",
+            ..base_unconfigured.clone()
+        }
+    }
+
+    let (series, truncated_series, parse_err) = parse_prometheus_range_json(rtxt, job.incident_attributes)
+    if !parse_err.is_empty() {
+        return PromqlIncidentResponse {
+            ok: false,
+            configured: true,
+            error: parse_err,
+            ..base_unconfigured.clone()
+        }
+    }
+
+    let instant_rows: Vec<PromqlInstantRow> = match instant_res {
+        .Some((true, itxt)) => parse_prometheus_instant_json(itxt, job.incident_attributes),
+        _ => [],
+    }
+
+    let out = PromqlIncidentResponse {
+        ok: true,
+        configured: true,
+        truncated_series,
+        series,
+        instant: instant_rows,
+        error: "",
+        ..base_unconfigured.clone()
+    }
+    PrometheusQueryState.put_cached_result(cache_key, out, now_ms)
+    out
+}
+
+priv fn prepare_promql_execution(
+    job: PromqlPendingJob,
+    allowed_hosts: [str],
+    now_ms: i64,
+) -> Result<(PromqlIncidentResponse, str, http.ClientRequest, http.ClientRequest), PromqlIncidentResponse> needs { PrometheusQueryState } {
+    let (canonical_range, window_mode, start_sec, end_sec, step_sec) = compute_promql_window(
+        job.created_at_ms,
+        job.last_signal_at_ms,
+        job.resolved_at_ms,
+        job.is_closed,
+        job.range_key,
+        now_ms,
+    )
+
+    let base_unconfigured = PromqlIncidentResponse {
+        ok: true,
+        configured: false,
+        incident_id: job.incident_id.clone(),
+        expr: job.expr.clone(),
+        generator_url: job.generator_url.clone(),
+        range: canonical_range.clone(),
+        window_mode: window_mode.clone(),
+        start_ms: start_sec * 1_000,
+        end_ms: end_sec * 1_000,
+        step_sec,
+        opened_at_ms: job.created_at_ms,
+        resolved_at_ms: job.resolved_at_ms,
+    }
+
+    if job.prometheus_url.trim().is_empty() {
+        return .Err(base_unconfigured)
+    }
+    let .Some(base) = validate_prometheus_base_url(job.prometheus_url, allowed_hosts) else {
+        let err_msg = if extract_prometheus_http_host(job.prometheus_url) is .Some(_) {
+            "Prometheus host is not allowed by TRIAGE_PROMETHEUS_ALLOWED_HOSTS"
+        } else {
+            "Prometheus URL must use plain http:// on the local network/cluster"
+        }
+        return .Err(PromqlIncidentResponse {
+            ok: false,
+            configured: false,
+            error: err_msg,
+            ..base_unconfigured
+        })
+    }
+    if job.expr.trim().is_empty() {
+        return .Err(PromqlIncidentResponse {
+            ok: true,
+            configured: true,
+            error: "",
+            ..base_unconfigured
+        })
+    }
+
+    let cache_key = "${job.incident_id}:${canonical_range}:${window_mode}:${base}:${job.expr}"
+    if PrometheusQueryState.cached_result(cache_key, now_ms) is .Some(cached) {
+        return .Err(cached)
+    }
+
+    let encoded_expr = url_encode_form_component(job.expr)
+    let range_body = "query=${encoded_expr}&start=${start_sec}&end=${end_sec}&step=${step_sec}s&timeout=5s"
+    let instant_body = "query=${encoded_expr}&time=${end_sec}&timeout=5s"
+
+    let range_req = make_prometheus_form_request("${base}/api/v1/query_range", range_body)
+    let instant_req = make_prometheus_form_request("${base}/api/v1/query", instant_body)
+    .Ok((base_unconfigured, cache_key, range_req, instant_req))
+}
+
+/// Executes `query_range` + `query` using the provided `http.Client` (used in `TestServer` stub tests).
+pub fn execute_promql_incident_job(
+    job: PromqlPendingJob,
+    allowed_hosts: [str],
+    now_ms: i64,
+) -> PromqlIncidentResponse needs { http.Client, PrometheusQueryState } {
+    let (base_unconfigured, cache_key, range_req, instant_req) = match prepare_promql_execution(job, allowed_hosts, now_ms) {
+        .Ok(prepared) => prepared,
+        .Err(early) => return early,
+    }
+    let range_res = execute_single_prom_req(range_req)
+    let instant_res = execute_single_prom_req(instant_req)
+    finalize_promql_incident_response(job, base_unconfigured, cache_key, range_res, instant_res, now_ms)
+}
+
+/// Executes `query_range` + `query` truly concurrently on separate tasks (production `WorkerPool` path).
+pub fn execute_promql_incident_job_concurrent(
+    job: PromqlPendingJob,
+    allowed_hosts: [str],
+    now_ms: i64,
+) -> PromqlIncidentResponse needs { PrometheusQueryState, std.tasks.Tasks, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let (base_unconfigured, cache_key, range_req, instant_req) = match prepare_promql_execution(job, allowed_hosts, now_ms) {
+        .Ok(prepared) => prepared,
+        .Err(early) => return early,
+    }
+    let (range_res, instant_res) = execute_prom_pair_concurrent(range_req, instant_req)
+    finalize_promql_incident_response(job, base_unconfigured, cache_key, range_res, instant_res, now_ms)
+}

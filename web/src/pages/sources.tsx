@@ -26,25 +26,35 @@ import { Textarea } from "@/components/ui/textarea";
 import { renderAttributeTemplate, SEVERITIES } from "@/lib/domain";
 import { sentence, slugify, sourceLabel } from "@/lib/format";
 import { useI18n, type TranslationKey } from "@/lib/i18n";
-import { useCommand, useDiscoverFrigate, useFrigateMqttDiscovery, useSourceHealth, useSources, type FrigateDiscoverInput, type FrigateMqttDiscoverInput } from "@/lib/queries";
+import { useCommand, useDiscoverFrigate, useFrigateMqttDiscovery, useSourceHealth, useSources, useTestPrometheus, type FrigateDiscoverInput, type FrigateMqttDiscoverInput } from "@/lib/queries";
 import { useSession } from "@/lib/session";
 import {
   FRIGATE_DEFAULTS,
   emptyDraftFor,
   isFrigateBaseUrlValue,
+  isPrometheusBaseUrlValue,
   mqttBrokerIssue,
   parseSourceConfig,
   serializeSourceConfig,
   sourceConfigIssues,
   sourceConfigSummary,
   sourceKindOf,
+  type AlertmanagerDraft,
   type FrigateDraft,
   type SourceConfigDraft,
   type SourceConfigIssueCode,
   type SourceConfigIssues,
   type SourceKind,
 } from "@/lib/source-config";
-import type { FrigateDiscoverResult, Incident, MqttDiscoverResult, MqttDiscoverTopic, Severity, SourceConfig } from "@/lib/types";
+import type {
+  FrigateDiscoverResult,
+  Incident,
+  MqttDiscoverResult,
+  MqttDiscoverTopic,
+  PrometheusTestResult,
+  Severity,
+  SourceConfig,
+} from "@/lib/types";
 
 const SOURCE_CHOICES: { kind: SourceKind; icon: LucideIcon; titleKey: TranslationKey; descriptionKey: TranslationKey }[] = [
   { kind: "alertmanager", icon: BellRingIcon, titleKey: "sources.choiceAlertmanager", descriptionKey: "sources.choiceAlertmanagerDesc" },
@@ -374,6 +384,58 @@ export async function runFrigateDiscovery(
   } catch (error) {
     const message = error instanceof Error ? error.message.trim() : "";
     return { type: "discoverFailed", message: message || fallbackError, scanId };
+  }
+}
+
+export interface PrometheusTestState {
+  result: PrometheusTestResult | null;
+  error: string;
+  testing: boolean;
+  testId: number;
+}
+
+export const PROMETHEUS_TEST_INITIAL_STATE: PrometheusTestState = {
+  result: null,
+  error: "",
+  testing: false,
+  testId: 0,
+};
+
+export type PrometheusTestAction =
+  | { type: "urlEdited" }
+  | { type: "testStarted"; testId: number }
+  | { type: "testSucceeded"; result: PrometheusTestResult; testId: number }
+  | { type: "testFailed"; message: string; testId: number };
+
+export function prometheusTestReducer(state: PrometheusTestState, action: PrometheusTestAction): PrometheusTestState {
+  switch (action.type) {
+    case "urlEdited":
+      return { ...state, testId: state.testId + 1, testing: false, result: null, error: "" };
+    case "testStarted":
+      return { ...state, testId: action.testId, testing: true, result: null, error: "" };
+    case "testSucceeded":
+      if (action.testId !== state.testId) return state;
+      return { ...state, testing: false, result: action.result, error: "" };
+    case "testFailed":
+      if (action.testId !== state.testId) return state;
+      return { ...state, testing: false, result: null, error: action.message };
+  }
+}
+
+/** Runs the Prometheus connectivity probe and maps errors and `{ ok: false }` answers inline. */
+export async function runPrometheusTest(
+  probe: (prometheusUrl: string) => Promise<PrometheusTestResult>,
+  prometheusUrl: string,
+  fallbackError: string,
+  testId: number,
+): Promise<PrometheusTestAction> {
+  try {
+    const result = await probe(prometheusUrl);
+    if (!result.ok) return { type: "testFailed", message: result.error.trim() || fallbackError, testId };
+    return { type: "testSucceeded", result, testId };
+  } catch (error) {
+    const message = error instanceof Error ? error.message.trim() : "";
+    return { type: "testFailed", message: message || fallbackError, testId };
   }
 }
 
@@ -1079,6 +1141,154 @@ export function FrigateConfigFields({
   );
 }
 
+export function AlertmanagerConfigFields({
+  draft,
+  onChange,
+  webhookBaseUrl,
+  errors = {},
+  testPrometheus,
+  testInitialState,
+}: {
+  draft: AlertmanagerDraft;
+  onChange: (draft: AlertmanagerDraft) => void;
+  webhookBaseUrl: string;
+  errors?: SourceConfigIssues;
+  testPrometheus?: (prometheusUrl: string) => Promise<PrometheusTestResult>;
+  testInitialState?: Partial<PrometheusTestState>;
+}) {
+  const { t } = useI18n();
+  const [testState, dispatch] = useReducer(prometheusTestReducer, testInitialState ?? {}, (partial) => ({
+    ...PROMETHEUS_TEST_INITIAL_STATE,
+    ...partial,
+  }));
+  const testIdRef = useRef(testInitialState?.testId ?? PROMETHEUS_TEST_INITIAL_STATE.testId);
+  const origin = webhookBaseUrl.replace(/\/+$/, "");
+  const err = (code?: SourceConfigIssueCode) => issueText(t, code);
+  const webhookUrl = `${origin}/webhooks/alertmanager`;
+  const yaml = [
+    "receivers:",
+    "  - name: triage",
+    "    webhook_configs:",
+    `      - url: '${webhookUrl}'`,
+    "        http_config:",
+    "          authorization:",
+    "            type: Bearer",
+    "            credentials_file: /etc/alertmanager/secrets/triage-webhook/token",
+  ].join("\n");
+  const canTest = Boolean(testPrometheus && isPrometheusBaseUrlValue(draft.prometheus_url) && !testState.testing);
+
+  const runTest = () => {
+    if (!canTest || !testPrometheus) return;
+    testIdRef.current += 1;
+    const testId = testIdRef.current;
+    dispatch({ type: "testStarted", testId });
+    void runPrometheusTest(testPrometheus, draft.prometheus_url.trim(), t("sources.prometheusTestFailed"), testId).then(dispatch);
+  };
+
+  return (
+    <div className="flex flex-col gap-5">
+      <TextField
+        id="alertmanager-url"
+        label={t("sources.alertmanagerUrl")}
+        type="url"
+        inputMode="url"
+        placeholder="http://alertmanager.example.com:9093"
+        value={draft.alertmanager_url}
+        onChange={(alertmanager_url) => onChange({ ...draft, alertmanager_url })}
+        error={err(errors.alertmanager_url)}
+        description={t("sources.alertmanagerUrlDesc")}
+      />
+      <Field data-invalid={Boolean(errors.prometheus_url)}>
+        <FieldLabel htmlFor="alertmanager-prometheus-url">{t("sources.prometheusUrl")}</FieldLabel>
+        <div className="flex gap-2">
+          <Input
+            id="alertmanager-prometheus-url"
+            type="url"
+            inputMode="url"
+            placeholder="http://prometheus.example.com:9090"
+            autoComplete="off"
+            spellCheck={false}
+            value={draft.prometheus_url}
+            aria-invalid={Boolean(errors.prometheus_url)}
+            className="bg-card"
+            onChange={(e) => {
+              const prometheus_url = e.target.value;
+              onChange({ ...draft, prometheus_url });
+              testIdRef.current += 1;
+              dispatch({ type: "urlEdited" });
+            }}
+          />
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            className="h-9 shrink-0"
+            disabled={!canTest}
+            aria-busy={testState.testing}
+            onClick={runTest}
+          >
+            {testState.testing ? (
+              <Loader2Icon className="size-4 animate-spin" aria-hidden="true" />
+            ) : (
+              <RefreshCwIcon className="size-4" aria-hidden="true" />
+            )}
+            {t("sources.prometheusTest")}
+          </Button>
+        </div>
+        {err(errors.prometheus_url) ? (
+          <FieldError>{err(errors.prometheus_url)}</FieldError>
+        ) : (
+          <FieldDescription>{t("sources.prometheusUrlDesc")}</FieldDescription>
+        )}
+      </Field>
+      {testState.error && (
+        <Alert variant="destructive">
+          <AlertTitle>{t("sources.prometheusTestFailed")}</AlertTitle>
+          <AlertDescription>{testState.error}</AlertDescription>
+        </Alert>
+      )}
+      {testState.result?.ok && (
+        <div role="status" className="flex flex-wrap items-center gap-2 rounded-lg border bg-muted/25 p-3 text-sm">
+          <CheckIcon className="size-4 shrink-0 text-ok" aria-hidden="true" />
+          <span className="font-medium">{t("sources.prometheusTestSuccess")}</span>
+          {testState.result.version.trim() && (
+            <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground">
+              {testState.result.version.trim()}
+            </code>
+          )}
+          {testState.result.prometheus_url.trim() && (
+            <span
+              className="ml-auto max-w-64 truncate font-mono text-[11px] text-muted-foreground"
+              title={testState.result.prometheus_url}
+            >
+              {testState.result.prometheus_url.trim()}
+            </span>
+          )}
+        </div>
+      )}
+      <TextField
+        id="alertmanager-troubleshoot"
+        label={t("sources.troubleshootUrl")}
+        type="url"
+        inputMode="url"
+        placeholder="https://runbooks.example.com"
+        value={draft.troubleshoot_url}
+        onChange={(troubleshoot_url) => onChange({ ...draft, troubleshoot_url })}
+        error={err(errors.troubleshoot_url)}
+        description={t("sources.troubleshootUrlDesc")}
+      />
+      <WebhookBox
+        title={t("sources.webhookSetupTitle")}
+        url={webhookUrl}
+        copyLabel={t("sources.copyWebhookUrl")}
+        yaml={yaml}
+        yamlLabel={t("sources.alertmanagerYamlLabel")}
+        yamlCopyLabel={t("sources.copyYaml")}
+      />
+    </div>
+  );
+}
+
 /** Structured fields for each source schema. Exported so tests can assert there is no raw JSON editor. */
 export function SourceConfigFields({
   draft,
@@ -1089,6 +1299,8 @@ export function SourceConfigFields({
   mqttInitialState,
   discoverFrigate,
   frigateDiscoveryInitialState,
+  testPrometheus,
+  prometheusTestInitialState,
 }: {
   draft: SourceConfigDraft;
   onChange: (draft: SourceConfigDraft) => void;
@@ -1098,56 +1310,22 @@ export function SourceConfigFields({
   mqttInitialState?: Partial<FrigateMqttState>;
   discoverFrigate?: (input: FrigateDiscoverInput) => Promise<FrigateDiscoverResult>;
   frigateDiscoveryInitialState?: Partial<FrigateDiscoveryState>;
+  testPrometheus?: (prometheusUrl: string) => Promise<PrometheusTestResult>;
+  prometheusTestInitialState?: Partial<PrometheusTestState>;
 }) {
   const { t } = useI18n();
-  const origin = webhookBaseUrl.replace(/\/+$/, "");
   const err = (code?: SourceConfigIssueCode) => issueText(t, code);
 
   if (draft.kind === "alertmanager") {
-    const webhookUrl = `${origin}/webhooks/alertmanager`;
-    const yaml = [
-      "receivers:",
-      "  - name: triage",
-      "    webhook_configs:",
-      `      - url: '${webhookUrl}'`,
-      "        http_config:",
-      "          authorization:",
-      "            type: Bearer",
-      "            credentials_file: /etc/alertmanager/secrets/triage-webhook/token",
-    ].join("\n");
     return (
-      <div className="flex flex-col gap-5">
-        <TextField
-          id="alertmanager-url"
-          label={t("sources.alertmanagerUrl")}
-          type="url"
-          inputMode="url"
-          placeholder="http://alertmanager.example.com:9093"
-          value={draft.alertmanager_url}
-          onChange={(alertmanager_url) => onChange({ ...draft, alertmanager_url })}
-          error={err(errors.alertmanager_url)}
-          description={t("sources.alertmanagerUrlDesc")}
-        />
-        <TextField
-          id="alertmanager-troubleshoot"
-          label={t("sources.troubleshootUrl")}
-          type="url"
-          inputMode="url"
-          placeholder="https://runbooks.example.com"
-          value={draft.troubleshoot_url}
-          onChange={(troubleshoot_url) => onChange({ ...draft, troubleshoot_url })}
-          error={err(errors.troubleshoot_url)}
-          description={t("sources.troubleshootUrlDesc")}
-        />
-        <WebhookBox
-          title={t("sources.webhookSetupTitle")}
-          url={webhookUrl}
-          copyLabel={t("sources.copyWebhookUrl")}
-          yaml={yaml}
-          yamlLabel={t("sources.alertmanagerYamlLabel")}
-          yamlCopyLabel={t("sources.copyYaml")}
-        />
-      </div>
+      <AlertmanagerConfigFields
+        draft={draft}
+        onChange={onChange}
+        webhookBaseUrl={webhookBaseUrl}
+        errors={errors}
+        testPrometheus={testPrometheus}
+        testInitialState={prometheusTestInitialState}
+      />
     );
   }
 
@@ -1276,6 +1454,7 @@ function SourceSheet({ initial, existing, onClose }: { initial: SourceConfig; ex
   const issues = sourceConfigIssues(draft);
   const discoverMqtt = useFrigateMqttDiscovery();
   const discoverFrigate = useDiscoverFrigate();
+  const testPrometheus = useTestPrometheus();
 
   const save = useCommand(saveSource, {
     success: () => t("sources.savedToast"),
@@ -1413,6 +1592,7 @@ function SourceSheet({ initial, existing, onClose }: { initial: SourceConfig; ex
           errors={submitted ? issues : {}}
           discoverMqtt={(input) => discoverMqtt.mutateAsync(input)}
           discoverFrigate={(input) => discoverFrigate.mutateAsync(input)}
+          testPrometheus={(url) => testPrometheus.mutateAsync(url)}
         />
       </FieldGroup>
     </EditSheet>

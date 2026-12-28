@@ -12,6 +12,22 @@ public struct OIDCClient: Sendable {
     private let now: @Sendable () -> Date
     private let keys: JWKSCache
 
+    private enum JWKSFetchFailure: Error {
+        case transientConnectivity(URLError)
+    }
+
+    private static let transientConnectivityCodes: Set<URLError.Code> = [
+        .timedOut,
+        .notConnectedToInternet,
+        .cannotFindHost,
+        .cannotConnectToHost,
+        .dnsLookupFailed,
+        .networkConnectionLost,
+        .internationalRoamingOff,
+        .dataNotAllowed,
+        .callIsActive,
+    ]
+
     private static let maximumReplySize = 1024 * 1024
 
     public init(
@@ -97,10 +113,24 @@ public struct OIDCClient: Sendable {
         // Optional in a refresh reply (OpenID Connect Core 12.2), but it must describe the same sign-in.
         var claims: OIDCIDTokenVerifier.Claims?
         if let idToken = reply.idToken {
-            claims = try await verify(
-                idToken, issuer: tokens.issuer, clientID: tokens.clientID, jwksURI: tokens.jwksURI,
-                nonce: .ifPresent(tokens.nonce)
-            )
+            do {
+                claims = try await verify(
+                    idToken, issuer: tokens.issuer, clientID: tokens.clientID, jwksURI: tokens.jwksURI,
+                    nonce: .ifPresent(tokens.nonce),
+                    propagateConnectivityError: tokens.exchangeMode == .server
+                )
+            } catch JWKSFetchFailure.transientConnectivity {
+                // In server exchange mode, Triage's HTTPS /api/auth/oidc/refresh endpoint already
+                // verified the ID token signature against the provider's JWKS. If the device cannot
+                // directly reach jwksURI due to a transient connectivity error (e.g. a network/VPN
+                // transition), validate all claims locally so a newly rotated single-use refresh
+                // token is never discarded.
+                let parsed = try OIDCIDTokenVerifier.parse(idToken)
+                claims = try parsed.validateClaims(
+                    issuer: tokens.issuer, clientID: tokens.clientID,
+                    nonce: .ifPresent(tokens.nonce), now: now()
+                )
+            }
             if let subject = tokens.subject, subject != claims?.subject { throw OIDCError.invalidIDToken(.subject) }
         }
         var fresh = tokens
@@ -128,23 +158,39 @@ public struct OIDCClient: Sendable {
     // MARK: ID token
 
     private func verify(
-        _ idToken: String, issuer: String, clientID: String, jwksURI: URL?, nonce: OIDCIDTokenVerifier.NonceRule
+        _ idToken: String, issuer: String, clientID: String, jwksURI: URL?, nonce: OIDCIDTokenVerifier.NonceRule,
+        propagateConnectivityError: Bool = false
     ) async throws -> OIDCIDTokenVerifier.Claims {
         guard let jwksURI else { throw OIDCError.invalidIDToken(.keysUnavailable) }
         let token = try OIDCIDTokenVerifier.parse(idToken)
         // If the known keys don't fit, the provider has probably rotated them, so look once more.
         let cached = await keys.keys(from: jwksURI) ?? []
         if (try? token.verifySignature(with: cached)) == nil {
-            try token.verifySignature(with: try await fetchKeys(jwksURI))
+            let fetched: [JSONWebKey]
+            do {
+                fetched = try await fetchKeys(jwksURI)
+            } catch JWKSFetchFailure.transientConnectivity where !propagateConnectivityError {
+                throw OIDCError.invalidIDToken(.keysUnavailable)
+            }
+            try token.verifySignature(with: fetched)
         }
         return try token.validateClaims(issuer: issuer, clientID: clientID, nonce: nonce, now: now())
     }
 
     private func fetchKeys(_ url: URL) async throws -> [JSONWebKey] {
         try requireSecure(url)
-        let (data, response) = try await transport.data(
-            for: URLRequest(url: url, timeoutInterval: 10), maximumBytes: Self.maximumReplySize
-        )
+        let (data, response): (Data, HTTPURLResponse)
+        do {
+            (data, response) = try await transport.data(
+                for: URLRequest(url: url, timeoutInterval: 10), maximumBytes: Self.maximumReplySize
+            )
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let error as URLError where Self.transientConnectivityCodes.contains(error.code) {
+            throw JWKSFetchFailure.transientConnectivity(error)
+        } catch {
+            throw OIDCError.invalidIDToken(.keysUnavailable)
+        }
         guard response.statusCode == 200, let set = try? JSONDecoder().decode(JSONWebKeySet.self, from: data) else {
             throw OIDCError.invalidIDToken(.keysUnavailable)
         }
