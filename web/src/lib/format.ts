@@ -132,7 +132,7 @@ export const DELIVERY_LABEL: Record<DeliveryStatus, string> = {
 };
 
 export function sourceLabel(type: string, locale: Locale = getCurrentLocale()): string {
-  if (type === "alertmanager" || type === "frigate" || type === "simulator") {
+  if (type === "alertmanager" || type === "frigate" || type === "clickhouse" || type === "simulator") {
     return translate(locale, `source.${type}`);
   }
   return sentence(type);

@@ -43,3 +43,7 @@ This repository is **public and open-source**. Never commit or mention any priva
 - Helm chart:
   - `helm lint deploy/chart/triage`
   - `helm template triage deploy/chart/triage`
+
+## Pull Requests
+
+- When creating or updating a PR that includes UI changes and generated screenshots (e.g. under `docs/screenshots/`), attach or embed the relevant screenshots directly in the PR description body (for committed screenshots, use Markdown image embeds pointing to the PR branch/commit on GitHub).

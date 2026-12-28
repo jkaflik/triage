@@ -74,6 +74,21 @@ try {
       url: `${BASE_URL}/#/paths`,
       ready: `document.body.innerText.includes("Site security") && document.body.innerText.includes("Critical alert") && document.body.innerText.includes("Responders") && !Array.from(document.querySelectorAll("span, div, p")).some((el) => el.children.length === 0 && /^\\d+\\s+problems?$/i.test((el.textContent || "").trim())) && ${noErrors}`,
     },
+    {
+      name: "web-sources-clickhouse.png",
+      url: `${BASE_URL}/#/sources/clickhouse/default`,
+      ready: `document.body.innerText.includes("ClickHouse") && document.body.innerText.includes("HTTP 5xx error spike") && document.body.innerText.includes("Event ingestion lag") && ${noErrors}`,
+    },
+    {
+      name: "web-monitor-editor.png",
+      url: `${BASE_URL}/#/sources/clickhouse/default/monitors/http_5xx_spike`,
+      ready: `document.body.innerText.includes("HTTP 5xx error spike") && document.body.innerText.includes("Live preview") && document.body.innerText.includes("Would fire") && document.body.innerText.includes("checkout-api") && ${noErrors}`,
+    },
+    {
+      name: "web-incident-clickhouse.png",
+      url: `${BASE_URL}/#/incidents/inc_clickhouse_errors`,
+      ready: `document.body.innerText.includes("HTTP 5xx error spike") && document.body.innerText.includes("checkout-api") && document.body.innerText.includes("812.4") && ${noErrors}`,
+    },
   ];
 
   for (const shot of shots) {

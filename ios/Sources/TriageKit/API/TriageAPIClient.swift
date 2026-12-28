@@ -196,6 +196,13 @@ public struct TriageAPIClient: Sendable {
         )
     }
 
+    public func fetchClickHouseContext(
+        incidentID: String, refresh: Bool = false
+    ) async throws -> ClickHouseIncidentContext {
+        let query = refresh ? [URLQueryItem(name: "refresh", value: "1")] : []
+        return try await get(["api", "incidents", incidentID, "clickhouse"], query: query)
+    }
+
     @discardableResult
     public func ack(incidentID: String, note: String = "", key: IdempotencyKey? = nil) async throws -> Incident {
         try await command("POST", ["api", "incidents", incidentID, "ack"], body: NoteBody(note), key: key)

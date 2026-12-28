@@ -19,7 +19,7 @@ import { PathPage, PathsPage } from "@/pages/paths";
 import { RoutingPage } from "@/pages/routing";
 import { SignInPage } from "@/pages/sign-in";
 import { SimulatorPage } from "@/pages/simulator";
-import { SourcesPage } from "@/pages/sources";
+import { SourceDetailPage, SourceMonitorPage, SourceNewPage, SourcesPage } from "@/pages/sources";
 import { AuditPage, OperationsPage, SettingsPage } from "@/pages/system";
 import { TemplatesPage } from "@/pages/templates";
 
@@ -62,6 +62,14 @@ function subscribeHash(callback: () => void) {
 
 function getHash() {
   return typeof window === "undefined" ? "" : window.location.hash;
+}
+
+function decodeRouteParam(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
 }
 
 function Screens() {
@@ -133,6 +141,45 @@ function Screens() {
               <TemplatesPage id={id} />
             </RequireAdmin>
           )}
+        </Route>
+        <Route path="/sources/new">
+          <RequireAdmin>
+            <SourceNewPage />
+          </RequireAdmin>
+        </Route>
+        <Route path="/sources/:sourceType/:sourceId/monitors/new">
+          {({ sourceType, sourceId }) => {
+            const type = decodeRouteParam(sourceType);
+            const id = decodeRouteParam(sourceId);
+            return (
+              <RequireAdmin>
+                <SourceMonitorPage key={`${type}:${id}:new`} sourceType={type} sourceId={id} />
+              </RequireAdmin>
+            );
+          }}
+        </Route>
+        <Route path="/sources/:sourceType/:sourceId/monitors/:monitorId">
+          {({ sourceType, sourceId, monitorId }) => {
+            const type = decodeRouteParam(sourceType);
+            const id = decodeRouteParam(sourceId);
+            const monId = decodeRouteParam(monitorId);
+            return (
+              <RequireAdmin>
+                <SourceMonitorPage key={`${type}:${id}:${monId}`} sourceType={type} sourceId={id} monitorId={monId} />
+              </RequireAdmin>
+            );
+          }}
+        </Route>
+        <Route path="/sources/:sourceType/:sourceId">
+          {({ sourceType, sourceId }) => {
+            const type = decodeRouteParam(sourceType);
+            const id = decodeRouteParam(sourceId);
+            return (
+              <RequireAdmin>
+                <SourceDetailPage key={`${type}:${id}`} sourceType={type} sourceId={id} />
+              </RequireAdmin>
+            );
+          }}
         </Route>
         <Route path="/sources">
           <RequireAdmin>

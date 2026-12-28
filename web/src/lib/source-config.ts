@@ -2,13 +2,14 @@
 import type { Severity } from "./types";
 import { SEVERITIES } from "./domain";
 
-export type SourceKind = "alertmanager" | "frigate" | "custom";
+export type SourceKind = "alertmanager" | "frigate" | "clickhouse" | "custom";
 
-export const SOURCE_KINDS: readonly SourceKind[] = ["alertmanager", "frigate", "custom"];
+export const SOURCE_KINDS: readonly SourceKind[] = ["alertmanager", "frigate", "clickhouse", "custom"];
 
 export function sourceKindOf(sourceType: string): SourceKind {
   if (sourceType === "alertmanager") return "alertmanager";
   if (sourceType === "frigate") return "frigate";
+  if (sourceType === "clickhouse") return "clickhouse";
   return "custom";
 }
 
@@ -41,6 +42,20 @@ export interface FrigateDraft {
   extra: Record<string, unknown>;
 }
 
+export interface ClickHouseDraft {
+  kind: "clickhouse";
+  base_url: string;
+  database: string;
+  username: string;
+  /** Entered in the form only; the server never returns a saved password. */
+  password: string;
+  has_password: boolean;
+  clear_password: boolean;
+  timeout_sec: number;
+  max_result_rows: number;
+  extra: Record<string, unknown>;
+}
+
 export interface AttributeRow {
   key: string;
   value: string;
@@ -55,7 +70,14 @@ export interface CustomSourceDraft {
   extra: Record<string, unknown>;
 }
 
-export type SourceConfigDraft = AlertmanagerDraft | FrigateDraft | CustomSourceDraft;
+export type SourceConfigDraft = AlertmanagerDraft | FrigateDraft | ClickHouseDraft | CustomSourceDraft;
+
+export const CLICKHOUSE_DEFAULTS = {
+  database: "default",
+  username: "",
+  timeout_sec: 10,
+  max_result_rows: 100,
+} as const;
 
 export const FRIGATE_DEFAULTS = {
   mqtt_broker: "",
@@ -90,6 +112,16 @@ const FRIGATE_KEYS = new Set([
   "summary_template",
 ]);
 const CUSTOM_KEYS = new Set(["display_name", "default_severity", "correlation_key_field", "attributes"]);
+const CLICKHOUSE_KEYS = new Set([
+  "base_url",
+  "database",
+  "username",
+  "password",
+  "has_password",
+  "clear_password",
+  "timeout_sec",
+  "max_result_rows",
+]);
 
 function parseObject(json: string): Record<string, unknown> {
   try {
@@ -151,6 +183,21 @@ export function emptyFrigateDraft(): FrigateDraft {
   };
 }
 
+export function emptyClickHouseDraft(): ClickHouseDraft {
+  return {
+    kind: "clickhouse",
+    base_url: "",
+    database: CLICKHOUSE_DEFAULTS.database,
+    username: CLICKHOUSE_DEFAULTS.username,
+    password: "",
+    has_password: false,
+    clear_password: false,
+    timeout_sec: CLICKHOUSE_DEFAULTS.timeout_sec,
+    max_result_rows: CLICKHOUSE_DEFAULTS.max_result_rows,
+    extra: {},
+  };
+}
+
 export function emptyCustomDraft(): CustomSourceDraft {
   return {
     kind: "custom",
@@ -165,6 +212,7 @@ export function emptyCustomDraft(): CustomSourceDraft {
 export function emptyDraftFor(kind: SourceKind): SourceConfigDraft {
   if (kind === "alertmanager") return emptyAlertmanagerDraft();
   if (kind === "frigate") return emptyFrigateDraft();
+  if (kind === "clickhouse") return emptyClickHouseDraft();
   return emptyCustomDraft();
 }
 
@@ -201,6 +249,21 @@ export function parseSourceConfig(sourceType: string, configJson: string): Sourc
         title_template: str(object.title_template),
         summary_template: str(object.summary_template),
         extra: extrasOf(object, FRIGATE_KEYS),
+      };
+    }
+    case "clickhouse": {
+      const rawPassword = typeof object.password === "string" && object.password.length > 0;
+      return {
+        kind: "clickhouse",
+        base_url: str(object.base_url),
+        database: str(object.database, CLICKHOUSE_DEFAULTS.database),
+        username: str(object.username, CLICKHOUSE_DEFAULTS.username),
+        password: "",
+        has_password: bool(object.has_password, rawPassword),
+        clear_password: false,
+        timeout_sec: Math.max(1, Math.round(num(object.timeout_sec, CLICKHOUSE_DEFAULTS.timeout_sec))),
+        max_result_rows: Math.max(1, Math.round(num(object.max_result_rows, CLICKHOUSE_DEFAULTS.max_result_rows))),
+        extra: extrasOf(object, CLICKHOUSE_KEYS),
       };
     }
     case "custom": {
@@ -271,6 +334,22 @@ export function serializeSourceConfig(draft: SourceConfigDraft): string {
     if (draft.summary_template.trim()) out.summary_template = draft.summary_template.trim();
     return JSON.stringify(out);
   }
+  if (draft.kind === "clickhouse") {
+    const out: Record<string, unknown> = {
+      ...draft.extra,
+      base_url: draft.base_url.trim(),
+      database: draft.database.trim(),
+      username: draft.username.trim(),
+      timeout_sec: Math.max(1, Math.round(Number.isFinite(draft.timeout_sec) ? draft.timeout_sec : CLICKHOUSE_DEFAULTS.timeout_sec)),
+      max_result_rows: Math.max(
+        1,
+        Math.round(Number.isFinite(draft.max_result_rows) ? draft.max_result_rows : CLICKHOUSE_DEFAULTS.max_result_rows),
+      ),
+    };
+    if (draft.clear_password) out.clear_password = true;
+    else if (draft.password) out.password = draft.password;
+    return JSON.stringify(out);
+  }
   const out: Record<string, unknown> = { ...draft.extra };
   if (draft.display_name.trim()) out.display_name = draft.display_name.trim();
   if (draft.default_severity) out.default_severity = draft.default_severity;
@@ -301,6 +380,10 @@ export interface SourceConfigIssues {
   prometheus_url?: SourceConfigIssueCode;
   troubleshoot_url?: SourceConfigIssueCode;
   base_url?: SourceConfigIssueCode;
+  database?: SourceConfigIssueCode;
+  username?: SourceConfigIssueCode;
+  timeout_sec?: SourceConfigIssueCode;
+  max_result_rows?: SourceConfigIssueCode;
   go2rtc_url?: SourceConfigIssueCode;
   mqtt_broker?: SourceConfigIssueCode;
   mqtt_topic_prefix?: SourceConfigIssueCode;
@@ -329,6 +412,24 @@ export function isHttpUrlValue(value: string): boolean {
 export function isFrigateBaseUrlValue(value: string): boolean {
   const url = parseHttpUrl(value);
   return url !== null && !url.username && !url.password && !url.search && !url.hash;
+}
+
+/** ClickHouse HTTP endpoints accept http:// or https:// without credentials, query or hash. */
+function clickHouseUrlIssue(value: string): SourceConfigIssueCode | undefined {
+  if (!value.trim()) return "required";
+  if (/[\s\x00-\x1f\x7f]/.test(value)) return "invalid_url";
+  if (value.includes("?") || value.includes("#")) return "invalid_url";
+  if (value.includes("@")) return "credentials_not_allowed";
+  if (!/^https?:\/\//.test(value)) return "invalid_url";
+  const url = parseHttpUrl(value);
+  if (!url) return "invalid_url";
+  if (url.username || url.password) return "credentials_not_allowed";
+  if (url.search || url.hash) return "invalid_url";
+  return undefined;
+}
+
+export function isClickHouseBaseUrlValue(value: string): boolean {
+  return clickHouseUrlIssue(value) === undefined;
 }
 
 /** Prometheus connection probes accept only a bare http base URL without credentials, query or hash. */
@@ -403,6 +504,15 @@ export function sourceConfigIssues(draft: SourceConfigDraft): SourceConfigIssues
     if (draft.troubleshoot_url.trim()) issues.troubleshoot_url = urlIssue(draft.troubleshoot_url);
     return issues;
   }
+  if (draft.kind === "clickhouse") {
+    const baseUrlIssue = clickHouseUrlIssue(draft.base_url);
+    if (baseUrlIssue) issues.base_url = baseUrlIssue;
+    if (!Number.isFinite(draft.timeout_sec) || draft.timeout_sec < 1 || draft.timeout_sec > 30) issues.timeout_sec = "out_of_range";
+    if (!Number.isFinite(draft.max_result_rows) || draft.max_result_rows < 1 || draft.max_result_rows > 200) {
+      issues.max_result_rows = "out_of_range";
+    }
+    return issues;
+  }
   if (draft.kind === "frigate") {
     if (!draft.base_url.trim()) issues.base_url = "required";
     else issues.base_url = urlIssue(draft.base_url);
@@ -450,6 +560,10 @@ export function sourceConfigSummary(sourceType: string, configJson: string): Sou
     const parts: string[] = [];
     if (draft.mqtt_broker.trim()) parts.push(draft.mqtt_broker.trim());
     if (draft.tracked_labels.length) parts.push(`${draft.tracked_labels.join(", ")} · ≥ ${draft.min_score.toFixed(2)}`);
+    return parts.length ? { primary: draft.base_url, detail: parts.join(" · ") } : { primary: draft.base_url };
+  }
+  if (draft.kind === "clickhouse") {
+    const parts = [draft.database.trim(), draft.username.trim()].filter(Boolean);
     return parts.length ? { primary: draft.base_url, detail: parts.join(" · ") } : { primary: draft.base_url };
   }
   return {

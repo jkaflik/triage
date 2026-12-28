@@ -97,6 +97,15 @@ priv const R_OPS_FRIGATE_CAMERAS: u32 = 124u32
 priv const R_ALERTMANAGER_PROMQL: u32 = 125u32
 priv const R_ALERTMANAGER_PROM_TEST: u32 = 126u32
 priv const R_OPS_ALERTMANAGER_PROM_TEST: u32 = 127u32
+priv const R_OPS_CLICKHOUSE_TEST: u32 = 128u32
+priv const R_SOURCE_MONITORS_LIST: u32 = 129u32
+priv const R_SOURCE_MONITORS_CREATE: u32 = 130u32
+priv const R_SOURCE_MONITORS_GET: u32 = 131u32
+priv const R_SOURCE_MONITORS_UPDATE: u32 = 132u32
+priv const R_SOURCE_MONITORS_DELETE: u32 = 133u32
+priv const R_SOURCE_MONITORS_PREVIEW: u32 = 134u32
+priv const R_INCIDENTS_CLICKHOUSE: u32 = 135u32
+priv const R_CLICKHOUSE_SCHEMA: u32 = 136u32
 
 priv fn json_response(status: u16, body: str, cors_origin: str = "") -> http.Response {
     let r = http.Response.text(status, body.clone())
@@ -333,6 +342,12 @@ pub fn register_triage_routes(mut b: http.RouterBuilder) fails { http.RouteConfl
         R_OPS_ALERTMANAGER_PROM_TEST,
         http.BodyPlan.Worker { max_bytes: .Some(4096u64) },
     )?
+    b.add_with_plan(
+        .Post,
+        "/api/ops/sources_clickhouse_test",
+        R_OPS_CLICKHOUSE_TEST,
+        http.BodyPlan.Worker { max_bytes: .Some(8192u64) },
+    )?
     b.add(.Post, "/api/ops/{operation_id}", R_GENERIC_OP)?
     b.add(.Get, "/api/profile", R_PROFILE_GET)?
     b.add(.Put, "/api/profile", R_PROFILE_UPDATE)?
@@ -341,6 +356,12 @@ pub fn register_triage_routes(mut b: http.RouterBuilder) fails { http.RouteConfl
     b.add(.Get, "/api/incidents", R_INCIDENTS_LIST)?
     b.add(.Get, "/api/incidents/{id}", R_INCIDENTS_GET)?
     b.add(.Get, "/api/incidents/{id}/timeline", R_INCIDENTS_TIMELINE)?
+    b.add_with_plan(
+        .Get,
+        "/api/incidents/{id}/clickhouse",
+        R_INCIDENTS_CLICKHOUSE,
+        http.BodyPlan.Worker { max_bytes: .Some(256u64) },
+    )?
     b.add(.Post, "/api/incidents/{id}/ack", R_INCIDENTS_ACK)?
     b.add(.Post, "/api/incidents/{id}/false-alarm", R_INCIDENTS_FALSE_ALARM)?
     b.add(.Post, "/api/incidents/{id}/escalate", R_INCIDENTS_ESCALATE)?
@@ -377,6 +398,23 @@ pub fn register_triage_routes(mut b: http.RouterBuilder) fails { http.RouteConfl
     b.add(.Get, "/api/sources", R_SOURCES_LIST)?
     b.add(.Get, "/api/sources/status", R_SOURCES_STATUS)?
     b.add_with_plan(
+        .Get,
+        "/api/sources/clickhouse/{source_id}/schema",
+        R_CLICKHOUSE_SCHEMA,
+        http.BodyPlan.Worker { max_bytes: .Some(0u64) },
+    )?
+    b.add_with_plan(
+        .Post,
+        "/api/sources/{source_type}/{source_id}/monitors/preview",
+        R_SOURCE_MONITORS_PREVIEW,
+        http.BodyPlan.Worker { max_bytes: .Some(32768u64) },
+    )?
+    b.add(.Get, "/api/sources/{source_type}/{source_id}/monitors", R_SOURCE_MONITORS_LIST)?
+    b.add(.Post, "/api/sources/{source_type}/{source_id}/monitors", R_SOURCE_MONITORS_CREATE)?
+    b.add(.Get, "/api/sources/{source_type}/{source_id}/monitors/{id}", R_SOURCE_MONITORS_GET)?
+    b.add(.Put, "/api/sources/{source_type}/{source_id}/monitors/{id}", R_SOURCE_MONITORS_UPDATE)?
+    b.add(.Delete, "/api/sources/{source_type}/{source_id}/monitors/{id}", R_SOURCE_MONITORS_DELETE)?
+    b.add_with_plan(
         .Post,
         "/api/sources/frigate/mqtt/discover",
         R_FRIGATE_MQTT_DISCOVER,
@@ -394,9 +432,9 @@ pub fn register_triage_routes(mut b: http.RouterBuilder) fails { http.RouteConfl
         R_ALERTMANAGER_PROM_TEST,
         http.BodyPlan.Worker { max_bytes: .Some(4096u64) },
     )?
-    b.add(.Get, "/api/sources/{type}/{id}/config", R_SOURCES_CFG_GET)?
-    b.add(.Put, "/api/sources/{type}/{id}/config", R_SOURCES_CFG_PUT)?
-    b.add(.Delete, "/api/sources/{type}/{id}/config", R_SOURCES_CFG_DELETE)?
+    b.add(.Get, "/api/sources/{source_type}/{source_id}/config", R_SOURCES_CFG_GET)?
+    b.add(.Put, "/api/sources/{source_type}/{source_id}/config", R_SOURCES_CFG_PUT)?
+    b.add(.Delete, "/api/sources/{source_type}/{source_id}/config", R_SOURCES_CFG_DELETE)?
     b.add(.Get, "/api/destinations", R_DESTINATIONS_LIST)?
     b.add(.Post, "/api/destinations", R_DESTINATIONS_CREATE)?
     b.add(.Put, "/api/destinations/{id}", R_DESTINATIONS_UPDATE)?
@@ -702,6 +740,700 @@ pub fn execute_prometheus_test_body_concurrent(
     )
 }
 
+priv fn clickhouse_parse_attr_f64(raw: str) -> Option<f64> {
+    let t = raw.trim()
+    if t.is_empty() {
+        return .None
+    }
+    try {
+        .Some(std.num.parse_f64(t)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn monitor_preview_failure_result(source_type: str, error: str) -> MonitorPreviewResult {
+    MonitorPreviewResult {
+        ok: false,
+        source_type: source_type.clone(),
+        error: error.clone(),
+        ..MonitorPreviewResult {}
+    }
+}
+
+priv fn monitor_preview_failure_outcome(source_type: str, error: str, cors: str) -> http.Outcome {
+    .Reply(
+        json_response(200u16, std.json.encode(monitor_preview_failure_result(source_type, error)), cors)
+            .with_header("Cache-Control", "no-store")
+    )
+}
+
+priv fn monitor_preview_with_stored(
+    source_type: str,
+    source_id: str,
+    input: MonitorPreviewInput,
+    stored_opt: Option<ClickHouseSourceConfigStored>,
+    cors: str,
+) -> http.Outcome needs { http.Client, std.sys.Clock } {
+    if source_type == "clickhouse" {
+        let .Some(cfg) = stored_opt else {
+            return monitor_preview_failure_outcome(
+                source_type.clone(),
+                "ClickHouse source '${source_id}' is not configured",
+                cors,
+            )
+        }
+        let now_ms = current_wall_ms()
+        let res = preview_clickhouse_monitor(cfg, input, now_ms)
+        return .Reply(
+            json_response(200u16, std.json.encode(res), cors)
+                .with_header("Cache-Control", "no-store")
+        )
+    }
+    monitor_preview_failure_outcome(
+        source_type.clone(),
+        "Unsupported monitor source_type '${source_type}'",
+        cors,
+    )
+}
+
+priv fn clickhouse_test_config_from_input(
+    input: ClickHouseTestInput,
+    stored_opt: Option<ClickHouseSourceConfigStored>,
+) -> ClickHouseSourceConfigStored {
+    let source_id = input.source_id.trim().clone()
+    let need_saved = input.use_saved_password && !source_id.is_empty()
+    let cfg = ClickHouseSourceConfigStored {
+        base_url: input.base_url.trim().clone(),
+        database: if input.database.trim().is_empty() { "default" } else { input.database.trim().clone() },
+        username: input.username.trim().clone(),
+        password: input.password.clone(),
+        timeout_sec: input.timeout_sec,
+        max_result_rows: 100u64,
+    }
+    match stored_opt {
+        .Some(stored) => {
+            if need_saved {
+                cfg.password = stored.password.clone()
+            }
+            if cfg.base_url.is_empty() {
+                cfg.base_url = stored.base_url.clone()
+            }
+            if input.database.trim().is_empty() {
+                cfg.database = stored.database.clone()
+            }
+            cfg.max_result_rows = stored.max_result_rows
+        },
+        .None => {},
+    }
+    cfg
+}
+
+priv fn clickhouse_test_outcome(
+    input: ClickHouseTestInput,
+    stored_opt: Option<ClickHouseSourceConfigStored>,
+    cors: str,
+) -> http.Outcome needs { http.Client, std.sys.Clock } {
+    if input.use_saved_password {
+        match stored_opt.clone() {
+            .Some(stored) => {
+                let raw_input_url = input.base_url.trim().clone()
+                if !raw_input_url.is_empty() {
+                    let same_endpoint = match validate_clickhouse_base_url(raw_input_url) {
+                        .Some(input_clean) => match validate_clickhouse_base_url(stored.base_url.clone()) {
+                            .Some(stored_clean) => input_clean == stored_clean,
+                            .None => false,
+                        },
+                        .None => false,
+                    }
+                    if !same_endpoint {
+                        return .Reply(
+                            json_response(
+                                400u16,
+                                "{\"error\":\"invalid_input\",\"message\":\"Saved password cannot be sent to a different ClickHouse endpoint\"}",
+                                cors,
+                            )
+                            .with_header("Cache-Control", "no-store")
+                        )
+                    }
+                }
+            },
+            .None => {},
+        }
+    }
+    let result = test_clickhouse_connection(clickhouse_test_config_from_input(input, stored_opt))
+    .Reply(
+        json_response(200u16, std.json.encode(result), cors)
+            .with_header("Cache-Control", "no-store")
+    )
+}
+
+priv fn execute_clickhouse_test_body_store(
+    mut store: triage.store.Store,
+    body: str,
+    cors: str,
+) -> http.Outcome needs { std.sys.Fs, http.Client, std.sys.Clock } {
+    let input = try { std.json.decode<ClickHouseTestInput>(body)? } catch {
+        std.json.Bad { .. } => return .Reply(
+            json_response(400u16, "{\"error\":\"invalid_input\",\"message\":\"Invalid JSON for ClickHouse connection test\"}", cors)
+                .with_header("Cache-Control", "no-store")
+        ),
+    }
+    let source_id = input.source_id.trim().clone()
+    let need_saved = input.use_saved_password && !source_id.is_empty()
+    let stored_opt: Option<ClickHouseSourceConfigStored> = if need_saved || input.base_url.trim().is_empty() {
+        let lookup_id = if source_id.is_empty() { "default" } else { source_id.clone() }
+        clickhouse_load_source_config(mut store, lookup_id)
+    } else {
+        Option.None
+    }
+    clickhouse_test_outcome(input, stored_opt, cors)
+}
+
+pub fn execute_clickhouse_test_body(
+    runtime: view std.sync.Mutex<Runtime>,
+    body: str,
+    cors: str,
+) -> http.Outcome needs { std.sys.Fs, http.Client, std.sys.Clock } {
+    let input = try { std.json.decode<ClickHouseTestInput>(body)? } catch {
+        std.json.Bad { .. } => return .Reply(
+            json_response(400u16, "{\"error\":\"invalid_input\",\"message\":\"Invalid JSON for ClickHouse connection test\"}", cors)
+                .with_header("Cache-Control", "no-store")
+        ),
+    }
+    let source_id = input.source_id.trim().clone()
+    let need_saved = input.use_saved_password && !source_id.is_empty()
+    let stored_opt: Option<ClickHouseSourceConfigStored> = if need_saved || input.base_url.trim().is_empty() {
+        let lookup_id = if source_id.is_empty() { "default" } else { source_id.clone() }
+        runtime.with { mut rt =>
+            clickhouse_load_source_config(mut rt.store, lookup_id)
+        }
+    } else {
+        Option.None
+    }
+    clickhouse_test_outcome(input, stored_opt, cors)
+}
+
+priv fn execute_clickhouse_schema_store(
+    mut store: triage.store.Store,
+    source_id: str,
+    database_override: str,
+    cors: str,
+) -> http.Outcome needs { std.sys.Fs, http.Client, std.sys.Clock } {
+    let stored_opt = clickhouse_load_source_config(mut store, source_id.trim())
+    match stored_opt {
+        .None => .Reply(
+            json_response(404u16, "{\"error\":\"not_found\",\"message\":\"ClickHouse source not found\"}", cors)
+                .with_header("Cache-Control", "no-store")
+        ),
+        .Some(stored) => {
+            let result = fetch_clickhouse_schema(stored, source_id.trim(), database_override)
+            .Reply(
+                json_response(200u16, std.json.encode(result), cors)
+                    .with_header("Cache-Control", "no-store")
+            )
+        },
+    }
+}
+
+pub fn execute_clickhouse_schema(
+    runtime: view std.sync.Mutex<Runtime>,
+    source_id: str,
+    database_override: str,
+    cors: str,
+) -> http.Outcome needs { std.sys.Fs, http.Client, std.sys.Clock } {
+    let stored_opt: Option<ClickHouseSourceConfigStored> = runtime.with { mut rt =>
+        clickhouse_load_source_config(mut rt.store, source_id.trim())
+    }
+    match stored_opt {
+        .None => .Reply(
+            json_response(404u16, "{\"error\":\"not_found\",\"message\":\"ClickHouse source not found\"}", cors)
+                .with_header("Cache-Control", "no-store")
+        ),
+        .Some(stored) => {
+            let result = fetch_clickhouse_schema(stored, source_id.trim(), database_override)
+            .Reply(
+                json_response(200u16, std.json.encode(result), cors)
+                    .with_header("Cache-Control", "no-store")
+            )
+        },
+    }
+}
+
+priv fn execute_monitor_preview_body_store(
+    mut store: triage.store.Store,
+    source_type: str,
+    source_id: str,
+    body: str,
+    cors: str,
+) -> http.Outcome needs { std.sys.Fs, http.Client, std.sys.Clock } {
+    let input = try { std.json.decode<MonitorPreviewInput>(body)? } catch {
+        std.json.Bad { .. } => return .Reply(
+            json_response(400u16, "{\"error\":\"invalid_input\",\"message\":\"Invalid JSON for monitor preview\"}", cors)
+                .with_header("Cache-Control", "no-store")
+        ),
+    }
+    let st = std.text.ascii_lower_str(source_type.trim().clone())
+    let sid = source_id.trim().clone()
+    if !source_supports_monitors(st.clone()) {
+        return monitor_preview_failure_outcome(
+            st,
+            "Source type '${source_type}' does not support monitors",
+            cors,
+        )
+    }
+    let preview_input = MonitorPreviewInput {
+        source_type: st.clone(),
+        source_id: sid.clone(),
+        ..input.clone()
+    }
+    let stored_opt: Option<ClickHouseSourceConfigStored> = if st == "clickhouse" {
+        clickhouse_load_source_config(mut store, sid.clone())
+    } else {
+        Option.None
+    }
+    monitor_preview_with_stored(st, sid, preview_input, stored_opt, cors)
+}
+
+pub fn execute_monitor_preview_body(
+    runtime: view std.sync.Mutex<Runtime>,
+    source_type: str,
+    source_id: str,
+    body: str,
+    cors: str,
+) -> http.Outcome needs { std.sys.Fs, http.Client, std.sys.Clock } {
+    let input = try { std.json.decode<MonitorPreviewInput>(body)? } catch {
+        std.json.Bad { .. } => return .Reply(
+            json_response(400u16, "{\"error\":\"invalid_input\",\"message\":\"Invalid JSON for monitor preview\"}", cors)
+                .with_header("Cache-Control", "no-store")
+        ),
+    }
+    let st = std.text.ascii_lower_str(source_type.trim().clone())
+    let sid = source_id.trim().clone()
+    if !source_supports_monitors(st.clone()) {
+        return monitor_preview_failure_outcome(
+            st,
+            "Source type '${source_type}' does not support monitors",
+            cors,
+        )
+    }
+    let preview_input = MonitorPreviewInput {
+        source_type: st.clone(),
+        source_id: sid.clone(),
+        ..input.clone()
+    }
+    let stored_opt: Option<ClickHouseSourceConfigStored> = runtime.with { mut rt =>
+        if st == "clickhouse" {
+            clickhouse_load_source_config(mut rt.store, sid.clone())
+        } else {
+            Option.None
+        }
+    }
+    monitor_preview_with_stored(st, sid, preview_input, stored_opt, cors)
+}
+
+struct ClickHouseContextPrep {
+    pub incident_id: str,
+    pub source_id: str,
+    pub query_id: str,
+    pub query_name: str,
+    pub database: str,
+    pub sql: str,
+    pub eval_mode: str,
+    pub threshold_op: str,
+    pub threshold_value: f64,
+    pub value_column: str,
+    pub refresh: bool,
+    pub source_cfg: Option<ClickHouseSourceConfigStored>,
+    pub snapshot: Option<ClickHouseSnapshotContext>,
+}
+
+priv fn build_clickhouse_context_prep(
+    mut store: triage.store.Store,
+    inc_id: str,
+    refresh: bool,
+) -> (u16, str, Option<ClickHouseContextPrep>) needs { std.sys.Fs } {
+    let inc_opt: Option<triage.core.Incident> = try { store.get_incident(inc_id.clone())? } catch {
+        triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => .None,
+    }
+    let .Some(inc) = inc_opt else {
+        return (404u16, "{\"error\":\"not_found\",\"message\":\"Incident not found\"}", Option.None)
+    }
+    if inc.source_type != "clickhouse" {
+        return (400u16, "{\"error\":\"invalid_source\",\"message\":\"ClickHouse context is only available for ClickHouse incidents\"}", Option.None)
+    }
+    let attr_source_id = inc.attributes.lookup("clickhouse_source_id") ?? ""
+    let attr_monitor_source_id = inc.attributes.lookup("monitor_source_id") ?? ""
+    let attr_monitor_id = inc.attributes.lookup("monitor_id") ?? ""
+    let attr_query_id = inc.attributes.lookup("clickhouse_query_id") ?? ""
+    let attr_query_name = inc.attributes.lookup("clickhouse_query_name") ?? ""
+    let attr_monitor_name = inc.attributes.lookup("monitor_name") ?? ""
+    let attr_database = inc.attributes.lookup("clickhouse_database") ?? ""
+    let attr_sql = inc.attributes.lookup("clickhouse_sql") ?? ""
+    let attr_eval_mode = inc.attributes.lookup("clickhouse_eval_mode") ?? ""
+    let attr_thr_op = inc.attributes.lookup("threshold_op") ?? ""
+    let attr_thr_val_raw = inc.attributes.lookup("threshold_value") ?? ""
+    let source_id = inc.source_id.trim().clone()
+    if !attr_source_id.trim().is_empty() && attr_source_id.trim() != source_id {
+        return (409u16, "{\"error\":\"source_id_mismatch\",\"message\":\"Incident source_id mismatch\"}", Option.None)
+    }
+    if !attr_monitor_source_id.trim().is_empty() && attr_monitor_source_id.trim() != source_id {
+        return (409u16, "{\"error\":\"source_id_mismatch\",\"message\":\"Incident source_id mismatch\"}", Option.None)
+    }
+    let monitor_id = if !attr_monitor_id.trim().is_empty() {
+        attr_monitor_id.trim().clone()
+    } else {
+        attr_query_id.trim().clone()
+    }
+    let query_id = monitor_id.clone()
+    let query_name = if !attr_query_name.trim().is_empty() {
+        attr_query_name.trim().clone()
+    } else if !attr_monitor_name.trim().is_empty() {
+        attr_monitor_name.trim().clone()
+    } else {
+        ""
+    }
+    let database = attr_database.trim().clone()
+    let sql = attr_sql.trim().clone()
+    let eval_mode = if attr_eval_mode.trim().is_empty() {
+        "rows"
+    } else {
+        attr_eval_mode.trim().clone()
+    }
+    let threshold_op = if attr_thr_op.trim().is_empty() {
+        ">"
+    } else {
+        attr_thr_op.trim().clone()
+    }
+    let threshold_value = clickhouse_parse_attr_f64(attr_thr_val_raw) ?? 0.0
+    let value_column = ""
+    let monitor_opt: Option<triage.store.SourceMonitorRecord> = if !monitor_id.is_empty() && !source_id.is_empty() {
+        try {
+            store.get_source_monitor("clickhouse", source_id.clone(), monitor_id.clone())?
+        } catch {
+            triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => .None,
+        }
+    } else {
+        Option.None
+    }
+    if refresh {
+        let refusal = "{\"error\":\"clickhouse_rule_unavailable\",\"message\":\"ClickHouse rule is disabled, deleted, or reassigned; live refresh unavailable\"}"
+        let source_rec_opt: Option<triage.store.SourceConfigRecord> = if !source_id.is_empty() {
+            try {
+                store.get_source_config("clickhouse", source_id.clone())?
+            } catch {
+                triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => .None,
+            }
+        } else {
+            Option.None
+        }
+        let .Some(source_rec) = source_rec_opt else {
+            return (409u16, refusal, Option.None)
+        }
+        if !source_rec.enabled {
+            return (409u16, refusal, Option.None)
+        }
+        let .Some(monitor_rec) = monitor_opt.clone() else {
+            return (409u16, refusal, Option.None)
+        }
+        if !monitor_rec.enabled
+            || monitor_rec.source_type.trim() != "clickhouse"
+            || monitor_rec.source_id.trim() != source_id.trim()
+        {
+            return (409u16, refusal, Option.None)
+        }
+        let spec = match validate_clickhouse_monitor_spec_json(monitor_rec.spec_json.clone()) {
+            .Ok((s, _)) => s,
+            .Err(_) => return (409u16, refusal, Option.None),
+        }
+        let .Some(cfg) = clickhouse_decode_stored_config(source_rec.config_json.clone()) else {
+            return (409u16, refusal, Option.None)
+        }
+        let effective_db = if !spec.database_override.trim().is_empty() {
+            spec.database_override.trim().clone()
+        } else if !cfg.database.trim().is_empty() {
+            cfg.database.trim().clone()
+        } else {
+            "default"
+        }
+        let live_name = if !monitor_rec.name.trim().is_empty() {
+            monitor_rec.name.trim().clone()
+        } else {
+            query_name
+        }
+        return (200u16, "", .Some(ClickHouseContextPrep {
+            incident_id: inc.id.clone(),
+            source_id,
+            query_id: monitor_rec.id.clone(),
+            query_name: live_name,
+            database: effective_db,
+            sql: spec.sql.clone(),
+            eval_mode: spec.eval_mode.clone(),
+            threshold_op: spec.threshold_op.clone(),
+            threshold_value: spec.threshold_value,
+            value_column: spec.value_column.clone(),
+            refresh: true,
+            source_cfg: .Some(cfg),
+            snapshot: .None,
+        }))
+    }
+
+    match monitor_opt {
+        .Some(monitor_rec) => {
+            if query_name.is_empty() {
+                query_name = monitor_rec.name.trim().clone()
+            }
+            match validate_clickhouse_monitor_spec_json(monitor_rec.spec_json.clone()) {
+                .Ok((spec, _)) => {
+                    if sql.is_empty() {
+                        sql = spec.sql.trim().clone()
+                    }
+                    if database.is_empty() {
+                        database = spec.database_override.trim().clone()
+                    }
+                    if attr_eval_mode.trim().is_empty() {
+                        eval_mode = spec.eval_mode.clone()
+                    }
+                    if attr_thr_op.trim().is_empty() {
+                        threshold_op = spec.threshold_op.clone()
+                    }
+                    if attr_thr_val_raw.trim().is_empty() {
+                        threshold_value = spec.threshold_value
+                    }
+                    value_column = spec.value_column.trim().clone()
+                },
+                .Err(_) => {},
+            }
+        },
+        .None => {},
+    }
+    if database.is_empty() {
+        match clickhouse_load_source_config(mut store, source_id.clone()) {
+            .Some(cfg) => {
+                if !cfg.database.trim().is_empty() {
+                    database = cfg.database.trim().clone()
+                } else {
+                    database = "default"
+                }
+            },
+            .None => database = "default",
+        }
+    }
+    let incident_ctx_key = "incident_ctx:${inc.id}"
+    let incident_ctx_rec_opt: Option<triage.store.SourceStateRecord> = try {
+        store.get_source_state("clickhouse", source_id.clone(), incident_ctx_key)?
+    } catch {
+        triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => Option.None,
+    }
+    let incident_ctx_snapshot: Option<ClickHouseSnapshotContext> = match incident_ctx_rec_opt {
+        .Some(rec) => decode_clickhouse_snapshot_context(rec.state_json),
+        .None => Option.None,
+    }
+    let snapshot: Option<ClickHouseSnapshotContext> = match incident_ctx_snapshot {
+        .Some(ctx) => .Some(ctx),
+        .None => if !monitor_id.is_empty() {
+            let state_key = monitor_state_key(monitor_id.clone())
+            let state_rec_opt: Option<triage.store.SourceStateRecord> = try {
+                store.get_source_state("clickhouse", source_id.clone(), state_key)?
+            } catch {
+                triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => Option.None,
+            }
+            match state_rec_opt {
+                .Some(state_rec) => match monitor_decode_runtime_state(state_rec.state_json.clone()) {
+                    .Some(runtime_state) => decode_clickhouse_snapshot_context(runtime_state.last_context_json.clone()),
+                    .None => Option.None,
+                },
+                .None => Option.None,
+            }
+        } else {
+            Option.None
+        },
+    }
+    (200u16, "", .Some(ClickHouseContextPrep {
+        incident_id: inc.id.clone(),
+        source_id,
+        query_id,
+        query_name,
+        database,
+        sql,
+        eval_mode,
+        threshold_op,
+        threshold_value,
+        value_column,
+        refresh: false,
+        source_cfg: .None,
+        snapshot,
+    }))
+}
+
+priv fn clickhouse_context_outcome(prep: ClickHouseContextPrep, cors: str) -> http.Outcome needs { http.Client, std.sys.Clock } {
+    let ClickHouseContextPrep {
+        incident_id: prep_incident_id,
+        source_id: prep_source_id,
+        query_id: prep_query_id,
+        query_name: prep_query_name,
+        database: prep_database,
+        sql: prep_sql,
+        eval_mode: prep_eval_mode,
+        threshold_op: prep_threshold_op,
+        threshold_value: prep_threshold_value,
+        value_column: prep_value_column,
+        refresh: prep_refresh,
+        source_cfg: prep_source_cfg,
+        snapshot: prep_snapshot,
+    } = prep.clone()
+    if prep_refresh {
+        let now_ms = current_wall_ms()
+        let cols: Vec<ClickHouseColumn> = []
+        let rows: Vec<Vec<str>> = []
+        let row_count: u64 = 0u64
+        let truncated: bool = false
+        let duration_ms: i64 = 0
+        let error: str = ""
+        match prep_source_cfg {
+            .Some(cfg) => {
+                let exec = execute_clickhouse_sql(
+                    cfg,
+                    prep_sql.clone(),
+                    prep_database.clone(),
+                    .None,
+                )
+                cols = exec.columns.clone()
+                rows = exec.rows.clone()
+                row_count = exec.row_count
+                truncated = exec.truncated
+                duration_ms = exec.duration_ms
+                error = if exec.ok { "" } else { "ClickHouse live query failed" }
+            },
+            .None => {
+                error = "ClickHouse live query failed"
+            },
+        }
+        let resp = ClickHouseIncidentContextResponse {
+            incident_id: prep_incident_id,
+            source_id: prep_source_id,
+            query_id: prep_query_id,
+            query_name: prep_query_name,
+            database: prep_database,
+            sql: prep_sql,
+            eval_mode: prep_eval_mode,
+            threshold_op: prep_threshold_op,
+            threshold_value: prep_threshold_value,
+            value_column: prep_value_column,
+            mode: "live",
+            fetched_at_ms: now_ms,
+            duration_ms,
+            row_count,
+            truncated,
+            columns: cols.clone(),
+            rows: rows.clone(),
+            error,
+        }
+        return .Reply(
+            json_response(200u16, std.json.encode(resp), cors)
+                .with_header("Cache-Control", "no-store")
+        )
+    }
+    let source_id: str = prep_source_id.clone()
+    let query_id: str = prep_query_id.clone()
+    let query_name: str = prep_query_name.clone()
+    let database: str = prep_database.clone()
+    let sql: str = prep_sql.clone()
+    let eval_mode: str = prep_eval_mode.clone()
+    let threshold_op: str = prep_threshold_op.clone()
+    let threshold_value: f64 = prep_threshold_value
+    let value_column: str = prep_value_column.clone()
+    let cols: Vec<ClickHouseColumn> = []
+    let rows: Vec<Vec<str>> = []
+    let row_count: u64 = 0u64
+    let truncated: bool = false
+    let duration_ms: i64 = 0
+    let fetched_at_ms: i64 = 0
+    let error: str = ""
+    match prep_snapshot {
+        .Some(ctx) => {
+            if !ctx.query_id.trim().is_empty() {
+                query_id = ctx.query_id.trim().clone()
+            }
+            query_name = ctx.query_name.clone()
+            database = ctx.database.clone()
+            sql = ctx.sql.clone()
+            eval_mode = ctx.eval_mode.clone()
+            threshold_op = ctx.threshold_op.clone()
+            threshold_value = ctx.threshold_value
+            value_column = ctx.value_column.clone()
+            cols = ctx.columns.clone()
+            rows = ctx.rows.clone()
+            row_count = ctx.row_count
+            truncated = ctx.truncated || ctx.row_count > ctx.rows.len()
+            duration_ms = ctx.duration_ms
+            fetched_at_ms = ctx.fetched_at_ms
+            error = ctx.error.clone()
+        },
+        .None => {},
+    }
+    let resp = ClickHouseIncidentContextResponse {
+        incident_id: prep_incident_id,
+        source_id,
+        query_id,
+        query_name,
+        database,
+        sql,
+        eval_mode,
+        threshold_op,
+        threshold_value,
+        value_column,
+        mode: "snapshot",
+        fetched_at_ms,
+        duration_ms,
+        row_count,
+        truncated,
+        columns: cols.clone(),
+        rows: rows.clone(),
+        error,
+    }
+    .Reply(
+        json_response(200u16, std.json.encode(resp), cors)
+            .with_header("Cache-Control", "no-store")
+    )
+}
+
+priv fn execute_clickhouse_incident_context_store(
+    mut store: triage.store.Store,
+    incident_id: str,
+    refresh_raw: str,
+    cors: str,
+) -> http.Outcome needs { std.sys.Fs, http.Client, std.sys.Clock } {
+    let refresh = refresh_raw == "1" || refresh_raw == "true"
+    let (st, err_json, prep_opt) = build_clickhouse_context_prep(mut store, incident_id, refresh)
+    let .Some(prep) = prep_opt else {
+        return .Reply(
+            json_response(st, err_json, cors)
+                .with_header("Cache-Control", "no-store")
+        )
+    }
+    clickhouse_context_outcome(prep, cors)
+}
+
+pub fn execute_clickhouse_incident_context(
+    runtime: view std.sync.Mutex<Runtime>,
+    incident_id: str,
+    refresh_raw: str,
+    cors: str,
+) -> http.Outcome needs { std.sys.Fs, http.Client, std.sys.Clock } {
+    let refresh = refresh_raw == "1" || refresh_raw == "true"
+    let (st, err_json, prep_opt) = runtime.with { mut rt =>
+        build_clickhouse_context_prep(mut rt.store, incident_id, refresh)
+    }
+    let .Some(prep) = prep_opt else {
+        return .Reply(
+            json_response(st, err_json, cors)
+                .with_header("Cache-Control", "no-store")
+        )
+    }
+    clickhouse_context_outcome(prep, cors)
+}
+
 priv fn build_promql_pending_job(
     runtime: view std.sync.Mutex<Runtime>,
     inc_id: str,
@@ -771,14 +1503,53 @@ priv fn build_promql_pending_job(
 /// Bounded off-reactor worker handler for blocking network probe and snapshot routes (`BodyPlan.Worker`).
 /// Authentication and RBAC scope authorization are enforced up front in `TriageExchange.check_head`.
 pub layer TriageDiscoveryWorker(
+    db_path: str,
     cors: str,
     mqtt_allowed_hosts: Vec<str>,
     frigate_allowed_hosts: Vec<str>,
     prometheus_allowed_hosts: Vec<str>,
-): http.WorkerHandler needs { http.Client, FrigateMediaState, PrometheusQueryState, std.tasks.Tasks, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+): http.WorkerHandler needs { http.Client, FrigateMediaState, PrometheusQueryState, std.tasks.Tasks, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs } {
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         if meta.route_id == R_FRIGATE_MQTT_DISCOVER {
             return execute_frigate_mqtt_discover_body(req_body_str(req), cors, mqtt_allowed_hosts)
+        }
+        if meta.route_id == R_OPS_CLICKHOUSE_TEST
+            || meta.route_id == R_CLICKHOUSE_SCHEMA
+            || meta.route_id == R_SOURCE_MONITORS_PREVIEW
+            || meta.route_id == R_INCIDENTS_CLICKHOUSE
+        {
+            let store_res = try triage.store.Store.open(db_path.clone())
+            let store = match store_res {
+                .Ok(opened) => opened,
+                .Err(_) => return .Reply(
+                    json_response(500u16, "{\"error\":\"store_error\",\"message\":\"Failed to open store for worker operation\"}", cors)
+                        .with_header("Cache-Control", "no-store")
+                ),
+            }
+            defer { triage.store.Store.close(move store) }
+            if meta.route_id == R_OPS_CLICKHOUSE_TEST {
+                return execute_clickhouse_test_body_store(mut store, req_body_str(req), cors)
+            }
+            if meta.route_id == R_CLICKHOUSE_SCHEMA {
+                let source_id = req.param(0u64) ?? ""
+                let database_raw = query_param_str(req, "database") ?? ""
+                let database_override = percent_decode_form(database_raw)
+                return execute_clickhouse_schema_store(mut store, source_id, database_override, cors)
+            }
+            if meta.route_id == R_SOURCE_MONITORS_PREVIEW {
+                let source_type = req.param(0u64) ?? ""
+                let source_id = req.param(1u64) ?? ""
+                return execute_monitor_preview_body_store(
+                    mut store,
+                    source_type,
+                    source_id,
+                    req_body_str(req),
+                    cors,
+                )
+            }
+            let inc_id = req.param(0u64) ?? ""
+            let refresh_raw = query_param_str(req, "refresh") ?? ""
+            return execute_clickhouse_incident_context_store(mut store, inc_id, refresh_raw, cors)
         }
         if meta.route_id == R_FRIGATE_DISCOVER || meta.route_id == R_OPS_FRIGATE_DISCOVER {
             return execute_frigate_discover_body(req_body_str(req), cors, frigate_allowed_hosts)
@@ -821,12 +1592,16 @@ pub layer TriageExchange(runtime: view std.sync.Mutex<Runtime>): http.Exchange n
             || meta.route_id == R_OPS_FRIGATE_DISCOVER
             || meta.route_id == R_ALERTMANAGER_PROM_TEST
             || meta.route_id == R_OPS_ALERTMANAGER_PROM_TEST
+            || meta.route_id == R_OPS_CLICKHOUSE_TEST
+            || meta.route_id == R_SOURCE_MONITORS_PREVIEW
+        let is_worker_config_read = meta.route_id == R_CLICKHOUSE_SCHEMA
         let is_worker_media = meta.route_id == R_FRIGATE_CAMERAS
             || meta.route_id == R_OPS_FRIGATE_CAMERAS
             || meta.route_id == R_FRIGATE_CAM_SNAPSHOT
             || meta.route_id == R_FRIGATE_EVENT_SNAPSHOT
             || meta.route_id == R_ALERTMANAGER_PROMQL
-        if is_worker_config || is_worker_media {
+            || meta.route_id == R_INCIDENTS_CLICKHOUSE
+        if is_worker_config || is_worker_config_read || is_worker_media {
             let now_ms = current_wall_ms()
             let cors = runtime.with { mut rt => rt.config.auth.cors_allowed_origin.clone() }
             let principal = try { auth_request_with_runtime(runtime, req, now_ms)? } catch {
@@ -842,6 +1617,12 @@ pub layer TriageExchange(runtime: view std.sync.Mutex<Runtime>): http.Exchange n
             if is_worker_config && !principal.has_scope(.ConfigWrite) {
                 return .Reply(
                     json_response(403u16, "{\"error\":\"forbidden\",\"message\":\"Missing config:write scope\"}", cors)
+                        .with_header("Cache-Control", "no-store")
+                )
+            }
+            if is_worker_config_read && !principal.has_scope(.ConfigRead) {
+                return .Reply(
+                    json_response(403u16, "{\"error\":\"forbidden\",\"message\":\"Missing config:read scope\"}", cors)
                         .with_header("Cache-Control", "no-store")
                 )
             }
@@ -1281,6 +2062,56 @@ pub layer TriageExchange(runtime: view std.sync.Mutex<Runtime>): http.Exchange n
             return execute_prometheus_test_body(req_body_str(req), cors, allowed)
         }
 
+        if meta.route_id == R_OPS_CLICKHOUSE_TEST {
+            if !principal.has_scope(.ConfigWrite) {
+                return .Reply(
+                    json_response(403u16, "{\"error\":\"forbidden\",\"message\":\"Missing config:write scope\"}", cors)
+                        .with_header("Cache-Control", "no-store")
+                )
+            }
+            return execute_clickhouse_test_body(runtime, req_body_str(req), cors)
+        }
+
+        if meta.route_id == R_CLICKHOUSE_SCHEMA {
+            if !principal.has_scope(.ConfigRead) {
+                return .Reply(
+                    json_response(403u16, "{\"error\":\"forbidden\",\"message\":\"Missing config:read scope\"}", cors)
+                        .with_header("Cache-Control", "no-store")
+                )
+            }
+            let source_id = req.param(0u64) ?? ""
+            let db_raw = query_param_str(req, "database") ?? ""
+            let db_decoded = percent_decode_form(db_raw)
+            return execute_clickhouse_schema(runtime, source_id, db_decoded, cors)
+        }
+
+        if meta.route_id == R_SOURCE_MONITORS_PREVIEW {
+            if !principal.has_scope(.ConfigWrite) {
+                return .Reply(
+                    json_response(403u16, "{\"error\":\"forbidden\",\"message\":\"Missing config:write scope\"}", cors)
+                        .with_header("Cache-Control", "no-store")
+                )
+            }
+            let source_type = req.param(0u64) ?? ""
+            let source_id = req.param(1u64) ?? ""
+            return execute_monitor_preview_body(
+                runtime,
+                source_type,
+                source_id,
+                req_body_str(req),
+                cors,
+            )
+        }
+
+        if meta.route_id == R_INCIDENTS_CLICKHOUSE {
+            if !principal.has_scope(.IncidentsRead) {
+                return .Reply(json_response(403u16, "{\"error\":\"forbidden\",\"message\":\"Missing incidents:read scope\"}", cors))
+            }
+            let inc_id = req.param(0u64) ?? ""
+            let refresh_raw = query_param_str(req, "refresh") ?? ""
+            return execute_clickhouse_incident_context(runtime, inc_id, refresh_raw, cors)
+        }
+
         if meta.route_id == R_ALERTMANAGER_PROMQL {
             if !principal.has_scope(.IncidentsRead) {
                 return .Reply(json_response(403u16, "{\"error\":\"forbidden\",\"message\":\"Missing incidents:read scope\"}", cors))
@@ -1516,6 +2347,7 @@ pub layer TriageExchange(runtime: view std.sync.Mutex<Runtime>): http.Exchange n
         // Map REST route to canonical OperationRegistry operation_id + JSON payload
         let p0 = req.param(0u64) ?? ""
         let p1 = req.param(1u64) ?? "default"
+        let p2 = req.param(2u64) ?? ""
         let (op_id, payload) = match meta.route_id {
             R_GENERIC_OP => (p0, req_body_str(req)),
             R_PROFILE_GET => ("profile_get", "{}"),
@@ -1587,6 +2419,18 @@ pub layer TriageExchange(runtime: view std.sync.Mutex<Runtime>): http.Exchange n
                 ("sources_config_update", inject_field_json(with_type, "source_id", p1))
             },
             R_SOURCES_CFG_DELETE => ("sources_config_delete", "{\"source_type\":${std.json.encode(p0)},\"source_id\":${std.json.encode(p1)}}"),
+            R_SOURCE_MONITORS_LIST => ("source_monitors_list", "{\"source_type\":${std.json.encode(p0)},\"source_id\":${std.json.encode(p1)}}"),
+            R_SOURCE_MONITORS_CREATE => {
+                let with_type = inject_field_json(req_body_str(req), "source_type", p0)
+                ("source_monitors_create", inject_field_json(with_type, "source_id", p1))
+            },
+            R_SOURCE_MONITORS_GET => ("source_monitors_get", "{\"source_type\":${std.json.encode(p0)},\"source_id\":${std.json.encode(p1)},\"id\":${std.json.encode(p2)}}"),
+            R_SOURCE_MONITORS_UPDATE => {
+                let with_type = inject_field_json(req_body_str(req), "source_type", p0)
+                let with_sid = inject_field_json(with_type, "source_id", p1)
+                ("source_monitors_update", inject_field_json(with_sid, "id", p2))
+            },
+            R_SOURCE_MONITORS_DELETE => ("source_monitors_delete", "{\"source_type\":${std.json.encode(p0)},\"source_id\":${std.json.encode(p1)},\"id\":${std.json.encode(p2)}}"),
             R_DESTINATIONS_LIST => ("destinations_list", "{}"),
             R_DESTINATIONS_CREATE => ("destinations_create", req_body_str(req)),
             R_DESTINATIONS_UPDATE => ("destinations_update", inject_field_json(req_body_str(req), "id", p0)),
@@ -1695,18 +2539,22 @@ pub fn refresh_mqtt_runtime_config(mut rt: Runtime, now_ms: i64) -> Option<MqttC
     })
 }
 
-/// Periodic escalation, native MQTT frame drain, crash-recovery, and Dead Man's Switch heartbeat ticker.
+/// Periodic escalation, native MQTT frame drain, crash-recovery, source monitor polling, and Dead Man's Switch heartbeat ticker.
 pub layer TriageTicker(
     runtime: view std.sync.Mutex<Runtime>,
     mqtt_rx: view std.sync.Channel<MqttWorkerMsg>,
     mqtt_ack_tx: view std.sync.Channel<MqttAck>,
     mqtt_cfg_box: view std.sync.Mutex<MqttClientConfig>,
+    mon_rx: view std.sync.Channel<MonitorPollResult>,
+    mon_cfg_box: view std.sync.Mutex<MonitorPollerSnapshot>,
 ): http.Ticker needs { http.SseHub, http.Client, FrigateMediaState, std.sys.Fs, std.sys.Clock } {
     fn on_tick(_mono_ms: u64) -> http.TickAction {
         let now_ms = current_wall_ms()
         let inbound_mqtt: Vec<MqttWorkerMsg> = []
         let _ = std.sync.Channel.drain(mqtt_rx, mut inbound_mqtt)
-        let (events, send_keepalive, hb_info, acks_to_send, mqtt_update, media_update) = runtime.with { mut rt =>
+        let inbound_mon: Vec<MonitorPollResult> = []
+        let _ = std.sync.Channel.drain(mon_rx, mut inbound_mon)
+        let (events, send_keepalive, hb_info, acks_to_send, mqtt_update, media_update, mon_update) = runtime.with { mut rt =>
             // Process pending config reloads FIRST so any broker/prefix change bumps `mqtt_config_gen`
             // and invalidates the previous session BEFORE queued frames are evaluated!
             let (mqtt_update, media_update): (Option<MqttClientConfig>, Option<(bool, FrigateAdapterConfig)>) = if rt.mqtt_config_dirty {
@@ -1715,6 +2563,24 @@ pub layer TriageTicker(
                 (refresh_mqtt_runtime_config(mut rt, now_ms), .Some(f_state))
             } else {
                 (.None, .None)
+            }
+            let mon_update: Option<MonitorPollerSnapshot> = if rt.monitors_config_dirty {
+                let rebuilt: Option<MonitorPollerSnapshot> = try {
+                    .Some(rt.try_build_monitor_poller_snapshot()?)
+                } catch {
+                    triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => .None,
+                }
+                if rebuilt.is_some() {
+                    rt.monitors_config_dirty = false
+                } else {
+                    rt.monitors_config_dirty = true
+                }
+                rebuilt
+            } else {
+                .None
+            }
+            for res in inbound_mon {
+                let _ = rt.apply_monitor_poll_result(res)
             }
             for msg in inbound_mqtt {
                 handle_mqtt_worker_msg(mut rt, msg, now_ms)
@@ -1752,7 +2618,7 @@ pub layer TriageTicker(
             } else {
                 .None
             }
-            (rt.drain_sse(), should_keepalive, hb, acks_out, mqtt_update, media_update)
+            (rt.drain_sse(), should_keepalive, hb, acks_out, mqtt_update, media_update, mon_update)
         }
         if media_update is .Some((f_en, f_cfg)) {
             FrigateMediaState.update(f_en, f_cfg)
@@ -1766,6 +2632,13 @@ pub layer TriageTicker(
                 c.client_id = desired_mqtt.client_id.clone()
                 c.keep_alive_sec = desired_mqtt.keep_alive_sec
                 c.config_gen = desired_mqtt.config_gen
+                true
+            }
+        }
+        if mon_update is .Some(desired_snapshot) {
+            let _ = mon_cfg_box.with { mut c =>
+                c.jobs = desired_snapshot.jobs.clone()
+                c.config_ver = desired_snapshot.config_ver
                 true
             }
         }

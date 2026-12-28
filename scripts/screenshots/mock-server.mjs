@@ -138,31 +138,119 @@ function buildDataset(now) {
       source_type: "alertmanager",
       source_id: "default",
       enabled: true,
-      config: {
+      config_json: JSON.stringify({
         alertmanager_url: "http://alertmanager.monitoring.svc.cluster.local:9093",
         prometheus_url: "http://prometheus.monitoring.svc.cluster.local:9090",
-        troubleshoot_url_template: "https://runbooks.example.com/alerts/{{alertname}}",
-      },
+        troubleshoot_url: "https://runbooks.example.com/alerts/{{alertname}}",
+      }),
       updated_at_ms: now - 4 * day,
     },
     {
       source_type: "frigate",
       source_id: "default",
       enabled: true,
-      config: {
-        frigate_url: "http://frigate.security.svc.cluster.local:5000",
+      config_json: JSON.stringify({
+        base_url: "http://frigate.security.svc.cluster.local:5000",
         mqtt_broker: "mqtt://mosquitto.security.svc.cluster.local:1883",
         mqtt_topic_prefix: "frigate",
         correlation_scope: "camera",
         grace_window_sec: 30,
-      },
+      }),
       updated_at_ms: now - 6 * day,
+    },
+    {
+      source_type: "clickhouse",
+      source_id: "default",
+      enabled: true,
+      config_json: JSON.stringify({
+        base_url: "https://clickhouse.example.com:8443",
+        database: "observability",
+        username: "triage_ro",
+        has_password: true,
+        timeout_sec: 10,
+        max_result_rows: 100,
+      }),
+      updated_at_ms: now - 2 * day,
     },
   ];
 
   const sourceHealth = [
-    { source_type: "alertmanager", source_id: "default", healthy: true, message: "Webhook active · Prometheus 3.16 connected", last_signal_at_ms: now - 3 * min },
-    { source_type: "frigate", source_id: "default", healthy: true, message: "MQTT subscribed · 3 cameras reachable", last_signal_at_ms: now - 1 * min },
+    { source_type: "alertmanager", source_id: "default", healthy: true, status_message: "Webhook active · Prometheus 3.16 connected", last_signal_at_ms: now - 3 * min },
+    { source_type: "frigate", source_id: "default", healthy: true, status_message: "MQTT subscribed · 3 cameras reachable", last_signal_at_ms: now - 1 * min },
+    { source_type: "clickhouse", source_id: "default", healthy: true, status_message: "2 monitors active · 0 errors", last_signal_at_ms: now - 45_000 },
+  ];
+
+  const clickhouseSql =
+    "SELECT service, status_code, count() AS errors, round(quantile(0.95)(duration_ms), 1) AS p95_ms\n" +
+    "FROM observability.http_requests\n" +
+    "WHERE timestamp >= now() - INTERVAL 5 MINUTE AND status_code >= 500\n" +
+    "GROUP BY service, status_code\n" +
+    "HAVING errors >= 25\n" +
+    "ORDER BY errors DESC";
+
+  const sourceMonitors = [
+    {
+      id: "http_5xx_spike",
+      source_type: "clickhouse",
+      source_id: "default",
+      name: "HTTP 5xx error spike",
+      enabled: true,
+      interval_sec: 60,
+      for_consecutive: 2,
+      clear_after_misses: 2,
+      severity: "High",
+      title_template: "ClickHouse: {{errors}} HTTP {{status_code}} errors on {{service}}",
+      summary_template: "Service {{service}} returned {{errors}} HTTP {{status_code}} responses in the last 5m (p95 {{p95_ms}} ms).",
+      static_attributes: { team: "platform" },
+      spec_json: JSON.stringify({
+        sql: clickhouseSql,
+        database_override: "observability",
+        eval_mode: "rows",
+        threshold_op: ">",
+        threshold_value: 0,
+        value_column: "",
+        severity_column: "",
+        correlation_columns: ["service", "status_code"],
+      }),
+      updated_at_ms: now - 2 * day,
+      active_alerts: 1,
+      last_run_at_ms: now - 18_000,
+      last_ok_at_ms: now - 18_000,
+      last_duration_ms: 24,
+      last_match_count: 3,
+      last_error: "",
+    },
+    {
+      id: "ingestion_lag_threshold",
+      source_type: "clickhouse",
+      source_id: "default",
+      name: "Event ingestion lag",
+      enabled: true,
+      interval_sec: 120,
+      for_consecutive: 2,
+      clear_after_misses: 1,
+      severity: "Warning",
+      title_template: "Ingestion lag {{lag_sec}}s exceeds 30s threshold",
+      summary_template: "ClickHouse ingestion pipeline is lagging by {{lag_sec}}s.",
+      static_attributes: { team: "data" },
+      spec_json: JSON.stringify({
+        sql: "SELECT max(dateDiff('second', event_time, ingested_at)) AS lag_sec FROM observability.events WHERE ingested_at >= now() - INTERVAL 10 MINUTE",
+        database_override: "observability",
+        eval_mode: "threshold",
+        threshold_op: ">=",
+        threshold_value: 30,
+        value_column: "lag_sec",
+        severity_column: "",
+        correlation_columns: [],
+      }),
+      updated_at_ms: now - 1 * day,
+      active_alerts: 0,
+      last_run_at_ms: now - 42_000,
+      last_ok_at_ms: now - 42_000,
+      last_duration_ms: 14,
+      last_match_count: 1,
+      last_error: "",
+    },
   ];
 
   const diskExpr = '100 - (node_filesystem_avail_bytes{mountpoint="/var/lib/postgresql"} / node_filesystem_size_bytes{mountpoint="/var/lib/postgresql"}) * 100';
@@ -354,6 +442,48 @@ function buildDataset(now) {
       closed_at_ms: now - 3 * hour - 8 * min,
       closed_by: "anna.nowak",
     },
+    {
+      id: "inc_clickhouse_errors",
+      source_type: "clickhouse",
+      source_id: "default",
+      correlation_key: "mon:clickhouse:default:http_5xx_spike:service=checkout-api|status_code=503",
+      title: "ClickHouse: 148 HTTP 503 errors on checkout-api",
+      summary: "Service checkout-api returned 148 HTTP 503 responses in the last 5m (p95 812.4 ms).",
+      severity: "High",
+      status: "Acked",
+      activity_state: "Live",
+      requires_ack: true,
+      is_test: false,
+      dry_run: false,
+      auto_resolve_on_clear: true,
+      time_scale: 1,
+      escalation_path_id: "infrastructure",
+      routing_rule_id: "monitoring",
+      grace_until_ms: null,
+      attributes: {
+        clickhouse_source_id: "default",
+        clickhouse_query_id: "http_5xx_spike",
+        clickhouse_query_name: "HTTP 5xx error spike",
+        clickhouse_database: "observability",
+        clickhouse_eval_mode: "rows",
+        clickhouse_sql: clickhouseSql,
+        service: "checkout-api",
+        status_code: "503",
+        errors: "148",
+        p95_ms: "812.4",
+        row_count: "3",
+        team: "platform",
+      },
+      evidence_refs: [],
+      signal_count: 4,
+      created_at_ms: now - 12 * min,
+      updated_at_ms: now - 18_000,
+      last_signal_at_ms: now - 18_000,
+      acked_at_ms: now - 9 * min,
+      acked_by: "jan.kowalski",
+      closed_at_ms: null,
+      closed_by: null,
+    },
   ];
 
   // Wire contract: EscalationRun { id, incident_id, escalation_path_id, status, current_step_index, next_step_due_at_ms, started_at_ms, updated_at_ms }
@@ -407,6 +537,16 @@ function buildDataset(now) {
       next_step_due_at_ms: null,
       started_at_ms: now - 3 * hour - 12 * min,
       updated_at_ms: now - 3 * hour - 8 * min,
+    },
+    inc_clickhouse_errors: {
+      id: "run_clickhouse_errors",
+      incident_id: "inc_clickhouse_errors",
+      escalation_path_id: "infrastructure",
+      status: "Acked",
+      current_step_index: 1,
+      next_step_due_at_ms: null,
+      started_at_ms: now - 12 * min,
+      updated_at_ms: now - 9 * min,
     },
   };
 
@@ -683,6 +823,35 @@ function buildDataset(now) {
         created_at_ms: now - 3 * hour - 8 * min + 1400,
       },
     ],
+    inc_clickhouse_errors: [
+      {
+        id: "ev_50",
+        incident_id: "inc_clickhouse_errors",
+        event_type: "incident_created",
+        actor: "clickhouse/default",
+        message: "SQL query http_5xx_spike matched 3 rows (for_consecutive=2)",
+        payload_json: "{}",
+        created_at_ms: now - 12 * min,
+      },
+      {
+        id: "ev_51",
+        incident_id: "inc_clickhouse_errors",
+        event_type: "incident_acked",
+        actor: "jan.kowalski",
+        message: "Acknowledged by jan.kowalski",
+        payload_json: "{}",
+        created_at_ms: now - 9 * min,
+      },
+      {
+        id: "ev_52",
+        incident_id: "inc_clickhouse_errors",
+        event_type: "operator_note",
+        actor: "jan.kowalski",
+        message: "Upstream payment gateway timeout spike confirmed; circuit breaker engaged.",
+        payload_json: "{}",
+        created_at_ms: now - 4 * min,
+      },
+    ],
   };
 
   function makePromqlResponse(incident, range = "1h") {
@@ -811,6 +980,243 @@ function buildDataset(now) {
     destinations,
     sources,
     sourceHealth,
+    sourceMonitors,
+    makeMonitorPreview(sourceType, sourceId, body = {}) {
+      const monitorId = typeof body.id === "string" && body.id.trim() ? body.id.trim() : "http_5xx_spike";
+      const isLag = monitorId === "ingestion_lag_threshold" || String(body.spec_json || "").includes("lag_sec");
+      if (isLag) {
+        const payload = {
+          database: "observability",
+          row_count: 1,
+          total_rows: 1,
+          columns: [{ name: "lag_sec", type: "UInt32" }],
+          rows: [["12"]],
+        };
+        return {
+          ok: true,
+          source_type: sourceType,
+          duration_ms: 14,
+          would_fire: false,
+          match_count: 0,
+          truncated: false,
+          sample_signals: [],
+          result_json: JSON.stringify(payload),
+          error: "",
+        };
+      }
+      const payload = {
+        database: "observability",
+        row_count: 3,
+        total_rows: 3,
+        columns: [
+          { name: "service", type: "String" },
+          { name: "status_code", type: "UInt16" },
+          { name: "errors", type: "UInt64" },
+          { name: "p95_ms", type: "Float64" },
+        ],
+        rows: [
+          ["checkout-api", "503", "148", "812.4"],
+          ["billing-worker", "502", "41", "465.0"],
+          ["search-gateway", "500", "29", "318.7"],
+        ],
+      };
+      return {
+        ok: true,
+        source_type: sourceType,
+        duration_ms: 24,
+        would_fire: true,
+        match_count: 3,
+        truncated: false,
+        sample_signals: [
+          {
+            correlation_key: `mon:clickhouse:${sourceId}:${monitorId}:service=checkout-api|status_code=503`,
+            severity: body.severity || "High",
+            title: "ClickHouse: 148 HTTP 503 errors on checkout-api",
+            summary: "Service checkout-api returned 148 HTTP 503 responses in the last 5m (p95 812.4 ms).",
+            attributes: { service: "checkout-api", status_code: "503", errors: "148", p95_ms: "812.4", team: "platform" },
+          },
+          {
+            correlation_key: `mon:clickhouse:${sourceId}:${monitorId}:service=billing-worker|status_code=502`,
+            severity: body.severity || "High",
+            title: "ClickHouse: 41 HTTP 502 errors on billing-worker",
+            summary: "Service billing-worker returned 41 HTTP 502 responses in the last 5m (p95 465.0 ms).",
+            attributes: { service: "billing-worker", status_code: "502", errors: "41", p95_ms: "465.0", team: "platform" },
+          },
+          {
+            correlation_key: `mon:clickhouse:${sourceId}:${monitorId}:service=search-gateway|status_code=500`,
+            severity: body.severity || "High",
+            title: "ClickHouse: 29 HTTP 500 errors on search-gateway",
+            summary: "Service search-gateway returned 29 HTTP 500 responses in the last 5m (p95 318.7 ms).",
+            attributes: { service: "search-gateway", status_code: "500", errors: "29", p95_ms: "318.7", team: "platform" },
+          },
+        ],
+        result_json: JSON.stringify(payload),
+        error: "",
+      };
+    },
+    makeClickHouseContext(incident, refresh = false) {
+      return {
+        incident_id: incident.id,
+        source_id: "default",
+        query_id: "http_5xx_spike",
+        query_name: "HTTP 5xx error spike",
+        database: "observability",
+        sql: clickhouseSql,
+        eval_mode: "rows",
+        threshold_op: ">",
+        threshold_value: 0,
+        value_column: "",
+        mode: refresh ? "live" : "snapshot",
+        fetched_at_ms: refresh ? now : now - 18_000,
+        duration_ms: refresh ? 19 : 24,
+        row_count: 3,
+        truncated: false,
+        columns: [
+          { name: "service", type: "String" },
+          { name: "status_code", type: "UInt16" },
+          { name: "errors", type: "UInt64" },
+          { name: "p95_ms", type: "Float64" },
+        ],
+        rows: [
+          ["checkout-api", "503", "148", "812.4"],
+          ["billing-worker", "502", "41", "465.0"],
+          ["search-gateway", "500", "29", "318.7"],
+        ],
+        error: "",
+      };
+    },
+    clickHouseDatabases: ["default", "observability", "analytics", "system"],
+    makeClickHouseSchema(source, requestedDatabase = "") {
+      let defaultDb = "observability";
+      try {
+        const cfg = JSON.parse(source.config_json || "{}");
+        if (typeof cfg.database === "string" && cfg.database.trim()) defaultDb = cfg.database.trim();
+      } catch {
+        defaultDb = "observability";
+      }
+      const database = requestedDatabase.trim() || defaultDb;
+      const defaultTables = [
+        {
+          name: "http_requests",
+          engine: "MergeTree",
+          columns: [
+            { name: "timestamp", type: "DateTime" },
+            { name: "service", type: "LowCardinality(String)" },
+            { name: "status", type: "UInt16" },
+            { name: "latency_ms", type: "Float64" },
+            { name: "region", type: "LowCardinality(String)" },
+          ],
+        },
+        {
+          name: "service_errors",
+          engine: "MergeTree",
+          columns: [
+            { name: "timestamp", type: "DateTime" },
+            { name: "service", type: "LowCardinality(String)" },
+            { name: "error_code", type: "String" },
+            { name: "message", type: "String" },
+          ],
+        },
+        {
+          name: "queue_backlog",
+          engine: "MergeTree",
+          columns: [
+            { name: "timestamp", type: "DateTime" },
+            { name: "queue", type: "LowCardinality(String)" },
+            { name: "depth", type: "UInt64" },
+            { name: "oldest_age_sec", type: "Float64" },
+          ],
+        },
+      ];
+      const tablesByDb = {
+        default: defaultTables,
+        observability: defaultTables,
+        analytics: [
+          {
+            name: "page_views",
+            engine: "MergeTree",
+            columns: [
+              { name: "timestamp", type: "DateTime" },
+              { name: "path", type: "String" },
+              { name: "country", type: "LowCardinality(String)" },
+              { name: "device_type", type: "LowCardinality(String)" },
+              { name: "duration_ms", type: "UInt32" },
+            ],
+          },
+          {
+            name: "checkout_events",
+            engine: "MergeTree",
+            columns: [
+              { name: "timestamp", type: "DateTime" },
+              { name: "order_id", type: "String" },
+              { name: "step", type: "LowCardinality(String)" },
+              { name: "status", type: "LowCardinality(String)" },
+              { name: "amount_usd", type: "Float64" },
+            ],
+          },
+        ],
+        system: [
+          {
+            name: "query_log",
+            engine: "MergeTree",
+            columns: [
+              { name: "event_time", type: "DateTime" },
+              { name: "type", type: "Enum8" },
+              { name: "query_duration_ms", type: "UInt64" },
+              { name: "read_rows", type: "UInt64" },
+              { name: "memory_usage", type: "UInt64" },
+              { name: "query", type: "String" },
+            ],
+          },
+          {
+            name: "metrics",
+            engine: "SystemMetrics",
+            columns: [
+              { name: "metric", type: "String" },
+              { name: "value", type: "Int64" },
+              { name: "description", type: "String" },
+            ],
+          },
+          {
+            name: "parts",
+            engine: "SystemParts",
+            columns: [
+              { name: "database", type: "String" },
+              { name: "table", type: "String" },
+              { name: "name", type: "String" },
+              { name: "rows", type: "UInt64" },
+              { name: "bytes_on_disk", type: "UInt64" },
+              { name: "active", type: "UInt8" },
+            ],
+          },
+        ],
+      };
+      return {
+        ok: true,
+        source_id: source.source_id,
+        database,
+        databases: ["default", "observability", "analytics", "system"],
+        tables: Object.hasOwn(tablesByDb, database) ? tablesByDb[database] : [],
+        functions: [
+          "count",
+          "countIf",
+          "sum",
+          "sumIf",
+          "avg",
+          "quantile",
+          "uniqExact",
+          "now",
+          "toStartOfMinute",
+          "toStartOfHour",
+          "dateDiff",
+          "multiIf",
+          "round",
+        ],
+        truncated: false,
+        duration_ms: 14,
+        error: "",
+      };
+    },
     incidents,
     escalationRuns,
     deliveryAttempts,
@@ -864,6 +1270,96 @@ const server = http.createServer((req, res) => {
   if (p === "/api/routing-rules") return sendJson(res, 200, data.routingRules);
   if (p === "/api/destinations") return sendJson(res, 200, data.destinations);
   if (p === "/api/sources") return sendJson(res, 200, data.sources);
+
+  if (p === "/api/ops/sources_clickhouse_test" && req.method === "POST") {
+    let raw = "";
+    req.on("data", (chunk) => {
+      raw += chunk;
+    });
+    req.on("end", () => {
+      let body = {};
+      try {
+        body = raw ? JSON.parse(raw) : {};
+      } catch {
+        body = {};
+      }
+      const database = typeof body.database === "string" && body.database.trim() ? body.database.trim() : "observability";
+      const baseUrl =
+        typeof body.base_url === "string" && body.base_url.trim()
+          ? body.base_url.trim().replace(/\/+$/, "")
+          : "https://clickhouse.example.com:8443";
+      sendJson(res, 200, {
+        ok: true,
+        base_url: baseUrl,
+        version: "24.8.1.2684",
+        database,
+        databases: [...data.clickHouseDatabases],
+        duration_ms: 18,
+        error: "",
+      });
+    });
+    return;
+  }
+
+  const mChSchema = /^\/api\/sources\/clickhouse\/([^/]+)\/schema$/.exec(p);
+  if (mChSchema && req.method === "GET") {
+    let sourceId = mChSchema[1];
+    try {
+      sourceId = decodeURIComponent(sourceId);
+    } catch {
+      return sendJson(res, 404, { error: "not_found", message: "Route not found" });
+    }
+    const source = data.sources.find((s) => s.source_type === "clickhouse" && s.source_id === sourceId);
+    if (!source) {
+      return sendJson(res, 404, { error: "not_found", message: `ClickHouse source "${sourceId}" not found.` });
+    }
+    const requestedDb = (url.searchParams.get("database") || "").trim();
+    return sendJson(res, 200, data.makeClickHouseSchema(source, requestedDb));
+  }
+
+  const mMonitorPreview = /^\/api\/sources\/([^/]+)\/([^/]+)\/monitors\/preview$/.exec(p);
+  if (mMonitorPreview && req.method === "POST") {
+    let raw = "";
+    req.on("data", (chunk) => {
+      raw += chunk;
+    });
+    req.on("end", () => {
+      let body = {};
+      try {
+        body = raw ? JSON.parse(raw) : {};
+      } catch {
+        body = {};
+      }
+      sendJson(
+        res,
+        200,
+        data.makeMonitorPreview(decodeURIComponent(mMonitorPreview[1]), decodeURIComponent(mMonitorPreview[2]), body),
+      );
+    });
+    return;
+  }
+
+  const mMonitorDetail = /^\/api\/sources\/([^/]+)\/([^/]+)\/monitors\/([^/]+)$/.exec(p);
+  if (mMonitorDetail && req.method === "GET") {
+    const sType = decodeURIComponent(mMonitorDetail[1]);
+    const sId = decodeURIComponent(mMonitorDetail[2]);
+    const mId = decodeURIComponent(mMonitorDetail[3]);
+    const monitor = data.sourceMonitors.find((m) => m.source_type === sType && m.source_id === sId && m.id === mId);
+    if (!monitor) return sendJson(res, 404, { error: "not_found", message: "Source monitor not found" });
+    return sendJson(res, 200, monitor);
+  }
+
+  const mMonitors = /^\/api\/sources\/([^/]+)\/([^/]+)\/monitors$/.exec(p);
+  if (mMonitors && req.method === "GET") {
+    const sType = decodeURIComponent(mMonitors[1]);
+    const sId = decodeURIComponent(mMonitors[2]);
+    return sendJson(
+      res,
+      200,
+      data.sourceMonitors.filter((m) => m.source_type === sType && m.source_id === sId),
+    );
+  }
+
   if (p === "/api/sources/status" || p === "/api/sources/health") return sendJson(res, 200, data.sourceHealth);
   if (p === "/api/sms/status") return sendJson(res, 200, data.smsStatus);
   if (p === "/api/audit") return sendJson(res, 200, data.audit);
@@ -896,6 +1392,16 @@ const server = http.createServer((req, res) => {
   const mTimeline = /^\/api\/incidents\/([^/]+)\/timeline$/.exec(p);
   if (mTimeline) {
     return sendJson(res, 200, data.timelines[mTimeline[1]] || []);
+  }
+
+  const mChCtx = /^\/api\/incidents\/([^/]+)\/clickhouse$/.exec(p);
+  if (mChCtx) {
+    const inc = data.incidents.find((i) => i.id === mChCtx[1]);
+    if (!inc || inc.source_type !== "clickhouse") {
+      return sendJson(res, 400, { error: "invalid_source", message: "ClickHouse context is only available for ClickHouse incidents" });
+    }
+    const refresh = url.searchParams.get("refresh") === "1" || url.searchParams.get("refresh") === "true";
+    return sendJson(res, 200, data.makeClickHouseContext(inc, refresh));
   }
 
   const mIncident = /^\/api\/incidents\/([^/]+)$/.exec(p);

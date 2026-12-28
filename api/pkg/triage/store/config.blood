@@ -530,6 +530,23 @@ pub fn Store.delete_source_config(mut store: Store, source_type: str, source_id:
     n > 0
 }
 
+pub fn Store.delete_source_state(mut store: Store, source_type: str, source_id: str, state_key: str) -> bool needs { std.sys.Fs } fails { Error } {
+    let n = exec_params(
+        mut store.db,
+        "DELETE FROM source_states WHERE source_type = ? AND source_id = ? AND state_key = ?",
+        [val_text(source_type), val_text(source_id), val_text(state_key)],
+    )?
+    n > 0
+}
+
+pub fn Store.delete_source_states_for_source(mut store: Store, source_type: str, source_id: str) -> i64 needs { std.sys.Fs } fails { Error } {
+    exec_params(
+        mut store.db,
+        "DELETE FROM source_states WHERE source_type = ? AND source_id = ?",
+        [val_text(source_type), val_text(source_id)],
+    )?
+}
+
 // ---------------------------------------------------------------------------
 // User Profiles
 // ---------------------------------------------------------------------------
@@ -647,4 +664,177 @@ pub fn Store.upsert_destination(mut store: Store, rec: DestinationRecord) needs 
 pub fn Store.delete_destination(mut store: Store, id: str) -> bool needs { std.sys.Fs } fails { Error } {
     let n = exec_params(mut store.db, "DELETE FROM destinations WHERE id = ?", [val_text(id)])?
     n > 0
+}
+
+// ---------------------------------------------------------------------------
+// Source Monitors
+// ---------------------------------------------------------------------------
+
+pub fn Store.upsert_source_monitor(mut store: Store, m: SourceMonitorRecord, now_ms: i64) needs { std.sys.Fs } fails { Error } {
+    let _ = exec_params(
+        mut store.db,
+        "INSERT OR REPLACE INTO source_monitors (id, source_type, source_id, name, enabled, interval_sec, for_consecutive, clear_after_misses, severity, title_template, summary_template, static_attributes_json, spec_json, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            val_text(m.id),
+            val_text(m.source_type),
+            val_text(m.source_id),
+            val_text(m.name),
+            val_bool(m.enabled),
+            val_i64(m.interval_sec),
+            val_i64(m.for_consecutive),
+            val_i64(m.clear_after_misses),
+            val_text(m.severity),
+            val_text(m.title_template),
+            val_text(m.summary_template),
+            val_text(m.static_attributes_json),
+            val_text(m.spec_json),
+            val_i64(now_ms),
+        ],
+    )?
+}
+
+pub fn Store.get_source_monitor(mut store: Store, source_type: str, source_id: str, id: str) -> Option<SourceMonitorRecord> needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(
+        mut store.db,
+        "SELECT id, source_type, source_id, name, enabled, interval_sec, for_consecutive, clear_after_misses, severity, title_template, summary_template, static_attributes_json, spec_json, updated_at_ms FROM source_monitors WHERE source_type = ? AND source_id = ? AND id = ?",
+        [val_text(source_type), val_text(source_id), val_text(id)],
+    )?
+    if rows.is_empty() {
+        return .None
+    }
+    .Some(SourceMonitorRecord {
+        id: col_str(rows, 0u64, 0u64)?,
+        source_type: col_str(rows, 0u64, 1u64)?,
+        source_id: col_str(rows, 0u64, 2u64)?,
+        name: col_str(rows, 0u64, 3u64)?,
+        enabled: col_bool(rows, 0u64, 4u64),
+        interval_sec: col_i64_req(rows, 0u64, 5u64)?,
+        for_consecutive: col_i64_req(rows, 0u64, 6u64)?,
+        clear_after_misses: col_i64_req(rows, 0u64, 7u64)?,
+        severity: col_str(rows, 0u64, 8u64)?,
+        title_template: col_str(rows, 0u64, 9u64)?,
+        summary_template: col_str(rows, 0u64, 10u64)?,
+        static_attributes_json: col_str(rows, 0u64, 11u64)?,
+        spec_json: col_str(rows, 0u64, 12u64)?,
+        updated_at_ms: col_i64_req(rows, 0u64, 13u64)?,
+    })
+}
+
+pub fn Store.list_source_monitors(mut store: Store, source_type: Option<str>, source_id: Option<str>) -> Vec<SourceMonitorRecord> needs { std.sys.Fs } fails { Error } {
+    let rows = match source_type {
+        .Some(st) => match source_id {
+            .Some(sid) => query_sql(
+                mut store.db,
+                "SELECT id, source_type, source_id, name, enabled, interval_sec, for_consecutive, clear_after_misses, severity, title_template, summary_template, static_attributes_json, spec_json, updated_at_ms FROM source_monitors WHERE source_type = ? AND source_id = ? ORDER BY source_type ASC, source_id ASC, id ASC",
+                [val_text(st), val_text(sid)],
+            )?,
+            .None => query_sql(
+                mut store.db,
+                "SELECT id, source_type, source_id, name, enabled, interval_sec, for_consecutive, clear_after_misses, severity, title_template, summary_template, static_attributes_json, spec_json, updated_at_ms FROM source_monitors WHERE source_type = ? ORDER BY source_type ASC, source_id ASC, id ASC",
+                [val_text(st)],
+            )?,
+        },
+        .None => match source_id {
+            .Some(sid) => query_sql(
+                mut store.db,
+                "SELECT id, source_type, source_id, name, enabled, interval_sec, for_consecutive, clear_after_misses, severity, title_template, summary_template, static_attributes_json, spec_json, updated_at_ms FROM source_monitors WHERE source_id = ? ORDER BY source_type ASC, source_id ASC, id ASC",
+                [val_text(sid)],
+            )?,
+            .None => query_sql(
+                mut store.db,
+                "SELECT id, source_type, source_id, name, enabled, interval_sec, for_consecutive, clear_after_misses, severity, title_template, summary_template, static_attributes_json, spec_json, updated_at_ms FROM source_monitors ORDER BY source_type ASC, source_id ASC, id ASC",
+                [],
+            )?,
+        },
+    }
+    let out: Vec<SourceMonitorRecord> = []
+    for i in 0..rows.len() {
+        out.push(SourceMonitorRecord {
+            id: col_str(rows, i, 0u64)?,
+            source_type: col_str(rows, i, 1u64)?,
+            source_id: col_str(rows, i, 2u64)?,
+            name: col_str(rows, i, 3u64)?,
+            enabled: col_bool(rows, i, 4u64),
+            interval_sec: col_i64_req(rows, i, 5u64)?,
+            for_consecutive: col_i64_req(rows, i, 6u64)?,
+            clear_after_misses: col_i64_req(rows, i, 7u64)?,
+            severity: col_str(rows, i, 8u64)?,
+            title_template: col_str(rows, i, 9u64)?,
+            summary_template: col_str(rows, i, 10u64)?,
+            static_attributes_json: col_str(rows, i, 11u64)?,
+            spec_json: col_str(rows, i, 12u64)?,
+            updated_at_ms: col_i64_req(rows, i, 13u64)?,
+        })
+    }
+    out
+}
+
+pub fn Store.delete_source_monitor(mut store: Store, source_type: str, source_id: str, id: str) -> bool needs { std.sys.Fs } fails { Error } {
+    let n = exec_params(
+        mut store.db,
+        "DELETE FROM source_monitors WHERE source_type = ? AND source_id = ? AND id = ?",
+        [val_text(source_type), val_text(source_id), val_text(id)],
+    )?
+    n > 0
+}
+
+pub fn Store.delete_source_monitors_for_source(mut store: Store, source_type: str, source_id: str) -> u64 needs { std.sys.Fs } fails { Error } {
+    exec_params(
+        mut store.db,
+        "DELETE FROM source_monitors WHERE source_type = ? AND source_id = ?",
+        [val_text(source_type), val_text(source_id)],
+    )?.to_u64()
+}
+
+/// Atomically deletes a source configuration together with its monitors and monitor runtime
+/// states. Historical incident snapshots (`incident_ctx:*`) are intentionally preserved.
+pub fn Store.delete_source_config_cascade(
+    mut store: Store,
+    source_type: str,
+    source_id: str,
+) -> bool needs { std.sys.Fs } fails { Error } {
+    try {
+        store.db.transaction_immediate { mut tx =>
+            let _ = tx.exec_params(
+                "DELETE FROM source_monitors WHERE source_type = ? AND source_id = ?",
+                [val_text(source_type), val_text(source_id)],
+            )?
+            let _ = tx.exec_params(
+                "DELETE FROM source_states WHERE source_type = ? AND source_id = ? AND state_key LIKE 'monitor:%'",
+                [val_text(source_type), val_text(source_id)],
+            )?
+            let n = tx.exec_params(
+                "DELETE FROM sources_config WHERE source_type = ? AND source_id = ?",
+                [val_text(source_type), val_text(source_id)],
+            )?
+            n > 0
+        }?
+    } catch {
+        e => fail Error.Db(bsqlite.error_text(e)),
+    }
+}
+
+/// Atomically deletes a source monitor and its runtime state (`monitor:<id>`).
+pub fn Store.delete_source_monitor_with_state(
+    mut store: Store,
+    source_type: str,
+    source_id: str,
+    id: str,
+) -> bool needs { std.sys.Fs } fails { Error } {
+    try {
+        store.db.transaction_immediate { mut tx =>
+            let n = tx.exec_params(
+                "DELETE FROM source_monitors WHERE source_type = ? AND source_id = ? AND id = ?",
+                [val_text(source_type), val_text(source_id), val_text(id)],
+            )?
+            let state_key = "monitor:${id}"
+            let _ = tx.exec_params(
+                "DELETE FROM source_states WHERE source_type = ? AND source_id = ? AND state_key = ?",
+                [val_text(source_type), val_text(source_id), val_text(state_key)],
+            )?
+            n > 0
+        }?
+    } catch {
+        e => fail Error.Db(bsqlite.error_text(e)),
+    }
 }
