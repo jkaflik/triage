@@ -18,6 +18,7 @@ import { hasCameraSurface, isCameraEvidenceRef } from "@/lib/camera";
 import { isClosed, planCancels } from "@/lib/domain";
 import { actorLabel, duration, formatNumber, fullTime, listOf, sourceLabel } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
+import { partitionIncidentAttributes } from "@/lib/incident-attributes";
 import { refreshIncident, storeIncident, useCommand, useDirectory, useIncident, useOperations, useRules, useTimeline, useTroubleshootUrl } from "@/lib/queries";
 import { useCan, useIsAdmin } from "@/lib/session";
 import type { FalseAlarmResult, Incident, IncidentDetail } from "@/lib/types";
@@ -418,6 +419,63 @@ function SideSection({ title, children }: { title: ReactNode; children: ReactNod
   );
 }
 
+function AttributeList({ items }: { items: [string, string][] }) {
+  return (
+    <dl className="flex flex-col gap-3 font-mono text-xs">
+      {items.map(([key, value]) => {
+        const url = safeUrl(value);
+        return (
+          <div key={key} className="flex flex-col gap-0.5">
+            <dt className="text-muted-foreground">{key}</dt>
+            <dd className="break-all">
+              {url ? (
+                <a href={url} target="_blank" rel="noreferrer" className="underline underline-offset-3">
+                  {value}
+                </a>
+              ) : (
+                value
+              )}
+            </dd>
+          </div>
+        );
+      })}
+    </dl>
+  );
+}
+
+function AttributesSection({ primary, technical }: { primary: [string, string][]; technical: [string, string][] }) {
+  const { t } = useI18n();
+  const [showTechnical, setShowTechnical] = useState(false);
+
+  if (primary.length === 0 && technical.length === 0) return null;
+
+  const onlyTechnical = primary.length === 0;
+  return (
+    <SideSection title={t("incident.attributes")}>
+      {primary.length > 0 && <AttributeList items={primary} />}
+      {onlyTechnical ? (
+        <AttributeList items={technical} />
+      ) : (
+        technical.length > 0 && (
+          <div className="flex flex-col gap-3 border-t pt-3">
+            <button
+              type="button"
+              onClick={() => setShowTechnical((open) => !open)}
+              aria-expanded={showTechnical}
+              className="w-fit text-xs font-medium text-muted-foreground transition-colors hover:text-foreground"
+            >
+              {showTechnical
+                ? t("incident.hideTechnicalAttributes")
+                : t("incident.showTechnicalAttributes", { count: technical.length })}
+            </button>
+            {showTechnical && <AttributeList items={technical} />}
+          </div>
+        )
+      )}
+    </SideSection>
+  );
+}
+
 function IncidentView({ detail }: { detail: IncidentDetail }) {
   const { incident } = detail;
   const admin = useIsAdmin();
@@ -426,7 +484,7 @@ function IncidentView({ detail }: { detail: IncidentDetail }) {
   const { paths } = useDirectory();
   const rule = useRules().data?.find((r) => r.id === incident.routing_rule_id);
   const path = paths.find((p) => p.id === (detail.escalation_run?.escalation_path_id ?? incident.escalation_path_id));
-  const attributes = Object.entries(incident.attributes).sort(([a], [b]) => a.localeCompare(b));
+  const { highlights, primary, technical } = partitionIncidentAttributes(incident.attributes);
   const showCamera = hasCameraSurface(incident);
   const otherEvidence = incident.evidence_refs.filter((ref) => !isCameraEvidenceRef(ref));
 
@@ -446,6 +504,21 @@ function IncidentView({ detail }: { detail: IncidentDetail }) {
             <TimeAgo ms={incident.created_at_ms} />
           </span>
         </div>
+        {highlights.length > 0 && (
+          <dl aria-label={t("incident.keyAttributesAria")} className="flex flex-wrap gap-1.5 pt-0.5">
+            {highlights.map(([key, value]) => (
+              <div
+                key={key}
+                className="inline-flex max-w-full items-baseline gap-1.5 rounded-md border bg-muted/40 px-2.5 py-1 font-mono text-xs"
+              >
+                <dt className="shrink-0 text-muted-foreground">{key}</dt>
+                <dd className="truncate text-foreground" title={value}>
+                  {value}
+                </dd>
+              </div>
+            ))}
+          </dl>
+        )}
       </header>
       <ResponsePanel detail={detail} />
       <div className="grid items-start gap-x-10 gap-y-8 lg:grid-cols-[minmax(0,1fr)_21rem]">
@@ -473,6 +546,7 @@ function IncidentView({ detail }: { detail: IncidentDetail }) {
           >
             <EscalationLadder detail={detail} />
           </SideSection>
+          <AttributesSection primary={primary} technical={technical} />
           {otherEvidence.length > 0 && (
             <SideSection title={t("incident.evidence")}>
               <ul className="flex flex-col gap-2 text-sm">
@@ -533,21 +607,6 @@ function IncidentView({ detail }: { detail: IncidentDetail }) {
               ]}
             />
           </SideSection>
-          {attributes.length > 0 && (
-            <SideSection title={t("incident.attributes")}>
-              <dl className="flex flex-col gap-3 font-mono text-xs">
-                {attributes.map(([key, value]) => {
-                  const url = safeUrl(value);
-                  return (
-                    <div key={key} className="flex flex-col gap-0.5">
-                      <dt className="text-muted-foreground">{key}</dt>
-                      <dd className="break-all">{url ? <a href={url} target="_blank" rel="noreferrer" className="underline underline-offset-3">{value}</a> : value}</dd>
-                    </div>
-                  );
-                })}
-              </dl>
-            </SideSection>
-          )}
           {admin && incident.is_test && (
             <Button variant="outline" asChild>
               <Link href={`/simulator/${incident.id}`}>

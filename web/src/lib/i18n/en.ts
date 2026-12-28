@@ -358,6 +358,9 @@ export const en = {
   "incident.factCorrelationKey": "Correlation key",
   "incident.factSpeed": "Speed",
   "incident.attributes": "Attributes",
+  "incident.keyAttributesAria": "Key attributes",
+  "incident.showTechnicalAttributes": "Show technical ({count})",
+  "incident.hideTechnicalAttributes": "Hide technical",
   "incident.openInSimulator": "Open in simulator",
 
   // Camera media

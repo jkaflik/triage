@@ -360,6 +360,9 @@ export const pl: TranslationDict = {
   "incident.factCorrelationKey": "Klucz korelacji",
   "incident.factSpeed": "Prędkość",
   "incident.attributes": "Atrybuty",
+  "incident.keyAttributesAria": "Kluczowe atrybuty",
+  "incident.showTechnicalAttributes": "Pokaż techniczne ({count})",
+  "incident.hideTechnicalAttributes": "Ukryj techniczne",
   "incident.openInSimulator": "Otwórz w symulatorze",
 
   // Camera media
