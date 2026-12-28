@@ -380,6 +380,7 @@ pub fn mqtt_config_changed(active: MqttClientConfig, current: MqttClientConfig) 
         || active.topic_prefix.trim() != current.topic_prefix.trim()
         || active.username.trim() != current.username.trim()
         || active.password != current.password
+        || active.config_gen != current.config_gen
 }
 
 priv fn persist_frigate_profile_state(
@@ -668,14 +669,15 @@ pub struct MqttClientConfig {
     pub topic_prefix: str = "",
     pub client_id: str = "triage-server",
     pub keep_alive_sec: u16 = 30u16,
+    pub config_gen: u64 = 0u64,
 }
 
 @derive(Eq, Show)
 pub enum MqttWorkerMsg {
-    Connected { session_id: u64 },
-    Disconnected { session_id: u64 },
-    Heartbeat { session_id: u64 },
-    Frame { session_id: u64, raw: Vec<u8>, qos1_packet_id: Option<u16> },
+    Connected { session_id: u64, config_gen: u64 },
+    Disconnected { session_id: u64, config_gen: u64 },
+    Heartbeat { session_id: u64, config_gen: u64 },
+    Frame { session_id: u64, config_gen: u64, raw: Vec<u8>, qos1_packet_id: Option<u16> },
 }
 
 @derive(Copy, Eq, Show)
@@ -989,7 +991,7 @@ pub fn run_mqtt_session_once(
 
     defer {
         if ready {
-            let _ = std.sync.Sink.try_send(sink, .Disconnected { session_id })
+            let _ = std.sync.Sink.try_send(sink, .Disconnected { session_id, config_gen: cfg.config_gen })
         }
     }
 
@@ -1160,7 +1162,7 @@ pub fn run_mqtt_session_once(
                             if !ready && sub_ack_1 && sub_ack_2 && sub_ack_3 {
                                 ready = true
                                 last_ping_ms = current_mono_ms()
-                                if !send_worker_msg_backpressured(sink, .Connected { session_id }, fd, session_id, ack_rx, cancel) {
+                                if !send_worker_msg_backpressured(sink, .Connected { session_id, config_gen: cfg.config_gen }, fd, session_id, ack_rx, cancel) {
                                     batch_err = true
                                     break ()
                                 }
@@ -1170,7 +1172,7 @@ pub fn run_mqtt_session_once(
                                 for (early_raw, early_pid) in early {
                                     if !send_worker_msg_backpressured(
                                         sink,
-                                        .Frame { session_id, raw: early_raw.clone(), qos1_packet_id: early_pid },
+                                        .Frame { session_id, config_gen: cfg.config_gen, raw: early_raw.clone(), qos1_packet_id: early_pid },
                                         fd,
                                         session_id,
                                         ack_rx,
@@ -1200,7 +1202,7 @@ pub fn run_mqtt_session_once(
                                 pending_early_frames.push((raw_frame, qos1_pid))
                             } else if !send_worker_msg_backpressured(
                                 sink,
-                                .Frame { session_id, raw: raw_frame, qos1_packet_id: qos1_pid },
+                                .Frame { session_id, config_gen: cfg.config_gen, raw: raw_frame, qos1_packet_id: qos1_pid },
                                 fd,
                                 session_id,
                                 ack_rx,
@@ -1213,7 +1215,7 @@ pub fn run_mqtt_session_once(
                         .PingResp => {
                             ping_sent_ms = 0
                             if ready {
-                                if !send_worker_msg_backpressured(sink, .Heartbeat { session_id }, fd, session_id, ack_rx, cancel) {
+                                if !send_worker_msg_backpressured(sink, .Heartbeat { session_id, config_gen: cfg.config_gen }, fd, session_id, ack_rx, cancel) {
                                     batch_err = true
                                     break ()
                                 }

@@ -1849,7 +1849,7 @@ test "native Blood MQTT 3.1.1 TCP subscriber connects to mock broker, verifies t
                         match recv_res {
                             .Err(_) => break (),
                             .Ok(m) => match m {
-                                .Connected { session_id } => {
+                                .Connected { session_id, config_gen: _ } => {
                                     let _ = shared_rt.with { mut r =>
                                         r.mqtt_connected = true
                                         r.mqtt_session_id = session_id
@@ -1859,7 +1859,7 @@ test "native Blood MQTT 3.1.1 TCP subscriber connects to mock broker, verifies t
                                     }
                                 },
                                 .Disconnected { .. } | .Heartbeat { .. } => {},
-                                .Frame { session_id, raw, qos1_packet_id } => {
+                                .Frame { session_id, config_gen: _, raw, qos1_packet_id } => {
                                     let ok = shared_rt.with { mut r =>
                                         let (h_ok, _) = handle_mqtt_wire_frame(mut r, raw, now_ms)
                                         h_ok
@@ -2205,18 +2205,34 @@ test "obsolete MQTT session frames are ignored and broker/prefix change invalida
             updated_at_ms: t0,
         })?
         let initial_update = refresh_mqtt_runtime_config(mut rt, t0)
-        assert initial_update is .Some(_)
+        let .Some(initial_cfg) = initial_update else {
+            assert false
+            return
+        }
+        let gen1 = initial_cfg.config_gen
         assert rt.active_mqtt_broker == "mqtt://broker-a.example.local:1883"
         assert rt.active_mqtt_topic_prefix == "frigate"
 
+        // Verify env-only topic prefix takes effect when no persisted prefix is configured (Finding #3)
+        let env_only_rt = RuntimeConfig {
+            db_path: "",
+            mqtt: MqttClientConfig {
+                broker: "mqtt://env.example.local:1883",
+                topic_prefix: "env_frigate",
+            },
+        }
+        let env_resolved = resolve_mqtt_client_config(env_only_rt, true, FrigateAdapterConfig {})
+        assert env_resolved.topic_prefix == "env_frigate"
+
         provide { http.Client.Stub(http.ClientStubConfig {}) } {
-            handle_mqtt_worker_msg(mut rt, .Connected { session_id: 2u64 }, t0 + 100)
+            handle_mqtt_worker_msg(mut rt, .Connected { session_id: 2u64, config_gen: gen1 }, t0 + 100)
             assert rt.mqtt_connected
             let disarmed = encode_mqtt_publish("frigate/profile/state", std.bytes.of_str("disarmed"), 0u8, true, .None)
 
             // Obsolete session frame is ignored before decoding/persisting
             handle_mqtt_worker_msg(mut rt, .Frame {
                 session_id: 1u64,
+                config_gen: gen1,
                 raw: disarmed.clone(),
                 qos1_packet_id: .Some(3u16),
             }, t0 + 200)
@@ -2233,7 +2249,8 @@ test "obsolete MQTT session frames are ignored and broker/prefix change invalida
             // Active-session frame is processed normally
             handle_mqtt_worker_msg(mut rt, .Frame {
                 session_id: 2u64,
-                raw: disarmed,
+                config_gen: gen1,
+                raw: disarmed.clone(),
                 qos1_packet_id: .Some(4u16),
             }, t0 + 300)
             assert rt.frigate_session_profile == .Some("disarmed")
@@ -2247,7 +2264,7 @@ test "obsolete MQTT session frames are ignored and broker/prefix change invalida
             assert cached1.state == "disarmed"
             assert !is_frigate_armed_fail_safe(.Some(cached1), base_fcfg.disarmed_profiles, t0 + 301, base_fcfg.alarm_cache_max_stale_ms)
 
-            // Prefix hot-reload invalidates cached disarmed state and returns to fail-safe armed
+            // Prefix hot-reload bumps config_gen, disconnects previous session, and invalidates cached disarmed state
             let prefix_fcfg = FrigateAdapterConfig {
                 mqtt_topic_prefix: "secure",
                 ..base_fcfg.clone()
@@ -2264,11 +2281,25 @@ test "obsolete MQTT session frames are ignored and broker/prefix change invalida
                 assert false
                 return
             }
+            let gen2 = prefix_cfg.config_gen
+            assert gen2 > gen1
+            assert !rt.mqtt_connected
             assert prefix_cfg.broker == "mqtt://broker-a.example.local:1883"
             assert prefix_cfg.topic_prefix == "secure"
             assert rt.active_mqtt_topic_prefix == "secure"
             assert rt.frigate_available == "unknown"
             assert rt.frigate_session_profile is .None
+
+            // Late old-generation Connected & Frame MUST be ignored and NEVER restore disarmed!
+            handle_mqtt_worker_msg(mut rt, .Connected { session_id: 2u64, config_gen: gen1 }, t0 + 405)
+            assert !rt.mqtt_connected
+            handle_mqtt_worker_msg(mut rt, .Frame {
+                session_id: 2u64,
+                config_gen: gen1,
+                raw: disarmed,
+                qos1_packet_id: .None,
+            }, t0 + 406)
+
             let rec2 = rt.store.get_source_state("frigate", "default", "alarm_panel")?
             let .Some(st2) = rec2 else {
                 assert false
@@ -2277,12 +2308,14 @@ test "obsolete MQTT session frames are ignored and broker/prefix change invalida
             let cached2 = std.json.decode<AlarmPanelCache>(st2.state_json)?
             assert cached2.entity_id == "secure/profile/state"
             assert cached2.state == "unknown"
-            assert is_frigate_armed_fail_safe(.Some(cached2), base_fcfg.disarmed_profiles, t0 + 401, base_fcfg.alarm_cache_max_stale_ms)
+            assert is_frigate_armed_fail_safe(.Some(cached2), base_fcfg.disarmed_profiles, t0 + 407, base_fcfg.alarm_cache_max_stale_ms)
 
-            // Re-arm disarmed cache under new prefix, then broker-only change must invalidate it too
+            // Connect new generation session under new prefix, set disarmed, then broker-only change must invalidate it too
+            handle_mqtt_worker_msg(mut rt, .Connected { session_id: 3u64, config_gen: gen2 }, t0 + 440)
             let secure_disarmed = encode_mqtt_publish("secure/profile/state", std.bytes.of_str("disarmed"), 0u8, true, .None)
             handle_mqtt_worker_msg(mut rt, .Frame {
-                session_id: 2u64,
+                session_id: 3u64,
+                config_gen: gen2,
                 raw: secure_disarmed,
                 qos1_packet_id: .None,
             }, t0 + 450)

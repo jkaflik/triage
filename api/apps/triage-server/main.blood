@@ -134,6 +134,8 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net,
     rt.mqtt_config_dirty = false
     rt.active_mqtt_broker = initial_mqtt_cfg.broker.clone()
     rt.active_mqtt_topic_prefix = initial_mqtt_cfg.topic_prefix.clone()
+    let discover_cors = rt.config.auth.cors_allowed_origin.clone()
+    let discover_allowed_hosts = rt.config.mqtt_allowed_hosts.clone()
     let runtime = std.sync.Mutex.new(move rt)
     defer {
         let inner = std.sync.Mutex.into_inner(move runtime)
@@ -172,44 +174,73 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net,
             http.DnsLookup,
             http.ClientFetch(client_cfg),
             http.SseHub.Memory(http.SseHubConfig {}),
-            http.WorkerLane.None,
             http.PipeLane.None,
+            TriageDiscoveryWorker(discover_cors, discover_allowed_hosts),
             TriageExchange(runtime),
             TriageTicker(runtime, mqtt_ch, mqtt_ack_ch, mqtt_cfg_box),
         } {
-            // Crash-recovery on startup: resume any pending FALSE_ALARM cancellations
-            let _ = runtime.with { mut r =>
-                try { r.reconcile_pending_cancels(current_wall_ms())? } catch {
-                    triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => 0u64,
-                }
+            let discover_pool = try {
+                http.WorkerPool.new(http.WorkerConfig {
+                    offload: http.OffloadOptions {
+                        max_in_flight: 1u64,
+                        retry_after_secs: .Some(1u64),
+                    },
+                    workers: 1u64,
+                })?
+            } catch {
+                http.WorkerLimitExceeded { .. } => {
+                    std.sys.Stdio.eprintln("triage-server: failed to create discovery worker pool")
+                    return 1u8
+                },
             }
-            // Always run the MQTT subscriber task: it waits (500ms) until live source config
-            // provides a broker and hot-reloads/disconnects as config changes.
-            let exit_code: u8 = 0u8
-            scope {
-                let mqtt_task = fork {
-                    scope {
-                        let mqtt_tok = std.tasks.scope_token()
-                        let mqtt_sink = std.sync.Channel.sink(mqtt_ch)
-                        run_mqtt_subscriber_loop(mqtt_cfg_box, move mqtt_sink, mqtt_ack_ch, mqtt_tok)
+            defer {
+                http.WorkerPool.release(move discover_pool)
+            }
+
+            provide {
+                http.WorkerLane.FromPool(discover_pool),
+            } {
+                // Crash-recovery on startup: resume any pending FALSE_ALARM cancellations
+                let _ = runtime.with { mut r =>
+                    try { r.reconcile_pending_cancels(current_wall_ms())? } catch {
+                        triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => 0u64,
                     }
                 }
-                exit_code = try {
-                    http.serve_exchange(port, opts)?
-                    0u8
-                } catch {
-                    std.sys.IoError { .. } => {
-                        std.sys.Stdio.eprintln("triage-server exited with I/O error")
-                        1u8
-                    },
-                    e => {
-                        std.sys.Stdio.eprintln("triage-server exited with route conflict: $e")
-                        1u8
-                    },
+                // Always run the MQTT subscriber task and bounded discovery worker pool:
+                // discovery probes run completely off the HTTP reactor!
+                let exit_code: u8 = 0u8
+                scope {
+                    let discover_task = fork {
+                        let pool_ref = http.WorkerPool.share(discover_pool)
+                        defer { http.WorkerPool.release(move pool_ref) }
+                        http.WorkerPool.run(pool_ref)
+                    }
+                    let mqtt_task = fork {
+                        scope {
+                            let mqtt_tok = std.tasks.scope_token()
+                            let mqtt_sink = std.sync.Channel.sink(mqtt_ch)
+                            run_mqtt_subscriber_loop(mqtt_cfg_box, move mqtt_sink, mqtt_ack_ch, mqtt_tok)
+                        }
+                    }
+                    exit_code = try {
+                        http.serve_exchange(port, opts)?
+                        0u8
+                    } catch {
+                        std.sys.IoError { .. } => {
+                            std.sys.Stdio.eprintln("triage-server exited with I/O error")
+                            1u8
+                        },
+                        e => {
+                            std.sys.Stdio.eprintln("triage-server exited with route conflict: $e")
+                            1u8
+                        },
+                    }
+                    http.WorkerPool.close(discover_pool)
+                    std.tasks.Task.cancel(move mqtt_task)
+                    std.tasks.Task.cancel(move discover_task)
                 }
-                std.tasks.Task.cancel(move mqtt_task)
+                exit_code
             }
-            exit_code
         }
     } catch {
         std.sys.IoError { .. } => {
