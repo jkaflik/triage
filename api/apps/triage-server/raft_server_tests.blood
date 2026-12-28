@@ -988,7 +988,7 @@ test "H10 strict cluster config validation rejects malformed peers, missing auth
 }
 
 test "H5 cluster member validation rejects unknown nodes and forwarded writes require valid client credentials" {
-    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}), http.SseHub.Memory(http.SseHubConfig {}), RaftOutboundQueue.Noop } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig {}), http.SseHub.Memory(http.SseHubConfig {}), RaftOutboundQueue.Noop } {
         let dir = std.r#test.TempDir.with_prefix("triage-raft-h5-")?
         defer { std.r#test.TempDir.close(move dir)? }
         let peers: Vec<ClusterPeer> = [ClusterPeer { id: 1u64, url: "http://127.0.0.1:19101" }]
@@ -1825,5 +1825,246 @@ test "HA cluster mode stages ClickHouse source/monitors via Raft, enforces leade
             assert !ProposalGate.try_acquire()
             ProposalGate.release()
         }
+    }
+}
+
+test "3-node Raft cluster replicates AI profile CRUD and escalation path ai_config commit-before-visibility" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}) } {
+        let dir = std.r#test.TempDir.with_prefix("triage-raft-ai-ops-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db1 = dir.join("n1.db")?
+        let db2 = dir.join("n2.db")?
+        let db3 = dir.join("n3.db")?
+        let peers = raft_test_peers()
+        let t0 = current_wall_ms() + 500
+
+        let rt1 = Runtime.open(raft_test_config(db1, 1u64, peers.clone(), "cluster-secret", 60_000u64))?
+        defer { Runtime.close(move rt1) }
+        let rt2 = Runtime.open(raft_test_config(db2, 2u64, peers.clone(), "cluster-secret", 60_000u64))?
+        defer { Runtime.close(move rt2) }
+        let rt3 = Runtime.open(raft_test_config(db3, 3u64, peers.clone(), "cluster-secret", 60_000u64))?
+        defer { Runtime.close(move rt3) }
+
+        // Force node 1 to win election and establish quorum with nodes 2 and 3.
+        rt1.raft_tick(t0 + 1_000)
+        pump_round3(mut rt1, mut rt2, mut rt3, t0 + 1_050)
+        rt1.raft_tick(t0 + 1_200)
+        pump_round3(mut rt1, mut rt2, mut rt3, t0 + 1_250)
+        assert rt1.raft_is_leader()
+
+        let admin = Principal {
+            actor: "admin",
+            subject: "admin",
+            email: "admin@example.com",
+            groups: [],
+            scopes: [.Admin, .ConfigRead, .ConfigWrite, .IncidentsRead, .IncidentsWrite],
+            role: "admin",
+            auth_method: "bearer",
+        }
+
+        // 1. Create AI profile via staged Raft op on leader: MUST NOT be visible in local SQLite until committed!
+        let create_payload = "{\"id\":\"prof-ha\",\"name\":\"HA OpenCode\",\"is_default\":true,\"enabled\":true,\"base_url\":\"https://opencode.example.com\",\"auth_mode\":\"Bearer\",\"auth_secret\":\"tok-ha\",\"default_agent\":\"sre\",\"default_model\":\"anthropic/claude-sonnet-4\",\"permission_policy\":\"ReadOnly\",\"timeout_ms\":30000}"
+        let staged_create = execute_operation_staged(
+            mut rt1,
+            admin.clone(),
+            "ai_profiles_create",
+            create_payload,
+            .Some("idem-ai-create-1"),
+            t0 + 1_300,
+        )
+        assert staged_create is .Proposed { .. }
+        assert rt1.store.get_ai_profile("prof-ha")?.is_none()
+
+        pump_round3(mut rt1, mut rt2, mut rt3, t0 + 1_350)
+        pump_round3(mut rt1, mut rt2, mut rt3, t0 + 1_450)
+        assert rt1.store.get_ai_profile("prof-ha")?.is_some()
+        assert rt2.store.get_ai_profile("prof-ha")?.is_some()
+        assert rt3.store.get_ai_profile("prof-ha")?.is_some()
+
+        // 2. Create escalation path referencing prof-ha; confirm ai_config replicates identically across all 3 nodes.
+        let path_payload = "{\"id\":\"path-ha-ai\",\"name\":\"HA AI Path\",\"description\":\"\",\"steps\":[],\"ai_config\":{\"enabled\":true,\"auto_investigate\":true,\"ai_profile_id\":\"prof-ha\",\"agent_override\":\"investigator\",\"model_override\":\"openai/gpt-5.4#high\",\"prompt_instructions\":\"Inspect metrics first.\"}}"
+        let staged_path = execute_operation_staged(
+            mut rt1,
+            admin.clone(),
+            "escalation_paths_create",
+            path_payload,
+            .Some("idem-path-ai-1"),
+            t0 + 1_500,
+        )
+        assert staged_path is .Proposed { .. }
+        pump_round3(mut rt1, mut rt2, mut rt3, t0 + 1_550)
+        pump_round3(mut rt1, mut rt2, mut rt3, t0 + 1_650)
+
+        let .Some(p3) = rt3.store.get_escalation_path("path-ha-ai")? else { assert false; return }
+        let .Some(ai3) = p3.ai_config else { assert false; return }
+        assert ai3.enabled
+        assert ai3.auto_investigate
+        assert ai3.ai_profile_id == .Some("prof-ha")
+        assert ai3.model_override == "openai/gpt-5.4#high"
+
+        // 3. Reject escalation path referencing non-existent ai_profile_id in HA mode too.
+        let bad_path = execute_operation_staged(
+            mut rt1,
+            admin.clone(),
+            "escalation_paths_create",
+            "{\"id\":\"path-bad\",\"name\":\"Bad\",\"description\":\"\",\"steps\":[],\"ai_config\":{\"enabled\":true,\"ai_profile_id\":\"missing-prof\"}}",
+            .Some("idem-path-bad-1"),
+            t0 + 1_700,
+        )
+        match bad_path {
+            .Immediate(res) => assert res.status == 400u16,
+            _ => assert false,
+        }
+
+        // 3b. Follower durable AI SSE events use the same `{incident_id,...}` envelopes as the leader
+        // and never broadcast raw approval answers/tool payloads.
+        let _ = rt2.drain_sse()
+        let _ = rt3.drain_sse()
+        let sig_ai = raft_signal("rafttest", "ai-sse-ha-1")
+        let inc_base = triage.core.create_incident_from_signal(
+            "inc-ai-sse-ha",
+            sig_ai,
+            t0 + 1_930,
+            triage.core.CorrelatorConfig {},
+            false,
+            1u32,
+        )
+        let inc_ai = triage.core.Incident {
+            escalation_path_id: .Some("path-ha-ai"),
+            ..inc_base.clone()
+        }
+        let ai_plan = triage.store.TxnPlan {
+            kind: "ai_incident_sync",
+            incident: .Some(inc_ai),
+            incident_ai_generation: .Some(triage.store.IncidentAiGenerationRecord {
+                incident_id: "inc-ai-sse-ha",
+                generation: 2,
+                updated_at_ms: t0 + 1_940,
+            }),
+            incident_ai_session: .Some(triage.core.IncidentAiSession {
+                incident_id: "inc-ai-sse-ha",
+                ai_profile_id: "prof-ha",
+                opencode_session_id: "ses-ai-sse-ha",
+                status: .WaitingApproval,
+                last_error: "",
+                session_generation: 2,
+                security_fingerprint: "fp-ha",
+                created_at_ms: t0 + 1_930,
+                updated_at_ms: t0 + 1_940,
+            }),
+            ai_artifacts: [
+                triage.core.AiArtifact {
+                    id: "art-ai-sse-ha",
+                    incident_id: "inc-ai-sse-ha",
+                    kind: .Brief,
+                    status: .Ready,
+                    content_markdown: "## Summary\nReplicated brief.",
+                    structured_json: "{}",
+                    opencode_session_id: "ses-ai-sse-ha",
+                    error: "",
+                    created_at_ms: t0 + 1_930,
+                    updated_at_ms: t0 + 1_940,
+                },
+            ],
+            ai_pending_approvals: [
+                triage.core.AiPendingApproval {
+                    id: "apr-ai-sse-ha",
+                    incident_id: "inc-ai-sse-ha",
+                    opencode_session_id: "ses-ai-sse-ha",
+                    opencode_request_id: "req-ai-sse-ha",
+                    kind: .Question,
+                    title: "Which service?",
+                    detail_json: "{\"SECRET_MARKER\":\"do-not-broadcast\"}",
+                    status: .Pending,
+                    resolved_by: "",
+                    resolution_json: "{\"SECRET_MARKER\":\"answer\"}",
+                    created_at_ms: t0 + 1_930,
+                    updated_at_ms: t0 + 1_940,
+                },
+            ],
+            replicated_now_ms: t0 + 1_940,
+            ..triage.store.TxnPlan {}
+        }
+        let .Some(_) = rt1.propose_raft_plan_tracked(ai_plan, t0 + 1_940) else { assert false; return }
+        pump_round3(mut rt1, mut rt2, mut rt3, t0 + 1_950)
+        pump_round3(mut rt1, mut rt2, mut rt3, t0 + 2_050)
+        assert rt2.store.get_incident_ai_session("inc-ai-sse-ha")?.is_some()
+        assert rt3.store.get_ai_artifact("art-ai-sse-ha")?.is_some()
+        let evs2 = rt2.drain_sse()
+        let mut_session = false
+        let mut_brief = false
+        let mut_approval = false
+        let mut_leaked = false
+        for ev in evs2 {
+            if ev.event == "ai.session.status" {
+                if ev.data.contains("\"incident_id\":\"inc-ai-sse-ha\"") && ev.data.contains("\"session\":{") {
+                    mut_session = true
+                }
+            }
+            if ev.event == "ai.brief.updated" {
+                if ev.data.contains("\"incident_id\":\"inc-ai-sse-ha\"") && ev.data.contains("\"artifact\":{") {
+                    mut_brief = true
+                }
+            }
+            if ev.event == "ai.approval.requested" {
+                if ev.data.contains("\"incident_id\":\"inc-ai-sse-ha\"") && ev.data.contains("\"approval\":{") {
+                    mut_approval = true
+                }
+                if ev.data.contains("SECRET_MARKER") {
+                    mut_leaked = true
+                }
+            }
+        }
+        assert mut_session
+        assert mut_brief
+        assert mut_approval
+        assert !mut_leaked
+
+        // 3c. Replicated signal_create plans enqueue auto-brief on the active leader even when
+        // the plan was committed via Raft (so auto-investigation works in cluster mode).
+        let sig_auto = raft_signal("rafttest", "ai-auto-ha-1")
+        let inc_auto_base = triage.core.create_incident_from_signal(
+            "inc-ai-auto-ha",
+            sig_auto,
+            t0 + 2_060,
+            triage.core.CorrelatorConfig {},
+            false,
+            1u32,
+        )
+        let inc_auto = triage.core.Incident {
+            escalation_path_id: .Some("path-ha-ai"),
+            ..inc_auto_base.clone()
+        }
+        let signal_plan = triage.store.TxnPlan {
+            kind: "signal_create",
+            incident: .Some(inc_auto),
+            replicated_now_ms: t0 + 2_060,
+            ..triage.store.TxnPlan {}
+        }
+        let .Some(_) = rt1.propose_raft_plan_tracked(signal_plan, t0 + 2_060) else { assert false; return }
+        pump_round3(mut rt1, mut rt2, mut rt3, t0 + 2_070)
+        pump_round3(mut rt1, mut rt2, mut rt3, t0 + 2_080)
+        assert rt1.pending_auto_briefs.contains("inc-ai-auto-ha")
+
+        // 4. Delete AI profile via staged Raft op and verify removal replicates to all 3 replicas.
+        let staged_del = execute_operation_staged(
+            mut rt1,
+            admin.clone(),
+            "ai_profiles_delete",
+            "{\"id\":\"prof-ha\"}",
+            .Some("idem-ai-del-1"),
+            t0 + 2_100,
+        )
+        assert staged_del is .Proposed { .. }
+        pump_round3(mut rt1, mut rt2, mut rt3, t0 + 2_150)
+        pump_round3(mut rt1, mut rt2, mut rt3, t0 + 2_250)
+        assert rt1.store.get_ai_profile("prof-ha")?.is_none()
+        assert rt2.store.get_ai_profile("prof-ha")?.is_none()
+        assert rt3.store.get_ai_profile("prof-ha")?.is_none()
+        // Profile deletion invalidates sessions/approvals and bumps incident AI generation on every replica.
+        assert rt2.store.get_incident_ai_session("inc-ai-sse-ha")?.is_none()
+        assert rt3.store.get_incident_ai_session("inc-ai-sse-ha")?.is_none()
+        assert rt2.store.list_ai_pending_approvals("inc-ai-sse-ha", .Some(.Pending))?.is_empty()
+        assert rt2.store.get_incident_ai_generation("inc-ai-sse-ha")? == 3
     }
 }

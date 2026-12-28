@@ -87,6 +87,16 @@ function buildDataset(now) {
         { step_index: 1, delay_sec: 300, channel: "IosCritical", template_id: "push-critical", target_contact_ids: [], target_group_ids: ["responders"], on_delivery_error: "AdvanceImmediately" },
         { step_index: 2, delay_sec: 900, channel: "HardwareSms", template_id: "sms-page", destination_id: "sms-primary", target_contact_ids: ["anna.nowak"], target_group_ids: [], on_delivery_error: "WaitNormal" },
       ],
+      ai_config: {
+        enabled: true,
+        auto_investigate: true,
+        ai_profile_id: "opencode-primary",
+        agent_override: "sre-triage",
+        model_override: "",
+        permission_policy_override: "ApprovalRequired",
+        allow_media_evidence_override: false,
+        prompt_instructions: "Summarize likely root cause, correlate recent deploys and downstream latency, and propose safe mitigations.",
+      },
     },
     {
       id: "daytime-notice",
@@ -1222,6 +1232,168 @@ function buildDataset(now) {
     deliveryAttempts,
     timelines,
     makePromqlResponse,
+    aiProfiles: [
+      {
+        id: "opencode-primary",
+        name: "Primary OpenCode",
+        is_default: true,
+        enabled: true,
+        base_url: "https://opencode.example.com",
+        auth_mode: "OAuth2AuthCode",
+        auth_configured: true,
+        oauth_connected: true,
+        auth_status: "Ready",
+        oauth_config: {
+          issuer_url: "https://auth.example.com/oauth2",
+          authorization_endpoint: "https://auth.example.com/oauth2/authorize",
+          token_endpoint: "https://auth.example.com/oauth2/token",
+          client_id: "triage-opencode-client",
+          client_secret_configured: true,
+          scopes: "openid profile email offline_access",
+          audience: "https://opencode.example.com",
+          token_source: "AccessToken",
+        },
+        extra_header_names: ["X-Workspace-Env"],
+        default_agent: "sre-triage",
+        default_model: "anthropic/claude-sonnet-4",
+        location_directory: "/srv/runbooks",
+        allow_media_evidence: false,
+        permission_policy: "ApprovalRequired",
+        timeout_ms: 45_000,
+        created_at_ms: now - 12 * day,
+        updated_at_ms: now - 2 * hour,
+      },
+      {
+        id: "opencode-readonly",
+        name: "Read-Only Watchdog",
+        is_default: false,
+        enabled: true,
+        base_url: "https://opencode-ro.example.com",
+        auth_mode: "Bearer",
+        auth_configured: true,
+        oauth_connected: false,
+        auth_status: "Ready",
+        oauth_config: {
+          issuer_url: "",
+          authorization_endpoint: "",
+          token_endpoint: "",
+          client_id: "",
+          client_secret_configured: false,
+          scopes: "openid profile email offline_access",
+          audience: "",
+          token_source: "AccessToken",
+        },
+        extra_header_names: [],
+        default_agent: "investigator",
+        default_model: "",
+        location_directory: "/srv/docs",
+        allow_media_evidence: false,
+        permission_policy: "ReadOnly",
+        timeout_ms: 30_000,
+        created_at_ms: now - 5 * day,
+        updated_at_ms: now - 1 * day,
+      },
+    ],
+    aiProfileAgents: {
+      "opencode-primary": [
+        { id: "sre-triage", name: "SRE Triage", description: "Investigates production alerts and drafts safe mitigations.", mode: "primary" },
+        { id: "postmortem-writer", name: "Postmortem Writer", description: "Synthesizes timelines into structured postmortems.", mode: "subagent" },
+      ],
+      "opencode-readonly": [
+        { id: "investigator", name: "Read-Only Investigator", description: "Advises on alerts without executing write tools.", mode: "primary" },
+      ],
+    },
+    aiProfileModels: {
+      "opencode-primary": [
+        { id: "anthropic/claude-sonnet-4", provider_id: "anthropic", model_id: "claude-sonnet-4", name: "Claude Sonnet 4", family: "claude", status: "active", variants: ["low", "medium", "high"] },
+        { id: "openai/gpt-5.4", provider_id: "openai", model_id: "gpt-5.4", name: "GPT-5.4", family: "gpt", status: "active", variants: ["medium", "high"] },
+        { id: "google/gemini-2.5-pro", provider_id: "google", model_id: "gemini-2.5-pro", name: "Gemini 2.5 Pro", family: "gemini", status: "active", variants: [] },
+      ],
+      "opencode-readonly": [
+        { id: "anthropic/claude-sonnet-4", provider_id: "anthropic", model_id: "claude-sonnet-4", name: "Claude Sonnet 4", family: "claude", status: "active", variants: ["low", "high"] },
+      ],
+    },
+    aiIncidentData: {
+      inc_api_latency: {
+        briefView: {
+          enabled: true,
+          auto_investigate: true,
+          profile_id: "opencode-primary",
+          brief: {
+            id: "art_brief_checkout",
+            incident_id: "inc_api_latency",
+            kind: "Brief",
+            status: "Ready",
+            content_markdown:
+              "**Summary:** `checkout-api` p99 latency in `eu-west-1` jumped from 180ms to 890ms four minutes after release `v2.48.3` rolled out.\n\n" +
+              "**Likely root cause:** Connection pool saturation against the payments database replica triggered by an unindexed lookup in `VerifyCartDiscount`.\n\n" +
+              "**Recommended next steps:**\n" +
+              "- Inspect `checkout-api` tail logs for `pg_pool_timeout` warnings\n" +
+              "- Verify replica CPU and active queries on `payments-db-ro-1`\n" +
+              "- Prepare rollback to `v2.48.2` if p99 stays above 800ms for another 5m",
+            structured_json: "{}",
+            opencode_session_id: "ses_checkout_brief",
+            error: "",
+            created_at_ms: now - 7 * min,
+            updated_at_ms: now - 6 * min,
+          },
+          snapshot_analysis: null,
+          postmortem: null,
+        },
+        sessionView: {
+          enabled: true,
+          profile_id: "opencode-primary",
+          permission_policy: "ApprovalRequired",
+          session: {
+            incident_id: "inc_api_latency",
+            ai_profile_id: "opencode-primary",
+            opencode_session_id: "ses_checkout_copilot",
+            status: "WaitingApproval",
+            last_error: "",
+            session_generation: 1,
+            created_at_ms: now - 5 * min,
+            updated_at_ms: now - 1 * min,
+          },
+          messages: [
+            {
+              id: "msg_u1",
+              role: "user",
+              text: "Check whether the latency spike correlates with deploy v2.48.3 and if any database pool timeouts are appearing in checkout-api logs.",
+              created_at_ms: now - 4 * min,
+            },
+            {
+              id: "msg_a1",
+              role: "assistant",
+              text: `Deployment \`v2.48.3\` completed in \`eu-west-1\` at ${new Date(now - 12 * min).toISOString().slice(11, 16)} UTC — 4 minutes before \`CheckoutApiHighLatency\` fired. Prometheus histograms show queueing concentrated on \`POST /v1/checkout/confirm\`.\n\nI would like to inspect the last 100 lines of \`checkout-api\` logs to confirm \`pg_pool_timeout\` errors before recommending a rollback.`,
+              created_at_ms: now - 3 * min,
+            },
+          ],
+          pending_approvals: [
+            {
+              id: "appr_checkout_logs",
+              incident_id: "inc_api_latency",
+              opencode_session_id: "ses_checkout_copilot",
+              opencode_request_id: "perm_logs_01",
+              kind: "Permission",
+              title: "Inspect checkout-api pod logs",
+              detail_json: JSON.stringify({
+                permission: "bash",
+                command: "kubectl logs -n payments deploy/checkout-api --tail=100 --since=10m",
+                reason: "Confirm whether pg_pool_timeout errors match the p99 latency spike after v2.48.3.",
+              }),
+              status: "Pending",
+              resolved_by: "",
+              resolution_json: "{}",
+              created_at_ms: now - 2 * min,
+              updated_at_ms: now - 2 * min,
+            },
+          ],
+          brief: null,
+          postmortem: null,
+          snapshot_analysis: null,
+        },
+      },
+    },
     smsStatus: {
       configured: true,
       mode: "hilink",
@@ -1392,6 +1564,53 @@ const server = http.createServer((req, res) => {
   const mTimeline = /^\/api\/incidents\/([^/]+)\/timeline$/.exec(p);
   if (mTimeline) {
     return sendJson(res, 200, data.timelines[mTimeline[1]] || []);
+  }
+
+  // BYO OpenCode AI endpoints
+  if (p === "/api/ai/profiles" && req.method === "GET") {
+    return sendJson(res, 200, data.aiProfiles);
+  }
+  const mAiProfileAgents = /^\/api\/ai\/profiles\/([^/]+)\/agents$/.exec(p);
+  if (mAiProfileAgents && req.method === "GET") {
+    const pid = decodeURIComponent(mAiProfileAgents[1]);
+    return sendJson(res, 200, { agents: data.aiProfileAgents[pid] || [] });
+  }
+  const mAiProfileModels = /^\/api\/ai\/profiles\/([^/]+)\/models$/.exec(p);
+  if (mAiProfileModels && req.method === "GET") {
+    const pid = decodeURIComponent(mAiProfileModels[1]);
+    return sendJson(res, 200, { models: data.aiProfileModels[pid] || [] });
+  }
+  const mAiProfile = /^\/api\/ai\/profiles\/([^/]+)$/.exec(p);
+  if (mAiProfile && req.method === "GET") {
+    const pid = decodeURIComponent(mAiProfile[1]);
+    const prof = data.aiProfiles.find((x) => x.id === pid);
+    if (!prof) return sendJson(res, 404, { error: "not_found", message: "AI profile not found" });
+    return sendJson(res, 200, prof);
+  }
+  const mAiBrief = /^\/api\/incidents\/([^/]+)\/ai\/brief$/.exec(p);
+  if (mAiBrief && req.method === "GET") {
+    const incId = decodeURIComponent(mAiBrief[1]);
+    const ai = data.aiIncidentData[incId];
+    if (ai) return sendJson(res, 200, ai.briefView);
+    return sendJson(res, 200, { enabled: false, auto_investigate: false, profile_id: "", brief: null, snapshot_analysis: null, postmortem: null });
+  }
+  const mAiSession = /^\/api\/incidents\/([^/]+)\/ai\/session$/.exec(p);
+  if (mAiSession && req.method === "GET") {
+    const incId = decodeURIComponent(mAiSession[1]);
+    const ai = data.aiIncidentData[incId];
+    if (ai) {
+      return sendJson(res, 200, {
+        ...ai.sessionView,
+        brief: ai.briefView.brief,
+      });
+    }
+    return sendJson(res, 200, { enabled: false, profile_id: "", permission_policy: "ReadOnly", session: null, messages: [], pending_approvals: [], brief: null, postmortem: null, snapshot_analysis: null });
+  }
+  const mAiApprovals = /^\/api\/incidents\/([^/]+)\/ai\/approvals$/.exec(p);
+  if (mAiApprovals && req.method === "GET") {
+    const incId = decodeURIComponent(mAiApprovals[1]);
+    const ai = data.aiIncidentData[incId];
+    return sendJson(res, 200, ai ? ai.sessionView.pending_approvals : []);
   }
 
   const mChCtx = /^\/api\/incidents\/([^/]+)\/clickhouse$/.exec(p);

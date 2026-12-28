@@ -1,6 +1,29 @@
 namespace triage.server
 
 @derive(Eq, Show)
+pub struct AiBootstrapConfig {
+    pub enabled: bool = false,
+    pub profile_name: str = "Default OpenCode",
+    pub base_url: str = "",
+    pub auth_mode: str = "none",
+    pub auth_secret: str = "",
+    pub oauth_issuer_url: str = "",
+    pub oauth_authorization_endpoint: str = "",
+    pub oauth_token_endpoint: str = "",
+    pub oauth_client_id: str = "",
+    pub oauth_client_secret: str = "",
+    pub oauth_scopes: str = "openid profile email offline_access",
+    pub oauth_audience: str = "",
+    pub oauth_token_source: str = "access_token",
+    pub default_agent: str = "",
+    pub default_model: str = "",
+    pub location_directory: str = "",
+    pub permission_policy: str = "read_only",
+    pub allow_media_evidence: bool = false,
+    pub timeout_ms: u64 = 30_000u64,
+}
+
+@derive(Eq, Show)
 pub struct RuntimeConfig {
     pub db_path: str,
     pub public_base_url: str = "http://localhost:8080",
@@ -22,6 +45,8 @@ pub struct RuntimeConfig {
     pub mqtt_allowed_hosts: Vec<str> = [],
     pub frigate_allowed_hosts: Vec<str> = [],
     pub prometheus_allowed_hosts: Vec<str> = [],
+    pub ai_allowed_hosts: Vec<str> = [],
+    pub ai_bootstrap: AiBootstrapConfig = AiBootstrapConfig {},
     pub default_correlation_window_ms: i64 = 900_000,
     pub enable_stream_pipe: bool = false,
     pub simulate_push_failure: bool = false,
@@ -246,13 +271,101 @@ pub linear struct Runtime {
     pub piped_conns: Set<http.ConnId>,
     pub blocked_pipe_conns: Set<http.ConnId>,
     pub pending_sse: Vec<LiveEvent>,
+    pub pending_auto_briefs: Vec<str>,
+    pub pending_auto_brief_events: Vec<(u64, u64, str, Vec<LiveEvent>)>,
+    pub pending_auto_brief_jobs: Vec<(u64, u64, AutoBriefJob)>,
+    pub ai_briefs_in_flight: u64 = 0u64,
+    pub ai_worker_in_flight: u64 = 0u64,
+    pub ai_control_in_flight: u64 = 0u64,
+    pub active_ai_work_ids: Set<str>,
+    pub in_flight_ai_incidents: Map<str, (str, i64)>,
+    pub active_idem_leases: Map<str, str>,
+    pub oauth_refresh_in_flight: Map<str, (str, i64)>,
+    pub ai_commit_events: Vec<triage.core.IncidentEvent>,
+    pub ai_commit_artifacts: Vec<triage.core.AiArtifact>,
+    pub ai_commit_approvals: Vec<triage.core.AiPendingApproval>,
+    pub ai_commit_audit: Option<triage.store.AuditEntry>,
+    pub ai_commit_extra_audits: Vec<triage.store.AuditEntry>,
+    pub ai_commit_profile_mutated: bool,
+    pub ai_commit_profile_clear_oauth: bool,
+    pub ai_commit_profile_invalidate_sessions: bool,
+    pub ai_commit_profile_expected_gen: Option<i64>,
+    pub ai_commit_profile_staged: Option<triage.core.AiProfile>,
+    pub ai_commit_oauth_token_staged: Option<triage.core.AiProfileOAuthToken>,
+    pub ai_commit_oauth_state_staged: Option<triage.core.AiProfileOAuthState>,
+    pub ai_commit_incident_mutated: bool,
+    pub ai_commit_incident_id: str,
+    pub ai_commit_session_staged: Option<triage.core.IncidentAiSession>,
+    pub ai_commit_session_delete: bool,
+    pub ai_commit_generation_staged: Option<i64>,
+    pub ai_commit_generation_expected: Option<(str, i64)>,
+    pub ai_commit_approvals_expired_incident: Option<str>,
+    pub ai_last_raft_proposal: Option<(u64, u64)>,
     pub recent_dispatches: Vec<DispatchedNotification>,
     pub callback_log: Vec<triage.core.SourceCallback>,
     pub cluster: ClusterRuntime,
 }
 
+priv fn bootstrap_env_ai_profile(mut store: triage.store.Store, boot: AiBootstrapConfig) needs { std.sys.Fs } {
+    if !boot.enabled || boot.base_url.trim().is_empty() {
+        return
+    }
+    let existing = try { store.list_ai_profiles()? } catch {
+        triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => return,
+    }
+    if !existing.is_empty() {
+        return
+    }
+    let mode = triage.core.ai_auth_mode_from_str(boot.auth_mode) ?? .None
+    let tok_src = triage.core.ai_oauth_token_source_from_str(boot.oauth_token_source) ?? .AccessToken
+    let policy = triage.core.ai_permission_policy_from_str(boot.permission_policy) ?? .ReadOnly
+    let auth_status: triage.core.AiAuthStatus = if mode == .OAuth2AuthCode { .PendingOAuth } else { .Ready }
+    let timeout = if boot.timeout_ms < 1_000u64 {
+        1_000u64
+    } else if boot.timeout_ms > 300_000u64 {
+        300_000u64
+    } else {
+        boot.timeout_ms
+    }
+    let prof = triage.core.AiProfile {
+        id: "env-default",
+        name: if boot.profile_name.trim().is_empty() { "Default OpenCode" } else { boot.profile_name.trim() },
+        is_default: true,
+        enabled: true,
+        base_url: boot.base_url.trim(),
+        auth_mode: mode,
+        auth_secret: boot.auth_secret.clone(),
+        oauth_config: triage.core.AiOAuthConfig {
+            issuer_url: boot.oauth_issuer_url.trim(),
+            authorization_endpoint: boot.oauth_authorization_endpoint.trim(),
+            token_endpoint: boot.oauth_token_endpoint.trim(),
+            client_id: boot.oauth_client_id.trim(),
+            client_secret: boot.oauth_client_secret.clone(),
+            scopes: boot.oauth_scopes.trim(),
+            audience: boot.oauth_audience.trim(),
+            token_source: tok_src,
+        },
+        extra_headers: Map.new(),
+        auth_status,
+        default_agent: boot.default_agent.trim(),
+        default_model: boot.default_model.trim(),
+        location_directory: boot.location_directory.trim(),
+        allow_media_evidence: boot.allow_media_evidence,
+        permission_policy: policy,
+        timeout_ms: timeout,
+        created_at_ms: 0,
+        updated_at_ms: 0,
+    }
+    let _ = try { store.upsert_ai_profile(prof)?; true } catch {
+        triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => false,
+    }
+}
+
 pub fn Runtime.open(config: RuntimeConfig) -> Runtime needs { std.sys.Fs, std.sys.Clock } fails { triage.store.Error } {
     let store = triage.store.Store.open(config.db_path)?
+    if !config.cluster.enabled {
+        bootstrap_env_ai_profile(mut store, config.ai_bootstrap)
+    }
     let mono_ms = current_raft_mono_ms()
     let cluster = try {
         init_cluster_runtime(mut store, config.cluster.clone(), mono_ms)?
@@ -291,6 +404,36 @@ pub fn Runtime.open(config: RuntimeConfig) -> Runtime needs { std.sys.Fs, std.sy
         piped_conns: Set.new(),
         blocked_pipe_conns: Set.new(),
         pending_sse: [],
+        pending_auto_briefs: [],
+        pending_auto_brief_events: [],
+        pending_auto_brief_jobs: [],
+        ai_briefs_in_flight: 0u64,
+        ai_worker_in_flight: 0u64,
+        ai_control_in_flight: 0u64,
+        active_ai_work_ids: Set.new(),
+        in_flight_ai_incidents: Map.new(),
+        active_idem_leases: Map.new(),
+        oauth_refresh_in_flight: Map.new(),
+        ai_commit_events: [],
+        ai_commit_artifacts: [],
+        ai_commit_approvals: [],
+        ai_commit_audit: .None,
+        ai_commit_extra_audits: [],
+        ai_commit_profile_mutated: false,
+        ai_commit_profile_clear_oauth: false,
+        ai_commit_profile_invalidate_sessions: false,
+        ai_commit_profile_expected_gen: .None,
+        ai_commit_profile_staged: .None,
+        ai_commit_oauth_token_staged: .None,
+        ai_commit_oauth_state_staged: .None,
+        ai_commit_incident_mutated: false,
+        ai_commit_incident_id: "",
+        ai_commit_session_staged: .None,
+        ai_commit_session_delete: false,
+        ai_commit_generation_staged: .None,
+        ai_commit_generation_expected: .None,
+        ai_commit_approvals_expired_incident: .None,
+        ai_last_raft_proposal: .None,
         recent_dispatches: [],
         callback_log: [],
         cluster,
@@ -300,9 +443,86 @@ pub fn Runtime.open(config: RuntimeConfig) -> Runtime needs { std.sys.Fs, std.sy
 }
 
 pub fn Runtime.close(move rt: Runtime) needs { std.sys.Fs } {
-    let Runtime { store, config: _, metrics: m, seq: _, last_heartbeat_ms: _, last_sse_keepalive_ms: _, mqtt_connected: _, mqtt_session_id: _, mqtt_config_gen: _, mqtt_config_dirty: _, monitors_config_dirty: _, monitors_config_ver: _, monitors_leader_active: _, mqtt_leader_active: _, active_mqtt_broker: _, active_mqtt_topic_prefix: _, discover_in_flight: _, frigate_available: _, frigate_session_profile: _, pending_mqtt_acks: _, pending_mqtt_commit_acks: _, queued_mqtt_msgs: _, queued_monitor_results: _, pending_monitor_commit_events: _, ticker_prefer_monitors: _, piped_conns: _, blocked_pipe_conns: _, pending_sse: _, recent_dispatches: _, callback_log: _, cluster: _ } = rt
+    let Runtime { store, config: _, metrics: m, seq: _, last_heartbeat_ms: _, last_sse_keepalive_ms: _, mqtt_connected: _, mqtt_session_id: _, mqtt_config_gen: _, mqtt_config_dirty: _, monitors_config_dirty: _, monitors_config_ver: _, monitors_leader_active: _, mqtt_leader_active: _, active_mqtt_broker: _, active_mqtt_topic_prefix: _, discover_in_flight: _, frigate_available: _, frigate_session_profile: _, pending_mqtt_acks: _, pending_mqtt_commit_acks: _, queued_mqtt_msgs: _, queued_monitor_results: _, pending_monitor_commit_events: _, ticker_prefer_monitors: _, piped_conns: _, blocked_pipe_conns: _, pending_sse: _, pending_auto_briefs: _, pending_auto_brief_events: _, pending_auto_brief_jobs: _, ai_briefs_in_flight: _, ai_worker_in_flight: _, ai_control_in_flight: _, active_ai_work_ids: _, in_flight_ai_incidents: _, active_idem_leases: _, oauth_refresh_in_flight: _, ai_commit_events: _, ai_commit_artifacts: _, ai_commit_approvals: _, ai_commit_audit: _, ai_commit_extra_audits: _, ai_commit_profile_mutated: _, ai_commit_profile_clear_oauth: _, ai_commit_profile_invalidate_sessions: _, ai_commit_profile_expected_gen: _, ai_commit_profile_staged: _, ai_commit_oauth_token_staged: _, ai_commit_oauth_state_staged: _, ai_commit_incident_mutated: _, ai_commit_incident_id: _, ai_commit_session_staged: _, ai_commit_session_delete: _, ai_commit_generation_staged: _, ai_commit_generation_expected: _, ai_commit_approvals_expired_incident: _, ai_last_raft_proposal: _, recent_dispatches: _, callback_log: _, cluster: _ } = rt
     triage.store.Store.close(move store)
     ServerMetrics.close(move m)
+}
+
+/// Resets per-commit AI delta trackers before entering an AI state-mutation critical section.
+pub fn Runtime.reset_ai_commit_trackers(mut rt: Runtime) {
+    rt.ai_commit_events.clear()
+    rt.ai_commit_artifacts.clear()
+    rt.ai_commit_approvals.clear()
+    rt.ai_commit_audit = .None
+    rt.ai_commit_extra_audits.clear()
+    rt.ai_commit_profile_mutated = false
+    rt.ai_commit_profile_clear_oauth = false
+    rt.ai_commit_profile_invalidate_sessions = false
+    rt.ai_commit_profile_expected_gen = .None
+    rt.ai_commit_profile_staged = .None
+    rt.ai_commit_oauth_token_staged = .None
+    rt.ai_commit_oauth_state_staged = .None
+    rt.ai_commit_incident_mutated = false
+    rt.ai_commit_incident_id = ""
+    rt.ai_commit_session_staged = .None
+    rt.ai_commit_session_delete = false
+    rt.ai_commit_generation_staged = .None
+    rt.ai_commit_generation_expected = .None
+    rt.ai_commit_approvals_expired_incident = .None
+    rt.ai_last_raft_proposal = .None
+}
+
+/// Returns true when any staged AI domain delta (or audit/profile change) is waiting to be
+/// included in a Raft intent proposal.
+pub fn Runtime.ai_has_staged_prepare_state(rt: Runtime) -> bool {
+    !rt.ai_commit_events.is_empty()
+        || !rt.ai_commit_artifacts.is_empty()
+        || !rt.ai_commit_approvals.is_empty()
+        || !rt.ai_commit_extra_audits.is_empty()
+        || rt.ai_commit_profile_mutated
+        || rt.ai_commit_profile_staged.is_some()
+        || rt.ai_commit_oauth_token_staged.is_some()
+        || rt.ai_commit_oauth_state_staged.is_some()
+        || rt.ai_commit_incident_mutated
+        || rt.ai_commit_session_staged.is_some()
+        || rt.ai_commit_session_delete
+        || rt.ai_commit_generation_staged.is_some()
+        || rt.ai_commit_approvals_expired_incident.is_some()
+}
+
+/// Takes the tracked Raft `(index, term)` proposal emitted by the last AI commit, if any.
+pub fn Runtime.take_ai_last_raft_proposal(mut rt: Runtime) -> Option<(u64, u64)> {
+    let out = rt.ai_last_raft_proposal
+    rt.ai_last_raft_proposal = .None
+    out
+}
+
+/// Verifies that this replica still holds active Raft leadership for the exact `(term, epoch)`
+/// captured when an asynchronous AI operation began (no-op in standalone mode).
+pub fn Runtime.ai_raft_fence_matches(rt: Runtime, origin_term: u64, origin_epoch: u64) -> bool {
+    if !rt.config.cluster.enabled {
+        return true
+    }
+    if rt.cluster.storage_fault is .Some(_) {
+        return false
+    }
+    // Strict quorum lease predicate: require a fresh AppendEntries quorum acknowledgement
+    // in the current committed term (not merely role == Leader).
+    match rt.raft_status() {
+        .Some(st) => {
+            if st.role != .Leader
+                || st.cluster_mode != .Normal
+                || st.quorum_lost
+                || !st.leader_committed_current_term
+                || !st.fresh_quorum_ack
+            {
+                return false
+            }
+        },
+        .None => return false,
+    }
+    let (cur_term, cur_epoch) = rt.raft_term_epoch()
+    cur_term == origin_term && cur_epoch == origin_epoch
 }
 
 pub fn Runtime.next_id(mut rt: Runtime, prefix: str, now_ms: i64) -> str {
@@ -677,6 +897,9 @@ pub fn Runtime.ingest_signal(
             if outcome.callback is .Some(cb_kind) {
                 rt.record_source_callback(updated_inc, cb_kind, "source:${sig.source_type}", "")
             }
+            if upgraded_escalation && !updated_inc.status.is_terminal() {
+                rt.maybe_enqueue_auto_brief(updated_inc)
+            }
             rt.queue_sse("incident.updated", std.json.encode(updated_inc), now_ms)
             rt.propose_incident_state(updated_inc.id.clone(), now_ms)
             return .Updated(updated_inc)
@@ -719,10 +942,102 @@ pub fn Runtime.ingest_signal(
     rt.metrics.incidents_created.inc()
     if !inc.status.is_terminal() {
         rt.metrics.active_incidents.inc()
+        rt.maybe_enqueue_auto_brief(inc)
     }
     rt.queue_sse("incident.created", std.json.encode(inc), now_ms)
     rt.propose_incident_state(inc.id.clone(), now_ms)
     .Created(inc)
+}
+
+/// Queues an incident for asynchronous AI First-Responder Brief generation if its EscalationPath
+/// explicitly enables `auto_investigate`. Never blocks or delays signal ingestion or step-0 paging.
+pub fn Runtime.maybe_enqueue_auto_brief(mut rt: Runtime, inc: triage.core.Incident) needs { std.sys.Fs } {
+    if resolve_incident_ai_for_auto(mut rt, inc.clone()) is .None {
+        return
+    }
+    if !rt.pending_auto_briefs.contains(inc.id) && rt.pending_auto_briefs.len() < 64u64 {
+        rt.pending_auto_briefs.push(inc.id.clone())
+    }
+}
+
+/// Rebuilds the in-memory auto-brief queue when a node becomes Raft leader, replacing stale
+/// follower queue entries with currently eligible open incidents and abandoned `.Running` briefs.
+pub fn Runtime.reconcile_auto_brief_queue_on_promotion(mut rt: Runtime) needs { std.sys.Fs } {
+    let rebuilt: Vec<str> = []
+    let running = try {
+        rt.store.list_ai_artifacts_by_kind_status(.Brief, .Running)?
+    } catch {
+        triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => [],
+    }
+    for art in running {
+        if !art.incident_id.trim().is_empty()
+            && !rebuilt.contains(art.incident_id.clone())
+            && rebuilt.len() < 64u64
+        {
+            rebuilt.push(art.incident_id.clone())
+        }
+    }
+    let open_new = try {
+        rt.store.list_incidents(.Some("new"), true, 100u64)?
+    } catch {
+        triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => [],
+    }
+    let open_acked = try {
+        rt.store.list_incidents(.Some("acked"), true, 100u64)?
+    } catch {
+        triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => [],
+    }
+    let open: Vec<triage.core.Incident> = []
+    for inc in open_new {
+        open.push(inc.clone())
+    }
+    for inc in open_acked {
+        open.push(inc.clone())
+    }
+    for inc in open {
+        if rebuilt.contains(inc.id.clone()) || rebuilt.len() >= 64u64 {
+            continue
+        }
+        let latest_brief = try {
+            rt.store.get_latest_ai_artifact(inc.id.clone(), .Brief)?
+        } catch {
+            triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => .None,
+        }
+        let skip_brief = match latest_brief {
+            .Some(b) => b.status != .Running,
+            .None => false,
+        }
+        if skip_brief {
+            continue
+        }
+        if resolve_incident_ai_for_auto(mut rt, inc.clone()) is .Some(_) {
+            rebuilt.push(inc.id.clone())
+        }
+    }
+    rt.pending_auto_briefs = rebuilt
+}
+
+/// Drains up to `max_count` queued auto-brief jobs in fail-open mode (after due escalations).
+/// Uses the same prepare -> outbound HTTP outside-lock -> commit helpers as the ticker's
+/// off-mutex path so tests exercise the exact production pipeline.
+pub fn Runtime.run_pending_auto_briefs(
+    mut rt: Runtime,
+    max_count: u64,
+    now_ms: i64,
+) -> u64 needs { std.sys.Fs, http.Client } {
+    let executed: u64 = 0u64
+    loop {
+        if executed >= max_count || rt.pending_auto_briefs.is_empty() {
+            break ()
+        }
+        let .Some(job) = aio_prepare_next_auto_brief(mut rt, now_ms) else {
+            break ()
+        }
+        let outcome = aio_execute_prompt_job(job.clone())
+        let _ = aio_commit_auto_brief(mut rt, job, outcome, now_ms)
+        executed = executed + 1u64
+    }
+    executed
 }
 
 pub fn Runtime.record_source_callback(

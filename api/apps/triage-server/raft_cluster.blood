@@ -1086,6 +1086,70 @@ fn Runtime.drive_raft_effects_capture(
                                 let touches_monitors = touches_source_cfg
                                     || plan.source_monitor.is_some()
                                     || plan.delete_entity == .Some("source_monitor")
+                                let is_signal_plan = plan.kind == "signal_create"
+                                    || plan.kind == "signal_update"
+                                    || plan.kind == "monitor_poll_result"
+                                    || plan.kind == "test_incidents_start"
+                                let auto_brief_candidates: Vec<triage.core.Incident> = []
+                                if is_signal_plan {
+                                    if plan.incident.clone() is .Some(inc) {
+                                        if inc.status == .New && inc.escalation_path_id.is_some() {
+                                            auto_brief_candidates.push(inc)
+                                        }
+                                    }
+                                    for extra in plan.extra_incidents {
+                                        if extra.status == .New && extra.escalation_path_id.is_some() {
+                                            auto_brief_candidates.push(extra.clone())
+                                        }
+                                    }
+                                }
+                                let follower_ai_sess: Option<triage.core.IncidentAiSession> = if !rt.raft_is_leader() {
+                                    plan.incident_ai_session.clone()
+                                } else {
+                                    .None
+                                }
+                                let follower_ai_arts: Vec<triage.core.AiArtifact> = if !rt.raft_is_leader() {
+                                    plan.ai_artifacts.clone()
+                                } else {
+                                    []
+                                }
+                                let follower_ai_aprs: Vec<triage.core.AiPendingApproval> = if !rt.raft_is_leader() {
+                                    plan.ai_pending_approvals.clone()
+                                } else {
+                                    []
+                                }
+                                let applied_brief_incidents: Vec<str> = []
+                                for i in 0..plan.ai_artifacts.len() {
+                                    let art = plan.ai_artifacts[i].clone()
+                                    if art.kind == .Brief && !art.incident_id.trim().is_empty() {
+                                        applied_brief_incidents.push(art.incident_id.clone())
+                                    }
+                                }
+                                let follower_closed_sess: Option<triage.core.IncidentAiSession> = if !rt.raft_is_leader()
+                                    && plan.delete_entity == .Some("incident_ai_session")
+                                {
+                                    match plan.delete_id.clone() {
+                                        .Some(del_iid) => {
+                                            let existing_sess: Option<triage.core.IncidentAiSession> = try {
+                                                rt.store.get_incident_ai_session(del_iid)?
+                                            } catch {
+                                                triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => .None,
+                                            }
+                                            match existing_sess {
+                                                .Some(s) => .Some(triage.core.IncidentAiSession {
+                                                    status: .Closed,
+                                                    updated_at_ms: plan.replicated_now_ms,
+                                                    ..s.clone()
+                                                }),
+                                                .None => .None,
+                                            }
+                                        },
+                                        .None => .None,
+                                    }
+                                } else {
+                                    .None
+                                }
+                                let plan_now_ms = plan.replicated_now_ms
                                 let out_opt: Option<triage.store.RaftEntryApplyOutcome> = try {
                                     Option.Some(rt.store.apply_raft_entry_outcome(entry.index, plan)?)
                                 } catch {
@@ -1104,6 +1168,70 @@ fn Runtime.drive_raft_effects_capture(
                                         }
                                         if touches_monitors {
                                             rt.mark_monitors_dirty()
+                                        }
+                                        if ao == .Applied {
+                                            if !applied_brief_incidents.is_empty() {
+                                                let kept_pending: Vec<str> = []
+                                                for pending_iid in rt.pending_auto_briefs {
+                                                    if !applied_brief_incidents.contains(pending_iid.clone()) {
+                                                        kept_pending.push(pending_iid.clone())
+                                                    }
+                                                }
+                                                rt.pending_auto_briefs = kept_pending
+                                            }
+                                            for inc in auto_brief_candidates {
+                                                let existing_brief = try { rt.store.get_latest_ai_artifact(inc.id.clone(), .Brief)? } catch {
+                                                    triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => .None,
+                                                }
+                                                if existing_brief is .None {
+                                                    rt.maybe_enqueue_auto_brief(inc.clone())
+                                                }
+                                            }
+                                            // Emit replicated durable AI SSE events on followers using the
+                                            // exact same `{incident_id, session|artifact|approval}` envelopes
+                                            // as the leader so any pod's `/events` clients stay consistent!
+                                            if follower_ai_sess is .Some(sess) {
+                                                let ws = std.json.Writer.new()
+                                                ws.begin_object()
+                                                ws.field_str("incident_id", sess.incident_id.clone())
+                                                ws.field("session", sess.clone())
+                                                ws.end_object()
+                                                rt.queue_sse("ai.session.status", std.json.Writer.finish(move ws), plan_now_ms)
+                                            }
+                                            if follower_closed_sess is .Some(closed_sess) {
+                                                let wc = std.json.Writer.new()
+                                                wc.begin_object()
+                                                wc.field_str("incident_id", closed_sess.incident_id.clone())
+                                                wc.field("session", closed_sess.clone())
+                                                wc.end_object()
+                                                rt.queue_sse("ai.session.status", std.json.Writer.finish(move wc), plan_now_ms)
+                                            }
+                                            for art in follower_ai_arts {
+                                                let wa = std.json.Writer.new()
+                                                wa.begin_object()
+                                                wa.field_str("incident_id", art.incident_id.clone())
+                                                wa.field("artifact", art.clone())
+                                                wa.end_object()
+                                                rt.queue_sse("ai.brief.updated", std.json.Writer.finish(move wa), plan_now_ms)
+                                            }
+                                            for apr in follower_ai_aprs {
+                                                let ev_name = if apr.status == .Pending {
+                                                    "ai.approval.requested"
+                                                } else {
+                                                    "ai.approval.resolved"
+                                                }
+                                                let broadcast = triage.core.AiPendingApproval {
+                                                    detail_json: "{}",
+                                                    resolution_json: "{}",
+                                                    ..apr.clone()
+                                                }
+                                                let wap = std.json.Writer.new()
+                                                wap.begin_object()
+                                                wap.field_str("incident_id", apr.incident_id.clone())
+                                                wap.field("approval", broadcast)
+                                                wap.end_object()
+                                                rt.queue_sse(ev_name, std.json.Writer.finish(move wap), plan_now_ms)
+                                            }
                                         }
                                     },
                                     .None => {
@@ -1445,6 +1573,721 @@ pub fn Runtime.propose_incident_state(mut rt: Runtime, incident_id: str, now_ms:
         ..triage.store.TxnPlan {}
     }
     let _ = rt.propose_raft_plan(plan, now_ms)
+}
+
+/// Replicates updated AI profile + OAuth token state from the active leader to Raft followers
+/// with explicit generation preconditions and invalidation flags so deleted profiles or rotated
+/// credentials can never be resurrected.
+pub fn Runtime.replicate_ai_profile_state_checked(
+    mut rt: Runtime,
+    profile_id: str,
+    expected_gen: Option<i64>,
+    clear_oauth_tokens: bool,
+    invalidate_sessions: bool,
+    now_ms: i64,
+    token_expected_revision: Option<(i64, str)> = .None,
+) -> Option<(u64, u64)> needs { std.sys.Fs } {
+    let staged_prof = rt.ai_commit_profile_staged.clone()
+    let staged_tok = rt.ai_commit_oauth_token_staged.clone()
+    rt.ai_commit_profile_staged = .None
+    rt.ai_commit_oauth_token_staged = .None
+    rt.ai_commit_profile_mutated = false
+    rt.ai_commit_profile_clear_oauth = false
+    rt.ai_commit_profile_invalidate_sessions = false
+    rt.ai_commit_profile_expected_gen = .None
+    if !rt.config.cluster.enabled || !rt.can_accept_mutations() || profile_id.trim().is_empty() {
+        return .None
+    }
+    if staged_prof is .None && staged_tok is .None && !clear_oauth_tokens && !invalidate_sessions {
+        return .None
+    }
+    let tok_opt: Option<triage.core.AiProfileOAuthToken> = if clear_oauth_tokens {
+        .None
+    } else {
+        staged_tok
+    }
+    let (token_exp_updated, token_exp_refresh): (Option<i64>, Option<str>) = match token_expected_revision {
+        .Some(pair) => (.Some(pair.0), .Some(pair.1.clone())),
+        .None => (.None, .None),
+    }
+    let plan = triage.store.TxnPlan {
+        kind: "ai_profile_sync",
+        ai_profile: staged_prof,
+        ai_profile_require_exists_id: .Some(profile_id.clone()),
+        ai_profile_expected_generation: expected_gen,
+        ai_profile_clear_oauth_tokens: clear_oauth_tokens,
+        ai_profile_invalidate_sessions: invalidate_sessions,
+        ai_profile_oauth_token: tok_opt,
+        ai_profile_oauth_token_require_updated_at_ms: token_exp_updated,
+        ai_profile_oauth_token_require_refresh_token: token_exp_refresh,
+        replicated_now_ms: now_ms,
+        ..triage.store.TxnPlan {}
+    }
+    let tracked = rt.propose_raft_plan_tracked(plan, now_ms)
+    if tracked.is_some() {
+        rt.ai_last_raft_proposal = tracked
+    }
+    tracked
+}
+
+/// Replicates updated AI profile + OAuth token state without session/token invalidation.
+pub fn Runtime.replicate_ai_profile_state(mut rt: Runtime, profile_id: str, now_ms: i64) needs { std.sys.Fs } {
+    let exp_gen = rt.ai_commit_profile_expected_gen
+    let _ = rt.replicate_ai_profile_state_checked(profile_id, exp_gen, false, false, now_ms)
+}
+
+/// Commits an idempotent AI command intent (plus any staged incident/profile/artifact delta)
+/// to Raft BEFORE launching external OpenCode HTTP effects.
+pub fn Runtime.propose_ai_prepare_intent(
+    mut rt: Runtime,
+    ctx: OperationContext,
+    now_ms: i64,
+) -> Option<(u64, u64)> needs { std.sys.Fs } {
+    let delta_events = std.mem.take(mut rt.ai_commit_events)
+    let delta_artifacts = std.mem.take(mut rt.ai_commit_artifacts)
+    let delta_approvals = std.mem.take(mut rt.ai_commit_approvals)
+    let extra_audits = std.mem.take(mut rt.ai_commit_extra_audits)
+    let prof_mutated = rt.ai_commit_profile_mutated
+    let prof_clear_oauth = rt.ai_commit_profile_clear_oauth
+    let prof_inv_sessions = rt.ai_commit_profile_invalidate_sessions
+    let prof_exp_gen = rt.ai_commit_profile_expected_gen
+    let staged_prof = rt.ai_commit_profile_staged.clone()
+    let staged_tok = rt.ai_commit_oauth_token_staged.clone()
+    let staged_oauth_state = rt.ai_commit_oauth_state_staged.clone()
+    let inc_mutated = rt.ai_commit_incident_mutated
+    let staged_sess = rt.ai_commit_session_staged.clone()
+    let del_sess = rt.ai_commit_session_delete
+    let staged_gen = rt.ai_commit_generation_staged
+    let gen_expected = rt.ai_commit_generation_expected.clone()
+    let exp_inc = rt.ai_commit_approvals_expired_incident.clone()
+    let incident_id = rt.ai_commit_incident_id.trim().clone()
+    rt.ai_commit_profile_mutated = false
+    rt.ai_commit_profile_clear_oauth = false
+    rt.ai_commit_profile_invalidate_sessions = false
+    rt.ai_commit_profile_expected_gen = .None
+    rt.ai_commit_profile_staged = .None
+    rt.ai_commit_oauth_token_staged = .None
+    rt.ai_commit_oauth_state_staged = .None
+    rt.ai_commit_incident_mutated = false
+    rt.ai_commit_incident_id = ""
+    rt.ai_commit_session_staged = .None
+    rt.ai_commit_session_delete = false
+    rt.ai_commit_generation_staged = .None
+    rt.ai_commit_generation_expected = .None
+    rt.ai_commit_approvals_expired_incident = .None
+    if !rt.config.cluster.enabled || !rt.can_accept_mutations() {
+        return .None
+    }
+    let res_idem: Option<triage.store.IdempotencyRecord> = if ctx.is_command {
+        match ctx.idem_key.clone() {
+            .Some(ikey) => .Some(triage.store.IdempotencyRecord {
+                key: ikey,
+                operation_id: ctx.operation_id.clone(),
+                actor: ctx.idem_owner.clone(),
+                request_hash: ctx.req_hash.clone(),
+                response_json: ctx.idem_lease.clone(),
+                status_code: 0,
+                created_at_ms: now_ms,
+            }),
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    let _has_domain_change = prof_mutated
+        || staged_prof.is_some()
+        || staged_tok.is_some()
+        || staged_oauth_state.is_some()
+        || inc_mutated
+        || staged_sess.is_some()
+        || del_sess
+        || staged_gen.is_some()
+        || !delta_events.is_empty()
+        || !delta_artifacts.is_empty()
+        || !delta_approvals.is_empty()
+        || exp_inc.is_some()
+    let tok_opt: Option<triage.core.AiProfileOAuthToken> = if prof_clear_oauth {
+        .None
+    } else {
+        staged_tok
+    }
+    let profile_id: str = match staged_prof.clone() {
+        .Some(p) => p.id.clone(),
+        .None => match tok_opt.clone() {
+            .Some(t) => t.profile_id.clone(),
+            .None => match staged_oauth_state.clone() {
+                .Some(st) => st.profile_id.clone(),
+                .None => "",
+            },
+        },
+    }
+    let require_prof_id: Option<str> = if (prof_mutated || staged_prof.is_some() || tok_opt.is_some() || staged_oauth_state.is_some()) && !profile_id.trim().is_empty() {
+        .Some(profile_id.clone())
+    } else {
+        .None
+    }
+    let eff_incident_id = if !incident_id.is_empty() {
+        incident_id.clone()
+    } else {
+        match staged_sess.clone() {
+            .Some(s) if !s.incident_id.trim().is_empty() => s.incident_id.clone(),
+            _ => match exp_inc.clone() {
+                .Some(iid) => iid,
+                .None => match gen_expected.clone() {
+                    .Some(pair) => pair.0,
+                    .None => "",
+                },
+            },
+        }
+    }
+    let (gen_req_id, gen_req_expected): (Option<str>, Option<i64>) = match gen_expected {
+        .Some(pair) => (.Some(pair.0.clone()), .Some(pair.1)),
+        .None => (.None, .None),
+    }
+    let gen_opt: Option<triage.store.IncidentAiGenerationRecord> = if !eff_incident_id.trim().is_empty() {
+        match staged_gen {
+            .Some(g) => .Some(triage.store.IncidentAiGenerationRecord {
+                incident_id: eff_incident_id.clone(),
+                generation: g,
+                updated_at_ms: now_ms,
+            }),
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    let plan = triage.store.TxnPlan {
+        kind: "ai_intent",
+        extra_audits: extra_audits.clone(),
+        incident_events: delta_events,
+        idempotency_reserve: res_idem,
+        ai_profile: staged_prof,
+        ai_profile_require_exists_id: require_prof_id,
+        ai_profile_expected_generation: if prof_mutated { prof_exp_gen } else { .None },
+        ai_profile_clear_oauth_tokens: prof_clear_oauth,
+        ai_profile_invalidate_sessions: prof_inv_sessions,
+        ai_profile_oauth_token: tok_opt,
+        ai_profile_oauth_state: staged_oauth_state,
+        incident_require_exists_id: if !eff_incident_id.trim().is_empty() { .Some(eff_incident_id.clone()) } else { .None },
+        incident_ai_session: staged_sess,
+        delete_entity: if del_sess && !eff_incident_id.is_empty() { .Some("incident_ai_session") } else { .None },
+        delete_id: if del_sess && !eff_incident_id.is_empty() { .Some(eff_incident_id.clone()) } else { .None },
+        incident_ai_generation: gen_opt,
+        incident_ai_generation_require_id: gen_req_id,
+        incident_ai_generation_expected: gen_req_expected,
+        ai_artifacts: delta_artifacts,
+        ai_pending_approvals: delta_approvals,
+        ai_pending_approvals_expire_incident_id: exp_inc,
+        replicated_now_ms: now_ms,
+        ..triage.store.TxnPlan {}
+    }
+    let tracked = rt.propose_raft_plan_tracked(plan, now_ms)
+    if tracked.is_some() {
+        rt.ai_last_raft_proposal = tracked
+    }
+    tracked
+}
+
+/// Builds ONE atomic Raft plan combining any staged profile + incident AI delta (used by
+/// auto-brief commits which have no OperationRegistry audit/idempotency envelope).
+pub fn Runtime.replicate_ai_commit_delta(
+    mut rt: Runtime,
+    profile_id: str,
+    incident_id: str,
+    now_ms: i64,
+) -> Option<(u64, u64)> needs { std.sys.Fs } {
+    let delta_events = std.mem.take(mut rt.ai_commit_events)
+    let delta_artifacts = std.mem.take(mut rt.ai_commit_artifacts)
+    let delta_approvals = std.mem.take(mut rt.ai_commit_approvals)
+    let extra_audits = std.mem.take(mut rt.ai_commit_extra_audits)
+    let prof_mutated = rt.ai_commit_profile_mutated
+    let prof_clear_oauth = rt.ai_commit_profile_clear_oauth
+    let prof_inv_sessions = rt.ai_commit_profile_invalidate_sessions
+    let prof_exp_gen = rt.ai_commit_profile_expected_gen
+    let staged_prof = rt.ai_commit_profile_staged.clone()
+    let staged_tok = rt.ai_commit_oauth_token_staged.clone()
+    let staged_oauth_state = rt.ai_commit_oauth_state_staged.clone()
+    let inc_mutated = rt.ai_commit_incident_mutated
+    let staged_sess = rt.ai_commit_session_staged.clone()
+    let del_sess = rt.ai_commit_session_delete
+    let staged_gen = rt.ai_commit_generation_staged
+    let gen_expected = rt.ai_commit_generation_expected.clone()
+    let exp_inc = rt.ai_commit_approvals_expired_incident.clone()
+    let tracked_incident = rt.ai_commit_incident_id.trim().clone()
+    rt.ai_commit_profile_mutated = false
+    rt.ai_commit_profile_clear_oauth = false
+    rt.ai_commit_profile_invalidate_sessions = false
+    rt.ai_commit_profile_expected_gen = .None
+    rt.ai_commit_profile_staged = .None
+    rt.ai_commit_oauth_token_staged = .None
+    rt.ai_commit_oauth_state_staged = .None
+    rt.ai_commit_incident_mutated = false
+    rt.ai_commit_incident_id = ""
+    rt.ai_commit_session_staged = .None
+    rt.ai_commit_session_delete = false
+    rt.ai_commit_generation_staged = .None
+    rt.ai_commit_generation_expected = .None
+    rt.ai_commit_approvals_expired_incident = .None
+    if !rt.config.cluster.enabled || !rt.can_accept_mutations() {
+        return .None
+    }
+    let eff_incident_id = if !incident_id.trim().is_empty() {
+        incident_id.trim().clone()
+    } else {
+        tracked_incident
+    }
+    let (gen_req_id, gen_req_expected): (Option<str>, Option<i64>) = match gen_expected {
+        .Some(pair) => (.Some(pair.0.clone()), .Some(pair.1)),
+        .None => (.None, .None),
+    }
+    let has_domain_change = prof_mutated
+        || staged_prof.is_some()
+        || staged_tok.is_some()
+        || staged_oauth_state.is_some()
+        || inc_mutated
+        || staged_sess.is_some()
+        || del_sess
+        || staged_gen.is_some()
+        || !delta_events.is_empty()
+        || !delta_artifacts.is_empty()
+        || !delta_approvals.is_empty()
+        || !extra_audits.is_empty()
+        || exp_inc.is_some()
+    if !has_domain_change {
+        return .None
+    }
+    let tok_opt: Option<triage.core.AiProfileOAuthToken> = if prof_clear_oauth {
+        .None
+    } else {
+        staged_tok
+    }
+    let require_prof_id: Option<str> = if (prof_mutated || staged_prof.is_some() || tok_opt.is_some() || staged_oauth_state.is_some()) && !profile_id.trim().is_empty() {
+        .Some(profile_id.trim().clone())
+    } else {
+        .None
+    }
+    let gen_opt: Option<triage.store.IncidentAiGenerationRecord> = if !eff_incident_id.trim().is_empty() {
+        match staged_gen {
+            .Some(g) => .Some(triage.store.IncidentAiGenerationRecord {
+                incident_id: eff_incident_id.clone(),
+                generation: g,
+                updated_at_ms: now_ms,
+            }),
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    let plan = triage.store.TxnPlan {
+        kind: "ai_commit_delta",
+        extra_audits: extra_audits.clone(),
+        incident_events: delta_events,
+        ai_profile: staged_prof,
+        ai_profile_require_exists_id: require_prof_id,
+        ai_profile_expected_generation: if prof_mutated { prof_exp_gen } else { .None },
+        ai_profile_clear_oauth_tokens: prof_clear_oauth,
+        ai_profile_invalidate_sessions: prof_inv_sessions,
+        ai_profile_oauth_token: tok_opt,
+        ai_profile_oauth_state: staged_oauth_state,
+        incident_require_exists_id: if !eff_incident_id.trim().is_empty() { .Some(eff_incident_id.clone()) } else { .None },
+        incident_ai_session: staged_sess,
+        delete_entity: if del_sess && !eff_incident_id.trim().is_empty() { .Some("incident_ai_session") } else { .None },
+        delete_id: if del_sess && !eff_incident_id.trim().is_empty() { .Some(eff_incident_id.clone()) } else { .None },
+        incident_ai_generation: gen_opt,
+        incident_ai_generation_require_id: gen_req_id,
+        incident_ai_generation_expected: gen_req_expected,
+        ai_artifacts: delta_artifacts,
+        ai_pending_approvals: delta_approvals,
+        ai_pending_approvals_expire_incident_id: exp_inc,
+        replicated_now_ms: now_ms,
+        ..triage.store.TxnPlan {}
+    }
+    let tracked = rt.propose_raft_plan_tracked(plan, now_ms)
+    if tracked.is_some() {
+        rt.ai_last_raft_proposal = tracked
+    }
+    tracked
+}
+
+/// Replicates cancellation/abort cleanup (releasing the in-flight idempotency reservation
+/// and marking any staged `.Failed` artifacts) through Raft.
+pub fn Runtime.replicate_ai_abort_outcome(
+    mut rt: Runtime,
+    ctx: OperationContext,
+    now_ms: i64,
+) -> Option<(u64, u64)> needs { std.sys.Fs } {
+    let delta_artifacts = std.mem.take(mut rt.ai_commit_artifacts)
+    let _ = std.mem.take(mut rt.ai_commit_events)
+    let _ = std.mem.take(mut rt.ai_commit_approvals)
+    rt.ai_commit_incident_id = ""
+    rt.ai_commit_generation_expected = .None
+    if !rt.config.cluster.enabled || !rt.can_accept_mutations() {
+        return .None
+    }
+    let rel_idem: Option<triage.store.IdempotencyRecord> = if ctx.is_command {
+        match ctx.idem_key.clone() {
+            .Some(ikey) => .Some(triage.store.IdempotencyRecord {
+                key: ikey,
+                operation_id: ctx.operation_id.clone(),
+                actor: ctx.idem_owner.clone(),
+                request_hash: ctx.req_hash.clone(),
+                response_json: ctx.idem_lease.clone(),
+                status_code: 0,
+                created_at_ms: now_ms,
+            }),
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    if rel_idem is .None && delta_artifacts.is_empty() {
+        return .None
+    }
+    let plan = triage.store.TxnPlan {
+        kind: "ai_abort",
+        idempotency_release: rel_idem,
+        ai_artifacts: delta_artifacts,
+        replicated_now_ms: now_ms,
+        ..triage.store.TxnPlan {}
+    }
+    let tracked = rt.propose_raft_plan_tracked(plan, now_ms)
+    if tracked.is_some() {
+        rt.ai_last_raft_proposal = tracked
+    }
+    tracked
+}
+
+/// Replicates a newly issued OpenCode OAuth2 PKCE state row so callbacks survive leader failover.
+pub fn Runtime.replicate_ai_oauth_state_saved(mut rt: Runtime, st: triage.core.AiProfileOAuthState, now_ms: i64) needs { std.sys.Fs } {
+    if !rt.config.cluster.enabled || !rt.can_accept_mutations() {
+        return
+    }
+    let plan = triage.store.TxnPlan {
+        kind: "ai_oauth_state_save",
+        ai_profile_require_exists_id: .Some(st.profile_id.clone()),
+        ai_profile_oauth_state: .Some(st.clone()),
+        replicated_now_ms: now_ms,
+        ..triage.store.TxnPlan {}
+    }
+    let tracked = rt.propose_raft_plan_tracked(plan, now_ms)
+    if tracked.is_some() {
+        rt.ai_last_raft_proposal = tracked
+    }
+}
+
+/// Replicates single-use OpenCode OAuth2 PKCE state consumption with atomic presence precondition.
+pub fn Runtime.replicate_ai_oauth_state_consumed(mut rt: Runtime, state_key: str, require_present: bool, now_ms: i64) -> Option<(u64, u64)> needs { std.sys.Fs } {
+    if !rt.config.cluster.enabled || !rt.can_accept_mutations() || state_key.trim().is_empty() {
+        return .None
+    }
+    let plan = triage.store.TxnPlan {
+        kind: "ai_oauth_state_consume",
+        ai_profile_oauth_state_consume: .Some(state_key.clone()),
+        ai_profile_oauth_state_require_present: require_present,
+        replicated_now_ms: now_ms,
+        ..triage.store.TxnPlan {}
+    }
+    let tracked = rt.propose_raft_plan_tracked(plan, now_ms)
+    if tracked.is_some() {
+        rt.ai_last_raft_proposal = tracked
+    }
+    tracked
+}
+
+/// Replicates ONLY the bounded delta of an incident's staged AI session, generation counter,
+/// modified artifacts, modified approvals, and newly appended timeline events.
+pub fn Runtime.replicate_ai_incident_state(
+    mut rt: Runtime,
+    incident_id: str,
+    now_ms: i64,
+    profile_id: str = "",
+    profile_expected_generation: Option<i64> = .None,
+) -> Option<(u64, u64)> needs { std.sys.Fs } {
+    let delta_events = std.mem.take(mut rt.ai_commit_events)
+    let delta_artifacts = std.mem.take(mut rt.ai_commit_artifacts)
+    let delta_approvals = std.mem.take(mut rt.ai_commit_approvals)
+    let extra_audits = std.mem.take(mut rt.ai_commit_extra_audits)
+    let staged_sess = rt.ai_commit_session_staged.clone()
+    let del_sess = rt.ai_commit_session_delete
+    let staged_gen = rt.ai_commit_generation_staged
+    let gen_expected = rt.ai_commit_generation_expected.clone()
+    let exp_inc = rt.ai_commit_approvals_expired_incident.clone()
+    rt.ai_commit_session_staged = .None
+    rt.ai_commit_session_delete = false
+    rt.ai_commit_generation_staged = .None
+    rt.ai_commit_generation_expected = .None
+    rt.ai_commit_incident_mutated = false
+    rt.ai_commit_incident_id = ""
+    rt.ai_commit_approvals_expired_incident = .None
+    if !rt.config.cluster.enabled || !rt.can_accept_mutations() || incident_id.trim().is_empty() {
+        return .None
+    }
+    if staged_sess is .None
+        && !del_sess
+        && staged_gen is .None
+        && delta_events.is_empty()
+        && delta_artifacts.is_empty()
+        && delta_approvals.is_empty()
+        && exp_inc is .None
+    {
+        return .None
+    }
+    let gen_opt: Option<triage.store.IncidentAiGenerationRecord> = match staged_gen {
+        .Some(g) => .Some(triage.store.IncidentAiGenerationRecord {
+            incident_id: incident_id.clone(),
+            generation: g,
+            updated_at_ms: now_ms,
+        }),
+        .None => .None,
+    }
+    let (gen_req_id, gen_req_expected): (Option<str>, Option<i64>) = match gen_expected {
+        .Some(pair) => (.Some(pair.0.clone()), .Some(pair.1)),
+        .None => (.None, .None),
+    }
+    let require_prof_id: Option<str> = if !profile_id.trim().is_empty() {
+        .Some(profile_id.trim().clone())
+    } else {
+        .None
+    }
+    let plan = triage.store.TxnPlan {
+        kind: "ai_incident_sync",
+        extra_audits: extra_audits.clone(),
+        incident_events: delta_events,
+        ai_profile_require_exists_id: require_prof_id,
+        ai_profile_expected_generation: if profile_id.trim().is_empty() { .None } else { profile_expected_generation },
+        incident_require_exists_id: if !incident_id.trim().is_empty() { .Some(incident_id.clone()) } else { .None },
+        incident_ai_session: staged_sess,
+        delete_entity: if del_sess { .Some("incident_ai_session") } else { .None },
+        delete_id: if del_sess { .Some(incident_id.clone()) } else { .None },
+        incident_ai_generation: gen_opt,
+        incident_ai_generation_require_id: gen_req_id,
+        incident_ai_generation_expected: gen_req_expected,
+        ai_artifacts: delta_artifacts,
+        ai_pending_approvals: delta_approvals,
+        ai_pending_approvals_expire_incident_id: exp_inc,
+        replicated_now_ms: now_ms,
+        ..triage.store.TxnPlan {}
+    }
+    let tracked = rt.propose_raft_plan_tracked(plan, now_ms)
+    if tracked.is_some() {
+        rt.ai_last_raft_proposal = tracked
+    }
+    tracked
+}
+
+/// Replicates the finalized idempotency record (or releases reservation on 5xx), SINGLE canonical
+/// audit entry, newly appended incident timeline events, and bounded staged AI domain deltas after
+/// an off-mutex AI operation commits on the Raft leader. Skips proposing for unchanged read-only ops!
+pub fn Runtime.replicate_ai_op_outcome(
+    mut rt: Runtime,
+    ctx: OperationContext,
+    res: OperationResult,
+    _target_id: str,
+    profile_id: str,
+    incident_id: str,
+    had_intent: bool,
+    now_ms: i64,
+) -> Option<(u64, u64)> needs { std.sys.Fs } {
+    let delta_events = std.mem.take(mut rt.ai_commit_events)
+    let delta_artifacts = std.mem.take(mut rt.ai_commit_artifacts)
+    let delta_approvals = std.mem.take(mut rt.ai_commit_approvals)
+    let extra_audits = std.mem.take(mut rt.ai_commit_extra_audits)
+    let canonical_audit = rt.ai_commit_audit.clone()
+    let prof_mutated = rt.ai_commit_profile_mutated
+    let prof_clear_oauth = rt.ai_commit_profile_clear_oauth
+    let prof_inv_sessions = rt.ai_commit_profile_invalidate_sessions
+    let prof_exp_gen = rt.ai_commit_profile_expected_gen
+    let staged_prof = rt.ai_commit_profile_staged.clone()
+    let staged_tok = rt.ai_commit_oauth_token_staged.clone()
+    let staged_oauth_state = rt.ai_commit_oauth_state_staged.clone()
+    let inc_mutated = rt.ai_commit_incident_mutated
+    let staged_sess = rt.ai_commit_session_staged.clone()
+    let del_sess = rt.ai_commit_session_delete
+    let staged_gen = rt.ai_commit_generation_staged
+    let gen_expected = rt.ai_commit_generation_expected.clone()
+    let exp_inc = rt.ai_commit_approvals_expired_incident.clone()
+    let tracked_incident = rt.ai_commit_incident_id.trim().clone()
+    rt.ai_commit_audit = .None
+    rt.ai_commit_profile_mutated = false
+    rt.ai_commit_profile_clear_oauth = false
+    rt.ai_commit_profile_invalidate_sessions = false
+    rt.ai_commit_profile_expected_gen = .None
+    rt.ai_commit_profile_staged = .None
+    rt.ai_commit_oauth_token_staged = .None
+    rt.ai_commit_oauth_state_staged = .None
+    rt.ai_commit_incident_mutated = false
+    rt.ai_commit_incident_id = ""
+    rt.ai_commit_session_staged = .None
+    rt.ai_commit_session_delete = false
+    rt.ai_commit_generation_staged = .None
+    rt.ai_commit_generation_expected = .None
+    rt.ai_commit_approvals_expired_incident = .None
+    let eff_incident_id = if !incident_id.trim().is_empty() {
+        incident_id.trim().clone()
+    } else {
+        tracked_incident
+    }
+    let (gen_req_id, gen_req_expected): (Option<str>, Option<i64>) = match gen_expected {
+        .Some(pair) => (.Some(pair.0.clone()), .Some(pair.1)),
+        .None => (.None, .None),
+    }
+
+    if !rt.config.cluster.enabled || !rt.can_accept_mutations() {
+        return .None
+    }
+
+    let has_domain_change = prof_mutated
+        || staged_prof.is_some()
+        || staged_tok.is_some()
+        || staged_oauth_state.is_some()
+        || inc_mutated
+        || staged_sess.is_some()
+        || del_sess
+        || staged_gen.is_some()
+        || !delta_events.is_empty()
+        || !delta_artifacts.is_empty()
+        || !delta_approvals.is_empty()
+        || !extra_audits.is_empty()
+        || exp_inc.is_some()
+    // Skip creating a Raft log entry for read-only AI operations that mutated nothing!
+    if !ctx.is_command && !has_domain_change {
+        return .None
+    }
+
+    let upd_idem: Option<triage.store.IdempotencyRecord> = if ctx.is_command && res.status < 500u16 {
+        match ctx.idem_key.clone() {
+            .Some(ikey) => .Some(triage.store.IdempotencyRecord {
+                key: ikey,
+                operation_id: ctx.operation_id.clone(),
+                actor: ctx.idem_owner.clone(),
+                request_hash: ctx.req_hash.clone(),
+                response_json: res.body_json.clone(),
+                status_code: res.status.to_i64(),
+                created_at_ms: now_ms,
+            }),
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    // Always attach the lease-scoped release record: on success the prior update_idempotency
+    // already replaced the row (status != 0), so this deletes nothing; on apply PreconditionFailed
+    // it cleanly releases this request's in-flight reservation so clients can retry immediately.
+    let rel_idem: Option<triage.store.IdempotencyRecord> = if ctx.is_command {
+        match ctx.idem_key.clone() {
+            .Some(ikey) => .Some(triage.store.IdempotencyRecord {
+                key: ikey,
+                operation_id: ctx.operation_id.clone(),
+                actor: ctx.idem_owner.clone(),
+                request_hash: ctx.req_hash.clone(),
+                response_json: ctx.idem_lease.clone(),
+                status_code: 0,
+                created_at_ms: now_ms,
+            }),
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    let tok_opt: Option<triage.core.AiProfileOAuthToken> = if prof_clear_oauth {
+        .None
+    } else {
+        staged_tok
+    }
+    let effective_profile_id: str = if !profile_id.trim().is_empty() {
+        profile_id.trim().clone()
+    } else {
+        match staged_prof.clone() {
+            .Some(p) => p.id.clone(),
+            .None => match tok_opt.clone() {
+                .Some(t) => t.profile_id.clone(),
+                .None => match staged_oauth_state.clone() {
+                    .Some(st) => st.profile_id.clone(),
+                    .None => "",
+                },
+            },
+        }
+    }
+    let require_prof_id: Option<str> = if (prof_mutated || staged_prof.is_some() || tok_opt.is_some() || staged_oauth_state.is_some()) && !effective_profile_id.trim().is_empty() {
+        .Some(effective_profile_id.clone())
+    } else {
+        .None
+    }
+    let gen_opt: Option<triage.store.IncidentAiGenerationRecord> = if !eff_incident_id.trim().is_empty() {
+        match staged_gen {
+            .Some(g) => .Some(triage.store.IncidentAiGenerationRecord {
+                incident_id: eff_incident_id.clone(),
+                generation: g,
+                updated_at_ms: now_ms,
+            }),
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    let reserve_idem: Option<triage.store.IdempotencyRecord> = if ctx.is_command && !had_intent && res.status < 500u16 {
+        match ctx.idem_key.clone() {
+            .Some(ikey) => .Some(triage.store.IdempotencyRecord {
+                key: ikey,
+                operation_id: ctx.operation_id.clone(),
+                actor: ctx.idem_owner.clone(),
+                request_hash: ctx.req_hash.clone(),
+                response_json: ctx.idem_lease.clone(),
+                status_code: 0,
+                created_at_ms: now_ms,
+            }),
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    let update_lease: Option<str> = if ctx.is_command && upd_idem.is_some() {
+        .Some(ctx.idem_lease.clone())
+    } else {
+        .None
+    }
+    let has_incident_mutation = inc_mutated
+        || staged_sess.is_some()
+        || del_sess
+        || staged_gen.is_some()
+        || !delta_events.is_empty()
+        || !delta_artifacts.is_empty()
+        || !delta_approvals.is_empty()
+        || exp_inc.is_some()
+    let plan = triage.store.TxnPlan {
+        kind: ctx.operation_id.clone(),
+        extra_audits: extra_audits.clone(),
+        incident_events: delta_events,
+        idempotency_reserve: reserve_idem,
+        update_idempotency: upd_idem,
+        update_idempotency_require_lease: update_lease,
+        idempotency_release: rel_idem,
+        audit: canonical_audit,
+        incident_require_exists_id: if has_incident_mutation && !eff_incident_id.trim().is_empty() { .Some(eff_incident_id.clone()) } else { .None },
+        ai_profile: staged_prof,
+        ai_profile_require_exists_id: require_prof_id,
+        ai_profile_expected_generation: if prof_mutated { prof_exp_gen } else { .None },
+        ai_profile_clear_oauth_tokens: prof_clear_oauth,
+        ai_profile_invalidate_sessions: prof_inv_sessions,
+        ai_profile_oauth_token: tok_opt,
+        ai_profile_oauth_state: staged_oauth_state,
+        incident_ai_session: staged_sess,
+        delete_entity: if del_sess && !eff_incident_id.trim().is_empty() { .Some("incident_ai_session") } else { .None },
+        delete_id: if del_sess && !eff_incident_id.trim().is_empty() { .Some(eff_incident_id.clone()) } else { .None },
+        incident_ai_generation: gen_opt,
+        incident_ai_generation_require_id: gen_req_id,
+        incident_ai_generation_expected: gen_req_expected,
+        ai_artifacts: delta_artifacts,
+        ai_pending_approvals: delta_approvals,
+        ai_pending_approvals_expire_incident_id: exp_inc,
+        replicated_now_ms: now_ms,
+        ..triage.store.TxnPlan {}
+    }
+    let tracked = rt.propose_raft_plan_tracked(plan, now_ms)
+    if tracked.is_some() {
+        rt.ai_last_raft_proposal = tracked
+    }
+    tracked
 }
 
 /// Replicates a completed mutating OperationRegistry operation through Raft on the leader.
@@ -2099,6 +2942,140 @@ pub fn wait_for_raft_applied(
     }
 }
 
+@derive(Copy, Eq, Show)
+pub enum AiRaftAwaitResult {
+    Applied,
+    PreconditionFailed,
+    Failed,
+}
+
+/// Enqueues outbound Raft RPCs and blocks until the exact `(index, term)` proposal is durably
+/// applied (or fails). Used by AI routes/workers OUTSIDE `Mutex<Runtime>` so no AI mutation or
+/// external effect becomes visible before Raft quorum commit.
+pub fn await_raft_proposal(
+    runtime: view std.sync.Mutex<Runtime>,
+    proposal: Option<(u64, u64)>,
+    timeout_ms: u64,
+) -> AiRaftAwaitResult needs { RaftOutboundQueue, std.tasks.Tasks, std.sys.Clock } {
+    let .Some((idx, term)) = proposal else {
+        return .Applied
+    }
+    enqueue_raft_outbound_from_runtime(runtime)
+    match wait_for_raft_applied_outcome(runtime, idx, term, timeout_ms) {
+        .Applied(.Applied) | .Applied(.Skipped) => .Applied,
+        .Applied(.DuplicateIdempotency) | .Applied(.PreconditionFailed) => .PreconditionFailed,
+        .Applied(.OAuthCodeConsumed) => .Failed,
+        .LostLeadership | .Timeout | .StorageFault => .Failed,
+    }
+}
+
+/// Awaits the final Raft proposal attached to an AI operation outcome and converts
+/// precondition/commit failures into deterministic HTTP errors.
+pub fn await_ai_operation_outcome(
+    runtime: view std.sync.Mutex<Runtime>,
+    outcome: AiOperationOutcome,
+) -> AiOperationOutcome needs { RaftOutboundQueue, std.tasks.Tasks, std.sys.Clock } {
+    let prop = outcome.raft_proposal
+    let .Some(_) = prop else {
+        return outcome.clone()
+    }
+    match await_raft_proposal(runtime, prop, 5_000u64) {
+        .Applied => AiOperationOutcome {
+            raft_proposal: .None,
+            ..outcome.clone()
+        },
+        .PreconditionFailed => AiOperationOutcome {
+            status: 409u16,
+            body_json: "{\"error\":\"conflict\",\"message\":\"Replicated AI operation precondition failed\"}",
+            replayed: false,
+            retry_after_secs: .None,
+            raft_proposal: .None,
+        },
+        .Failed => AiOperationOutcome {
+            status: 503u16,
+            body_json: "{\"error\":\"raft_commit_failed\",\"message\":\"AI operation outcome was not durably committed by Raft quorum\"}",
+            replayed: false,
+            retry_after_secs: .None,
+            raft_proposal: .None,
+        },
+    }
+}
+
+/// Awaits an AI operation's final Raft proposal and discards staged SSE events if the commit
+/// fails or is rejected by an apply-time precondition.
+pub fn await_ai_operation_outcome_with_events(
+    runtime: view std.sync.Mutex<Runtime>,
+    outcome: AiOperationOutcome,
+    events: Vec<LiveEvent>,
+) -> (AiOperationOutcome, Vec<LiveEvent>) needs { RaftOutboundQueue, std.tasks.Tasks, std.sys.Clock } {
+    let prop = outcome.raft_proposal
+    let .Some(_) = prop else {
+        let drop_events = outcome.status >= 400u16
+            && (outcome.body_json.contains("raft_commit_failed")
+                || outcome.body_json.contains("no_raft_leader")
+                || outcome.body_json.contains("operation_conflict"))
+        let out_events = if drop_events { [] } else { events.clone() }
+        return (AiOperationOutcome { raft_proposal: .None, ..outcome.clone() }, out_events)
+    }
+    match await_raft_proposal(runtime, prop, 5_000u64) {
+        .Applied => (
+            AiOperationOutcome {
+                raft_proposal: .None,
+                ..outcome.clone()
+            },
+            events.clone(),
+        ),
+        .PreconditionFailed => (
+            AiOperationOutcome {
+                status: 409u16,
+                body_json: "{\"error\":\"conflict\",\"message\":\"Replicated AI operation precondition failed\"}",
+                replayed: false,
+                retry_after_secs: .None,
+                raft_proposal: .None,
+            },
+            [],
+        ),
+        .Failed => (
+            AiOperationOutcome {
+                status: 503u16,
+                body_json: "{\"error\":\"raft_commit_failed\",\"message\":\"AI operation outcome was not durably committed by Raft quorum\"}",
+                replayed: false,
+                retry_after_secs: .None,
+                raft_proposal: .None,
+            },
+            [],
+        ),
+    }
+}
+
+@derive(Eq, Show)
+pub struct AiSseRelayTarget {
+    pub url: str,
+    pub auth_token: str,
+    pub from_node_id: u64,
+}
+
+/// Snapshot of authenticated peer endpoints that should receive ephemeral live SSE frames
+/// relayed from the active leader (empty in standalone mode or on followers).
+pub fn Runtime.ai_sse_relay_targets(rt: Runtime) -> Vec<AiSseRelayTarget> {
+    let out: Vec<AiSseRelayTarget> = []
+    if !rt.config.cluster.enabled || !rt.raft_is_leader() {
+        return out
+    }
+    let cfg = rt.cluster.config.clone()
+    let token = cluster_self_outbound_token(cfg.clone())
+    for p in cfg.peers {
+        if p.id != cfg.node_id && !p.url.trim().is_empty() {
+            out.push(AiSseRelayTarget {
+                url: p.url.clone(),
+                auth_token: token.clone(),
+                from_node_id: cfg.node_id,
+            })
+        }
+    }
+    out
+}
+
 pub fn wait_for_raft_commit(
     runtime: view std.sync.Mutex<Runtime>,
     target_index: u64,
@@ -2113,24 +3090,27 @@ pub fn wait_for_raft_commit(
     wait_for_raft_applied(runtime, target_index, target_term, timeout_ms) == .Applied
 }
 
-pub fn send_raft_forward(
+pub fn send_raft_forward_with_timeout(
     leader_url: str,
     auth_token: str,
     from_node_id: u64,
     request: RaftForwardRequest,
+    total_timeout_ms: u64,
 ) -> Option<RaftForwardResponse> needs { http.Client } {
     let clean = trim_trailing_slash(leader_url.trim())
     if clean.is_empty() {
         return .None
     }
+    let safe_total = if total_timeout_ms < 2_000u64 { 2_000u64 } else { total_timeout_ms }
+    let header_ms = if safe_total > 1_500u64 { safe_total - 1_500u64 } else { safe_total }
     let url = "${clean}/internal/raft/forward"
     let base = http.ClientRequest.post(url)
         .with_json_body(std.json.encode(request))
         .with_timeout(http.ClientTimeout {
-            connect_ms: 1_000u64,
-            headers_ms: 3_500u64,
-            idle_ms: 3_500u64,
-            total_ms: 5_000u64,
+            connect_ms: 1_500u64,
+            headers_ms: header_ms,
+            idle_ms: header_ms,
+            total_ms: safe_total,
         })
     let with_auth = if !auth_token.trim().is_empty() {
         try { base.clone().with_bearer(auth_token.trim())? } catch {
@@ -2160,6 +3140,66 @@ pub fn send_raft_forward(
         body_json: text,
         idempotency_replayed: replayed,
     })
+}
+
+pub fn send_raft_forward(
+    leader_url: str,
+    auth_token: str,
+    from_node_id: u64,
+    request: RaftForwardRequest,
+) -> Option<RaftForwardResponse> needs { http.Client } {
+    send_raft_forward_with_timeout(leader_url, auth_token, from_node_id, request, 5_000u64)
+}
+
+/// Best-effort authenticated peer relay for ephemeral live SSE frames (e.g. `ai.message.delta`)
+/// so clients connected to follower `/events` streams see real-time AI streaming output.
+pub fn send_raft_sse_relay(
+    peer_url: str,
+    auth_token: str,
+    from_node_id: u64,
+    origin_term: u64,
+    origin_epoch: u64,
+    events: Vec<LiveEvent>,
+) needs { http.Client } {
+    let clean = trim_trailing_slash(peer_url.trim())
+    if clean.is_empty() || events.is_empty() {
+        return
+    }
+    let url = "${clean}/internal/raft/sse-relay"
+    let payload = AiSseRelayPayload {
+        origin_term,
+        origin_epoch,
+        events: events.clone(),
+    }
+    let base = http.ClientRequest.post(url)
+        .with_json_body(std.json.encode(payload))
+        .with_timeout(http.ClientTimeout {
+            connect_ms: 500u64,
+            headers_ms: 1_000u64,
+            idle_ms: 1_000u64,
+            total_ms: 1_500u64,
+        })
+    let with_auth = if !auth_token.trim().is_empty() {
+        try { base.clone().with_bearer(auth_token.trim())? } catch {
+            http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => base,
+        }
+    } else {
+        base
+    }
+    let req = try {
+        with_auth.clone().with_header("X-Triage-Node-Id", "${from_node_id}")?
+    } catch {
+        http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => with_auth,
+    }
+    let _ = try {
+        let _ = http.Client.execute(req)?
+        true
+    } catch {
+        err => {
+            let _ = err.describe()
+            false
+        },
+    }
 }
 
 /// Submits a recovered follower's local unreconciled minority emergency records

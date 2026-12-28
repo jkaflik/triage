@@ -89,12 +89,38 @@ try {
       url: `${BASE_URL}/#/incidents/inc_clickhouse_errors`,
       ready: `document.body.innerText.includes("HTTP 5xx error spike") && document.body.innerText.includes("checkout-api") && document.body.innerText.includes("812.4") && ${noErrors}`,
     },
+    {
+      name: "web-ai-profiles.png",
+      url: `${BASE_URL}/#/settings`,
+      ready: `document.body.innerText.includes("Primary OpenCode") && document.body.innerText.includes("Read-Only Watchdog") && document.body.innerText.includes("https://opencode.example.com") && ${noErrors}`,
+      scrollTo: `(() => { const h = Array.from(document.querySelectorAll("h1, h2, h3")).find((el) => /AI|OpenCode/i.test(el.textContent || "")); if (h) h.scrollIntoView({ block: "start" }); window.scrollBy(0, -108); return true; })()`,
+    },
+    {
+      name: "web-incident-ai-brief.png",
+      url: `${BASE_URL}/#/incidents/inc_api_latency`,
+      ready: `document.body.innerText.includes("Checkout API p99 latency") && document.body.innerText.includes("Connection pool saturation") && !!document.querySelector("[data-series-line]") && ${noErrors}`,
+    },
+    {
+      name: "web-incident-ai-copilot.png",
+      url: `${BASE_URL}/#/incidents/inc_api_latency`,
+      ready: `document.body.innerText.includes("Inspect checkout-api pod logs") && document.body.innerText.includes("kubectl logs -n payments") && ${noErrors}`,
+      scrollTo: `(() => { const el = document.querySelector("[data-ai-copilot]") || Array.from(document.querySelectorAll("section")).find((e) => /AI Copilot/i.test(e.textContent || "")); if (el) { const rect = el.getBoundingClientRect(); window.scrollTo(0, Math.max(0, window.scrollY + rect.top - 24)); } return true; })()`,
+    },
+    {
+      name: "web-path-ai.png",
+      url: `${BASE_URL}/#/paths/infrastructure`,
+      ready: `document.body.innerText.includes("Infrastructure") && document.body.innerText.includes("Primary OpenCode") && Array.from(document.querySelectorAll("input, textarea")).some((i) => (i.value || "").includes("sre-triage")) && ${noErrors}`,
+      scrollTo: `(() => { const h = Array.from(document.querySelectorAll("h2")).find((el) => /AI Triage/i.test(el.textContent || "")); const panel = h?.closest("section, div"); if (panel) { const rect = panel.getBoundingClientRect(); window.scrollTo(0, Math.max(0, window.scrollY + rect.top - 10)); } else { window.scrollTo(0, document.documentElement.scrollHeight); } return true; })()`,
+    },
   ];
 
   for (const shot of shots) {
     await browser.navigate(shot.url);
     await waitForReady(browser, shot.ready);
     await browser.eval("document.fonts.ready.then(() => true)");
+    if (shot.scrollTo) {
+      await browser.eval(shot.scrollTo);
+    }
     await sleep(350);
     const outFile = path.join(OUT_DIR, shot.name);
     await browser.screenshot(outFile);

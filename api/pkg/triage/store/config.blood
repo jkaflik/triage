@@ -257,11 +257,15 @@ pub fn Store.list_message_templates(mut store: Store) -> Vec<triage.core.Message
 // ---------------------------------------------------------------------------
 
 pub fn Store.upsert_escalation_path(mut store: Store, path: triage.core.EscalationPath, now_ms: i64) needs { std.sys.Fs } fails { Error } {
+    let ai_cfg_json: Option<str> = match path.ai_config {
+        .Some(cfg) => .Some(std.json.encode(cfg)),
+        .None => .None,
+    }
     try {
         store.db.transaction_immediate { mut tx =>
             let _ = tx.exec_params(
-                "INSERT INTO escalation_paths (id, name, description, updated_at_ms) VALUES (?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET name = excluded.name, description = excluded.description, updated_at_ms = excluded.updated_at_ms",
-                [val_text(path.id), val_text(path.name), val_text(path.description), val_i64(now_ms)],
+                "INSERT INTO escalation_paths (id, name, description, ai_config_json, updated_at_ms) VALUES (?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET name = excluded.name, description = excluded.description, ai_config_json = excluded.ai_config_json, updated_at_ms = excluded.updated_at_ms",
+                [val_text(path.id), val_text(path.name), val_text(path.description), val_opt_text(ai_cfg_json), val_i64(now_ms)],
             )?
             let _ = tx.exec_params(
                 "DELETE FROM escalation_steps WHERE escalation_path_id = ?",
@@ -350,7 +354,7 @@ priv fn load_escalation_steps(mut db: bsqlite.Database, path_id: str) -> Vec<tri
 pub fn Store.get_escalation_path(mut store: Store, id: str) -> Option<triage.core.EscalationPath> needs { std.sys.Fs } fails { Error } {
     let rows = query_sql(
         mut store.db,
-        "SELECT id, name, description FROM escalation_paths WHERE id = ?",
+        "SELECT id, name, description, ai_config_json FROM escalation_paths WHERE id = ?",
         [val_text(id)],
     )?
     if rows.is_empty() {
@@ -358,29 +362,43 @@ pub fn Store.get_escalation_path(mut store: Store, id: str) -> Option<triage.cor
     }
     let pid = col_str(rows, 0u64, 0u64)?
     let steps = load_escalation_steps(mut store.db, pid)?
+    let ai_config: Option<triage.core.EscalationAiConfig> = match col_opt_str(rows, 0u64, 3u64) {
+        .Some(raw) => try { .Some(std.json.decode<triage.core.EscalationAiConfig>(raw)?) } catch {
+            std.json.Bad { .. } => fail Error.Decode("invalid ai_config_json"),
+        },
+        .None => .None,
+    }
     .Some(triage.core.EscalationPath {
         id: pid,
         name: col_str(rows, 0u64, 1u64)?,
         description: col_str(rows, 0u64, 2u64)?,
         steps,
+        ai_config,
     })
 }
 
 pub fn Store.list_escalation_paths(mut store: Store) -> Vec<triage.core.EscalationPath> needs { std.sys.Fs } fails { Error } {
     let rows = query_sql(
         mut store.db,
-        "SELECT id, name, description FROM escalation_paths ORDER BY name ASC, id ASC",
+        "SELECT id, name, description, ai_config_json FROM escalation_paths ORDER BY name ASC, id ASC",
         [],
     )?
     let out: Vec<triage.core.EscalationPath> = []
     for i in 0..rows.len() {
         let pid = col_str(rows, i, 0u64)?
         let steps = load_escalation_steps(mut store.db, pid)?
+        let ai_config: Option<triage.core.EscalationAiConfig> = match col_opt_str(rows, i, 3u64) {
+            .Some(raw) => try { .Some(std.json.decode<triage.core.EscalationAiConfig>(raw)?) } catch {
+                std.json.Bad { .. } => fail Error.Decode("invalid ai_config_json"),
+            },
+            .None => .None,
+        }
         out.push(triage.core.EscalationPath {
             id: pid,
             name: col_str(rows, i, 1u64)?,
             description: col_str(rows, i, 2u64)?,
             steps,
+            ai_config,
         })
     }
     out

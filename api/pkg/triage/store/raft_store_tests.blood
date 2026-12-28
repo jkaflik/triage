@@ -9,8 +9,8 @@ test "schema v9 creates raft and fencing tables and rejects newer schema version
         {
             let store = Store.open(db_path)?
             defer { Store.close(move store) }
-            assert CURRENT_SCHEMA_VERSION == 9
-            assert store.applied_schema_version()? == 9
+            assert CURRENT_SCHEMA_VERSION >= 9
+            assert store.applied_schema_version()? == CURRENT_SCHEMA_VERSION
 
             let mig5 = query_sql(
                 mut store.db,
@@ -2454,5 +2454,480 @@ test "pre-rebase HA database missing source_monitors is rejected fail-closed" {
             Error.Decode(_) | Error.NotFound(_) | Error.Conflict(_) => false,
         }
         assert rejected
+    }
+}
+
+test "raft TxnPlan and logical snapshot preserve escalation ai_config and all AI tables" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-raft-ai-snap-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_src = dir.join("src.db")?
+        let db_dst = dir.join("dst.db")?
+
+        let store_src = Store.open(db_src)?
+        defer { Store.close(move store_src) }
+        let store_dst = Store.open(db_dst)?
+        defer { Store.close(move store_dst) }
+
+        let prof1 = triage.core.AiProfile {
+            id: "prof-a",
+            name: "Primary OpenCode",
+            is_default: true,
+            enabled: true,
+            base_url: "https://opencode.example.com",
+            auth_mode: .OAuth2AuthCode,
+            auth_status: .Ready,
+            default_agent: "sre-triage",
+            default_model: "anthropic/claude-sonnet-4",
+            location_directory: "/srv/runbooks",
+            allow_media_evidence: true,
+            permission_policy: .ApprovalRequired,
+            timeout_ms: 45_000u64,
+            credential_generation: 2,
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+        }
+        assert store_src.apply_raft_entry_outcome(1u64, TxnPlan {
+            kind: "ai_profiles_create",
+            ai_profile: .Some(prof1),
+            ai_profile_clear_other_defaults: true,
+            ai_profile_oauth_token: .Some(triage.core.AiProfileOAuthToken {
+                profile_id: "prof-a",
+                access_token: "at-123",
+                id_token: "it-123",
+                refresh_token: "rt-123",
+                token_type: "Bearer",
+                expires_at_ms: 9_000_000,
+                updated_at_ms: 1_000,
+            }),
+            ai_profile_oauth_state: .Some(triage.core.AiProfileOAuthState {
+                state: "st-keep",
+                profile_id: "prof-a",
+                code_verifier: "ver-1",
+                redirect_uri: "https://triage.example.com/api/ai/profiles/prof-a/oauth/callback",
+                created_by: "admin",
+                expires_at_ms: 9_000_000,
+            }),
+            replicated_now_ms: 1_000,
+            ..TxnPlan {}
+        })? == RaftEntryApplyOutcome.Applied
+
+        let path_ai = triage.core.EscalationPath {
+            id: "path-ai-raft",
+            name: "AI Path",
+            description: "Escalation with AI config",
+            steps: [],
+            ai_config: .Some(triage.core.EscalationAiConfig {
+                enabled: true,
+                auto_investigate: true,
+                ai_profile_id: .Some("prof-a"),
+                agent_override: "investigator",
+                model_override: "openai/gpt-5.4#high",
+                permission_policy_override: .Some(.ApprovalRequired),
+                allow_media_evidence_override: .Some(true),
+                prompt_instructions: "Verify database replication lag first.",
+            }),
+        }
+        let inc = triage.core.Incident {
+            id: "inc-ai-raft",
+            correlation_key: "dk-ai-raft",
+            source_type: "alertmanager",
+            source_id: "default",
+            status: .New,
+            activity_state: .Live,
+            severity: .Critical,
+            title: "High DB Lag",
+            summary: "Replica lag spiked",
+            routing_rule_id: .Some("rule-1"),
+            escalation_path_id: .Some("path-ai-raft"),
+            is_test: false,
+            created_at_ms: 1_100,
+            updated_at_ms: 1_100,
+            last_signal_at_ms: 1_100,
+        }
+        assert store_src.apply_raft_entry_outcome(2u64, TxnPlan {
+            kind: "ai_path_and_incident",
+            escalation_path: .Some(path_ai),
+            incident: .Some(inc),
+            incident_ai_generation: .Some(IncidentAiGenerationRecord {
+                incident_id: "inc-ai-raft",
+                generation: 3,
+                updated_at_ms: 1_200,
+            }),
+            incident_ai_session: .Some(triage.core.IncidentAiSession {
+                incident_id: "inc-ai-raft",
+                ai_profile_id: "prof-a",
+                opencode_session_id: "ses-raft-1",
+                status: .WaitingApproval,
+                last_error: "",
+                session_generation: 3,
+                security_fingerprint: "fp-1",
+                created_at_ms: 1_200,
+                updated_at_ms: 1_200,
+            }),
+            ai_artifacts: [
+                triage.core.AiArtifact {
+                    id: "art-raft-1",
+                    incident_id: "inc-ai-raft",
+                    kind: .Brief,
+                    status: .Ready,
+                    content_markdown: "## Summary\nReplica lag confirmed.",
+                    structured_json: "{}",
+                    opencode_session_id: "ses-raft-1",
+                    error: "",
+                    created_at_ms: 1_200,
+                    updated_at_ms: 1_250,
+                },
+            ],
+            ai_pending_approvals: [
+                triage.core.AiPendingApproval {
+                    id: "apr-raft-1",
+                    incident_id: "inc-ai-raft",
+                    opencode_session_id: "ses-raft-1",
+                    opencode_request_id: "req-raft-1",
+                    kind: .Permission,
+                    title: "Run diagnostic query",
+                    detail_json: "{\"command\":\"SELECT 1\"}",
+                    status: .Pending,
+                    resolved_by: "",
+                    resolution_json: "{}",
+                    created_at_ms: 1_250,
+                    updated_at_ms: 1_250,
+                },
+            ],
+            replicated_now_ms: 1_250,
+            ..TxnPlan {}
+        })? == RaftEntryApplyOutcome.Applied
+
+        // Export snapshot from source and install on a fresh follower database.
+        let snap = store_src.export_logical_snapshot(2u64, 1u64, 2_000)?
+        store_dst.install_logical_snapshot(snap)?
+
+        let .Some(restored_prof) = store_dst.get_ai_profile("prof-a")? else { assert false; return }
+        assert restored_prof.name == "Primary OpenCode"
+        assert restored_prof.credential_generation == 2
+        assert restored_prof.default_model == "anthropic/claude-sonnet-4"
+
+        let .Some(restored_tok) = store_dst.get_ai_profile_oauth_token("prof-a")? else { assert false; return }
+        assert restored_tok.access_token == "at-123"
+        assert restored_tok.refresh_token == "rt-123"
+
+        let .Some(restored_path) = store_dst.get_escalation_path("path-ai-raft")? else { assert false; return }
+        let .Some(restored_ai_cfg) = restored_path.ai_config else { assert false; return }
+        assert restored_ai_cfg.enabled
+        assert restored_ai_cfg.auto_investigate
+        assert restored_ai_cfg.ai_profile_id == .Some("prof-a")
+        assert restored_ai_cfg.model_override == "openai/gpt-5.4#high"
+        assert restored_ai_cfg.prompt_instructions == "Verify database replication lag first."
+
+        assert store_dst.get_incident_ai_generation("inc-ai-raft")? == 3
+        let .Some(restored_sess) = store_dst.get_incident_ai_session("inc-ai-raft")? else { assert false; return }
+        assert restored_sess.opencode_session_id == "ses-raft-1"
+        assert restored_sess.status == .WaitingApproval
+
+        let .Some(restored_art) = store_dst.get_ai_artifact("art-raft-1")? else { assert false; return }
+        assert restored_art.status == .Ready
+        assert restored_art.content_markdown.contains("Replica lag confirmed.")
+
+        let restored_aprs = store_dst.list_ai_pending_approvals("inc-ai-raft", .Some(.Pending))?
+        assert restored_aprs.len() == 1u64
+        assert restored_aprs[0].id == "apr-raft-1"
+
+        // Applying an AI profile update with session invalidation & OAuth reset replicates atomically.
+        let updated_prof = triage.core.AiProfile {
+            base_url: "https://opencode-v2.example.com",
+            credential_generation: 3,
+            updated_at_ms: 3_000,
+            ..restored_prof.clone()
+        }
+        assert store_dst.apply_raft_entry_outcome(3u64, TxnPlan {
+            kind: "ai_profiles_update",
+            ai_profile: .Some(updated_prof),
+            ai_profile_clear_oauth_tokens: true,
+            ai_profile_invalidate_sessions: true,
+            replicated_now_ms: 3_000,
+            ..TxnPlan {}
+        })? == RaftEntryApplyOutcome.Applied
+        assert store_dst.get_ai_profile_oauth_token("prof-a")?.is_none()
+        assert store_dst.get_incident_ai_session("inc-ai-raft")?.is_none()
+        assert store_dst.get_incident_ai_generation("inc-ai-raft")? == 4
+        assert store_dst.list_ai_pending_approvals("inc-ai-raft", .Some(.Pending))?.is_empty()
+    }
+}
+
+test "raft AI generation precondition fails closed and releases in-flight idempotency" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-raft-ai-precond-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let store = Store.open(dir.join("precond.db")?)?
+        defer { Store.close(move store) }
+
+        let lease = IdempotencyRecord {
+            key: "idem-ai-precond",
+            operation_id: "incidents_ai_prompt",
+            actor: "admin",
+            request_hash: "hash-1",
+            response_json: "lease-1",
+            status_code: 0,
+            created_at_ms: 1_000,
+        }
+        assert store.apply_raft_entry_outcome(1u64, TxnPlan {
+            kind: "ai_intent",
+            idempotency_reserve: .Some(lease.clone()),
+            replicated_now_ms: 1_000,
+            ..TxnPlan {}
+        })? == RaftEntryApplyOutcome.Applied
+        assert store.get_idempotency("admin", "incidents_ai_prompt", "idem-ai-precond")?.is_none()
+
+        let final_idem = IdempotencyRecord {
+            key: "idem-ai-precond",
+            operation_id: "incidents_ai_prompt",
+            actor: "admin",
+            request_hash: "hash-1",
+            response_json: "{\"stale\":true}",
+            status_code: 200,
+            created_at_ms: 2_000,
+        }
+        let stale_plan = TxnPlan {
+            kind: "incidents_ai_prompt",
+            incident_ai_generation_require_id: .Some("inc-precond"),
+            incident_ai_generation_expected: .Some(2),
+            incident_ai_generation: .Some(IncidentAiGenerationRecord {
+                incident_id: "inc-precond",
+                generation: 2,
+                updated_at_ms: 2_000,
+            }),
+            update_idempotency: .Some(final_idem.clone()),
+            idempotency_release: .Some(lease.clone()),
+            replicated_now_ms: 2_000,
+            ..TxnPlan {}
+        }
+        assert store.apply_raft_entry_outcome(2u64, stale_plan)? == RaftEntryApplyOutcome.PreconditionFailed
+        // Generation stayed at default 1 (not mutated) and the in-flight reservation was released.
+        assert store.get_incident_ai_generation("inc-precond")? == 1
+        assert store.get_idempotency("admin", "incidents_ai_prompt", "idem-ai-precond")?.is_none()
+
+        // Fresh reservation, then matching generation precondition succeeds and finalizes idempotency.
+        assert store.apply_raft_entry_outcome(3u64, TxnPlan {
+            kind: "ai_intent",
+            idempotency_reserve: .Some(lease.clone()),
+            replicated_now_ms: 3_000,
+            ..TxnPlan {}
+        })? == RaftEntryApplyOutcome.Applied
+        let inc_precond = triage.core.create_incident_from_signal(
+            "inc-precond",
+            triage.core.Signal {
+                source_type: "alertmanager",
+                source_id: "default",
+                correlation_key: "fp-precond",
+                kind: .Trigger,
+                severity: .High,
+                title: "Precondition incident",
+                summary: "HA AI precondition test",
+            },
+            2_500,
+            triage.core.CorrelatorConfig {},
+            false,
+            1u32,
+        )
+        let good_plan = TxnPlan {
+            kind: "incidents_ai_prompt",
+            incident: .Some(inc_precond),
+            incident_ai_generation_require_id: .Some("inc-precond"),
+            incident_ai_generation_expected: .Some(1),
+            incident_ai_generation: .Some(IncidentAiGenerationRecord {
+                incident_id: "inc-precond",
+                generation: 2,
+                updated_at_ms: 3_000,
+            }),
+            update_idempotency: .Some(final_idem.clone()),
+            idempotency_release: .Some(lease.clone()),
+            replicated_now_ms: 3_000,
+            ..TxnPlan {}
+        }
+        assert store.apply_raft_entry_outcome(4u64, good_plan)? == RaftEntryApplyOutcome.Applied
+        assert store.get_incident_ai_generation("inc-precond")? == 2
+        let .Some(final_rec) = store.get_idempotency("admin", "incidents_ai_prompt", "idem-ai-precond")? else { assert false; return }
+        assert final_rec.status_code == 200
+        assert final_rec.response_json == "{\"stale\":true}"
+
+        // A later stale write expecting old generation 1 is rejected deterministically.
+        assert store.apply_raft_entry_outcome(5u64, TxnPlan {
+            kind: "incidents_ai_prompt",
+            incident_ai_generation_require_id: .Some("inc-precond"),
+            incident_ai_generation_expected: .Some(1),
+            incident_ai_generation: .Some(IncidentAiGenerationRecord {
+                incident_id: "inc-precond",
+                generation: 99,
+                updated_at_ms: 5_000,
+            }),
+            replicated_now_ms: 5_000,
+            ..TxnPlan {}
+        })? == RaftEntryApplyOutcome.PreconditionFailed
+        assert store.get_incident_ai_generation("inc-precond")? == 2
+
+        // OAuth state consumption is atomic: second consume rejects via PreconditionFailed.
+        assert store.apply_raft_entry_outcome(6u64, TxnPlan {
+            kind: "ai_oauth_state_save",
+            ai_profile_require_exists_id: .Some("missing-prof"),
+            ai_profile_oauth_state: .Some(triage.core.AiProfileOAuthState {
+                state: "st-race",
+                profile_id: "missing-prof",
+                code_verifier: "v",
+                redirect_uri: "https://triage.example.com/cb",
+                created_by: "admin",
+                expires_at_ms: 9_000,
+            }),
+            replicated_now_ms: 6_000,
+            ..TxnPlan {}
+        })? == RaftEntryApplyOutcome.PreconditionFailed
+
+        let prof_race = triage.core.AiProfile {
+            id: "prof-race",
+            name: "OAuth Race",
+            base_url: "https://opencode.example.com",
+            auth_mode: .OAuth2AuthCode,
+            auth_status: .PendingOAuth,
+            created_at_ms: 6_000,
+            updated_at_ms: 6_000,
+        }
+        assert store.apply_raft_entry_outcome(7u64, TxnPlan {
+            kind: "ai_profiles_create",
+            ai_profile: .Some(prof_race),
+            replicated_now_ms: 7_000,
+            ..TxnPlan {}
+        })? == RaftEntryApplyOutcome.Applied
+        assert store.apply_raft_entry_outcome(8u64, TxnPlan {
+            kind: "ai_oauth_state_save",
+            ai_profile_require_exists_id: .Some("prof-race"),
+            ai_profile_oauth_state: .Some(triage.core.AiProfileOAuthState {
+                state: "st-race-2",
+                profile_id: "prof-race",
+                code_verifier: "v",
+                redirect_uri: "https://triage.example.com/cb",
+                created_by: "admin",
+                expires_at_ms: 12_000,
+            }),
+            replicated_now_ms: 8_000,
+            ..TxnPlan {}
+        })? == RaftEntryApplyOutcome.Applied
+        assert store.apply_raft_entry_outcome(9u64, TxnPlan {
+            kind: "ai_oauth_state_consume",
+            ai_profile_oauth_state_consume: .Some("st-race-2"),
+            ai_profile_oauth_state_require_present: true,
+            replicated_now_ms: 9_000,
+            ..TxnPlan {}
+        })? == RaftEntryApplyOutcome.Applied
+        assert store.apply_raft_entry_outcome(10u64, TxnPlan {
+            kind: "ai_oauth_state_consume",
+            ai_profile_oauth_state_consume: .Some("st-race-2"),
+            ai_profile_oauth_state_require_present: true,
+            replicated_now_ms: 10_000,
+            ..TxnPlan {}
+        })? == RaftEntryApplyOutcome.PreconditionFailed
+
+        // Worker outcome finalization requires ownership of the in-flight idempotency lease.
+        let lease_a = IdempotencyRecord {
+            key: "idem-lease",
+            operation_id: "incidents_ai_reset",
+            actor: "admin",
+            request_hash: "hash-lease",
+            response_json: "lease-A",
+            status_code: 0,
+            created_at_ms: 11_000,
+        }
+        assert store.apply_raft_entry_outcome(11u64, TxnPlan {
+            kind: "ai_intent",
+            idempotency_reserve: .Some(lease_a.clone()),
+            replicated_now_ms: 11_000,
+            ..TxnPlan {}
+        })? == RaftEntryApplyOutcome.Applied
+        let wrong_lease = IdempotencyRecord {
+            response_json: "lease-WRONG",
+            ..lease_a.clone()
+        }
+        let final_lease_idem = IdempotencyRecord {
+            key: "idem-lease",
+            operation_id: "incidents_ai_reset",
+            actor: "admin",
+            request_hash: "hash-lease",
+            response_json: "{\"reset\":true}",
+            status_code: 200,
+            created_at_ms: 12_000,
+        }
+        assert store.apply_raft_entry_outcome(12u64, TxnPlan {
+            kind: "incidents_ai_reset",
+            incident_ai_generation_require_id: .Some("inc-precond"),
+            incident_ai_generation_expected: .Some(2),
+            update_idempotency: .Some(final_lease_idem.clone()),
+            update_idempotency_require_lease: .Some("lease-WRONG"),
+            idempotency_release: .Some(wrong_lease),
+            replicated_now_ms: 12_000,
+            ..TxnPlan {}
+        })? == RaftEntryApplyOutcome.PreconditionFailed
+        assert store.get_idempotency("admin", "incidents_ai_reset", "idem-lease")?.is_none()
+        assert store.apply_raft_entry_outcome(13u64, TxnPlan {
+            kind: "incidents_ai_reset",
+            incident_ai_generation_require_id: .Some("inc-precond"),
+            incident_ai_generation_expected: .Some(2),
+            update_idempotency: .Some(final_lease_idem),
+            update_idempotency_require_lease: .Some("lease-A"),
+            idempotency_release: .Some(lease_a),
+            replicated_now_ms: 13_000,
+            ..TxnPlan {}
+        })? == RaftEntryApplyOutcome.Applied
+        let .Some(reset_rec) = store.get_idempotency("admin", "incidents_ai_reset", "idem-lease")? else { assert false; return }
+        assert reset_rec.status_code == 200
+        assert reset_rec.response_json == "{\"reset\":true}"
+
+        // OAuth token refresh apply enforces cached token revision CAS.
+        let tok_old = triage.core.AiProfileOAuthToken {
+            profile_id: "prof-race",
+            access_token: "at-old",
+            id_token: "",
+            refresh_token: "rt-old",
+            token_type: "Bearer",
+            expires_at_ms: 50_000,
+            updated_at_ms: 100,
+        }
+        assert store.apply_raft_entry_outcome(14u64, TxnPlan {
+            kind: "ai_oauth_refresh",
+            ai_profile_require_exists_id: .Some("prof-race"),
+            ai_profile_oauth_token: .Some(tok_old.clone()),
+            ai_profile_oauth_token_require_updated_at_ms: .Some(0),
+            ai_profile_oauth_token_require_refresh_token: .Some(""),
+            replicated_now_ms: 14_000,
+            ..TxnPlan {}
+        })? == RaftEntryApplyOutcome.Applied
+        let tok_new = triage.core.AiProfileOAuthToken {
+            access_token: "at-new",
+            refresh_token: "rt-new",
+            expires_at_ms: 90_000,
+            updated_at_ms: 200,
+            ..tok_old.clone()
+        }
+        assert store.apply_raft_entry_outcome(15u64, TxnPlan {
+            kind: "ai_oauth_refresh",
+            ai_profile_require_exists_id: .Some("prof-race"),
+            ai_profile_oauth_token: .Some(tok_new.clone()),
+            ai_profile_oauth_token_require_updated_at_ms: .Some(50),
+            ai_profile_oauth_token_require_refresh_token: .Some("rt-old"),
+            replicated_now_ms: 15_000,
+            ..TxnPlan {}
+        })? == RaftEntryApplyOutcome.PreconditionFailed
+        let .Some(still_old) = store.get_ai_profile_oauth_token("prof-race")? else { assert false; return }
+        assert still_old.access_token == "at-old"
+        assert store.apply_raft_entry_outcome(16u64, TxnPlan {
+            kind: "ai_oauth_refresh",
+            ai_profile_require_exists_id: .Some("prof-race"),
+            ai_profile_oauth_token: .Some(tok_new),
+            ai_profile_oauth_token_require_updated_at_ms: .Some(100),
+            ai_profile_oauth_token_require_refresh_token: .Some("rt-old"),
+            replicated_now_ms: 16_000,
+            ..TxnPlan {}
+        })? == RaftEntryApplyOutcome.Applied
+        let .Some(now_new) = store.get_ai_profile_oauth_token("prof-race")? else { assert false; return }
+        assert now_new.access_token == "at-new"
+        assert now_new.refresh_token == "rt-new"
     }
 }

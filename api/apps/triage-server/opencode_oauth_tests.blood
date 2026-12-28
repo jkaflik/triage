@@ -1,0 +1,846 @@
+namespace triage.server
+
+priv fn oaot_req_body(req: http.ClientRequest) -> str {
+    match req.body {
+        .Json { data } | .Text { data } => data.clone(),
+        .Bytes { data } => std.text.from_utf8_lossy(data),
+        .Empty => "",
+    }
+}
+
+priv fn oaot_is_invalid_config(e: OAuthClientError) -> bool {
+    match e {
+        .InvalidConfig(_) => true,
+        _ => false,
+    }
+}
+
+priv fn oaot_is_discovery_failed(e: OAuthClientError) -> bool {
+    match e {
+        .DiscoveryFailed(_) => true,
+        _ => false,
+    }
+}
+
+priv fn oaot_is_invalid_grant(e: OAuthClientError) -> bool {
+    match e {
+        .InvalidGrant(_) => true,
+        _ => false,
+    }
+}
+
+priv fn oaot_is_invalid_response(e: OAuthClientError) -> bool {
+    match e {
+        .InvalidResponse(_) => true,
+        _ => false,
+    }
+}
+
+priv fn oaot_invalid_grant_detail(e: OAuthClientError) -> str {
+    match e {
+        .InvalidGrant(detail) => detail.clone(),
+        _ => "",
+    }
+}
+
+test "opencode_oauth OIDC discovery happy path, non-200, and missing token endpoint" {
+    let stub_cfg = http.ClientStubConfig {
+        routes: [
+            http.StubRoute {
+                method: .Some(.Get),
+                matcher: .Exact { path: "/.well-known/openid-configuration" },
+                reply: .Ok {
+                    status: 200u16,
+                    headers: http.ClientHeaders.new(),
+                    body: std.bytes.of_str("{\"issuer\":\"https://idp.example.com\",\"authorization_endpoint\":\"https://idp.example.com/oauth/authorize\",\"token_endpoint\":\"https://idp.example.com/oauth/token\"}"),
+                },
+            },
+        ],
+        chunk_size: 0u64,
+        default_reply: .None,
+    }
+    provide { http.Client.Stub(move stub_cfg) } {
+        let doc = try {
+            discover_oidc_endpoints("https://idp.example.com/", 5_000u64)?
+        } catch {
+            err => {
+                let _ = err.describe()
+                assert false
+                return
+            },
+        }
+        assert doc.issuer == "https://idp.example.com"
+        assert doc.authorization_endpoint == "https://idp.example.com/oauth/authorize"
+        assert doc.token_endpoint == "https://idp.example.com/oauth/token"
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1u64
+        assert reqs[0].url == "https://idp.example.com/.well-known/openid-configuration"
+        assert reqs[0].headers.get("Accept") == .Some("application/json")
+
+        http.ClientStubCtrl.clear_requests()
+        let bad_scheme = try {
+            let _ = discover_oidc_endpoints("ftp://idp.example.com", 5_000u64)?
+            false
+        } catch {
+            err => oaot_is_invalid_config(err),
+        }
+        assert bad_scheme
+        assert http.ClientStubCtrl.request_count() == 0u64
+    }
+
+    let non_200_stub = http.ClientStubConfig {
+        routes: [
+            http.StubRoute {
+                method: .Some(.Get),
+                matcher: .Exact { path: "/.well-known/openid-configuration" },
+                reply: .Ok {
+                    status: 503u16,
+                    headers: http.ClientHeaders.new(),
+                    body: std.bytes.of_str("{\"error\":\"unavailable\"}"),
+                },
+            },
+        ],
+        chunk_size: 0u64,
+        default_reply: .None,
+    }
+    provide { http.Client.Stub(move non_200_stub) } {
+        let failed = try {
+            let _ = discover_oidc_endpoints("https://idp.example.com", 5_000u64)?
+            false
+        } catch {
+            err => oaot_is_discovery_failed(err),
+        }
+        assert failed
+    }
+
+    let missing_token_stub = http.ClientStubConfig {
+        routes: [
+            http.StubRoute {
+                method: .Some(.Get),
+                matcher: .Exact { path: "/.well-known/openid-configuration" },
+                reply: .Ok {
+                    status: 200u16,
+                    headers: http.ClientHeaders.new(),
+                    body: std.bytes.of_str("{\"issuer\":\"https://idp.example.com\",\"authorization_endpoint\":\"https://idp.example.com/oauth/authorize\"}"),
+                },
+            },
+        ],
+        chunk_size: 0u64,
+        default_reply: .None,
+    }
+    provide { http.Client.Stub(move missing_token_stub) } {
+        let failed = try {
+            let _ = discover_oidc_endpoints("https://idp.example.com", 5_000u64)?
+            false
+        } catch {
+            err => oaot_is_discovery_failed(err),
+        }
+        assert failed
+    }
+}
+
+test "opencode_oauth PKCE S256 and authorize URL construction" {
+    provide { std.sys.Random.Fixed } {
+        let (verifier, challenge) = try {
+            generate_pkce_pair()?
+        } catch {
+            err => {
+                let _ = err.describe()
+                assert false
+                return
+            },
+        }
+        assert verifier.len() == 64u64
+        assert verify_pkce_s256("S256", challenge, verifier)
+        assert !verify_pkce_s256("plain", challenge, verifier)
+    }
+
+    let url = try {
+        build_oauth_authorize_url(
+            "https://idp.example.com/oauth/authorize",
+            "triage-client",
+            "https://triage.example.com/callback",
+            "openid profile offline_access",
+            "state-abc",
+            "challenge_123",
+        )?
+    } catch {
+        err => {
+            let _ = err.describe()
+            assert false
+            return
+        },
+    }
+    assert url.starts_with("https://idp.example.com/oauth/authorize?response_type=code&")
+    assert url.contains("client_id=triage-client")
+    assert url.contains("redirect_uri=https%3A%2F%2Ftriage.example.com%2Fcallback")
+    assert url.contains("scope=openid%20profile%20offline_access")
+    assert url.contains("state=state-abc")
+    assert url.contains("code_challenge=challenge_123")
+    assert url.contains("code_challenge_method=S256")
+    assert !url.contains("audience=")
+
+    let url_with_audience = try {
+        build_oauth_authorize_url(
+            "https://idp.example.com/authorize?tenant=acme",
+            "client id",
+            "https://triage.example.com/cb?x=1",
+            "openid offline_access",
+            "s&t",
+            "chal+1",
+            "https://api.example.com",
+        )?
+    } catch {
+        err => {
+            let _ = err.describe()
+            assert false
+            return
+        },
+    }
+    assert url_with_audience.starts_with("https://idp.example.com/authorize?tenant=acme&response_type=code&")
+    assert url_with_audience.contains("client_id=client%20id")
+    assert url_with_audience.contains("redirect_uri=https%3A%2F%2Ftriage.example.com%2Fcb%3Fx%3D1")
+    assert url_with_audience.contains("state=s%26t")
+    assert url_with_audience.contains("code_challenge=chal%2B1")
+    assert url_with_audience.contains("&audience=https%3A%2F%2Fapi.example.com")
+
+    let bad_scheme = try {
+        let _ = build_oauth_authorize_url("ftp://idp.example.com/auth", "client", "https://triage.example.com/cb", "openid", "state", "chal")?
+        false
+    } catch {
+        err => oaot_is_invalid_config(err),
+    }
+    assert bad_scheme
+
+    let missing_client = try {
+        let _ = build_oauth_authorize_url("https://idp.example.com/auth", "", "https://triage.example.com/cb", "openid", "state", "chal")?
+        false
+    } catch {
+        err => oaot_is_invalid_config(err),
+    }
+    assert missing_client
+}
+
+test "opencode_oauth exchange_oauth_auth_code public/confidential and invalid_grant safety" {
+    let ok_body = "{\"access_token\":\"at-pkce\",\"id_token\":\"id-pkce\",\"refresh_token\":\"rt-1\",\"token_type\":\"Bearer\",\"expires_in\":3600,\"scope\":\"openid offline_access\"}"
+    let stub_cfg = http.ClientStubConfig {
+        routes: [
+            http.StubRoute {
+                method: .Some(.Post),
+                matcher: .Exact { path: "/oauth/token" },
+                reply: .Ok {
+                    status: 200u16,
+                    headers: http.ClientHeaders.new(),
+                    body: std.bytes.of_str(ok_body),
+                },
+            },
+            http.StubRoute {
+                method: .Some(.Post),
+                matcher: .Exact { path: "/oauth/token/invalid" },
+                reply: .Ok {
+                    status: 400u16,
+                    headers: http.ClientHeaders.new(),
+                    body: std.bytes.of_str("{\"error\":\"invalid_grant\",\"error_description\":\"code auth-code-secret-999 expired for client super-secret\"}"),
+                },
+            },
+            http.StubRoute {
+                method: .Some(.Post),
+                matcher: .Exact { path: "/oauth/token/empty" },
+                reply: .Ok {
+                    status: 200u16,
+                    headers: http.ClientHeaders.new(),
+                    body: std.bytes.of_str("{\"token_type\":\"Bearer\",\"expires_in\":3600}"),
+                },
+            },
+        ],
+        chunk_size: 0u64,
+        default_reply: .None,
+    }
+    provide { http.Client.Stub(move stub_cfg) } {
+        let public_resp = try {
+            exchange_oauth_auth_code(
+                "https://idp.example.com/oauth/token",
+                "triage-client",
+                "",
+                "auth-code-123",
+                "https://triage.example.com/callback",
+                "verifier_123",
+                5_000u64,
+            )?
+        } catch {
+            err => {
+                let _ = err.describe()
+                assert false
+                return
+            },
+        }
+        assert public_resp.access_token == "at-pkce"
+        assert public_resp.id_token == "id-pkce"
+        assert public_resp.refresh_token == "rt-1"
+        assert public_resp.token_type == "Bearer"
+        assert public_resp.expires_in == 3600
+        assert public_resp.scope == "openid offline_access"
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1u64
+        assert reqs[0].url == "https://idp.example.com/oauth/token"
+        assert reqs[0].headers.get("Content-Type") == .Some("application/x-www-form-urlencoded")
+        assert reqs[0].headers.get("Accept") == .Some("application/json")
+        let public_body = oaot_req_body(reqs[0].clone())
+        assert public_body.contains("grant_type=authorization_code")
+        assert public_body.contains("code=auth-code-123")
+        assert public_body.contains("redirect_uri=https%3A%2F%2Ftriage.example.com%2Fcallback")
+        assert public_body.contains("client_id=triage-client")
+        assert public_body.contains("code_verifier=verifier_123")
+        assert !public_body.contains("client_secret=")
+
+        http.ClientStubCtrl.clear_requests()
+        let conf_resp = try {
+            exchange_oauth_auth_code(
+                "https://idp.example.com/oauth/token",
+                "triage-client",
+                "super-secret",
+                "auth-code-123",
+                "https://triage.example.com/callback",
+                "verifier_123",
+                5_000u64,
+            )?
+        } catch {
+            err => {
+                let _ = err.describe()
+                assert false
+                return
+            },
+        }
+        assert conf_resp.access_token == "at-pkce"
+        let conf_reqs = http.ClientStubCtrl.requests()
+        assert conf_reqs.len() == 1u64
+        let conf_body = oaot_req_body(conf_reqs[0].clone())
+        assert conf_body.contains("client_secret=super-secret")
+
+        let invalid = try {
+            let _ = exchange_oauth_auth_code(
+                "https://idp.example.com/oauth/token/invalid",
+                "triage-client",
+                "super-secret",
+                "auth-code-secret-999",
+                "https://triage.example.com/callback",
+                "verifier-secret-777",
+                5_000u64,
+            )?
+            false
+        } catch {
+            err => {
+                let detail = oaot_invalid_grant_detail(err.clone())
+                assert detail.contains("invalid_grant")
+                assert !detail.contains("auth-code-secret-999")
+                assert !detail.contains("super-secret")
+                assert !detail.contains("verifier-secret-777")
+                assert !err.describe().contains("auth-code-secret-999")
+                assert !err.describe().contains("super-secret")
+                assert !err.describe().contains("verifier-secret-777")
+                oaot_is_invalid_grant(err)
+            },
+        }
+        assert invalid
+
+        let empty_resp = try {
+            let _ = exchange_oauth_auth_code(
+                "https://idp.example.com/oauth/token/empty",
+                "triage-client",
+                "",
+                "auth-code-123",
+                "https://triage.example.com/callback",
+                "verifier_123",
+                5_000u64,
+            )?
+            false
+        } catch {
+            err => oaot_is_invalid_response(err),
+        }
+        assert empty_resp
+    }
+}
+
+test "opencode_oauth refresh token rotation and invalid_grant mapping" {
+    let stub_cfg = http.ClientStubConfig {
+        routes: [
+            http.StubRoute {
+                method: .Some(.Post),
+                matcher: .Exact { path: "/oauth/token" },
+                reply: .Ok {
+                    status: 200u16,
+                    headers: http.ClientHeaders.new(),
+                    body: std.bytes.of_str("{\"access_token\":\"at-refreshed\",\"id_token\":\"id-refreshed\",\"refresh_token\":\"rt-rotated-2\",\"token_type\":\"Bearer\",\"expires_in\":3600,\"scope\":\"openid\"}"),
+                },
+            },
+            http.StubRoute {
+                method: .Some(.Post),
+                matcher: .Exact { path: "/oauth/token/reject" },
+                reply: .Ok {
+                    status: 400u16,
+                    headers: http.ClientHeaders.new(),
+                    body: std.bytes.of_str("{\"error\":\"invalid_grant\",\"error_description\":\"refresh token rt-old-secret revoked\"}"),
+                },
+            },
+            http.StubRoute {
+                method: .Some(.Post),
+                matcher: .Exact { path: "/oauth/token/unauthorized" },
+                reply: .Ok {
+                    status: 401u16,
+                    headers: http.ClientHeaders.new(),
+                    body: std.bytes.of_str("{\"error\":\"unauthorized_client\",\"error_description\":\"client disabled\"}"),
+                },
+            },
+        ],
+        chunk_size: 0u64,
+        default_reply: .None,
+    }
+    provide { http.Client.Stub(move stub_cfg) } {
+        let refreshed = try {
+            refresh_oauth_access_token(
+                "https://idp.example.com/oauth/token",
+                "triage-client",
+                "client-secret-xyz",
+                "rt-initial-1",
+                "openid offline_access",
+                5_000u64,
+            )?
+        } catch {
+            err => {
+                let _ = err.describe()
+                assert false
+                return
+            },
+        }
+        assert refreshed.access_token == "at-refreshed"
+        assert refreshed.id_token == "id-refreshed"
+        assert refreshed.refresh_token == "rt-rotated-2"
+        assert refreshed.expires_in == 3600
+        assert refreshed.scope == "openid"
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1u64
+        let body = oaot_req_body(reqs[0].clone())
+        assert body.contains("grant_type=refresh_token")
+        assert body.contains("refresh_token=rt-initial-1")
+        assert body.contains("client_id=triage-client")
+        assert body.contains("client_secret=client-secret-xyz")
+        assert body.contains("scope=openid%20offline_access")
+
+        http.ClientStubCtrl.clear_requests()
+        let minimal = try {
+            refresh_oauth_access_token(
+                "https://idp.example.com/oauth/token",
+                "triage-client",
+                "",
+                "rt-initial-1",
+            )?
+        } catch {
+            err => {
+                let _ = err.describe()
+                assert false
+                return
+            },
+        }
+        assert minimal.refresh_token == "rt-rotated-2"
+        let min_reqs = http.ClientStubCtrl.requests()
+        assert min_reqs.len() == 1u64
+        let min_body = oaot_req_body(min_reqs[0].clone())
+        assert !min_body.contains("client_secret=")
+        assert !min_body.contains("scope=")
+
+        let rejected = try {
+            let _ = refresh_oauth_access_token(
+                "https://idp.example.com/oauth/token/reject",
+                "triage-client",
+                "client-secret-xyz",
+                "rt-old-secret",
+                "",
+                5_000u64,
+            )?
+            false
+        } catch {
+            err => {
+                let detail = oaot_invalid_grant_detail(err.clone())
+                assert detail.contains("invalid_grant")
+                assert !detail.contains("rt-old-secret")
+                assert !detail.contains("client-secret-xyz")
+                oaot_is_invalid_grant(err)
+            },
+        }
+        assert rejected
+
+        let unauthorized = try {
+            let _ = refresh_oauth_access_token(
+                "https://idp.example.com/oauth/token/unauthorized",
+                "triage-client",
+                "client-secret-xyz",
+                "rt-old-secret",
+            )?
+            false
+        } catch {
+            err => oaot_is_invalid_grant(err),
+        }
+        assert unauthorized
+
+        let missing_token = try {
+            let _ = refresh_oauth_access_token(
+                "https://idp.example.com/oauth/token",
+                "triage-client",
+                "client-secret-xyz",
+                "",
+            )?
+            false
+        } catch {
+            err => oaot_is_invalid_config(err),
+        }
+        assert missing_token
+    }
+}
+
+test "opencode_oauth client_credentials grant and missing secret config validation" {
+    let stub_cfg = http.ClientStubConfig {
+        routes: [
+            http.StubRoute {
+                method: .Some(.Post),
+                matcher: .Exact { path: "/oauth/token" },
+                reply: .Ok {
+                    status: 200u16,
+                    headers: http.ClientHeaders.new(),
+                    body: std.bytes.of_str("{\"access_token\":\"cc-token\",\"token_type\":\"Bearer\",\"expires_in\":1800,\"scope\":\"api.read\"}"),
+                },
+            },
+        ],
+        chunk_size: 0u64,
+        default_reply: .None,
+    }
+    provide { http.Client.Stub(move stub_cfg) } {
+        let token = try {
+            fetch_oauth_client_credentials(
+                "https://idp.example.com/oauth/token",
+                "triage-service",
+                "service-secret",
+                "api.read api.write",
+                "https://api.example.com",
+                5_000u64,
+            )?
+        } catch {
+            err => {
+                let _ = err.describe()
+                assert false
+                return
+            },
+        }
+        assert token.access_token == "cc-token"
+        assert token.token_type == "Bearer"
+        assert token.expires_in == 1800
+        assert token.scope == "api.read"
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1u64
+        let body = oaot_req_body(reqs[0].clone())
+        assert body.contains("grant_type=client_credentials")
+        assert body.contains("client_id=triage-service")
+        assert body.contains("client_secret=service-secret")
+        assert body.contains("scope=api.read%20api.write")
+        assert body.contains("audience=https%3A%2F%2Fapi.example.com")
+
+        http.ClientStubCtrl.clear_requests()
+        let missing_secret = try {
+            let _ = fetch_oauth_client_credentials(
+                "https://idp.example.com/oauth/token",
+                "triage-service",
+                "",
+                "",
+                "",
+                5_000u64,
+            )?
+            false
+        } catch {
+            err => oaot_is_invalid_config(err),
+        }
+        assert missing_secret
+        assert http.ClientStubCtrl.request_count() == 0u64
+
+        let missing_client = try {
+            let _ = fetch_oauth_client_credentials(
+                "https://idp.example.com/oauth/token",
+                "",
+                "service-secret",
+                "",
+                "",
+                5_000u64,
+            )?
+            false
+        } catch {
+            err => oaot_is_invalid_config(err),
+        }
+        assert missing_client
+        assert http.ClientStubCtrl.request_count() == 0u64
+    }
+}
+
+test "opencode_oauth token expiry skew and bearer token selection" {
+    assert is_oauth_token_expiring(0, 1_000)
+    assert is_oauth_token_expiring(-5, 1_000)
+    assert is_oauth_token_expiring(100_000, 50_000)
+    assert is_oauth_token_expiring(110_000, 50_000)
+    assert !is_oauth_token_expiring(120_000, 50_000)
+    assert !is_oauth_token_expiring(100_000, 99_999, 0)
+    assert is_oauth_token_expiring(100_000, 100_000, 0)
+
+    assert select_oauth_bearer_token("access-1", "id-1", false) == .Some("access-1")
+    assert select_oauth_bearer_token("access-1", "id-1", true) == .Some("id-1")
+    assert select_oauth_bearer_token("access-1", "", true) is .None
+    assert select_oauth_bearer_token("", "id-1", false) is .None
+    assert select_oauth_bearer_token("", "", false) is .None
+}
+
+test "opencode_oauth extra_headers validation, sorted names, and secret-preserving merge" {
+    assert validate_extra_header("X-Api-Key", "secret-value")
+    assert validate_extra_header("X-Custom_Header.1", "value")
+    assert !validate_extra_header("", "value")
+    assert !validate_extra_header("X-Bad Header", "value")
+    assert !validate_extra_header("X-Bad:Header", "value")
+    assert !validate_extra_header("X-Test", "line1\r\nInjected: 1")
+    assert !validate_extra_header("X-Test", "line1\nInjected: 1")
+    assert !validate_extra_header("X-Test", "line1\rInjected: 1")
+    assert !validate_extra_header("X-Test", "bad\tvalue")
+
+    let long_name = "X-"
+    for i in 0..64 {
+        long_name.push("ab")
+    }
+    assert long_name.len() > 128u64
+    assert !validate_extra_header(long_name, "value")
+
+    let long_value = ""
+    for i in 0..1_025 {
+        long_value.push("12345678")
+    }
+    assert long_value.len() > 8192u64
+    assert !validate_extra_header("X-Test", long_value)
+
+    let forbidden: [str] = [
+        "Host",
+        "content-length",
+        "Transfer-Encoding",
+        "Connection",
+        "keep-alive",
+        "Upgrade",
+        "TE",
+        "trailer",
+        "Proxy-Connection",
+        "Authorization",
+        "proxy-authorization",
+        "X-Forwarded-For",
+        "x-forwarded-host",
+        "X-Forwarded-Proto",
+        "Forwarded",
+    ]
+    for name in forbidden {
+        assert !validate_extra_header(name, "value")
+    }
+
+    let good: Map<str, str> = Map.new()
+    good.insert("X-Tenant", "acme")
+    good.insert("X-Api-Key", "secret-value")
+    assert validate_extra_headers_map(good) is .None
+    assert extra_header_names_sorted(good) == ["X-Api-Key", "X-Tenant"]
+
+    let bad: Map<str, str> = Map.new()
+    bad.insert("X-Bad", "line1\r\nsecret-should-not-leak")
+    let reason = validate_extra_headers_map(bad)
+    let .Some(msg) = reason else {
+        assert false
+        return
+    }
+    assert msg.contains("X-Bad")
+    assert !msg.contains("secret-should-not-leak")
+
+    let many: Map<str, str> = Map.new()
+    for i in 0..33 {
+        many.insert("X-H-${i}", "value")
+    }
+    assert validate_extra_headers_map(many) is .Some(_)
+
+    let existing: Map<str, str> = Map.new()
+    existing.insert("X-Api-Key", "secret-key-1")
+    existing.insert("X-Tenant", "acme")
+    existing.insert("X-Remove-Me", "old")
+
+    let updates: Map<str, str> = Map.new()
+    updates.insert("X-Api-Key", "")
+    updates.insert("X-Tenant", "globex")
+    updates.insert("X-New-Header", "new-value")
+    updates.insert("X-New-Empty", "")
+
+    let merged = merge_extra_headers(existing, updates, ["X-Remove-Me"])
+    assert merged.lookup("X-Api-Key") == .Some("secret-key-1")
+    assert merged.lookup("X-Tenant") == .Some("globex")
+    assert merged.lookup("X-Remove-Me") is .None
+    assert merged.lookup("X-New-Header") == .Some("new-value")
+    assert merged.lookup("X-New-Empty") is .None
+
+    let omit_updates: Map<str, str> = Map.new()
+    omit_updates.insert("X-Tenant", "initech")
+    let merged_omitted = merge_extra_headers(existing, omit_updates, [])
+    assert merged_omitted.lookup("X-Api-Key") == .Some("secret-key-1")
+    assert merged_omitted.lookup("X-Tenant") == .Some("initech")
+    assert merged_omitted.lookup("X-Remove-Me") == .Some("old")
+
+    let ci_updates: Map<str, str> = Map.new()
+    ci_updates.insert("x-api-key", "")
+    ci_updates.insert("x-tenant", "umbrella")
+    let merged_ci = merge_extra_headers(existing, ci_updates, [])
+    assert merged_ci.lookup("X-Api-Key") == .Some("secret-key-1")
+    assert merged_ci.lookup("X-Tenant") == .Some("umbrella")
+    assert merged_ci.lookup("x-tenant") is .None
+
+    let removed_ci = merge_extra_headers(existing, Map.new(), ["x-api-key"])
+    assert removed_ci.lookup("X-Api-Key") is .None
+}
+
+test "opencode_oauth OIDC issuer mismatch, loopback-only http, and safe error mapping" {
+    assert is_allowed_oauth_endpoint_url("https://idp.example.com/oauth/token")
+    assert is_allowed_oauth_endpoint_url("http://127.0.0.1:8080/token")
+    assert is_allowed_oauth_endpoint_url("http://localhost:8080/token")
+    assert is_allowed_oauth_endpoint_url("http://[::1]:8080/token")
+    assert !is_allowed_oauth_endpoint_url("http://idp.example.com/token")
+    assert !is_allowed_oauth_endpoint_url("http://127.0.0.1.evil.example/token")
+    assert !is_allowed_oauth_endpoint_url("http://localhost.evil.example/token")
+    assert !is_allowed_oauth_endpoint_url("ftp://idp.example.com/token")
+
+    let mismatch_stub = http.ClientStubConfig {
+        routes: [
+            http.StubRoute {
+                method: .Some(.Get),
+                matcher: .Exact { path: "/.well-known/openid-configuration" },
+                reply: .Ok {
+                    status: 200u16,
+                    headers: http.ClientHeaders.new(),
+                    body: std.bytes.of_str("{\"issuer\":\"https://evil.example.com\",\"authorization_endpoint\":\"https://evil.example.com/auth\",\"token_endpoint\":\"https://evil.example.com/token\"}"),
+                },
+            },
+        ],
+        chunk_size: 0u64,
+        default_reply: .None,
+    }
+    provide { http.Client.Stub(move mismatch_stub) } {
+        let err_text = try {
+            let _ = discover_oidc_endpoints("https://idp.example.com", 5_000u64)?
+            "no-error"
+        } catch {
+            err => err.describe(),
+        }
+        assert err_text.contains("OIDC discovery issuer mismatch")
+    }
+
+    let loopback_stub = http.ClientStubConfig {
+        routes: [
+            http.StubRoute {
+                method: .Some(.Get),
+                matcher: .Exact { path: "/.well-known/openid-configuration" },
+                reply: .Ok {
+                    status: 200u16,
+                    headers: http.ClientHeaders.new(),
+                    body: std.bytes.of_str("{\"issuer\":\"http://127.0.0.1:8080\",\"authorization_endpoint\":\"http://127.0.0.1:8080/auth\",\"token_endpoint\":\"http://127.0.0.1:8080/token\"}"),
+                },
+            },
+        ],
+        chunk_size: 0u64,
+        default_reply: .None,
+    }
+    provide { http.Client.Stub(move loopback_stub) } {
+        let doc = try {
+            discover_oidc_endpoints("http://127.0.0.1:8080/", 5_000u64)?
+        } catch {
+            err => {
+                let _ = err.describe()
+                assert false
+                return
+            },
+        }
+        assert doc.token_endpoint == "http://127.0.0.1:8080/token"
+    }
+
+    let empty_stub = http.ClientStubConfig {
+        routes: [],
+        chunk_size: 0u64,
+        default_reply: .None,
+    }
+    provide { http.Client.Stub(move empty_stub) } {
+        let http_non_loopback = try {
+            let _ = discover_oidc_endpoints("http://idp.example.com", 5_000u64)?
+            false
+        } catch {
+            err => oaot_is_invalid_config(err),
+        }
+        assert http_non_loopback
+        assert http.ClientStubCtrl.request_count() == 0u64
+    }
+
+    let error_stub = http.ClientStubConfig {
+        routes: [
+            http.StubRoute {
+                method: .Some(.Post),
+                matcher: .Exact { path: "/oauth/token" },
+                reply: .Ok {
+                    status: 400u16,
+                    headers: http.ClientHeaders.new(),
+                    body: std.bytes.of_str("{\"error\":\"invalid_grant\",\"error_description\":\"super-secret-description-that-must-never-be-echoed\"}"),
+                },
+            },
+            http.StubRoute {
+                method: .Some(.Post),
+                matcher: .Exact { path: "/oauth/token/unknown" },
+                reply: .Ok {
+                    status: 500u16,
+                    headers: http.ClientHeaders.new(),
+                    body: std.bytes.of_str("{\"error\":\"weird_provider_code\",\"error_description\":\"raw-provider-detail\"}"),
+                },
+            },
+        ],
+        chunk_size: 0u64,
+        default_reply: .None,
+    }
+    provide { http.Client.Stub(move error_stub) } {
+        let invalid = try {
+            let _ = exchange_oauth_auth_code(
+                "https://idp.example.com/oauth/token",
+                "triage-client",
+                "super-secret",
+                "secret-code",
+                "https://triage.example.com/cb",
+                "verifier-secret",
+                5_000u64,
+            )?
+            "no-error"
+        } catch {
+            err => err.describe(),
+        }
+        assert invalid.contains("invalid_grant")
+        assert !invalid.contains("super-secret-description")
+        assert !invalid.contains("super-secret")
+
+        let unknown = try {
+            let _ = exchange_oauth_auth_code(
+                "https://idp.example.com/oauth/token/unknown",
+                "triage-client",
+                "super-secret",
+                "secret-code",
+                "https://triage.example.com/cb",
+                "verifier-secret",
+                5_000u64,
+            )?
+            "no-error"
+        } catch {
+            err => err.describe(),
+        }
+        assert unknown.contains("token_request_failed")
+        assert !unknown.contains("weird_provider_code")
+        assert !unknown.contains("raw-provider-detail")
+    }
+}

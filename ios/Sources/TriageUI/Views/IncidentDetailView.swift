@@ -4,14 +4,17 @@ import TriageKit
 public struct IncidentDetailView: View {
     private let incidentID: String
     @Bindable private var store: IncidentStore
+    @ViewState private var aiModel: IncidentAiModel
     @ViewState private var confirmingFalseAlarm: Incident?
     @ViewState private var confirmsEscalation = false
     @ViewState private var showsNote = false
+    @ViewState private var showsCopilot = false
     @ViewState private var openCamera: CameraInfo?
 
     public init(incidentID: String, store: IncidentStore) {
         self.incidentID = incidentID
         self.store = store
+        _aiModel = ViewState(initialValue: IncidentAiModel(incidentID: incidentID, api: store.api))
     }
 
     public var body: some View {
@@ -35,9 +38,21 @@ public struct IncidentDetailView: View {
         .inlineNavigationTitle(L("Incident"))
         .triageNavigationBarVisibility(.visible)
         .task(id: incidentID) {
+            if aiModel.incidentID != incidentID {
+                aiModel = IncidentAiModel(incidentID: incidentID, api: store.api)
+            }
             async let profiles: Void = store.loadProfiles()
+            async let ai: Void = aiModel.load()
             await store.loadContext(incidentID)
             await profiles
+            await ai
+        }
+        .task(id: incidentID) {
+            for await event in store.aiEvents(for: incidentID) {
+                if aiModel.apply(event) {
+                    await aiModel.load()
+                }
+            }
         }
     }
 
@@ -47,6 +62,12 @@ public struct IncidentDetailView: View {
                 header(incident)
                 if let error = store.actionError { Notice(message: error) }
                 if let error = store.contextErrors[incidentID] { Notice(message: error, symbol: "wifi.exclamationmark") }
+                if aiModel.isVisible {
+                    VStack(spacing: 12) {
+                        IncidentAiApprovalsBanner(model: aiModel)
+                        IncidentAiBriefCard(model: aiModel) { showsCopilot = true }
+                    }
+                }
                 if let context {
                     EscalationCard(
                         incident: incident, run: context.run, profiles: store.profiles,
@@ -68,7 +89,12 @@ public struct IncidentDetailView: View {
             }
             .padding(TriageTheme.gutter)
         }
-        .refreshable { await store.loadContext(incidentID) }
+        .refreshable {
+            async let context: Void = store.loadContext(incidentID)
+            async let ai: Void = aiModel.load()
+            await context
+            await ai
+        }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             ActionBar(incident: incident, pending: store.pending[incidentID]) { action in
                 switch action {
@@ -90,6 +116,7 @@ public struct IncidentDetailView: View {
             Text(L("The next people on the escalation path are contacted immediately."))
         }
         .sheet(isPresented: $showsNote) { AddNoteSheet(incidentID: incidentID, store: store) }
+        .sheet(isPresented: $showsCopilot) { IncidentAiCopilotSheet(incident: incident, model: aiModel) }
         .fullScreen(item: $openCamera) { camera in
             CameraLiveView(incidentID: incidentID, initialCamera: camera, store: store)
         }

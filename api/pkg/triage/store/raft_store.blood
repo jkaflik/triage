@@ -81,6 +81,7 @@ pub enum RaftEntryApplyOutcome {
     Skipped,
     DuplicateIdempotency,
     OAuthCodeConsumed,
+    PreconditionFailed,
 }
 
 @derive(Copy, Eq, Show)
@@ -89,6 +90,7 @@ priv enum ApplyOutcome {
     Skipped,
     DuplicateIdempotency,
     OAuthCodeConsumed,
+    PreconditionFailed,
     NonContiguous { expected: u64, got: u64 },
 }
 
@@ -98,6 +100,13 @@ pub struct SharedIncidentContext {
     pub source_id: str,
     pub incident_ids: Vec<str> = [],
     pub state_json: str = "",
+    pub updated_at_ms: i64 = 0,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct IncidentAiGenerationRecord {
+    pub incident_id: str,
+    pub generation: i64 = 1,
     pub updated_at_ms: i64 = 0,
 }
 
@@ -114,7 +123,9 @@ pub struct TxnPlan {
     pub delivery_attempts: Vec<triage.core.DeliveryAttempt> = [],
     pub idempotency: Option<IdempotencyRecord> = .None,
     pub update_idempotency: Option<IdempotencyRecord> = .None,
+    pub update_idempotency_require_lease: Option<str> = .None,
     pub audit: Option<AuditEntry> = .None,
+    pub extra_audits: Vec<AuditEntry> = [],
     pub contact: Option<triage.core.Contact> = .None,
     pub contact_group: Option<triage.core.ContactGroup> = .None,
     pub device: Option<DeviceRecord> = .None,
@@ -128,6 +139,30 @@ pub struct TxnPlan {
     pub shared_incident_context: Option<SharedIncidentContext> = .None,
     pub destination: Option<DestinationRecord> = .None,
     pub user_profile: Option<UserProfileRecord> = .None,
+    pub ai_profile: Option<triage.core.AiProfile> = .None,
+    pub ai_profile_require_exists_id: Option<str> = .None,
+    pub ai_profile_expected_generation: Option<i64> = .None,
+    pub ai_profile_clear_other_defaults: bool = false,
+    pub ai_profile_invalidate_sessions: bool = false,
+    pub ai_profile_clear_oauth_tokens: bool = false,
+    pub ai_profile_oauth_token: Option<triage.core.AiProfileOAuthToken> = .None,
+    pub ai_profile_oauth_token_require_updated_at_ms: Option<i64> = .None,
+    pub ai_profile_oauth_token_require_refresh_token: Option<str> = .None,
+    pub ai_profile_oauth_state: Option<triage.core.AiProfileOAuthState> = .None,
+    pub ai_profile_oauth_state_consume: Option<str> = .None,
+    pub ai_profile_oauth_state_require_present: bool = false,
+    pub ai_profile_disconnect_oauth_id: Option<str> = .None,
+    pub ai_profile_mark_reauth_id: Option<str> = .None,
+    pub incident_require_exists_id: Option<str> = .None,
+    pub incident_ai_session: Option<triage.core.IncidentAiSession> = .None,
+    pub incident_ai_generation: Option<IncidentAiGenerationRecord> = .None,
+    pub incident_ai_generation_require_id: Option<str> = .None,
+    pub incident_ai_generation_expected: Option<i64> = .None,
+    pub ai_artifacts: Vec<triage.core.AiArtifact> = [],
+    pub ai_pending_approvals: Vec<triage.core.AiPendingApproval> = [],
+    pub ai_pending_approvals_expire_incident_id: Option<str> = .None,
+    pub idempotency_reserve: Option<IdempotencyRecord> = .None,
+    pub idempotency_release: Option<IdempotencyRecord> = .None,
     pub effect_fences: Vec<EffectFenceRecord> = [],
     pub effect_ledger: Vec<EffectLedgerRecord> = [],
     pub oauth_client: Option<OAuthClientRecord> = .None,
@@ -166,6 +201,13 @@ pub struct LogicalSnapshotPayload {
     pub source_states: Vec<SourceStateRecord> = [],
     pub destinations: Vec<DestinationRecord> = [],
     pub user_profiles: Vec<UserProfileRecord> = [],
+    pub ai_profiles: Vec<triage.core.AiProfile> = [],
+    pub ai_profile_oauth_tokens: Vec<triage.core.AiProfileOAuthToken> = [],
+    pub ai_profile_oauth_states: Vec<triage.core.AiProfileOAuthState> = [],
+    pub incident_ai_sessions: Vec<triage.core.IncidentAiSession> = [],
+    pub incident_ai_generations: Vec<IncidentAiGenerationRecord> = [],
+    pub ai_artifacts: Vec<triage.core.AiArtifact> = [],
+    pub ai_pending_approvals: Vec<triage.core.AiPendingApproval> = [],
     pub idempotency_keys: Vec<IdempotencyRecord> = [],
     pub audit_log: Vec<AuditEntry> = [],
     pub effect_fences: Vec<EffectFenceRecord> = [],
@@ -392,7 +434,7 @@ pub fn Store.mark_raft_applied_index(mut store: Store, idx: u64) needs { std.sys
         e => fail Error.Db(bsqlite.error_text(e)),
     }
     match outcome {
-        .Applied | .Skipped | .DuplicateIdempotency | .OAuthCodeConsumed => {},
+        .Applied | .Skipped | .DuplicateIdempotency | .OAuthCodeConsumed | .PreconditionFailed => {},
         .NonContiguous { expected, got } => {
             fail Error.Conflict("non-contiguous raft apply: expected ${expected}, got ${got}")
         },
@@ -548,9 +590,13 @@ priv fn upsert_message_template_tx(mut tx: bsqlite.Database, t: triage.core.Mess
 }
 
 priv fn upsert_escalation_path_tx(mut tx: bsqlite.Database, path: triage.core.EscalationPath, now_ms: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let ai_cfg_json: Option<str> = match path.ai_config {
+        .Some(cfg) => .Some(std.json.encode(cfg)),
+        .None => .None,
+    }
     let _ = tx.exec_params(
-        "INSERT INTO escalation_paths (id, name, description, updated_at_ms) VALUES (?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET name = excluded.name, description = excluded.description, updated_at_ms = excluded.updated_at_ms",
-        [val_text(path.id), val_text(path.name), val_text(path.description), val_i64(now_ms)],
+        "INSERT INTO escalation_paths (id, name, description, ai_config_json, updated_at_ms) VALUES (?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET name = excluded.name, description = excluded.description, ai_config_json = excluded.ai_config_json, updated_at_ms = excluded.updated_at_ms",
+        [val_text(path.id), val_text(path.name), val_text(path.description), val_opt_text(ai_cfg_json), val_i64(now_ms)],
     )?
     let _ = tx.exec_params(
         "DELETE FROM escalation_steps WHERE escalation_path_id = ?",
@@ -684,6 +730,154 @@ priv fn upsert_user_profile_tx(mut tx: bsqlite.Database, rec: UserProfileRecord)
             val_text(rec.display_name),
             val_text(rec.avatar_data_url),
             val_i64(rec.updated_at_ms),
+        ],
+    )?
+}
+
+priv fn upsert_ai_profile_tx(mut tx: bsqlite.Database, p: triage.core.AiProfile) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let oauth_json = std.json.encode(p.oauth_config)
+    let headers_json = std.json.encode(p.extra_headers)
+    let _ = tx.exec_params(
+        "INSERT INTO ai_profiles (
+            id, name, is_default, enabled, base_url, auth_mode, auth_secret,
+            oauth_config_json, extra_headers_json, auth_status, default_agent, default_model,
+            location_directory, allow_media_evidence, permission_policy, timeout_ms,
+            credential_generation, created_at_ms, updated_at_ms
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+            name = excluded.name,
+            is_default = excluded.is_default,
+            enabled = excluded.enabled,
+            base_url = excluded.base_url,
+            auth_mode = excluded.auth_mode,
+            auth_secret = excluded.auth_secret,
+            oauth_config_json = excluded.oauth_config_json,
+            extra_headers_json = excluded.extra_headers_json,
+            auth_status = excluded.auth_status,
+            default_agent = excluded.default_agent,
+            default_model = excluded.default_model,
+            location_directory = excluded.location_directory,
+            allow_media_evidence = excluded.allow_media_evidence,
+            permission_policy = excluded.permission_policy,
+            timeout_ms = excluded.timeout_ms,
+            credential_generation = excluded.credential_generation,
+            updated_at_ms = excluded.updated_at_ms",
+        [
+            val_text(p.id),
+            val_text(p.name),
+            val_bool(p.is_default),
+            val_bool(p.enabled),
+            val_text(p.base_url),
+            val_text(p.auth_mode.as_str()),
+            val_text(p.auth_secret),
+            val_text(oauth_json),
+            val_text(headers_json),
+            val_text(p.auth_status.as_str()),
+            val_text(p.default_agent),
+            val_text(p.default_model),
+            val_text(p.location_directory),
+            val_bool(p.allow_media_evidence),
+            val_text(p.permission_policy.as_str()),
+            val_i64(p.timeout_ms.to_i64()),
+            val_i64(p.credential_generation),
+            val_i64(p.created_at_ms),
+            val_i64(p.updated_at_ms),
+        ],
+    )?
+}
+
+priv fn upsert_ai_profile_oauth_token_tx(mut tx: bsqlite.Database, tok: triage.core.AiProfileOAuthToken) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = tx.exec_params(
+        "INSERT INTO ai_profile_oauth_tokens (profile_id, access_token, id_token, refresh_token, token_type, expires_at_ms, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(profile_id) DO UPDATE SET access_token = excluded.access_token, id_token = excluded.id_token, refresh_token = excluded.refresh_token, token_type = excluded.token_type, expires_at_ms = excluded.expires_at_ms, updated_at_ms = excluded.updated_at_ms",
+        [
+            val_text(tok.profile_id),
+            val_text(tok.access_token),
+            val_text(tok.id_token),
+            val_text(tok.refresh_token),
+            val_text(tok.token_type),
+            val_i64(tok.expires_at_ms),
+            val_i64(tok.updated_at_ms),
+        ],
+    )?
+}
+
+priv fn upsert_ai_profile_oauth_state_tx(mut tx: bsqlite.Database, st: triage.core.AiProfileOAuthState) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = tx.exec_params(
+        "INSERT OR REPLACE INTO ai_profile_oauth_states (state, profile_id, code_verifier, redirect_uri, created_by, expires_at_ms) VALUES (?, ?, ?, ?, ?, ?)",
+        [
+            val_text(st.state),
+            val_text(st.profile_id),
+            val_text(st.code_verifier),
+            val_text(st.redirect_uri),
+            val_text(st.created_by),
+            val_i64(st.expires_at_ms),
+        ],
+    )?
+}
+
+priv fn upsert_incident_ai_session_tx(mut tx: bsqlite.Database, s: triage.core.IncidentAiSession) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = tx.exec_params(
+        "INSERT INTO incident_ai_sessions (incident_id, ai_profile_id, opencode_session_id, status, last_error, session_generation, security_fingerprint, created_at_ms, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(incident_id) DO UPDATE SET ai_profile_id = excluded.ai_profile_id, opencode_session_id = excluded.opencode_session_id, status = excluded.status, last_error = excluded.last_error, session_generation = excluded.session_generation, security_fingerprint = excluded.security_fingerprint, updated_at_ms = excluded.updated_at_ms",
+        [
+            val_text(s.incident_id),
+            val_text(s.ai_profile_id),
+            val_text(s.opencode_session_id),
+            val_text(s.status.as_str()),
+            val_text(s.last_error),
+            val_i64(s.session_generation),
+            val_text(s.security_fingerprint),
+            val_i64(s.created_at_ms),
+            val_i64(s.updated_at_ms),
+        ],
+    )?
+}
+
+priv fn upsert_incident_ai_generation_tx(mut tx: bsqlite.Database, g: IncidentAiGenerationRecord) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = tx.exec_params(
+        "INSERT INTO incident_ai_generations (incident_id, generation, updated_at_ms) VALUES (?, ?, ?)
+         ON CONFLICT(incident_id) DO UPDATE SET generation = CASE WHEN excluded.generation > incident_ai_generations.generation THEN excluded.generation ELSE incident_ai_generations.generation END, updated_at_ms = excluded.updated_at_ms",
+        [val_text(g.incident_id), val_i64(g.generation), val_i64(g.updated_at_ms)],
+    )?
+}
+
+priv fn upsert_ai_artifact_tx(mut tx: bsqlite.Database, a: triage.core.AiArtifact) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = tx.exec_params(
+        "INSERT INTO ai_artifacts (id, incident_id, kind, status, content_markdown, structured_json, opencode_session_id, error, created_at_ms, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET status = excluded.status, content_markdown = excluded.content_markdown, structured_json = excluded.structured_json, opencode_session_id = excluded.opencode_session_id, error = excluded.error, updated_at_ms = excluded.updated_at_ms",
+        [
+            val_text(a.id),
+            val_text(a.incident_id),
+            val_text(a.kind.as_str()),
+            val_text(a.status.as_str()),
+            val_text(a.content_markdown),
+            val_text(a.structured_json),
+            val_text(a.opencode_session_id),
+            val_text(a.error),
+            val_i64(a.created_at_ms),
+            val_i64(a.updated_at_ms),
+        ],
+    )?
+}
+
+priv fn upsert_ai_pending_approval_tx(mut tx: bsqlite.Database, ap: triage.core.AiPendingApproval) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = tx.exec_params(
+        "INSERT INTO ai_pending_approvals (id, incident_id, opencode_session_id, opencode_request_id, kind, title, detail_json, status, resolved_by, resolution_json, created_at_ms, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET status = excluded.status, resolved_by = excluded.resolved_by, resolution_json = excluded.resolution_json, updated_at_ms = excluded.updated_at_ms",
+        [
+            val_text(ap.id),
+            val_text(ap.incident_id),
+            val_text(ap.opencode_session_id),
+            val_text(ap.opencode_request_id),
+            val_text(ap.kind.as_str()),
+            val_text(ap.title),
+            val_text(ap.detail_json),
+            val_text(ap.status.as_str()),
+            val_text(ap.resolved_by),
+            val_text(ap.resolution_json),
+            val_i64(ap.created_at_ms),
+            val_i64(ap.updated_at_ms),
         ],
     )?
 }
@@ -878,6 +1072,41 @@ priv fn tx_idempotency_exists(
     !rows.is_empty()
 }
 
+priv fn release_in_flight_idempotency_tx(
+    mut tx: bsqlite.Database,
+    rel: IdempotencyRecord,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if rel.response_json.is_empty() {
+        let _ = tx.exec_params(
+            "DELETE FROM idempotency_keys WHERE actor = ? AND operation_id = ? AND key = ? AND request_hash = ? AND status_code = 0",
+            [val_text(rel.actor), val_text(rel.operation_id), val_text(rel.key), val_text(rel.request_hash)],
+        )?
+    } else {
+        let _ = tx.exec_params(
+            "DELETE FROM idempotency_keys WHERE actor = ? AND operation_id = ? AND key = ? AND request_hash = ? AND status_code = 0 AND response_json = ?",
+            [val_text(rel.actor), val_text(rel.operation_id), val_text(rel.key), val_text(rel.request_hash), val_text(rel.response_json)],
+        )?
+    }
+}
+
+/// Deterministically rejects a stale AI mutation without mutating domain state, while still
+/// releasing this request's in-flight idempotency reservation (if attached) so clients can
+/// retry immediately instead of waiting for stale-reservation reclamation.
+priv fn finish_precondition_failed(
+    mut tx: bsqlite.Database,
+    idx: u64,
+    release: Option<IdempotencyRecord>,
+) -> ApplyOutcome needs { std.sys.Fs } fails { bsqlite.Error } {
+    if release is .Some(rel) {
+        release_in_flight_idempotency_tx(mut tx, rel)?
+    }
+    let _ = tx.exec_params(
+        "INSERT INTO raft_meta (id, applied_index) VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET applied_index = excluded.applied_index",
+        [val_i64(idx.to_i64())],
+    )?
+    ApplyOutcome.PreconditionFailed
+}
+
 priv fn apply_plan_in_tx(mut tx: bsqlite.Database, idx: u64, plan: TxnPlan) -> ApplyOutcome needs { std.sys.Fs } fails { bsqlite.Error } {
     let applied = tx_applied_index(mut tx)?
     if idx.to_i64() <= applied {
@@ -918,6 +1147,134 @@ priv fn apply_plan_in_tx(mut tx: bsqlite.Database, idx: u64, plan: TxnPlan) -> A
         return ApplyOutcome.DuplicateIdempotency
     }
 
+    // Deterministic AI preconditions: reject stale AI mutations against deleted or rotated
+    // profiles/incidents (or already-consumed OAuth states) without mutating domain state or faulting Raft.
+    if plan.incident_require_exists_id.clone() is .Some(req_iid) {
+        if !req_iid.trim().is_empty() {
+            let i_rows = tx.query_params(
+                "SELECT 1 FROM incidents WHERE id = ?",
+                [val_text(req_iid)],
+            )?
+            if i_rows.is_empty() {
+                return finish_precondition_failed(mut tx, idx, plan.idempotency_release.clone())?
+            }
+        }
+    }
+    if plan.ai_profile_require_exists_id.clone() is .Some(req_pid) {
+        let p_rows = tx.query_params(
+            "SELECT credential_generation FROM ai_profiles WHERE id = ?",
+            [val_text(req_pid)],
+        )?
+        let ok = if p_rows.is_empty() {
+            false
+        } else {
+            match plan.ai_profile_expected_generation {
+                .Some(exp_gen) => cell_i64(p_rows, 0u64, 0u64) == exp_gen,
+                .None => true,
+            }
+        }
+        if !ok {
+            return finish_precondition_failed(mut tx, idx, plan.idempotency_release.clone())?
+        }
+    }
+    if plan.ai_profile_oauth_token_require_updated_at_ms.clone() is .Some(exp_updated_at) {
+        let token_pid: str = match plan.ai_profile_oauth_token.clone() {
+            .Some(tok) => tok.profile_id.clone(),
+            .None => match plan.ai_profile.clone() {
+                .Some(prof) => prof.id.clone(),
+                .None => match plan.ai_profile_require_exists_id.clone() {
+                    .Some(id) => id,
+                    .None => "",
+                },
+            },
+        }
+        if !token_pid.trim().is_empty() {
+            let t_rows = tx.query_params(
+                "SELECT updated_at_ms, refresh_token FROM ai_profile_oauth_tokens WHERE profile_id = ?",
+                [val_text(token_pid)],
+            )?
+            let exp_refresh = match plan.ai_profile_oauth_token_require_refresh_token.clone() {
+                .Some(r) => r,
+                .None => "",
+            }
+            let token_ok = if t_rows.is_empty() {
+                exp_updated_at == 0 && exp_refresh.is_empty()
+            } else {
+                cell_i64(t_rows, 0u64, 0u64) == exp_updated_at
+                    && cell_str(t_rows, 0u64, 1u64) == exp_refresh
+            }
+            if !token_ok {
+                return finish_precondition_failed(mut tx, idx, plan.idempotency_release.clone())?
+            }
+        }
+    }
+    if plan.ai_profile_oauth_state_require_present {
+        if plan.ai_profile_oauth_state_consume.clone() is .Some(st_key) {
+            let deleted_rows = tx.exec_params(
+                "DELETE FROM ai_profile_oauth_states WHERE state = ? AND expires_at_ms > ?",
+                [val_text(st_key), val_i64(now_ms)],
+            )?
+            if deleted_rows == 0 {
+                return finish_precondition_failed(mut tx, idx, plan.idempotency_release.clone())?
+            }
+        }
+    }
+    if plan.incident_ai_generation_require_id.clone() is .Some(req_iid) {
+        let g_rows = tx.query_params(
+            "SELECT generation FROM incident_ai_generations WHERE incident_id = ?",
+            [val_text(req_iid)],
+        )?
+        let cur_gen = if g_rows.is_empty() {
+            1
+        } else {
+            cell_i64(g_rows, 0u64, 0u64)
+        }
+        let expected_gen = match plan.incident_ai_generation_expected {
+            .Some(g) => g,
+            .None => cur_gen,
+        }
+        if cur_gen != expected_gen {
+            return finish_precondition_failed(mut tx, idx, plan.idempotency_release.clone())?
+        }
+    }
+    if plan.idempotency_reserve.clone() is .Some(res_idem) {
+        let stale_cutoff = now_ms - 600_000
+        let r_rows = tx.query_params(
+            "SELECT request_hash, status_code, created_at_ms FROM idempotency_keys WHERE actor = ? AND operation_id = ? AND key = ?",
+            [val_text(res_idem.actor.clone()), val_text(res_idem.operation_id.clone()), val_text(res_idem.key.clone())],
+        )?
+        let can_reserve = if r_rows.is_empty() {
+            true
+        } else {
+            let ex_hash = cell_str(r_rows, 0u64, 0u64)
+            let ex_status = cell_i64(r_rows, 0u64, 1u64)
+            let ex_created = cell_i64(r_rows, 0u64, 2u64)
+            ex_hash == res_idem.request_hash && ex_status == 0 && ex_created <= stale_cutoff
+        }
+        if !can_reserve {
+            return finish_precondition_failed(mut tx, idx, plan.idempotency_release.clone())?
+        }
+        replace_idempotency_tx(mut tx, IdempotencyRecord {
+            status_code: 0,
+            created_at_ms: now_ms,
+            ..res_idem
+        })?
+    }
+    if plan.update_idempotency.clone() is .Some(upd_idem) {
+        if plan.update_idempotency_require_lease.clone() is .Some(req_lease) {
+            let idem_rows = tx.query_params(
+                "SELECT status_code, response_json FROM idempotency_keys WHERE actor = ? AND operation_id = ? AND key = ?",
+                [val_text(upd_idem.actor.clone()), val_text(upd_idem.operation_id.clone()), val_text(upd_idem.key.clone())],
+            )?
+            let lease_ok = !idem_rows.is_empty()
+                && cell_i64(idem_rows, 0u64, 0u64) == 0
+                && cell_str(idem_rows, 0u64, 1u64) == req_lease
+            if !lease_ok {
+                return finish_precondition_failed(mut tx, idx, plan.idempotency_release.clone())?
+            }
+        }
+    }
+
     if plan.incident.clone() is .Some(inc) {
         upsert_incident_tx(mut tx, inc)?
     }
@@ -927,7 +1284,13 @@ priv fn apply_plan_in_tx(mut tx: bsqlite.Database, idx: u64, plan: TxnPlan) -> A
     }
     for i in 0..plan.incident_events.len() {
         let ev = plan.incident_events[i].clone()
-        insert_event_or_ignore_tx(mut tx, ev)?
+        let has_inc = !tx.query_params(
+            "SELECT 1 FROM incidents WHERE id = ?",
+            [val_text(ev.incident_id.clone())],
+        )?.is_empty()
+        if has_inc {
+            insert_event_or_ignore_tx(mut tx, ev)?
+        }
     }
     if plan.escalation_run.clone() is .Some(run) {
         let allow_run_upsert = true
@@ -969,6 +1332,10 @@ priv fn apply_plan_in_tx(mut tx: bsqlite.Database, idx: u64, plan: TxnPlan) -> A
         insert_idempotency_or_ignore_tx(mut tx, idem)?
     }
     if plan.audit.clone() is .Some(a) {
+        insert_audit_or_ignore_tx(mut tx, a)?
+    }
+    for i in 0..plan.extra_audits.len() {
+        let a = plan.extra_audits[i].clone()
         insert_audit_or_ignore_tx(mut tx, a)?
     }
     if plan.contact.clone() is .Some(c) {
@@ -1025,6 +1392,119 @@ priv fn apply_plan_in_tx(mut tx: bsqlite.Database, idx: u64, plan: TxnPlan) -> A
     }
     if plan.user_profile.clone() is .Some(profile) {
         upsert_user_profile_tx(mut tx, profile)?
+    }
+    if plan.ai_profile.clone() is .Some(prof) {
+        if plan.ai_profile_clear_other_defaults && prof.is_default {
+            let _ = tx.exec_params(
+                "UPDATE ai_profiles SET is_default = 0 WHERE id != ?",
+                [val_text(prof.id.clone())],
+            )?
+        }
+        upsert_ai_profile_tx(mut tx, prof.clone())?
+        if plan.ai_profile_clear_oauth_tokens {
+            let _ = tx.exec_params(
+                "DELETE FROM ai_profile_oauth_tokens WHERE profile_id = ?",
+                [val_text(prof.id.clone())],
+            )?
+            let _ = tx.exec_params(
+                "DELETE FROM ai_profile_oauth_states WHERE profile_id = ?",
+                [val_text(prof.id.clone())],
+            )?
+        }
+        if plan.ai_profile_invalidate_sessions {
+            invalidate_ai_sessions_for_profile_tx(mut tx, prof.id, now_ms)?
+        }
+    }
+    if plan.ai_profile_disconnect_oauth_id.clone() is .Some(pid) {
+        let _ = tx.exec_params(
+            "DELETE FROM ai_profile_oauth_tokens WHERE profile_id = ?",
+            [val_text(pid.clone())],
+        )?
+        let _ = tx.exec_params(
+            "DELETE FROM ai_profile_oauth_states WHERE profile_id = ?",
+            [val_text(pid.clone())],
+        )?
+        let _ = tx.exec_params(
+            "UPDATE ai_profiles SET auth_status = ?, credential_generation = credential_generation + 1, updated_at_ms = ? WHERE id = ?",
+            [val_text("pending_oauth"), val_i64(now_ms), val_text(pid.clone())],
+        )?
+        invalidate_ai_sessions_for_profile_tx(mut tx, pid, now_ms)?
+    }
+    if plan.ai_profile_mark_reauth_id.clone() is .Some(pid) {
+        let _ = tx.exec_params(
+            "UPDATE ai_profiles SET auth_status = ?, updated_at_ms = ? WHERE id = ?",
+            [val_text("reauth_required"), val_i64(now_ms), val_text(pid)],
+        )?
+    }
+    if plan.ai_profile_oauth_token.clone() is .Some(tok) {
+        let has_prof = !tx.query_params(
+            "SELECT 1 FROM ai_profiles WHERE id = ?",
+            [val_text(tok.profile_id.clone())],
+        )?.is_empty()
+        if has_prof {
+            upsert_ai_profile_oauth_token_tx(mut tx, tok)?
+        }
+    }
+    if plan.ai_profile_oauth_state.clone() is .Some(st) {
+        let has_prof = !tx.query_params(
+            "SELECT 1 FROM ai_profiles WHERE id = ?",
+            [val_text(st.profile_id.clone())],
+        )?.is_empty()
+        if has_prof {
+            upsert_ai_profile_oauth_state_tx(mut tx, st)?
+        }
+    }
+    if !plan.ai_profile_oauth_state_require_present {
+        if plan.ai_profile_oauth_state_consume.clone() is .Some(st_key) {
+            let _ = tx.exec_params(
+                "DELETE FROM ai_profile_oauth_states WHERE state = ?",
+                [val_text(st_key)],
+            )?
+        }
+    }
+    if plan.incident_ai_generation.clone() is .Some(gen) {
+        let has_inc = !tx.query_params(
+            "SELECT 1 FROM incidents WHERE id = ?",
+            [val_text(gen.incident_id.clone())],
+        )?.is_empty()
+        if has_inc {
+            upsert_incident_ai_generation_tx(mut tx, gen)?
+        }
+    }
+    if plan.incident_ai_session.clone() is .Some(sess) {
+        let has_inc = !tx.query_params(
+            "SELECT 1 FROM incidents WHERE id = ?",
+            [val_text(sess.incident_id.clone())],
+        )?.is_empty()
+        if has_inc {
+            upsert_incident_ai_session_tx(mut tx, sess)?
+        }
+    }
+    for i in 0..plan.ai_artifacts.len() {
+        let art = plan.ai_artifacts[i].clone()
+        let has_inc = !tx.query_params(
+            "SELECT 1 FROM incidents WHERE id = ?",
+            [val_text(art.incident_id.clone())],
+        )?.is_empty()
+        if has_inc {
+            upsert_ai_artifact_tx(mut tx, art)?
+        }
+    }
+    if plan.ai_pending_approvals_expire_incident_id.clone() is .Some(inc_id) {
+        let _ = tx.exec_params(
+            "UPDATE ai_pending_approvals SET status = 'expired', updated_at_ms = ? WHERE incident_id = ? AND status = 'pending'",
+            [val_i64(now_ms), val_text(inc_id)],
+        )?
+    }
+    for i in 0..plan.ai_pending_approvals.len() {
+        let ap = plan.ai_pending_approvals[i].clone()
+        let has_inc = !tx.query_params(
+            "SELECT 1 FROM incidents WHERE id = ?",
+            [val_text(ap.incident_id.clone())],
+        )?.is_empty()
+        if has_inc {
+            upsert_ai_pending_approval_tx(mut tx, ap)?
+        }
     }
     for i in 0..plan.effect_fences.len() {
         let fence = plan.effect_fences[i].clone()
@@ -1090,6 +1570,15 @@ priv fn apply_plan_in_tx(mut tx: bsqlite.Database, idx: u64, plan: TxnPlan) -> A
                 let _ = tx.exec_params("DELETE FROM routing_rules WHERE id = ?", [val_text(id)])?
             } else if entity == "destination" {
                 let _ = tx.exec_params("DELETE FROM destinations WHERE id = ?", [val_text(id)])?
+            } else if entity == "ai_profile" {
+                invalidate_ai_sessions_for_profile_tx(mut tx, id.clone(), now_ms)?
+                let _ = tx.exec_params("DELETE FROM ai_profiles WHERE id = ?", [val_text(id)])?
+            } else if entity == "incident_ai_session" {
+                let _ = tx.exec_params("DELETE FROM incident_ai_sessions WHERE incident_id = ?", [val_text(id)])?
+            } else if entity == "ai_profile_oauth_token" {
+                let _ = tx.exec_params("DELETE FROM ai_profile_oauth_tokens WHERE profile_id = ?", [val_text(id)])?
+            } else if entity == "ai_profile_oauth_state" {
+                let _ = tx.exec_params("DELETE FROM ai_profile_oauth_states WHERE state = ?", [val_text(id)])?
             } else if entity == "oauth_client" {
                 let _ = tx.exec_params("DELETE FROM oauth_clients WHERE client_id = ?", [val_text(id)])?
             } else if entity == "oauth_auth_code" {
@@ -1185,6 +1674,19 @@ priv fn apply_plan_in_tx(mut tx: bsqlite.Database, idx: u64, plan: TxnPlan) -> A
     if plan.update_idempotency.clone() is .Some(idem) {
         replace_idempotency_tx(mut tx, idem)?
     }
+    if plan.idempotency_release.clone() is .Some(rel) {
+        if rel.response_json.is_empty() {
+            let _ = tx.exec_params(
+                "DELETE FROM idempotency_keys WHERE actor = ? AND operation_id = ? AND key = ? AND request_hash = ? AND status_code = 0",
+                [val_text(rel.actor), val_text(rel.operation_id), val_text(rel.key), val_text(rel.request_hash)],
+            )?
+        } else {
+            let _ = tx.exec_params(
+                "DELETE FROM idempotency_keys WHERE actor = ? AND operation_id = ? AND key = ? AND request_hash = ? AND status_code = 0 AND response_json = ?",
+                [val_text(rel.actor), val_text(rel.operation_id), val_text(rel.key), val_text(rel.request_hash), val_text(rel.response_json)],
+            )?
+        }
+    }
 
     let _ = tx.exec_params(
         "INSERT INTO raft_meta (id, applied_index) VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET applied_index = excluded.applied_index",
@@ -1213,6 +1715,7 @@ pub fn Store.apply_raft_entry_outcome(
         .Skipped => RaftEntryApplyOutcome.Skipped,
         .DuplicateIdempotency => RaftEntryApplyOutcome.DuplicateIdempotency,
         .OAuthCodeConsumed => RaftEntryApplyOutcome.OAuthCodeConsumed,
+        .PreconditionFailed => RaftEntryApplyOutcome.PreconditionFailed,
         .NonContiguous { expected, got } => {
             fail Error.Conflict("non-contiguous raft apply: expected ${expected}, got ${got}")
         },
@@ -1221,7 +1724,7 @@ pub fn Store.apply_raft_entry_outcome(
 
 pub fn Store.apply_raft_entry(mut store: Store, idx: u64, plan: TxnPlan) -> bool needs { std.sys.Fs } fails { Error } {
     match store.apply_raft_entry_outcome(idx, plan)? {
-        .Applied | .DuplicateIdempotency | .OAuthCodeConsumed => true,
+        .Applied | .DuplicateIdempotency | .OAuthCodeConsumed | .PreconditionFailed => true,
         .Skipped => false,
     }
 }
@@ -1396,18 +1899,25 @@ priv fn load_templates_for_snapshot(mut db: bsqlite.Database) -> Vec<triage.core
 priv fn load_paths_for_snapshot(mut db: bsqlite.Database) -> Vec<triage.core.EscalationPath> needs { std.sys.Fs } fails { Error } {
     let rows = query_sql(
         mut db,
-        "SELECT id, name, description FROM escalation_paths ORDER BY id ASC",
+        "SELECT id, name, description, ai_config_json FROM escalation_paths ORDER BY id ASC",
         [],
     )?
     let out: Vec<triage.core.EscalationPath> = []
     for i in 0..rows.len() {
         let pid = col_str(rows, i, 0u64)?
         let steps = load_escalation_steps(mut db, pid)?
+        let ai_config: Option<triage.core.EscalationAiConfig> = match col_opt_str(rows, i, 3u64) {
+            .Some(raw) => try { .Some(std.json.decode<triage.core.EscalationAiConfig>(raw)?) } catch {
+                std.json.Bad { .. } => fail Error.Decode("invalid ai_config_json"),
+            },
+            .None => .None,
+        }
         out.push(triage.core.EscalationPath {
             id: pid,
             name: col_str(rows, i, 1u64)?,
             description: col_str(rows, i, 2u64)?,
             steps,
+            ai_config,
         })
     }
     out
@@ -1766,6 +2276,116 @@ priv fn load_oauth_access_tokens_for_snapshot(mut db: bsqlite.Database) -> Vec<O
     out
 }
 
+priv fn load_ai_profiles_for_snapshot(mut db: bsqlite.Database) -> Vec<triage.core.AiProfile> needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(
+        mut db,
+        "SELECT ${AI_PROFILE_COLS} FROM ai_profiles ORDER BY id ASC",
+        [],
+    )?
+    let out: Vec<triage.core.AiProfile> = []
+    for i in 0..rows.len() {
+        out.push(decode_ai_profile_row(rows, i)?)
+    }
+    out
+}
+
+priv fn load_ai_profile_oauth_tokens_for_snapshot(mut db: bsqlite.Database) -> Vec<triage.core.AiProfileOAuthToken> needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(
+        mut db,
+        "SELECT ${AI_OAUTH_TOKEN_COLS} FROM ai_profile_oauth_tokens ORDER BY profile_id ASC",
+        [],
+    )?
+    let out: Vec<triage.core.AiProfileOAuthToken> = []
+    for i in 0..rows.len() {
+        out.push(triage.core.AiProfileOAuthToken {
+            profile_id: col_str(rows, i, 0u64)?,
+            access_token: col_str(rows, i, 1u64)?,
+            id_token: col_str(rows, i, 2u64)?,
+            refresh_token: col_str(rows, i, 3u64)?,
+            token_type: col_str(rows, i, 4u64)?,
+            expires_at_ms: col_i64_req(rows, i, 5u64)?,
+            updated_at_ms: col_i64_req(rows, i, 6u64)?,
+        })
+    }
+    out
+}
+
+priv fn load_ai_profile_oauth_states_for_snapshot(mut db: bsqlite.Database) -> Vec<triage.core.AiProfileOAuthState> needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(
+        mut db,
+        "SELECT state, profile_id, code_verifier, redirect_uri, created_by, expires_at_ms FROM ai_profile_oauth_states ORDER BY state ASC",
+        [],
+    )?
+    let out: Vec<triage.core.AiProfileOAuthState> = []
+    for i in 0..rows.len() {
+        out.push(triage.core.AiProfileOAuthState {
+            state: col_str(rows, i, 0u64)?,
+            profile_id: col_str(rows, i, 1u64)?,
+            code_verifier: col_str(rows, i, 2u64)?,
+            redirect_uri: col_str(rows, i, 3u64)?,
+            created_by: col_str(rows, i, 4u64)?,
+            expires_at_ms: col_i64_req(rows, i, 5u64)?,
+        })
+    }
+    out
+}
+
+priv fn load_incident_ai_sessions_for_snapshot(mut db: bsqlite.Database) -> Vec<triage.core.IncidentAiSession> needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(
+        mut db,
+        "SELECT ${INCIDENT_AI_SESSION_COLS} FROM incident_ai_sessions ORDER BY incident_id ASC",
+        [],
+    )?
+    let out: Vec<triage.core.IncidentAiSession> = []
+    for i in 0..rows.len() {
+        out.push(decode_incident_ai_session_row(rows, i)?)
+    }
+    out
+}
+
+priv fn load_incident_ai_generations_for_snapshot(mut db: bsqlite.Database) -> Vec<IncidentAiGenerationRecord> needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(
+        mut db,
+        "SELECT incident_id, generation, updated_at_ms FROM incident_ai_generations ORDER BY incident_id ASC",
+        [],
+    )?
+    let out: Vec<IncidentAiGenerationRecord> = []
+    for i in 0..rows.len() {
+        out.push(IncidentAiGenerationRecord {
+            incident_id: col_str(rows, i, 0u64)?,
+            generation: col_i64_req(rows, i, 1u64)?,
+            updated_at_ms: col_i64_req(rows, i, 2u64)?,
+        })
+    }
+    out
+}
+
+priv fn load_ai_artifacts_for_snapshot(mut db: bsqlite.Database) -> Vec<triage.core.AiArtifact> needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(
+        mut db,
+        "SELECT ${AI_ARTIFACT_COLS} FROM ai_artifacts ORDER BY id ASC",
+        [],
+    )?
+    let out: Vec<triage.core.AiArtifact> = []
+    for i in 0..rows.len() {
+        out.push(decode_ai_artifact_row(rows, i)?)
+    }
+    out
+}
+
+priv fn load_ai_pending_approvals_for_snapshot(mut db: bsqlite.Database) -> Vec<triage.core.AiPendingApproval> needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(
+        mut db,
+        "SELECT ${AI_PENDING_APPROVAL_COLS} FROM ai_pending_approvals ORDER BY id ASC",
+        [],
+    )?
+    let out: Vec<triage.core.AiPendingApproval> = []
+    for i in 0..rows.len() {
+        out.push(decode_ai_pending_approval_row(rows, i)?)
+    }
+    out
+}
+
 pub fn Store.export_logical_snapshot(
     mut store: Store,
     last_idx: u64,
@@ -1798,6 +2418,13 @@ pub fn Store.export_logical_snapshot(
     let source_states = load_source_states_for_snapshot(mut store.db)?
     let destinations = load_destinations_for_snapshot(mut store.db)?
     let user_profiles = load_profiles_for_snapshot(mut store.db)?
+    let ai_profiles = load_ai_profiles_for_snapshot(mut store.db)?
+    let ai_profile_oauth_tokens = load_ai_profile_oauth_tokens_for_snapshot(mut store.db)?
+    let ai_profile_oauth_states = load_ai_profile_oauth_states_for_snapshot(mut store.db)?
+    let incident_ai_sessions = load_incident_ai_sessions_for_snapshot(mut store.db)?
+    let incident_ai_generations = load_incident_ai_generations_for_snapshot(mut store.db)?
+    let ai_artifacts = load_ai_artifacts_for_snapshot(mut store.db)?
+    let ai_pending_approvals = load_ai_pending_approvals_for_snapshot(mut store.db)?
     let idempotency_keys = load_idempotency_for_snapshot(mut store.db)?
     let audit_log = load_audit_for_snapshot(mut store.db)?
     let effect_fences = load_effect_fences_for_snapshot(mut store.db)?
@@ -1823,6 +2450,13 @@ pub fn Store.export_logical_snapshot(
         source_states,
         destinations,
         user_profiles,
+        ai_profiles,
+        ai_profile_oauth_tokens,
+        ai_profile_oauth_states,
+        incident_ai_sessions,
+        incident_ai_generations,
+        ai_artifacts,
+        ai_pending_approvals,
         idempotency_keys,
         audit_log,
         effect_fences,
@@ -1884,6 +2518,13 @@ pub fn Store.install_logical_snapshot_checked(
     }
     try {
         store.db.transaction_immediate { mut tx =>
+            let _ = tx.exec("DELETE FROM ai_pending_approvals")?
+            let _ = tx.exec("DELETE FROM ai_artifacts")?
+            let _ = tx.exec("DELETE FROM incident_ai_generations")?
+            let _ = tx.exec("DELETE FROM incident_ai_sessions")?
+            let _ = tx.exec("DELETE FROM ai_profile_oauth_states")?
+            let _ = tx.exec("DELETE FROM ai_profile_oauth_tokens")?
+            let _ = tx.exec("DELETE FROM ai_profiles")?
             let _ = tx.exec("DELETE FROM delivery_attempts")?
             let _ = tx.exec("DELETE FROM escalation_runs")?
             let _ = tx.exec("DELETE FROM incident_events")?
@@ -1971,6 +2612,34 @@ pub fn Store.install_logical_snapshot_checked(
             for i in 0..payload.user_profiles.len() {
                 let profile = payload.user_profiles[i].clone()
                 upsert_user_profile_tx(mut tx, profile)?
+            }
+            for i in 0..payload.ai_profiles.len() {
+                let prof = payload.ai_profiles[i].clone()
+                upsert_ai_profile_tx(mut tx, prof)?
+            }
+            for i in 0..payload.ai_profile_oauth_tokens.len() {
+                let tok = payload.ai_profile_oauth_tokens[i].clone()
+                upsert_ai_profile_oauth_token_tx(mut tx, tok)?
+            }
+            for i in 0..payload.ai_profile_oauth_states.len() {
+                let st = payload.ai_profile_oauth_states[i].clone()
+                upsert_ai_profile_oauth_state_tx(mut tx, st)?
+            }
+            for i in 0..payload.incident_ai_sessions.len() {
+                let sess = payload.incident_ai_sessions[i].clone()
+                upsert_incident_ai_session_tx(mut tx, sess)?
+            }
+            for i in 0..payload.incident_ai_generations.len() {
+                let gen = payload.incident_ai_generations[i].clone()
+                upsert_incident_ai_generation_tx(mut tx, gen)?
+            }
+            for i in 0..payload.ai_artifacts.len() {
+                let art = payload.ai_artifacts[i].clone()
+                upsert_ai_artifact_tx(mut tx, art)?
+            }
+            for i in 0..payload.ai_pending_approvals.len() {
+                let ap = payload.ai_pending_approvals[i].clone()
+                upsert_ai_pending_approval_tx(mut tx, ap)?
             }
             for i in 0..payload.idempotency_keys.len() {
                 let rec = payload.idempotency_keys[i].clone()

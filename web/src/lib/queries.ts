@@ -6,6 +6,18 @@ import type { ApiClient, ConnectionState } from "./http";
 import { tStatic } from "./i18n";
 import { useApi, useCan, useConnection, type Scope } from "./session";
 import type {
+  AiArtifact,
+  AiConfigDraftResult,
+  AiCorrelateResult,
+  AiOAuthStartResult,
+  AiPendingApproval,
+  AiProfileAgentsOutput,
+  AiProfileModelsOutput,
+  AiProfilePairResult,
+  AiProfileTestResult,
+  AiProfileUpsertInput,
+  AiProfileView,
+  AiSimulatorScenarioResult,
   AuditEntry,
   ClickHouseIncidentContextResponse,
   ClickHouseSchemaResult,
@@ -20,6 +32,12 @@ import type {
   FrigateDiscoverResult,
   HardwareSmsStatus,
   Incident,
+  IncidentAiAbortResult,
+  IncidentAiBriefView,
+  IncidentAiPromptResult,
+  IncidentAiResetResult,
+  IncidentAiSession,
+  IncidentAiSessionView,
   IncidentDetail,
   IncidentEvent,
   MessageTemplate,
@@ -48,6 +66,12 @@ export const keys = {
     ["source-monitor", sourceType, sourceId, monitorId] as const,
   clickhouseIncident: (id: string, refresh: boolean) => ["incident-clickhouse", id, refresh] as const,
   clickHouseSchema: (sourceId: string, database = "") => ["clickhouse-schema", sourceId, database] as const,
+  aiProfiles: ["ai-profiles"] as const,
+  aiProfileAgents: (id: string) => ["ai-profile-agents", id] as const,
+  aiProfileModels: (id: string) => ["ai-profile-models", id] as const,
+  incidentAiBrief: (id: string) => ["incident-ai-brief", id] as const,
+  incidentAiSession: (id: string) => ["incident-ai-session", id] as const,
+  incidentAiApprovals: (id: string) => ["incident-ai-approvals", id] as const,
 };
 
 /** Event streams drop silently on some networks, so polling always runs, faster while disconnected. */
@@ -518,6 +542,686 @@ export function refreshIncident(queryClient: QueryClient, id: string) {
   void queryClient.invalidateQueries({ queryKey: ["incident-clickhouse", id] });
 }
 
+export function refreshIncidentAiBrief(queryClient: QueryClient, id: string) {
+  void queryClient.invalidateQueries({ queryKey: keys.incidentAiBrief(id) });
+  void queryClient.invalidateQueries({ queryKey: keys.incidentAiSession(id) });
+  void queryClient.invalidateQueries({ queryKey: keys.timeline(id) });
+}
+
+export function refreshIncidentAiApprovals(queryClient: QueryClient, id: string) {
+  void queryClient.invalidateQueries({ queryKey: keys.incidentAiApprovals(id) });
+  void queryClient.invalidateQueries({ queryKey: keys.incidentAiSession(id) });
+}
+
+// ---------------------------------------------------------------------------
+// BYO OpenCode AI delta pub/sub (live token streaming over SSE `/events`)
+// ---------------------------------------------------------------------------
+
+export interface AiMessageDeltaEvent {
+  incident_id: string;
+  session_id?: string;
+  opencode_session_id?: string;
+  session_generation?: number;
+  message_id?: string;
+  role?: string;
+  delta?: string;
+  text?: string;
+  done?: boolean;
+  created_at_ms?: number;
+  [key: string]: unknown;
+}
+
+interface AiSessionWatermark {
+  highestGen: number;
+  closedGen: number;
+  closedSessionIds: Set<string>;
+}
+
+const aiSessionWatermarks = new Map<string, AiSessionWatermark>();
+
+function getAiWatermark(incidentId: string): AiSessionWatermark {
+  let wm = aiSessionWatermarks.get(incidentId);
+  if (!wm) {
+    wm = { highestGen: 0, closedGen: 0, closedSessionIds: new Set() };
+    aiSessionWatermarks.set(incidentId, wm);
+  }
+  return wm;
+}
+
+/** Records a reset/closed tombstone for an incident AI session so delayed SSE status/delta events cannot resurrect it. */
+export function recordAiSessionClosed(incidentId: string, session?: IncidentAiSession | null) {
+  const wm = getAiWatermark(incidentId);
+  const gen = typeof session?.session_generation === "number" && session.session_generation > 0
+    ? session.session_generation
+    : 0;
+  wm.highestGen = Math.max(wm.highestGen, gen);
+  wm.closedGen = Math.max(wm.closedGen, gen, wm.highestGen);
+  const sid = (session?.opencode_session_id ?? "").trim();
+  if (sid) wm.closedSessionIds.add(sid);
+}
+
+/**
+ * Guards `ai.session.status` SSE transitions by `session_generation` and reset tombstones so
+ * delayed status events from a reset/superseded session can never restore an older session.
+ */
+export function aiSessionStatusShouldApply(
+  incidentId: string,
+  current: IncidentAiSession | null | undefined,
+  incoming: IncidentAiSession,
+): boolean {
+  const wm = getAiWatermark(incidentId);
+  const curGen = typeof current?.session_generation === "number" && current.session_generation > 0
+    ? current.session_generation
+    : 0;
+  const incGen = typeof incoming.session_generation === "number" && incoming.session_generation > 0
+    ? incoming.session_generation
+    : 0;
+  const incSid = (incoming.opencode_session_id ?? "").trim();
+  const curSid = (current?.opencode_session_id ?? "").trim();
+
+  if (curGen > 0) wm.highestGen = Math.max(wm.highestGen, curGen);
+  if (current?.status === "Closed") {
+    wm.closedGen = Math.max(wm.closedGen, curGen);
+    if (curSid) wm.closedSessionIds.add(curSid);
+  }
+
+  if (incGen > 0 && incGen < wm.highestGen) {
+    return false;
+  }
+  if (incoming.status !== "Closed") {
+    if (incGen > 0 && incGen <= wm.closedGen) {
+      return false;
+    }
+    if (incSid && wm.closedSessionIds.has(incSid)) {
+      return false;
+    }
+    if (current?.status === "Closed" && incGen === 0 && (!incSid || incSid === curSid)) {
+      return false;
+    }
+  }
+
+  if (incGen > 0) wm.highestGen = Math.max(wm.highestGen, incGen);
+  if (incoming.status === "Closed") {
+    wm.closedGen = Math.max(wm.closedGen, incGen || curGen);
+    if (incSid) wm.closedSessionIds.add(incSid);
+  }
+  return true;
+}
+
+/**
+ * Returns true only when an incoming `ai.message.delta` matches the active, non-closed
+ * incident AI session (both remote `session_id` and `session_generation` when present).
+ */
+export function aiDeltaMatchesSession(
+  session: IncidentAiSession | null | undefined,
+  event: AiMessageDeltaEvent,
+): boolean {
+  if (!session || session.status === "Closed") return false;
+  const activeSid = (session.opencode_session_id ?? "").trim();
+  const eventSid = (
+    (typeof event.session_id === "string" && event.session_id.trim()) ||
+    (typeof event.opencode_session_id === "string" && event.opencode_session_id.trim()) ||
+    ""
+  );
+  if (!activeSid || !eventSid || eventSid !== activeSid) return false;
+  if (
+    typeof event.session_generation === "number" &&
+    event.session_generation > 0 &&
+    typeof session.session_generation === "number" &&
+    session.session_generation > 0 &&
+    event.session_generation !== session.session_generation
+  ) {
+    return false;
+  }
+  return true;
+}
+
+export type AiMessageDeltaListener = (event: AiMessageDeltaEvent) => void;
+
+const aiDeltaListeners = new Map<string, Set<AiMessageDeltaListener>>();
+
+/** Subscribes to streamed `ai.message.delta` events for a single incident. Returns an unsubscribe function. */
+export function subscribeAiMessageDelta(incidentId: string, listener: AiMessageDeltaListener): () => void {
+  let set = aiDeltaListeners.get(incidentId);
+  if (!set) {
+    set = new Set();
+    aiDeltaListeners.set(incidentId, set);
+  }
+  set.add(listener);
+  return () => {
+    const current = aiDeltaListeners.get(incidentId);
+    if (!current) return;
+    current.delete(listener);
+    if (current.size === 0) aiDeltaListeners.delete(incidentId);
+  };
+}
+
+function emitAiMessageDelta(event: AiMessageDeltaEvent) {
+  const listeners = aiDeltaListeners.get(event.incident_id);
+  if (!listeners) return;
+  for (const listener of [...listeners]) {
+    listener(event);
+  }
+}
+
+function mergeAiDeltaIntoSession(
+  current: IncidentAiSessionView,
+  event: AiMessageDeltaEvent,
+): IncidentAiSessionView {
+  if (!aiDeltaMatchesSession(current.session, event)) return current;
+  const messageId = typeof event.message_id === "string" && event.message_id ? event.message_id : null;
+  const hasDelta = typeof event.delta === "string" && event.delta.length > 0;
+  const hasText = typeof event.text === "string";
+  if (!hasDelta && !hasText) return current;
+
+  const role = typeof event.role === "string" && event.role ? event.role : "assistant";
+  const createdAt = typeof event.created_at_ms === "number" ? event.created_at_ms : Date.now();
+  const messages = [...current.messages];
+
+  if (messageId) {
+    const idx = messages.findIndex((m) => m.id === messageId);
+    if (idx >= 0) {
+      const existing = messages[idx]!;
+      messages[idx] = {
+        ...existing,
+        role: event.role ? role : existing.role,
+        text: hasDelta ? existing.text + event.delta! : event.text!,
+      };
+      return { ...current, messages };
+    }
+    messages.push({
+      id: messageId,
+      role,
+      text: hasDelta ? event.delta! : event.text!,
+      created_at_ms: createdAt,
+    });
+    return { ...current, messages };
+  }
+
+  const last = messages[messages.length - 1];
+  if (last && last.id === "stream" && last.role === role) {
+    messages[messages.length - 1] = {
+      ...last,
+      text: hasDelta ? last.text + event.delta! : event.text!,
+    };
+    return { ...current, messages };
+  }
+
+  messages.push({
+    id: "stream",
+    role,
+    text: hasDelta ? event.delta! : event.text!,
+    created_at_ms: createdAt,
+  });
+  return { ...current, messages };
+}
+
+// ---------------------------------------------------------------------------
+// BYO OpenCode AI query hooks
+// ---------------------------------------------------------------------------
+
+/** Lists configured OpenCode AI profiles. Disabled without `config:read` or in demo mode. */
+export function useAiProfiles() {
+  const { client, demo } = useApi();
+  const canRead = useCan("config:read");
+  return useQuery({
+    queryKey: keys.aiProfiles,
+    queryFn: () => client.query<AiProfileView[]>("/api/ai/profiles"),
+    enabled: canRead && !demo,
+    retry: false,
+  });
+}
+
+/** Lists agents exposed by an OpenCode profile. Disabled without `config:read`, profileId, or in demo mode. */
+export function useAiProfileAgents(profileId: string | null) {
+  const { client, demo } = useApi();
+  const canRead = useCan("config:read");
+  const trimmed = profileId?.trim() ?? "";
+  return useQuery({
+    queryKey: keys.aiProfileAgents(trimmed),
+    queryFn: () => client.query<AiProfileAgentsOutput>(`/api/ai/profiles/${encodeURIComponent(trimmed)}/agents`),
+    enabled: canRead && !demo && Boolean(trimmed),
+    staleTime: 60_000,
+    retry: false,
+  });
+}
+
+/** Lists chat models exposed by an OpenCode profile. Disabled without `config:read`, profileId, or in demo mode. */
+export function useAiProfileModels(profileId: string | null) {
+  const { client, demo } = useApi();
+  const canRead = useCan("config:read");
+  const trimmed = profileId?.trim() ?? "";
+  return useQuery({
+    queryKey: keys.aiProfileModels(trimmed),
+    queryFn: () => client.query<AiProfileModelsOutput>(`/api/ai/profiles/${encodeURIComponent(trimmed)}/models`),
+    enabled: canRead && !demo && Boolean(trimmed),
+    staleTime: 60_000,
+    retry: false,
+  });
+}
+
+/** Loads the AI brief, snapshot analysis, and postmortem artifacts for an incident. */
+export function useIncidentAiBrief(incidentId: string) {
+  const { client, demo } = useApi();
+  const canRead = useCan("incidents:read");
+  const connection = useConnection();
+  return useQuery({
+    queryKey: keys.incidentAiBrief(incidentId),
+    queryFn: () => client.query<IncidentAiBriefView>(`/api/incidents/${encodeURIComponent(incidentId)}/ai/brief`),
+    enabled: canRead && !demo && Boolean(incidentId),
+    retry: false,
+    refetchInterval: pollEvery(connection),
+  });
+}
+
+/** Loads the interactive Incident Copilot session, message history, and pending approvals. */
+export function useIncidentAiSession(incidentId: string, enabled = true) {
+  const { client, demo } = useApi();
+  const canRead = useCan("incidents:read");
+  const connection = useConnection();
+  return useQuery({
+    queryKey: keys.incidentAiSession(incidentId),
+    queryFn: () => client.query<IncidentAiSessionView>(`/api/incidents/${encodeURIComponent(incidentId)}/ai/session`),
+    enabled: enabled && canRead && !demo && Boolean(incidentId),
+    retry: false,
+    refetchInterval: pollEvery(connection),
+  });
+}
+
+/** Lists pending and historical AI approvals/questions for an incident. */
+export function useIncidentAiApprovals(incidentId: string) {
+  const { client, demo } = useApi();
+  const canRead = useCan("incidents:read");
+  const connection = useConnection();
+  return useQuery({
+    queryKey: keys.incidentAiApprovals(incidentId),
+    queryFn: () => client.query<AiPendingApproval[]>(`/api/incidents/${encodeURIComponent(incidentId)}/ai/approvals`),
+    enabled: canRead && !demo && Boolean(incidentId),
+    retry: false,
+    refetchInterval: pollEvery(connection),
+  });
+}
+
+// ---------------------------------------------------------------------------
+// BYO OpenCode AI mutation hooks
+// ---------------------------------------------------------------------------
+
+export type AiProfileUpdateInput = AiProfileUpsertInput & { id: string };
+
+export interface AiProfilePairInput {
+  id: string;
+  code: string;
+}
+
+export interface AiOAuthStartInput {
+  id: string;
+  return_to?: string;
+}
+
+export interface IncidentAiBriefRefreshInput {
+  instructions?: string;
+}
+
+export interface IncidentAiAnalyzeSnapshotInput {
+  evidence_id?: string;
+  prompt?: string;
+}
+
+export interface IncidentAiPostmortemInput {
+  instructions?: string;
+}
+
+export interface IncidentAiPromptInput {
+  prompt: string;
+  ai_profile_id?: string;
+  agent?: string;
+  model?: string;
+}
+
+export interface IncidentAiApprovalRespondInput {
+  approval_id: string;
+  decision: "approve" | "approve_always" | "reject" | "answer";
+  reply?: string;
+  answers?: string[][];
+  answers_json?: string;
+  note?: string;
+}
+
+export interface AiCorrelateInput {
+  incident_ids?: string[];
+  ai_profile_id?: string;
+  include_closed?: boolean;
+}
+
+export interface AiConfigDraftInput {
+  kind: "routing_rule" | "escalation_path" | "message_template";
+  prompt: string;
+  ai_profile_id?: string;
+}
+
+export interface AiSimulatorScenarioInput {
+  prompt: string;
+  ai_profile_id?: string;
+  source_type?: string;
+  dry_run?: boolean;
+  time_scale?: number;
+}
+
+function useIncidentAiCommand<I = void, O = unknown>(
+  incidentId: string,
+  run: (client: ApiClient, input: I) => Promise<O>,
+  invalidate: (queryClient: QueryClient, id: string) => void,
+  onDone?: (queryClient: QueryClient, output: O, input: I) => void,
+) {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (input: I) => run(client, input),
+    onSuccess: (output, input) => {
+      onDone?.(queryClient, output, input);
+    },
+    onError: (error) => toast.error(error.message),
+    onSettled: () => {
+      invalidate(queryClient, incidentId);
+      void queryClient.invalidateQueries({ queryKey: ["audit"] });
+    },
+  });
+}
+
+export function useCreateAiProfile() {
+  return useCommand<AiProfileUpsertInput, AiProfileView>(
+    (client, input) => client.command("POST", "/api/ai/profiles", input),
+    { refresh: ["ai-profiles"] },
+  );
+}
+
+export function useUpdateAiProfile() {
+  const queryClient = useQueryClient();
+  return useCommand<AiProfileUpdateInput, AiProfileView>(
+    (client, { id, ...input }) => client.command("PUT", `/api/ai/profiles/${encodeURIComponent(id)}`, input),
+    {
+      refresh: ["ai-profiles"],
+      onDone: (_output, input) => {
+        void queryClient.invalidateQueries({ queryKey: keys.aiProfileAgents(input.id) });
+        void queryClient.invalidateQueries({ queryKey: keys.aiProfileModels(input.id) });
+      },
+    },
+  );
+}
+
+export function useDeleteAiProfile() {
+  const queryClient = useQueryClient();
+  return useCommand<string, unknown>(
+    (client, id) => client.command("DELETE", `/api/ai/profiles/${encodeURIComponent(id)}`),
+    {
+      refresh: ["ai-profiles"],
+      onDone: (_output, id) => {
+        void queryClient.removeQueries({ queryKey: keys.aiProfileAgents(id) });
+        void queryClient.removeQueries({ queryKey: keys.aiProfileModels(id) });
+      },
+    },
+  );
+}
+
+export function usePairAiProfile() {
+  const queryClient = useQueryClient();
+  return useCommand<AiProfilePairInput, AiProfilePairResult>(
+    (client, { id, code }) => client.command("POST", `/api/ai/profiles/${encodeURIComponent(id)}/pair`, { code }),
+    {
+      refresh: ["ai-profiles"],
+      onDone: (_output, input) => {
+        void queryClient.invalidateQueries({ queryKey: keys.aiProfileAgents(input.id) });
+        void queryClient.invalidateQueries({ queryKey: keys.aiProfileModels(input.id) });
+      },
+    },
+  );
+}
+
+export function useTestAiProfile() {
+  const { client } = useApi();
+  return useMutation({
+    mutationFn: (id: string): Promise<AiProfileTestResult> =>
+      client.probe<AiProfileTestResult>(`/api/ai/profiles/${encodeURIComponent(id)}/test`, {}),
+  });
+}
+
+export function useStartAiProfileOAuth() {
+  return useCommand<AiOAuthStartInput, AiOAuthStartResult>(
+    (client, { id, return_to }) =>
+      client.command("POST", `/api/ai/profiles/${encodeURIComponent(id)}/oauth/start`, return_to ? { return_to } : {}),
+    { refresh: ["ai-profiles"] },
+  );
+}
+
+export function useDisconnectAiProfileOAuth() {
+  const queryClient = useQueryClient();
+  return useCommand<string, AiProfileView>(
+    (client, id) => client.command("POST", `/api/ai/profiles/${encodeURIComponent(id)}/oauth/disconnect`, {}),
+    {
+      refresh: ["ai-profiles"],
+      onDone: (_output, id) => {
+        void queryClient.invalidateQueries({ queryKey: keys.aiProfileAgents(id) });
+        void queryClient.invalidateQueries({ queryKey: keys.aiProfileModels(id) });
+      },
+    },
+  );
+}
+
+export function useRefreshIncidentAiBrief(incidentId: string) {
+  return useIncidentAiCommand<IncidentAiBriefRefreshInput | void, AiArtifact>(
+    incidentId,
+    (client, input) =>
+      client.command("POST", `/api/incidents/${encodeURIComponent(incidentId)}/ai/brief/refresh`, input ?? {}),
+    refreshIncidentAiBrief,
+  );
+}
+
+export function useAnalyzeIncidentSnapshot(incidentId: string) {
+  return useIncidentAiCommand<IncidentAiAnalyzeSnapshotInput | void, AiArtifact>(
+    incidentId,
+    (client, input) =>
+      client.command("POST", `/api/incidents/${encodeURIComponent(incidentId)}/ai/analyze-evidence`, input ?? {}),
+    refreshIncidentAiBrief,
+  );
+}
+
+export function useGenerateIncidentPostmortem(incidentId: string) {
+  return useIncidentAiCommand<IncidentAiPostmortemInput | void, AiArtifact>(
+    incidentId,
+    (client, input) =>
+      client.command("POST", `/api/incidents/${encodeURIComponent(incidentId)}/ai/postmortem`, input ?? {}),
+    refreshIncidentAiBrief,
+  );
+}
+
+export function useSendIncidentAiPrompt(incidentId: string) {
+  return useIncidentAiCommand<IncidentAiPromptInput, IncidentAiPromptResult>(
+    incidentId,
+    (client, input) =>
+      client.command("POST", `/api/incidents/${encodeURIComponent(incidentId)}/ai/prompt`, input),
+    (queryClient, id) => {
+      refreshIncidentAiApprovals(queryClient, id);
+      void queryClient.invalidateQueries({ queryKey: keys.timeline(id) });
+    },
+    (queryClient, output) => {
+      queryClient.setQueryData<IncidentAiSessionView>(keys.incidentAiSession(incidentId), (current) => {
+        if (!current) return current;
+        return {
+          ...current,
+          session: output.session,
+          messages: output.messages,
+          pending_approvals: output.pending_approvals,
+        };
+      });
+    },
+  );
+}
+
+export function useAbortIncidentAiSession(incidentId: string) {
+  return useIncidentAiCommand<void, IncidentAiAbortResult>(
+    incidentId,
+    (client) => client.command("POST", `/api/incidents/${encodeURIComponent(incidentId)}/ai/abort`, {}),
+    refreshIncidentAiApprovals,
+    (_queryClient, output) => {
+      if (output?.warning?.trim()) toast.warning(output.warning);
+    },
+  );
+}
+
+export function useResetIncidentAiSession(incidentId: string) {
+  return useIncidentAiCommand<void, IncidentAiResetResult>(
+    incidentId,
+    (client) => client.command("POST", `/api/incidents/${encodeURIComponent(incidentId)}/ai/reset`, {}),
+    (queryClient, id) => {
+      refreshIncidentAiApprovals(queryClient, id);
+      void queryClient.invalidateQueries({ queryKey: keys.timeline(id) });
+    },
+    (queryClient, output) => {
+      if (output?.reset) {
+        const existing = queryClient.getQueryData<IncidentAiSessionView>(keys.incidentAiSession(incidentId));
+        recordAiSessionClosed(incidentId, existing?.session);
+        if (existing) {
+          queryClient.setQueryData<IncidentAiSessionView>(keys.incidentAiSession(incidentId), {
+            ...existing,
+            session: null,
+            messages: [],
+            pending_approvals: [],
+          });
+        }
+      }
+      if (output?.warning?.trim()) toast.warning(output.warning);
+    },
+  );
+}
+
+export function useRespondIncidentAiApproval(incidentId: string) {
+  return useIncidentAiCommand<IncidentAiApprovalRespondInput, AiPendingApproval>(
+    incidentId,
+    (client, { approval_id, ...body }) =>
+      client.command(
+        "POST",
+        `/api/incidents/${encodeURIComponent(incidentId)}/ai/approvals/${encodeURIComponent(approval_id)}/respond`,
+        body,
+      ),
+    (queryClient, id) => {
+      refreshIncidentAiApprovals(queryClient, id);
+      void queryClient.invalidateQueries({ queryKey: keys.timeline(id) });
+    },
+  );
+}
+
+export function useCorrelateIncidentsAi() {
+  const { client } = useApi();
+  return useMutation({
+    mutationFn: (input?: AiCorrelateInput): Promise<AiCorrelateResult> =>
+      client.probe<AiCorrelateResult>("/api/incidents/ai/correlate", input ?? {}),
+  });
+}
+
+export function useAiConfigDraft() {
+  const { client } = useApi();
+  return useMutation({
+    mutationFn: (input: AiConfigDraftInput): Promise<AiConfigDraftResult> =>
+      client.probe<AiConfigDraftResult>("/api/ai/config/draft", input),
+  });
+}
+
+export function useGenerateAiSimulatorScenario() {
+  return useCommand<AiSimulatorScenarioInput, AiSimulatorScenarioResult>(
+    (client, input) => client.command("POST", "/api/simulator/ai/scenario", input),
+  );
+}
+
+/** Applies a single SSE event payload from `/events` to the React Query cache and AI delta subscribers. */
+export function applyLiveEvent(queryClient: QueryClient, name: string, data: string): void {
+  let payload: Partial<Incident> & Partial<IncidentEvent> & Partial<AiMessageDeltaEvent>;
+  try {
+    payload = JSON.parse(data) as typeof payload;
+  } catch {
+    return;
+  }
+  if (!payload || typeof payload !== "object") return;
+
+  const incidentId = typeof payload.incident_id === "string" && payload.incident_id ? payload.incident_id : undefined;
+
+  switch (name) {
+    case "ai.brief.updated":
+      if (incidentId) refreshIncidentAiBrief(queryClient, incidentId);
+      return;
+    case "ai.session.status":
+      if (incidentId) {
+        const incomingSession =
+          payload.session && typeof payload.session === "object"
+            ? (payload.session as IncidentAiSession)
+            : null;
+        const existing = queryClient.getQueryData<IncidentAiSessionView>(keys.incidentAiSession(incidentId));
+        if (incomingSession) {
+          if (!aiSessionStatusShouldApply(incidentId, existing?.session, incomingSession)) {
+            return;
+          }
+          if (existing) {
+            if (incomingSession.status === "Closed") {
+              queryClient.setQueryData<IncidentAiSessionView>(keys.incidentAiSession(incidentId), {
+                ...existing,
+                session: incomingSession,
+                messages: [],
+                pending_approvals: [],
+              });
+            } else {
+              queryClient.setQueryData<IncidentAiSessionView>(keys.incidentAiSession(incidentId), {
+                ...existing,
+                session: incomingSession,
+              });
+            }
+          }
+        }
+        void queryClient.invalidateQueries({ queryKey: keys.incidentAiSession(incidentId) });
+      }
+      return;
+    case "ai.message.delta":
+      if (incidentId) {
+        const deltaEvent = payload as AiMessageDeltaEvent;
+        const existing = queryClient.getQueryData<IncidentAiSessionView>(keys.incidentAiSession(incidentId));
+        if (existing) {
+          if (!aiDeltaMatchesSession(existing.session, deltaEvent)) {
+            return;
+          }
+          emitAiMessageDelta(deltaEvent);
+          queryClient.setQueryData<IncidentAiSessionView>(
+            keys.incidentAiSession(incidentId),
+            mergeAiDeltaIntoSession(existing, deltaEvent),
+          );
+          if (deltaEvent.done) {
+            void queryClient.invalidateQueries({ queryKey: keys.incidentAiSession(incidentId) });
+          }
+        } else {
+          emitAiMessageDelta(deltaEvent);
+          void queryClient.invalidateQueries({ queryKey: keys.incidentAiSession(incidentId) });
+        }
+      }
+      return;
+    case "ai.approval.requested":
+    case "ai.approval.resolved":
+      if (incidentId) refreshIncidentAiApprovals(queryClient, incidentId);
+      return;
+    default:
+      break;
+  }
+
+  if (incidentId) refreshIncident(queryClient, incidentId);
+  else if (payload.id && payload.status) {
+    const incident = payload as Incident;
+    storeIncident(queryClient, incident);
+    refreshIncident(queryClient, incident.id);
+    if (name === "incident.created" && incident.status === "New" && !incident.is_test) {
+      toast.error(incident.title, {
+        description: tStatic("toast.newIncident", { severity: severityLabel(incident.severity).toLowerCase() }),
+        action: { label: tStatic("common.open"), onClick: () => (window.location.hash = `/incidents/${incident.id}`) },
+      });
+    }
+  }
+}
+
 /**
  * Applies the live event stream to cached data and reports the connection state. A proxy can hide a
  * dead stream, so a failing poll also counts as disconnected and forces a new subscription.
@@ -538,31 +1242,19 @@ export function useLiveUpdates(onState: (state: ConnectionState) => void) {
         onState(next);
         // Catch up on whatever happened while the stream was down.
         if (next === "live") {
-          for (const name of ["incidents", "incident", "timeline"]) {
+          for (const name of [
+            "incidents",
+            "incident",
+            "timeline",
+            "incident-ai-brief",
+            "incident-ai-session",
+            "incident-ai-approvals",
+          ]) {
             void queryClient.invalidateQueries({ queryKey: [name] });
           }
         }
       },
-      onEvent: (name, data) => {
-        let payload: Partial<Incident> & Partial<IncidentEvent>;
-        try {
-          payload = JSON.parse(data) as typeof payload;
-        } catch {
-          return;
-        }
-        if (payload.incident_id) refreshIncident(queryClient, payload.incident_id);
-        else if (payload.id && payload.status) {
-          const incident = payload as Incident;
-          storeIncident(queryClient, incident);
-          refreshIncident(queryClient, incident.id);
-          if (name === "incident.created" && incident.status === "New" && !incident.is_test) {
-            toast.error(incident.title, {
-              description: tStatic("toast.newIncident", { severity: severityLabel(incident.severity).toLowerCase() }),
-              action: { label: tStatic("common.open"), onClick: () => (window.location.hash = `/incidents/${incident.id}`) },
-            });
-          }
-        }
-      },
+      onEvent: (name, data) => applyLiveEvent(queryClient, name, data),
     });
   }, [client, queryClient, failing, canRead, onState]);
 }

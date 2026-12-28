@@ -1,0 +1,961 @@
+namespace triage.store
+
+// ---------------------------------------------------------------------------
+// BYO OpenCode AI profiles, OAuth state, sessions, artifacts & approvals
+// ---------------------------------------------------------------------------
+
+priv const AI_PROFILE_COLS: str = "id, name, is_default, enabled, base_url, auth_mode, auth_secret, oauth_config_json, extra_headers_json, auth_status, default_agent, default_model, location_directory, allow_media_evidence, permission_policy, timeout_ms, credential_generation, created_at_ms, updated_at_ms"
+priv const AI_OAUTH_TOKEN_COLS: str = "profile_id, access_token, id_token, refresh_token, token_type, expires_at_ms, updated_at_ms"
+priv const INCIDENT_AI_SESSION_COLS: str = "incident_id, ai_profile_id, opencode_session_id, status, last_error, session_generation, security_fingerprint, created_at_ms, updated_at_ms"
+priv const AI_ARTIFACT_COLS: str = "id, incident_id, kind, status, content_markdown, structured_json, opencode_session_id, error, created_at_ms, updated_at_ms"
+priv const AI_PENDING_APPROVAL_COLS: str = "id, incident_id, opencode_session_id, opencode_request_id, kind, title, detail_json, status, resolved_by, resolution_json, created_at_ms, updated_at_ms"
+
+priv fn decode_ai_profile_row(rows: bsqlite.RowSet, row: u64) -> triage.core.AiProfile fails { Error } {
+    let auth_mode_s = col_str(rows, row, 5u64)?
+    let .Some(auth_mode) = triage.core.ai_auth_mode_from_str(auth_mode_s) else {
+        fail Error.Decode("invalid ai_profile auth_mode: ${auth_mode_s}")
+    }
+    let oauth_raw = col_str(rows, row, 7u64)?
+    let oauth_config: triage.core.AiOAuthConfig = try { std.json.decode<triage.core.AiOAuthConfig>(oauth_raw)? } catch {
+        std.json.Bad { .. } => fail Error.Decode("invalid ai_profile oauth_config_json"),
+    }
+    let headers_raw = col_str(rows, row, 8u64)?
+    let extra_headers: Map<str, str> = try { std.json.decode<Map<str, str>>(headers_raw)? } catch {
+        std.json.Bad { .. } => fail Error.Decode("invalid ai_profile extra_headers_json"),
+    }
+    let auth_status_s = col_str(rows, row, 9u64)?
+    let .Some(auth_status) = triage.core.ai_auth_status_from_str(auth_status_s) else {
+        fail Error.Decode("invalid ai_profile auth_status: ${auth_status_s}")
+    }
+    let policy_s = col_str(rows, row, 14u64)?
+    let .Some(permission_policy) = triage.core.ai_permission_policy_from_str(policy_s) else {
+        fail Error.Decode("invalid ai_profile permission_policy: ${policy_s}")
+    }
+    triage.core.AiProfile {
+        id: col_str(rows, row, 0u64)?,
+        name: col_str(rows, row, 1u64)?,
+        is_default: col_bool(rows, row, 2u64),
+        enabled: col_bool(rows, row, 3u64),
+        base_url: col_str(rows, row, 4u64)?,
+        auth_mode,
+        auth_secret: col_str(rows, row, 6u64)?,
+        oauth_config,
+        extra_headers,
+        auth_status,
+        default_agent: col_str(rows, row, 10u64)?,
+        default_model: col_str(rows, row, 11u64)?,
+        location_directory: col_str(rows, row, 12u64)?,
+        allow_media_evidence: col_bool(rows, row, 13u64),
+        permission_policy,
+        timeout_ms: col_i64_req(rows, row, 15u64)?.to_u64(),
+        credential_generation: col_i64_req(rows, row, 16u64)?,
+        created_at_ms: col_i64_req(rows, row, 17u64)?,
+        updated_at_ms: col_i64_req(rows, row, 18u64)?,
+    }
+}
+
+pub fn Store.upsert_ai_profile(mut store: Store, p: triage.core.AiProfile) needs { std.sys.Fs } fails { Error } {
+    let oauth_json = std.json.encode(p.oauth_config)
+    let headers_json = std.json.encode(p.extra_headers)
+    let gen = if p.credential_generation <= 0 { 1 } else { p.credential_generation }
+    try {
+        store.db.transaction_immediate { mut tx =>
+            if p.is_default {
+                let _ = tx.exec_params(
+                    "UPDATE ai_profiles SET is_default = 0 WHERE id != ?",
+                    [val_text(p.id)],
+                )?
+            }
+            let _ = tx.exec_params(
+                "INSERT INTO ai_profiles (
+                    id, name, is_default, enabled, base_url, auth_mode, auth_secret,
+                    oauth_config_json, extra_headers_json, auth_status, default_agent,
+                    default_model, location_directory, allow_media_evidence,
+                    permission_policy, timeout_ms, credential_generation, created_at_ms, updated_at_ms
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    name = excluded.name,
+                    is_default = excluded.is_default,
+                    enabled = excluded.enabled,
+                    base_url = excluded.base_url,
+                    auth_mode = excluded.auth_mode,
+                    auth_secret = excluded.auth_secret,
+                    oauth_config_json = excluded.oauth_config_json,
+                    extra_headers_json = excluded.extra_headers_json,
+                    auth_status = excluded.auth_status,
+                    default_agent = excluded.default_agent,
+                    default_model = excluded.default_model,
+                    location_directory = excluded.location_directory,
+                    allow_media_evidence = excluded.allow_media_evidence,
+                    permission_policy = excluded.permission_policy,
+                    timeout_ms = excluded.timeout_ms,
+                    credential_generation = excluded.credential_generation,
+                    created_at_ms = excluded.created_at_ms,
+                    updated_at_ms = excluded.updated_at_ms",
+                [
+                    val_text(p.id),
+                    val_text(p.name),
+                    val_bool(p.is_default),
+                    val_bool(p.enabled),
+                    val_text(p.base_url),
+                    val_text(p.auth_mode.as_str()),
+                    val_text(p.auth_secret),
+                    val_text(oauth_json),
+                    val_text(headers_json),
+                    val_text(p.auth_status.as_str()),
+                    val_text(p.default_agent),
+                    val_text(p.default_model),
+                    val_text(p.location_directory),
+                    val_bool(p.allow_media_evidence),
+                    val_text(p.permission_policy.as_str()),
+                    val_i64(p.timeout_ms.to_i64()),
+                    val_i64(gen),
+                    val_i64(p.created_at_ms),
+                    val_i64(p.updated_at_ms),
+                ],
+            )?
+        }?
+    } catch {
+        e => fail Error.Db(bsqlite.error_text(e)),
+    }
+}
+
+priv fn invalidate_ai_sessions_for_profile_tx(
+    mut tx: bsqlite.Database,
+    profile_id: str,
+    now_ms: i64,
+) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = tx.query_params(
+        "SELECT incident_id FROM incident_ai_sessions WHERE ai_profile_id = ?",
+        [val_text(profile_id)],
+    )?
+    let invalidated: i64 = 0
+    for i in 0..rows.len() {
+        let inc_id: str = match rows.cell(i, 0u64) {
+            .Some(c) => c.as_str() ?? "",
+            .None => "",
+        }
+        if inc_id.is_empty() {
+            continue
+        }
+        let _ = tx.exec_params(
+            "UPDATE ai_pending_approvals SET status = 'expired', updated_at_ms = ? WHERE incident_id = ? AND status = 'pending'",
+            [val_i64(now_ms), val_text(inc_id)],
+        )?
+        let _ = tx.exec_params(
+            "DELETE FROM incident_ai_sessions WHERE incident_id = ?",
+            [val_text(inc_id)],
+        )?
+        let gen_rows = tx.query_params(
+            "SELECT generation FROM incident_ai_generations WHERE incident_id = ?",
+            [val_text(inc_id)],
+        )?
+        let cur: i64 = if gen_rows.is_empty() {
+            1
+        } else {
+            match gen_rows.cell(0u64, 0u64) {
+                .Some(c) => c.as_i64() ?? 1,
+                .None => 1,
+            }
+        }
+        let bumped = cur + 1
+        let _ = tx.exec_params(
+            "INSERT INTO incident_ai_generations (incident_id, generation, updated_at_ms) VALUES (?, ?, ?) ON CONFLICT(incident_id) DO UPDATE SET generation = excluded.generation, updated_at_ms = excluded.updated_at_ms",
+            [val_text(inc_id), val_i64(bumped), val_i64(now_ms)],
+        )?
+        invalidated = invalidated + 1
+    }
+    invalidated
+}
+
+/// Atomically invalidates all interactive incident sessions bound to `profile_id`,
+/// expires their pending approvals, and increments their incident generations.
+pub fn Store.invalidate_ai_sessions_for_profile(
+    mut store: Store,
+    profile_id: str,
+    now_ms: i64,
+) -> i64 needs { std.sys.Fs } fails { Error } {
+    let count: i64 = try {
+        store.db.transaction_immediate { mut tx =>
+            invalidate_ai_sessions_for_profile_tx(mut tx, profile_id, now_ms)?
+        }?
+    } catch {
+        e => fail Error.Db(bsqlite.error_text(e)),
+    }
+    count
+}
+
+/// Atomically updates an existing AI profile (incrementing `credential_generation`),
+/// invalidates interactive sessions bound to the prior credential generation, and,
+/// when `invalidate_oauth` is true, deletes cached OAuth tokens and pending authorization states
+/// in the same immediate transaction.
+pub fn Store.update_ai_profile_atomic(
+    mut store: Store,
+    p: triage.core.AiProfile,
+    invalidate_oauth: bool,
+) -> bool needs { std.sys.Fs } fails { Error } {
+    let oauth_json = std.json.encode(p.oauth_config)
+    let headers_json = std.json.encode(p.extra_headers)
+    let updated: bool = try {
+        store.db.transaction_immediate { mut tx =>
+            if p.is_default {
+                let _ = tx.exec_params(
+                    "UPDATE ai_profiles SET is_default = 0 WHERE id != ?",
+                    [val_text(p.id)],
+                )?
+            }
+            let n = tx.exec_params(
+                "UPDATE ai_profiles SET
+                    name = ?,
+                    is_default = ?,
+                    enabled = ?,
+                    base_url = ?,
+                    auth_mode = ?,
+                    auth_secret = ?,
+                    oauth_config_json = ?,
+                    extra_headers_json = ?,
+                    auth_status = ?,
+                    default_agent = ?,
+                    default_model = ?,
+                    location_directory = ?,
+                    allow_media_evidence = ?,
+                    permission_policy = ?,
+                    timeout_ms = ?,
+                    credential_generation = credential_generation + 1,
+                    updated_at_ms = ?
+                 WHERE id = ?",
+                [
+                    val_text(p.name),
+                    val_bool(p.is_default),
+                    val_bool(p.enabled),
+                    val_text(p.base_url),
+                    val_text(p.auth_mode.as_str()),
+                    val_text(p.auth_secret),
+                    val_text(oauth_json),
+                    val_text(headers_json),
+                    val_text(p.auth_status.as_str()),
+                    val_text(p.default_agent),
+                    val_text(p.default_model),
+                    val_text(p.location_directory),
+                    val_bool(p.allow_media_evidence),
+                    val_text(p.permission_policy.as_str()),
+                    val_i64(p.timeout_ms.to_i64()),
+                    val_i64(p.updated_at_ms),
+                    val_text(p.id),
+                ],
+            )?
+            if n > 0 {
+                if invalidate_oauth {
+                    let _ = tx.exec_params(
+                        "DELETE FROM ai_profile_oauth_tokens WHERE profile_id = ?",
+                        [val_text(p.id)],
+                    )?
+                    let _ = tx.exec_params(
+                        "DELETE FROM ai_profile_oauth_states WHERE profile_id = ?",
+                        [val_text(p.id)],
+                    )?
+                }
+                let _ = invalidate_ai_sessions_for_profile_tx(mut tx, p.id, p.updated_at_ms)?
+            }
+            n > 0
+        }?
+    } catch {
+        e => fail Error.Db(bsqlite.error_text(e)),
+    }
+    updated
+}
+
+pub fn Store.get_ai_profile(mut store: Store, id: str) -> Option<triage.core.AiProfile> needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(
+        mut store.db,
+        "SELECT ${AI_PROFILE_COLS} FROM ai_profiles WHERE id = ?",
+        [val_text(id)],
+    )?
+    if rows.is_empty() {
+        return .None
+    }
+    .Some(decode_ai_profile_row(rows, 0u64)?)
+}
+
+pub fn Store.list_ai_profiles(mut store: Store) -> Vec<triage.core.AiProfile> needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(
+        mut store.db,
+        "SELECT ${AI_PROFILE_COLS} FROM ai_profiles ORDER BY is_default DESC, name ASC, id ASC",
+        [],
+    )?
+    let out: Vec<triage.core.AiProfile> = []
+    for i in 0..rows.len() {
+        out.push(decode_ai_profile_row(rows, i)?)
+    }
+    out
+}
+
+pub fn Store.delete_ai_profile(mut store: Store, id: str) -> bool needs { std.sys.Fs } fails { Error } {
+    let deleted: bool = try {
+        store.db.transaction_immediate { mut tx =>
+            let _ = invalidate_ai_sessions_for_profile_tx(mut tx, id, 0)?
+            let n = tx.exec_params("DELETE FROM ai_profiles WHERE id = ?", [val_text(id)])?
+            n > 0
+        }?
+    } catch {
+        e => fail Error.Db(bsqlite.error_text(e)),
+    }
+    deleted
+}
+
+pub fn Store.set_ai_profile_auth_status(
+    mut store: Store,
+    id: str,
+    status: triage.core.AiAuthStatus,
+    now_ms: i64,
+) -> bool needs { std.sys.Fs } fails { Error } {
+    let n = exec_params(
+        mut store.db,
+        "UPDATE ai_profiles SET auth_status = ?, updated_at_ms = ? WHERE id = ?",
+        [val_text(status.as_str()), val_i64(now_ms), val_text(id)],
+    )?
+    n > 0
+}
+
+// ---------------------------------------------------------------------------
+// Per-profile OAuth tokens & transient authorization state
+// ---------------------------------------------------------------------------
+
+pub fn Store.upsert_ai_profile_oauth_token(
+    mut store: Store,
+    tok: triage.core.AiProfileOAuthToken,
+) needs { std.sys.Fs } fails { Error } {
+    let _ = exec_params(
+        mut store.db,
+        "INSERT OR REPLACE INTO ai_profile_oauth_tokens (profile_id, access_token, id_token, refresh_token, token_type, expires_at_ms, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        [
+            val_text(tok.profile_id),
+            val_text(tok.access_token),
+            val_text(tok.id_token),
+            val_text(tok.refresh_token),
+            val_text(tok.token_type),
+            val_i64(tok.expires_at_ms),
+            val_i64(tok.updated_at_ms),
+        ],
+    )?
+}
+
+pub fn Store.get_ai_profile_oauth_token(
+    mut store: Store,
+    profile_id: str,
+) -> Option<triage.core.AiProfileOAuthToken> needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(
+        mut store.db,
+        "SELECT ${AI_OAUTH_TOKEN_COLS} FROM ai_profile_oauth_tokens WHERE profile_id = ?",
+        [val_text(profile_id)],
+    )?
+    if rows.is_empty() {
+        return .None
+    }
+    .Some(triage.core.AiProfileOAuthToken {
+        profile_id: col_str(rows, 0u64, 0u64)?,
+        access_token: col_str(rows, 0u64, 1u64)?,
+        id_token: col_str(rows, 0u64, 2u64)?,
+        refresh_token: col_str(rows, 0u64, 3u64)?,
+        token_type: col_str(rows, 0u64, 4u64)?,
+        expires_at_ms: col_i64_req(rows, 0u64, 5u64)?,
+        updated_at_ms: col_i64_req(rows, 0u64, 6u64)?,
+    })
+}
+
+pub fn Store.delete_ai_profile_oauth_token(mut store: Store, profile_id: str) -> bool needs { std.sys.Fs } fails { Error } {
+    let n = exec_params(
+        mut store.db,
+        "DELETE FROM ai_profile_oauth_tokens WHERE profile_id = ?",
+        [val_text(profile_id)],
+    )?
+    n > 0
+}
+
+/// Transactionally deletes cached OAuth tokens and pending authorization states for a profile.
+pub fn Store.clear_ai_profile_oauth_credentials(mut store: Store, profile_id: str) -> bool needs { std.sys.Fs } fails { Error } {
+    let changed: bool = try {
+        store.db.transaction_immediate { mut tx =>
+            let token_deleted = tx.exec_params(
+                "DELETE FROM ai_profile_oauth_tokens WHERE profile_id = ?",
+                [val_text(profile_id)],
+            )?
+            let state_deleted = tx.exec_params(
+                "DELETE FROM ai_profile_oauth_states WHERE profile_id = ?",
+                [val_text(profile_id)],
+            )?
+            token_deleted > 0 || state_deleted > 0
+        }?
+    } catch {
+        e => fail Error.Db(bsqlite.error_text(e)),
+    }
+    changed
+}
+
+/// Atomically disconnects OAuth for a profile: deletes cached tokens and pending authorization
+/// states, and updates the profile's auth_status/updated_at_ms in one transaction.
+pub fn Store.disconnect_ai_profile_oauth(
+    mut store: Store,
+    profile_id: str,
+    next_status: triage.core.AiAuthStatus,
+    now_ms: i64,
+) -> bool needs { std.sys.Fs } fails { Error } {
+    let updated: bool = try {
+        store.db.transaction_immediate { mut tx =>
+            let _ = tx.exec_params(
+                "DELETE FROM ai_profile_oauth_tokens WHERE profile_id = ?",
+                [val_text(profile_id)],
+            )?
+            let _ = tx.exec_params(
+                "DELETE FROM ai_profile_oauth_states WHERE profile_id = ?",
+                [val_text(profile_id)],
+            )?
+            let n = tx.exec_params(
+                "UPDATE ai_profiles SET auth_status = ?, credential_generation = credential_generation + 1, updated_at_ms = ? WHERE id = ?",
+                [val_text(next_status.as_str()), val_i64(now_ms), val_text(profile_id)],
+            )?
+            if n > 0 {
+                let _ = invalidate_ai_sessions_for_profile_tx(mut tx, profile_id, now_ms)?
+            }
+            n > 0
+        }?
+    } catch {
+        e => fail Error.Db(bsqlite.error_text(e)),
+    }
+    updated
+}
+
+pub fn Store.save_ai_profile_oauth_state(
+    mut store: Store,
+    st: triage.core.AiProfileOAuthState,
+) needs { std.sys.Fs } fails { Error } {
+    let _ = exec_params(
+        mut store.db,
+        "INSERT OR REPLACE INTO ai_profile_oauth_states (state, profile_id, code_verifier, redirect_uri, created_by, expires_at_ms) VALUES (?, ?, ?, ?, ?, ?)",
+        [
+            val_text(st.state),
+            val_text(st.profile_id),
+            val_text(st.code_verifier),
+            val_text(st.redirect_uri),
+            val_text(st.created_by),
+            val_i64(st.expires_at_ms),
+        ],
+    )?
+}
+
+/// Read-only lookup of an OAuth authorization state row (used in HA cluster mode
+/// before proposing atomic Raft consumption).
+pub fn Store.get_ai_profile_oauth_state(
+    mut store: Store,
+    state: str,
+) -> Option<triage.core.AiProfileOAuthState> needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(
+        mut store.db,
+        "SELECT state, profile_id, code_verifier, redirect_uri, created_by, expires_at_ms FROM ai_profile_oauth_states WHERE state = ?",
+        [val_text(state)],
+    )?
+    if rows.is_empty() {
+        return .None
+    }
+    .Some(triage.core.AiProfileOAuthState {
+        state: col_str(rows, 0u64, 0u64)?,
+        profile_id: col_str(rows, 0u64, 1u64)?,
+        code_verifier: col_str(rows, 0u64, 2u64)?,
+        redirect_uri: col_str(rows, 0u64, 3u64)?,
+        created_by: col_str(rows, 0u64, 4u64)?,
+        expires_at_ms: col_i64_req(rows, 0u64, 5u64)?,
+    })
+}
+
+/// Atomically consumes a single-use OAuth authorization state row. Expired rows
+/// are deleted and discarded (`.None`); valid rows are returned.
+pub fn Store.consume_ai_profile_oauth_state(
+    mut store: Store,
+    state: str,
+    now_ms: i64,
+) -> Option<triage.core.AiProfileOAuthState> needs { std.sys.Fs } fails { Error } {
+    let result: Option<triage.core.AiProfileOAuthState> = try {
+        store.db.transaction_immediate { mut tx =>
+            let rows = tx.query_params(
+                "SELECT state, profile_id, code_verifier, redirect_uri, created_by, expires_at_ms FROM ai_profile_oauth_states WHERE state = ?",
+                [val_text(state)],
+            )?
+            if rows.is_empty() {
+                .None
+            } else {
+                let expires_at_ms: i64 = match rows.cell(0u64, 5u64) {
+                    .Some(c) => c.as_i64() ?? 0,
+                    .None => 0,
+                }
+                let _ = tx.exec_params(
+                    "DELETE FROM ai_profile_oauth_states WHERE state = ?",
+                    [val_text(state)],
+                )?
+                if expires_at_ms <= now_ms {
+                    .None
+                } else {
+                    let state_s: str = match rows.cell(0u64, 0u64) {
+                        .Some(c) => c.as_str() ?? "",
+                        .None => "",
+                    }
+                    let profile_id: str = match rows.cell(0u64, 1u64) {
+                        .Some(c) => c.as_str() ?? "",
+                        .None => "",
+                    }
+                    let code_verifier: str = match rows.cell(0u64, 2u64) {
+                        .Some(c) => c.as_str() ?? "",
+                        .None => "",
+                    }
+                    let redirect_uri: str = match rows.cell(0u64, 3u64) {
+                        .Some(c) => c.as_str() ?? "",
+                        .None => "",
+                    }
+                    let created_by: str = match rows.cell(0u64, 4u64) {
+                        .Some(c) => c.as_str() ?? "",
+                        .None => "",
+                    }
+                    .Some(triage.core.AiProfileOAuthState {
+                        state: state_s,
+                        profile_id,
+                        code_verifier,
+                        redirect_uri,
+                        created_by,
+                        expires_at_ms,
+                    })
+                }
+            }
+        }?
+    } catch {
+        e => fail Error.Db(bsqlite.error_text(e)),
+    }
+    result
+}
+
+pub fn Store.purge_expired_ai_profile_oauth_states(mut store: Store, now_ms: i64) -> i64 needs { std.sys.Fs } fails { Error } {
+    exec_params(
+        mut store.db,
+        "DELETE FROM ai_profile_oauth_states WHERE expires_at_ms <= ?",
+        [val_i64(now_ms)],
+    )?
+}
+
+// ---------------------------------------------------------------------------
+// Incident AI sessions
+// ---------------------------------------------------------------------------
+
+priv fn decode_incident_ai_session_row(rows: bsqlite.RowSet, row: u64) -> triage.core.IncidentAiSession fails { Error } {
+    let status_s = col_str(rows, row, 3u64)?
+    let .Some(status) = triage.core.ai_session_status_from_str(status_s) else {
+        fail Error.Decode("invalid incident_ai_session status: ${status_s}")
+    }
+    triage.core.IncidentAiSession {
+        incident_id: col_str(rows, row, 0u64)?,
+        ai_profile_id: col_str(rows, row, 1u64)?,
+        opencode_session_id: col_str(rows, row, 2u64)?,
+        status,
+        last_error: col_str(rows, row, 4u64)?,
+        session_generation: col_i64_req(rows, row, 5u64)?,
+        security_fingerprint: col_str(rows, row, 6u64)?,
+        created_at_ms: col_i64_req(rows, row, 7u64)?,
+        updated_at_ms: col_i64_req(rows, row, 8u64)?,
+    }
+}
+
+pub fn Store.upsert_incident_ai_session(
+    mut store: Store,
+    s: triage.core.IncidentAiSession,
+) needs { std.sys.Fs } fails { Error } {
+    let gen = if s.session_generation <= 0 { 1 } else { s.session_generation }
+    let _ = exec_params(
+        mut store.db,
+        "INSERT INTO incident_ai_sessions (incident_id, ai_profile_id, opencode_session_id, status, last_error, session_generation, security_fingerprint, created_at_ms, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(incident_id) DO UPDATE SET ai_profile_id = excluded.ai_profile_id, opencode_session_id = excluded.opencode_session_id, status = excluded.status, last_error = excluded.last_error, session_generation = excluded.session_generation, security_fingerprint = excluded.security_fingerprint, created_at_ms = excluded.created_at_ms, updated_at_ms = excluded.updated_at_ms",
+        [
+            val_text(s.incident_id),
+            val_text(s.ai_profile_id),
+            val_text(s.opencode_session_id),
+            val_text(s.status.as_str()),
+            val_text(s.last_error),
+            val_i64(gen),
+            val_text(s.security_fingerprint),
+            val_i64(s.created_at_ms),
+            val_i64(s.updated_at_ms),
+        ],
+    )?
+}
+
+pub fn Store.get_incident_ai_generation(mut store: Store, incident_id: str) -> i64 needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(
+        mut store.db,
+        "SELECT generation FROM incident_ai_generations WHERE incident_id = ?",
+        [val_text(incident_id)],
+    )?
+    if rows.is_empty() {
+        return 1
+    }
+    col_i64_req(rows, 0u64, 0u64)?
+}
+
+pub fn Store.bump_incident_ai_generation(mut store: Store, incident_id: str, now_ms: i64) -> i64 needs { std.sys.Fs } fails { Error } {
+    let next_gen: i64 = try {
+        store.db.transaction_immediate { mut tx =>
+            let rows = tx.query_params(
+                "SELECT generation FROM incident_ai_generations WHERE incident_id = ?",
+                [val_text(incident_id)],
+            )?
+            let cur: i64 = if rows.is_empty() {
+                1
+            } else {
+                match rows.cell(0u64, 0u64) {
+                    .Some(c) => c.as_i64() ?? 1,
+                    .None => 1,
+                }
+            }
+            let bumped = cur + 1
+            let _ = tx.exec_params(
+                "INSERT INTO incident_ai_generations (incident_id, generation, updated_at_ms) VALUES (?, ?, ?) ON CONFLICT(incident_id) DO UPDATE SET generation = excluded.generation, updated_at_ms = excluded.updated_at_ms",
+                [val_text(incident_id), val_i64(bumped), val_i64(now_ms)],
+            )?
+            bumped
+        }?
+    } catch {
+        e => fail Error.Db(bsqlite.error_text(e)),
+    }
+    next_gen
+}
+
+/// Atomically resets an incident's AI session: deletes the session row, expires all pending
+/// approvals for the incident, and increments `incident_ai_generations` so stale in-flight
+/// worker commits cannot resurrect the reset session.
+pub fn Store.reset_incident_ai_session_atomic(
+    mut store: Store,
+    incident_id: str,
+    now_ms: i64,
+) -> (i64, i64) needs { std.sys.Fs } fails { Error } {
+    let res: (i64, i64) = try {
+        store.db.transaction_immediate { mut tx =>
+            let expired = tx.exec_params(
+                "UPDATE ai_pending_approvals SET status = 'expired', updated_at_ms = ? WHERE incident_id = ? AND status = 'pending'",
+                [val_i64(now_ms), val_text(incident_id)],
+            )?
+            let _ = tx.exec_params(
+                "DELETE FROM incident_ai_sessions WHERE incident_id = ?",
+                [val_text(incident_id)],
+            )?
+            let rows = tx.query_params(
+                "SELECT generation FROM incident_ai_generations WHERE incident_id = ?",
+                [val_text(incident_id)],
+            )?
+            let cur: i64 = if rows.is_empty() {
+                1
+            } else {
+                match rows.cell(0u64, 0u64) {
+                    .Some(c) => c.as_i64() ?? 1,
+                    .None => 1,
+                }
+            }
+            let bumped = cur + 1
+            let _ = tx.exec_params(
+                "INSERT INTO incident_ai_generations (incident_id, generation, updated_at_ms) VALUES (?, ?, ?) ON CONFLICT(incident_id) DO UPDATE SET generation = excluded.generation, updated_at_ms = excluded.updated_at_ms",
+                [val_text(incident_id), val_i64(bumped), val_i64(now_ms)],
+            )?
+            (expired, bumped)
+        }?
+    } catch {
+        e => fail Error.Db(bsqlite.error_text(e)),
+    }
+    res
+}
+
+pub fn Store.get_incident_ai_session(
+    mut store: Store,
+    incident_id: str,
+) -> Option<triage.core.IncidentAiSession> needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(
+        mut store.db,
+        "SELECT ${INCIDENT_AI_SESSION_COLS} FROM incident_ai_sessions WHERE incident_id = ?",
+        [val_text(incident_id)],
+    )?
+    if rows.is_empty() {
+        return .None
+    }
+    .Some(decode_incident_ai_session_row(rows, 0u64)?)
+}
+
+pub fn Store.delete_incident_ai_session(mut store: Store, incident_id: str) -> bool needs { std.sys.Fs } fails { Error } {
+    let n = exec_params(
+        mut store.db,
+        "DELETE FROM incident_ai_sessions WHERE incident_id = ?",
+        [val_text(incident_id)],
+    )?
+    n > 0
+}
+
+pub fn Store.list_active_incident_ai_sessions(mut store: Store) -> Vec<triage.core.IncidentAiSession> needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(
+        mut store.db,
+        "SELECT ${INCIDENT_AI_SESSION_COLS} FROM incident_ai_sessions WHERE status IN ('idle', 'running', 'waiting_approval') ORDER BY updated_at_ms DESC, incident_id ASC",
+        [],
+    )?
+    let out: Vec<triage.core.IncidentAiSession> = []
+    for i in 0..rows.len() {
+        out.push(decode_incident_ai_session_row(rows, i)?)
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// AI artifacts (briefs, postmortems, correlations, snapshot analyses)
+// ---------------------------------------------------------------------------
+
+priv fn decode_ai_artifact_row(rows: bsqlite.RowSet, row: u64) -> triage.core.AiArtifact fails { Error } {
+    let kind_s = col_str(rows, row, 2u64)?
+    let .Some(kind) = triage.core.ai_artifact_kind_from_str(kind_s) else {
+        fail Error.Decode("invalid ai_artifact kind: ${kind_s}")
+    }
+    let status_s = col_str(rows, row, 3u64)?
+    let .Some(status) = triage.core.ai_artifact_status_from_str(status_s) else {
+        fail Error.Decode("invalid ai_artifact status: ${status_s}")
+    }
+    triage.core.AiArtifact {
+        id: col_str(rows, row, 0u64)?,
+        incident_id: col_str(rows, row, 1u64)?,
+        kind,
+        status,
+        content_markdown: col_str(rows, row, 4u64)?,
+        structured_json: col_str(rows, row, 5u64)?,
+        opencode_session_id: col_str(rows, row, 6u64)?,
+        error: col_str(rows, row, 7u64)?,
+        created_at_ms: col_i64_req(rows, row, 8u64)?,
+        updated_at_ms: col_i64_req(rows, row, 9u64)?,
+    }
+}
+
+pub fn Store.upsert_ai_artifact(
+    mut store: Store,
+    a: triage.core.AiArtifact,
+) needs { std.sys.Fs } fails { Error } {
+    let _ = exec_params(
+        mut store.db,
+        "INSERT INTO ai_artifacts (id, incident_id, kind, status, content_markdown, structured_json, opencode_session_id, error, created_at_ms, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET incident_id = excluded.incident_id, kind = excluded.kind, status = excluded.status, content_markdown = excluded.content_markdown, structured_json = excluded.structured_json, opencode_session_id = excluded.opencode_session_id, error = excluded.error, created_at_ms = excluded.created_at_ms, updated_at_ms = excluded.updated_at_ms",
+        [
+            val_text(a.id),
+            val_text(a.incident_id),
+            val_text(a.kind.as_str()),
+            val_text(a.status.as_str()),
+            val_text(a.content_markdown),
+            val_text(a.structured_json),
+            val_text(a.opencode_session_id),
+            val_text(a.error),
+            val_i64(a.created_at_ms),
+            val_i64(a.updated_at_ms),
+        ],
+    )?
+}
+
+pub fn Store.get_ai_artifact(mut store: Store, id: str) -> Option<triage.core.AiArtifact> needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(
+        mut store.db,
+        "SELECT ${AI_ARTIFACT_COLS} FROM ai_artifacts WHERE id = ?",
+        [val_text(id)],
+    )?
+    if rows.is_empty() {
+        return .None
+    }
+    .Some(decode_ai_artifact_row(rows, 0u64)?)
+}
+
+pub fn Store.get_latest_ai_artifact(
+    mut store: Store,
+    incident_id: str,
+    kind: triage.core.AiArtifactKind,
+) -> Option<triage.core.AiArtifact> needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(
+        mut store.db,
+        "SELECT ${AI_ARTIFACT_COLS} FROM ai_artifacts WHERE incident_id = ? AND kind = ? ORDER BY updated_at_ms DESC, created_at_ms DESC, id DESC LIMIT 1",
+        [val_text(incident_id), val_text(kind.as_str())],
+    )?
+    if rows.is_empty() {
+        return .None
+    }
+    .Some(decode_ai_artifact_row(rows, 0u64)?)
+}
+
+pub fn Store.list_ai_artifacts_by_kind_status(
+    mut store: Store,
+    kind: triage.core.AiArtifactKind,
+    status: triage.core.AiArtifactStatus,
+) -> Vec<triage.core.AiArtifact> needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(
+        mut store.db,
+        "SELECT ${AI_ARTIFACT_COLS} FROM ai_artifacts WHERE kind = ? AND status = ? ORDER BY updated_at_ms ASC, id ASC",
+        [val_text(kind.as_str()), val_text(status.as_str())],
+    )?
+    let out: Vec<triage.core.AiArtifact> = []
+    for i in 0..rows.len() {
+        out.push(decode_ai_artifact_row(rows, i)?)
+    }
+    out
+}
+
+pub fn Store.list_ai_artifacts(mut store: Store, incident_id: str) -> Vec<triage.core.AiArtifact> needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(
+        mut store.db,
+        "SELECT ${AI_ARTIFACT_COLS} FROM ai_artifacts WHERE incident_id = ? ORDER BY updated_at_ms DESC, created_at_ms DESC, id ASC",
+        [val_text(incident_id)],
+    )?
+    let out: Vec<triage.core.AiArtifact> = []
+    for i in 0..rows.len() {
+        out.push(decode_ai_artifact_row(rows, i)?)
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// AI pending approvals (permission requests & agent questions)
+// ---------------------------------------------------------------------------
+
+priv fn decode_ai_pending_approval_row(rows: bsqlite.RowSet, row: u64) -> triage.core.AiPendingApproval fails { Error } {
+    let kind_s = col_str(rows, row, 4u64)?
+    let .Some(kind) = triage.core.ai_approval_kind_from_str(kind_s) else {
+        fail Error.Decode("invalid ai_pending_approval kind: ${kind_s}")
+    }
+    let status_s = col_str(rows, row, 7u64)?
+    let .Some(status) = triage.core.ai_approval_status_from_str(status_s) else {
+        fail Error.Decode("invalid ai_pending_approval status: ${status_s}")
+    }
+    triage.core.AiPendingApproval {
+        id: col_str(rows, row, 0u64)?,
+        incident_id: col_str(rows, row, 1u64)?,
+        opencode_session_id: col_str(rows, row, 2u64)?,
+        opencode_request_id: col_str(rows, row, 3u64)?,
+        kind,
+        title: col_str(rows, row, 5u64)?,
+        detail_json: col_str(rows, row, 6u64)?,
+        status,
+        resolved_by: col_str(rows, row, 8u64)?,
+        resolution_json: col_str(rows, row, 9u64)?,
+        created_at_ms: col_i64_req(rows, row, 10u64)?,
+        updated_at_ms: col_i64_req(rows, row, 11u64)?,
+    }
+}
+
+pub fn Store.upsert_ai_pending_approval(
+    mut store: Store,
+    a: triage.core.AiPendingApproval,
+) needs { std.sys.Fs } fails { Error } {
+    let _ = exec_params(
+        mut store.db,
+        "INSERT INTO ai_pending_approvals (id, incident_id, opencode_session_id, opencode_request_id, kind, title, detail_json, status, resolved_by, resolution_json, created_at_ms, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET incident_id = excluded.incident_id, opencode_session_id = excluded.opencode_session_id, opencode_request_id = excluded.opencode_request_id, kind = excluded.kind, title = excluded.title, detail_json = excluded.detail_json, status = excluded.status, resolved_by = excluded.resolved_by, resolution_json = excluded.resolution_json, created_at_ms = excluded.created_at_ms, updated_at_ms = excluded.updated_at_ms",
+        [
+            val_text(a.id),
+            val_text(a.incident_id),
+            val_text(a.opencode_session_id),
+            val_text(a.opencode_request_id),
+            val_text(a.kind.as_str()),
+            val_text(a.title),
+            val_text(a.detail_json),
+            val_text(a.status.as_str()),
+            val_text(a.resolved_by),
+            val_text(a.resolution_json),
+            val_i64(a.created_at_ms),
+            val_i64(a.updated_at_ms),
+        ],
+    )?
+}
+
+pub fn Store.get_ai_pending_approval(
+    mut store: Store,
+    id: str,
+) -> Option<triage.core.AiPendingApproval> needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(
+        mut store.db,
+        "SELECT ${AI_PENDING_APPROVAL_COLS} FROM ai_pending_approvals WHERE id = ?",
+        [val_text(id)],
+    )?
+    if rows.is_empty() {
+        return .None
+    }
+    .Some(decode_ai_pending_approval_row(rows, 0u64)?)
+}
+
+pub fn Store.list_ai_pending_approvals(
+    mut store: Store,
+    incident_id: str,
+    status_filter: Option<triage.core.AiApprovalStatus>,
+) -> Vec<triage.core.AiPendingApproval> needs { std.sys.Fs } fails { Error } {
+    let rows = match status_filter {
+        .Some(st) => query_sql(
+            mut store.db,
+            "SELECT ${AI_PENDING_APPROVAL_COLS} FROM ai_pending_approvals WHERE incident_id = ? AND status = ? ORDER BY created_at_ms DESC, id ASC",
+            [val_text(incident_id), val_text(st.as_str())],
+        )?,
+        .None => query_sql(
+            mut store.db,
+            "SELECT ${AI_PENDING_APPROVAL_COLS} FROM ai_pending_approvals WHERE incident_id = ? ORDER BY created_at_ms DESC, id ASC",
+            [val_text(incident_id)],
+        )?,
+    }
+    let out: Vec<triage.core.AiPendingApproval> = []
+    for i in 0..rows.len() {
+        out.push(decode_ai_pending_approval_row(rows, i)?)
+    }
+    out
+}
+
+pub fn Store.expire_pending_approvals_for_incident(
+    mut store: Store,
+    incident_id: str,
+    now_ms: i64,
+) -> i64 needs { std.sys.Fs } fails { Error } {
+    exec_params(
+        mut store.db,
+        "UPDATE ai_pending_approvals SET status = 'expired', updated_at_ms = ? WHERE incident_id = ? AND status = 'pending'",
+        [val_i64(now_ms), val_text(incident_id)],
+    )?
+}
+
+/// Expires pending approvals for an incident that belong to any displaced OpenCode session
+/// (never expiring approvals belonging to `keep_opencode_session_id`).
+pub fn Store.expire_pending_approvals_except_session(
+    mut store: Store,
+    incident_id: str,
+    keep_opencode_session_id: str,
+    now_ms: i64,
+) -> i64 needs { std.sys.Fs } fails { Error } {
+    exec_params(
+        mut store.db,
+        "UPDATE ai_pending_approvals SET status = 'expired', updated_at_ms = ? WHERE incident_id = ? AND status = 'pending' AND opencode_session_id != ?",
+        [val_i64(now_ms), val_text(incident_id), val_text(keep_opencode_session_id)],
+    )?
+}
+
+/// Expires sibling pending permission approvals on the same OpenCode session after a confirmed
+/// rejection (OpenCode rejects remaining pending permissions in the session). Returns the expired rows.
+pub fn Store.expire_sibling_pending_permissions(
+    mut store: Store,
+    incident_id: str,
+    opencode_session_id: str,
+    except_approval_id: str,
+    resolved_by: str,
+    now_ms: i64,
+) -> Vec<triage.core.AiPendingApproval> needs { std.sys.Fs } fails { Error } {
+    let pending = store.list_ai_pending_approvals(incident_id.clone(), .Some(.Pending))?
+    let expired: Vec<triage.core.AiPendingApproval> = []
+    for item in pending {
+        if item.kind == .Permission
+            && item.opencode_session_id == opencode_session_id
+            && item.id != except_approval_id
+        {
+            let next = triage.core.AiPendingApproval {
+                status: .Expired,
+                resolved_by: resolved_by.clone(),
+                resolution_json: "{\"reason\":\"sibling_permission_rejected\"}",
+                updated_at_ms: now_ms,
+                ..item.clone()
+            }
+            store.upsert_ai_pending_approval(next.clone())?
+            expired.push(next)
+        }
+    }
+    expired
+}

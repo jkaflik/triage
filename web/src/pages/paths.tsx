@@ -1,11 +1,25 @@
 import { cn } from "cn";
-import { ArrowDownIcon, ArrowLeftIcon, ArrowUpIcon, CopyIcon, PlusIcon, Trash2Icon, TriangleAlertIcon } from "lucide-react";
-import { useState } from "react";
+import {
+  ArrowDownIcon,
+  ArrowLeftIcon,
+  ArrowUpIcon,
+  ChevronDownIcon,
+  ChevronRightIcon,
+  CopyIcon,
+  PlusIcon,
+  SparklesIcon,
+  Trash2Icon,
+  TriangleAlertIcon,
+} from "lucide-react";
+import { useState, type ReactNode } from "react";
+import { toast } from "sonner";
 import { Link, useLocation } from "wouter";
+import { AiConfigDraftDialog } from "@/components/ai-config-draft-dialog";
 import { RailNode, useStepSummary } from "@/components/escalation";
 import { DurationInput, PeoplePicker, saveRecord, SwitchField, TextField } from "@/components/forms";
 import { CHANNEL_ICON } from "@/components/incident-badges";
 import { CommandButton, ConfirmButton, EmptyState, Loaded, Page, PageHeader, Panel, Picker } from "@/components/kit";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Field, FieldDescription, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
@@ -13,8 +27,329 @@ import { CHANNELS, checkPath, resolveStepTargets, type PathIssue } from "@/lib/d
 import { channelLabel, duration, listOf, slugify } from "@/lib/format";
 import { useDraft } from "@/lib/hooks";
 import { useI18n } from "@/lib/i18n";
-import { useCommand, useDestinations, useDevices, useDirectory, usePaths, useRules } from "@/lib/queries";
-import type { EscalationPath, EscalationStep } from "@/lib/types";
+import { OpenCodeAgentField, OpenCodeModelField } from "@/components/opencode-autocomplete";
+import { useAiProfileAgents, useAiProfileModels, useAiProfiles, useCommand, useDestinations, useDevices, useDirectory, usePaths, useRules } from "@/lib/queries";
+import type { AiPermissionPolicy, AiProfileView, EscalationAiConfig, EscalationPath, EscalationStep, Maybe, OpenCodeAgentInfo, OpenCodeModelInfo } from "@/lib/types";
+
+export const EMPTY_AI_CONFIG: EscalationAiConfig = {
+  enabled: false,
+  auto_investigate: false,
+  ai_profile_id: null,
+  agent_override: "",
+  model_override: "",
+  permission_policy_override: null,
+  allow_media_evidence_override: null,
+  prompt_instructions: "",
+};
+
+/** Returns a cleaned `ai_config` when enabled, or `null` when disabled/unset. */
+export function normalizeAiConfigForSave(config?: Maybe<EscalationAiConfig>): EscalationAiConfig | null {
+  if (!config || !config.enabled) return null;
+  const profileId = config.ai_profile_id?.trim() ?? "";
+  return {
+    enabled: true,
+    auto_investigate: Boolean(config.auto_investigate),
+    ai_profile_id: profileId ? profileId : null,
+    agent_override: config.agent_override.trim(),
+    model_override: config.model_override.trim(),
+    permission_policy_override: config.permission_policy_override ?? null,
+    allow_media_evidence_override:
+      config.allow_media_evidence_override === true
+        ? true
+        : config.allow_media_evidence_override === false
+          ? false
+          : null,
+    prompt_instructions: config.prompt_instructions.trim(),
+  };
+}
+
+export function buildPathSavePayload(
+  draft: EscalationPath,
+  id: string,
+  hadSavedAiConfig: boolean,
+): EscalationPath {
+  const cleanSteps = draft.steps.map(cleanStepForSave);
+  const aiConfig = normalizeAiConfigForSave(draft.ai_config);
+  const base: EscalationPath = {
+    id,
+    name: draft.name.trim(),
+    description: draft.description,
+    steps: cleanSteps,
+  };
+  if (aiConfig) return { ...base, ai_config: aiConfig };
+  if (hadSavedAiConfig) return { ...base, ai_config: null };
+  return base;
+}
+
+export function PathAiBadge({ aiConfig }: { aiConfig?: Maybe<EscalationAiConfig> }) {
+  if (!aiConfig?.enabled) return null;
+  return aiConfig.auto_investigate ? (
+    <Badge variant="info" className="font-normal">
+      <SparklesIcon aria-hidden="true" />
+      AI Auto-Brief
+    </Badge>
+  ) : (
+    <Badge variant="secondary" className="font-normal">
+      <SparklesIcon aria-hidden="true" />
+      AI Enabled
+    </Badge>
+  );
+}
+
+type MediaOverrideValue = "inherit" | "disabled" | "enabled";
+
+function mediaOverrideToValue(value: Maybe<boolean>): MediaOverrideValue {
+  if (value === true) return "enabled";
+  if (value === false) return "disabled";
+  return "inherit";
+}
+
+function valueToMediaOverride(value: MediaOverrideValue): boolean | null {
+  if (value === "enabled") return true;
+  if (value === "disabled") return false;
+  return null;
+}
+
+/**
+ * Mirrors backend `resolve_effective_ai_config` (`api/pkg/triage/core/ai.blood`):
+ * - Explicit profile ID must match an enabled profile.
+ * - Otherwise selects the enabled default profile, falling back to the first enabled profile.
+ */
+export function resolveEffectiveAiProfile(
+  profiles: readonly AiProfileView[],
+  profileId: Maybe<string>,
+): AiProfileView | undefined {
+  if (profileId && profileId.length > 0) {
+    return profiles.find((p) => p.enabled && p.id === profileId);
+  }
+  let defaultEnabled: AiProfileView | undefined;
+  let firstEnabled: AiProfileView | undefined;
+  for (const profile of profiles) {
+    if (!profile.enabled) continue;
+    if (!firstEnabled) firstEnabled = profile;
+    if (profile.is_default) defaultEnabled = profile;
+  }
+  return defaultEnabled ?? firstEnabled;
+}
+
+/** Presentational per-path AI triage editor, exported for unit/SSR testing. */
+export function PathAiConfigSection({
+  config,
+  profiles,
+  agents = [],
+  models = [],
+  loadingAgents = false,
+  loadingModels = false,
+  agentsError = false,
+  modelsError = false,
+  defaultOpen,
+  onChange,
+}: {
+  config?: Maybe<EscalationAiConfig>;
+  profiles: AiProfileView[];
+  agents?: readonly OpenCodeAgentInfo[];
+  models?: readonly OpenCodeModelInfo[];
+  loadingAgents?: boolean;
+  loadingModels?: boolean;
+  agentsError?: boolean;
+  modelsError?: boolean;
+  defaultOpen?: boolean;
+  onChange: (next: EscalationAiConfig) => void;
+}) {
+  const value: EscalationAiConfig = {
+    ...EMPTY_AI_CONFIG,
+    ...(config ?? {}),
+  };
+  const [open, setOpen] = useState(Boolean(defaultOpen ?? value.enabled));
+  const patch = (partial: Partial<EscalationAiConfig>) => onChange({ ...value, ...partial });
+  const selectedProfile = resolveEffectiveAiProfile(profiles, value.ai_profile_id);
+
+  const profileDefault = (label: string | undefined) => (label ? `Profile default: ${label}.` : undefined);
+
+  return (
+    <Panel className="overflow-hidden">
+      <h2>
+        <button
+          type="button"
+          aria-expanded={open}
+          onClick={() => setOpen((prev) => !prev)}
+          className="flex w-full items-center gap-3 px-5 py-4 text-left outline-none transition-colors hover:bg-muted/40 focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
+        >
+          <span className="grid size-9 shrink-0 place-items-center rounded-md bg-primary/12 text-ring" aria-hidden="true">
+            <SparklesIcon className="size-4" />
+          </span>
+          <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+            <span className="font-semibold">AI Triage (OpenCode)</span>
+            <span className="hidden text-sm font-normal text-muted-foreground sm:block">Briefs and Copilot for incidents on this path.</span>
+          </span>
+          {value.enabled ? (
+            <PathAiBadge aiConfig={value} />
+          ) : (
+            <Badge variant="outline" className="font-normal text-muted-foreground">
+              Off
+            </Badge>
+          )}
+          {open ? (
+            <ChevronDownIcon className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+          ) : (
+            <ChevronRightIcon className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+          )}
+        </button>
+      </h2>
+
+      {open && (
+        <div className="divide-y border-t">
+          <FieldGroup className="gap-4 px-5 py-4">
+            <SwitchField
+              id="path-ai-enabled"
+              label="Enable AI for this escalation path"
+              description="Incidents routed through this path can use OpenCode for briefs and Copilot sessions."
+              checked={value.enabled}
+              onChange={(enabled) => patch({ enabled })}
+            />
+            {value.enabled && (
+              <SwitchField
+                id="path-ai-auto-investigate"
+                label="Auto-investigate new incidents"
+                description="Writes a first-responder brief in the background. Paging never waits for it."
+                checked={value.auto_investigate}
+                onChange={(auto_investigate) => patch({ auto_investigate })}
+              />
+            )}
+          </FieldGroup>
+
+          {value.enabled && (
+            <>
+              <PathAiGroup title="Backend">
+                <Field>
+                  <FieldLabel htmlFor="path-ai-profile">OpenCode profile</FieldLabel>
+                  <Picker
+                    id="path-ai-profile"
+                    value={value.ai_profile_id ?? ""}
+                    none="Default profile"
+                    options={profiles.map((profile) => ({
+                      value: profile.id,
+                      label: `${profile.name}${profile.is_default ? " (Default)" : ""}${!profile.enabled ? " (Disabled)" : ""}`,
+                    }))}
+                    onChange={(nextId) => patch({ ai_profile_id: nextId || null })}
+                  />
+                  <FieldDescription>
+                    {selectedProfile ? (
+                      <>
+                        {!value.ai_profile_id && `${selectedProfile.name}, `}
+                        <span className="font-mono text-[0.8125rem] break-all">{selectedProfile.base_url}</span>
+                      </>
+                    ) : value.ai_profile_id ? (
+                      "Selected profile is disabled or unavailable."
+                    ) : profiles.length === 0 ? (
+                      "No OpenCode profiles configured yet. Add one under Settings."
+                    ) : (
+                      "No enabled OpenCode profiles available. Enable one under Settings."
+                    )}
+                  </FieldDescription>
+                </Field>
+                <div className="grid gap-5 md:grid-cols-2">
+                  <OpenCodeAgentField
+                    id="path-ai-agent"
+                    label="Agent override"
+                    placeholder={selectedProfile?.default_agent || "Inherit from profile"}
+                    value={value.agent_override}
+                    onChange={(agent_override) => patch({ agent_override })}
+                    agents={agents}
+                    loading={loadingAgents}
+                    loadError={agentsError}
+                    hasProfile={Boolean(selectedProfile)}
+                    description="Leave empty to use the profile’s agent."
+                  />
+                  <OpenCodeModelField
+                    id="path-ai-model"
+                    label="Model override"
+                    placeholder={selectedProfile?.default_model || "Inherit from profile"}
+                    value={value.model_override}
+                    onChange={(model_override) => patch({ model_override })}
+                    models={models}
+                    loading={loadingModels}
+                    loadError={modelsError}
+                    hasProfile={Boolean(selectedProfile)}
+                    description="Leave empty to use the profile’s model."
+                  />
+                </div>
+              </PathAiGroup>
+
+              <PathAiGroup title="Permissions">
+                <div className="grid gap-5 md:grid-cols-2">
+                  <Field>
+                    <FieldLabel htmlFor="path-ai-permission">Permission policy override</FieldLabel>
+                    <Picker
+                      id="path-ai-permission"
+                      value={value.permission_policy_override ?? ""}
+                      none="Inherit from profile"
+                      options={[
+                        { value: "ReadOnly" as AiPermissionPolicy, label: "Read-only" },
+                        { value: "ApprovalRequired" as AiPermissionPolicy, label: "Approval required" },
+                      ]}
+                      onChange={(policy) =>
+                        patch({
+                          permission_policy_override: policy ? (policy as AiPermissionPolicy) : null,
+                        })
+                      }
+                    />
+                    <FieldDescription>
+                      {profileDefault(
+                        selectedProfile &&
+                          (selectedProfile.permission_policy === "ApprovalRequired" ? "Approval required" : "Read-only"),
+                      ) ?? "Decides whether OpenCode may ask to run actions."}
+                    </FieldDescription>
+                  </Field>
+
+                  <Field>
+                    <FieldLabel htmlFor="path-ai-media">Allow media evidence (snapshot analysis)</FieldLabel>
+                    <Picker
+                      id="path-ai-media"
+                      value={mediaOverrideToValue(value.allow_media_evidence_override)}
+                      options={[
+                        { value: "inherit", label: "Inherit from profile" },
+                        { value: "disabled", label: "Disabled" },
+                        { value: "enabled", label: "Enabled" },
+                      ]}
+                      onChange={(mode) =>
+                        patch({ allow_media_evidence_override: valueToMediaOverride(mode) })
+                      }
+                    />
+                    <FieldDescription>
+                      Double opt-in: the selected OpenCode profile must also allow media evidence.
+                    </FieldDescription>
+                  </Field>
+                </div>
+              </PathAiGroup>
+
+              <PathAiGroup>
+                <TextField
+                  id="path-ai-instructions"
+                  label="Runbook / prompt instructions"
+                  multiline={4}
+                  placeholder="Focus on recent deploys, host metrics, and check whether the downstream dependency is degraded before paging backup."
+                  value={value.prompt_instructions}
+                  onChange={(prompt_instructions) => patch({ prompt_instructions })}
+                  description="Added to every brief and Copilot prompt for incidents on this path."
+                />
+              </PathAiGroup>
+            </>
+          )}
+        </div>
+      )}
+    </Panel>
+  );
+}
+
+function PathAiGroup({ title, children }: { title?: string; children: ReactNode }) {
+  return (
+    <FieldGroup className="gap-4 px-5 py-4">
+      {title && <h3 className="-mb-1 text-xs font-medium text-muted-foreground">{title}</h3>}
+      {children}
+    </FieldGroup>
+  );
+}
 
 /** Longer waits get taller gaps, on a log scale, so the rhythm of a path is visible at a glance. */
 const gapHeight = (sec: number) => (sec <= 0 ? 8 : Math.min(64, 8 + Math.log2(1 + sec / 15) * 8));
@@ -30,7 +365,10 @@ function PathCard({ path }: { path: EscalationPath }) {
     <li>
       <Link href={`/paths/${path.id}`} className="flex flex-col gap-4 px-5 py-5 outline-none transition-colors hover:bg-muted/50 focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset">
         <div className="flex flex-wrap items-baseline justify-between gap-x-6 gap-y-1">
-          <span className="text-lg font-semibold tracking-[-0.012em]">{path.name}</span>
+          <span className="flex flex-wrap items-center gap-2">
+            <span className="text-lg font-semibold tracking-[-0.012em]">{path.name}</span>
+            <PathAiBadge aiConfig={path.ai_config} />
+          </span>
           <span className="text-sm text-muted-foreground">
             {errors > 0 && (
               <span className="mr-3 font-medium text-critical">
@@ -241,6 +579,12 @@ function PathEditor({ saved, isNew }: { saved: EscalationPath; isNew: boolean })
   const [openStep, setOpenStep] = useState<number | null>(isNew ? 0 : null);
   const [submitted, setSubmitted] = useState(false);
   const { contacts, groups, templates, paths } = useDirectory();
+  const aiProfiles = useAiProfiles().data ?? [];
+  const selectedAiProfile = resolveEffectiveAiProfile(aiProfiles, draft.ai_config?.ai_profile_id);
+  const discoveryProfileId = draft.ai_config?.enabled ? (selectedAiProfile?.id ?? null) : null;
+  const aiAgentsQuery = useAiProfileAgents(discoveryProfileId);
+  const aiModelsQuery = useAiProfileModels(discoveryProfileId);
+  const hasEnabledAiProfile = aiProfiles.some((p) => p.enabled);
   const devices = useDevices().data;
   const rules = useRules().data?.filter((r) => r.escalation_path_id === saved.id) ?? [];
   const summarize = useStepSummary();
@@ -289,8 +633,30 @@ function PathEditor({ saved, isNew }: { saved: EscalationPath; isNew: boolean })
     setSubmitted(true);
     if (nameError || blocked) return;
     // Absent optional fields are left out: the server reads a missing key as "not set".
-    const clean = steps.map(cleanStepForSave);
-    save.mutate({ ...draft, id, name: draft.name.trim(), steps: clean });
+    save.mutate(buildPathSavePayload(draft, id, Boolean(saved.ai_config)));
+  };
+
+  const applyDraftJson = (rawJson: string) => {
+    try {
+      const parsed = JSON.parse(rawJson) as Partial<EscalationPath>;
+      if (!parsed || typeof parsed !== "object") {
+        toast.error("Draft JSON did not contain a valid escalation path object.");
+        return;
+      }
+      const nextSteps = Array.isArray(parsed.steps)
+        ? parsed.steps.map((step, i) => ({ ...newStep(), ...step, step_index: i }))
+        : draft.steps;
+      set({
+        ...draft,
+        ...(typeof parsed.name === "string" && parsed.name.trim() ? { name: parsed.name.trim() } : {}),
+        ...(typeof parsed.description === "string" ? { description: parsed.description } : {}),
+        steps: nextSteps,
+        ...(parsed.ai_config !== undefined ? { ai_config: parsed.ai_config } : {}),
+      });
+      toast.success("Applied AI draft to this path. Review before saving.");
+    } catch {
+      toast.error("Could not parse the AI draft JSON.");
+    }
   };
 
   return (
@@ -319,6 +685,13 @@ function PathEditor({ saved, isNew }: { saved: EscalationPath; isNew: boolean })
             : t("paths.reachesNobody"))
         }
       >
+        {hasEnabledAiProfile && (
+          <AiConfigDraftDialog
+            kind="escalation_path"
+            aiProfileId={draft.ai_config?.ai_profile_id ?? undefined}
+            onApplyJson={applyDraftJson}
+          />
+        )}
         {!isNew && (
           <ConfirmButton
             scope="config:write"
@@ -423,6 +796,17 @@ function PathEditor({ saved, isNew }: { saved: EscalationPath; isNew: boolean })
         </div>
       </div>
       {submitted && <IssueList issues={issues.filter((i) => i.step === null)} />}
+      <PathAiConfigSection
+        config={draft.ai_config}
+        profiles={aiProfiles}
+        agents={aiAgentsQuery.data?.agents ?? []}
+        models={aiModelsQuery.data?.models ?? []}
+        loadingAgents={aiAgentsQuery.isLoading}
+        loadingModels={aiModelsQuery.isLoading}
+        agentsError={aiAgentsQuery.isError}
+        modelsError={aiModelsQuery.isError}
+        onChange={(ai_config) => set({ ...draft, ai_config })}
+      />
       <div className="sticky bottom-0 flex items-center gap-2 border-t bg-background py-4">
         <CommandButton scope="config:write" pending={save.isPending} disabled={!dirty && !isNew} onClick={submit}>
           {t("paths.savePath")}

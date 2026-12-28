@@ -1,0 +1,3852 @@
+namespace triage.server
+
+// ---------------------------------------------------------------------------
+// Test helpers
+// ---------------------------------------------------------------------------
+
+priv fn aio_t_config(db_path: str) -> RuntimeConfig {
+    RuntimeConfig {
+        db_path: db_path.clone(),
+        public_base_url: "https://triage.example.com",
+        sms_guardrail: triage.core.SmsGuardrailConfig {
+            test_redirect_phone: "+15550199",
+            test_prefix: "[TEST] ",
+        },
+        frigate_allowed_hosts: ["frigate.example.com"],
+    }
+}
+
+priv fn aio_t_req_body(req: http.ClientRequest) -> str {
+    match req.body {
+        .Json { data } | .Text { data } => data.clone(),
+        .Bytes { data } => std.text.from_utf8_lossy(data),
+        .Empty => "",
+    }
+}
+
+priv fn aio_t_json_reply(status: u16, json: str) -> http.StubReply {
+    .Ok {
+        status,
+        headers: http.ClientHeaders.new(),
+        body: std.bytes.of_str(json),
+    }
+}
+
+priv fn aio_t_seed_profile(
+    mut rt: Runtime,
+    id: str,
+    is_default: bool,
+    policy: triage.core.AiPermissionPolicy,
+    allow_media: bool,
+) -> triage.core.AiProfile needs { std.sys.Fs } fails { triage.store.Error } {
+    let profile = triage.core.AiProfile {
+        id: id.clone(),
+        name: "Test OpenCode Profile",
+        is_default,
+        enabled: true,
+        base_url: "https://opencode.example.com",
+        auth_mode: .Bearer,
+        auth_secret: "tok-ai-secret",
+        auth_status: .Ready,
+        default_agent: "investigator",
+        default_model: "openai/default-model",
+        location_directory: "/workspace/demo",
+        allow_media_evidence: allow_media,
+        permission_policy: policy,
+        timeout_ms: 5_000u64,
+        created_at_ms: 1_700_000_000_000,
+        updated_at_ms: 1_700_000_000_000,
+    }
+    rt.store.upsert_ai_profile(profile.clone())?
+    profile
+}
+
+priv fn aio_t_seed_path(
+    mut rt: Runtime,
+    id: str,
+    ai_config: triage.core.EscalationAiConfig,
+) -> () needs { std.sys.Fs } fails { triage.store.Error } {
+    rt.store.upsert_escalation_path(triage.core.EscalationPath {
+        id: id.clone(),
+        name: "AI Test Path",
+        description: "Path for AI tests",
+        steps: [],
+        ai_config: .Some(ai_config.clone()),
+    }, 1_700_000_000_000)?
+}
+
+priv fn aio_t_save_incident(
+    mut rt: Runtime,
+    id: str,
+    is_test: bool,
+    status: triage.core.IncidentStatus,
+    created_at_ms: i64,
+    acked_at_ms: Option<i64>,
+    closed_at_ms: Option<i64>,
+    escalation_path_id: Option<str>,
+) -> triage.core.Incident needs { std.sys.Fs } fails { triage.store.Error } {
+    let inc = triage.core.Incident {
+        id: id.clone(),
+        source_type: "alertmanager",
+        source_id: "default",
+        correlation_key: "ck-${id}",
+        title: "UPS on battery",
+        summary: "Power lost in lab",
+        severity: .Critical,
+        status,
+        activity_state: .Live,
+        requires_ack: true,
+        is_test,
+        dry_run: is_test,
+        time_scale: 1u32,
+        escalation_path_id: escalation_path_id.clone(),
+        grace_until_ms: .None,
+        attributes: Map.new(),
+        evidence_refs: [],
+        signal_count: 1u64,
+        created_at_ms,
+        updated_at_ms: created_at_ms,
+        last_signal_at_ms: created_at_ms,
+        acked_at_ms,
+        acked_by: .None,
+        closed_at_ms,
+        closed_by: .None,
+    }
+    rt.store.save_incident(inc.clone())?
+    inc
+}
+
+priv fn aio_t_seed_session(
+    mut rt: Runtime,
+    incident_id: str,
+    profile_id: str,
+    opencode_session_id: str,
+    status: triage.core.AiSessionStatus,
+) -> () needs { std.sys.Fs } fails { triage.store.Error } {
+    let fp = match rt.store.get_ai_profile(profile_id.clone())? {
+        .Some(p) => aio_profile_session_binding(p),
+        .None => "",
+    }
+    rt.store.upsert_incident_ai_session(triage.core.IncidentAiSession {
+        incident_id: incident_id.clone(),
+        ai_profile_id: profile_id.clone(),
+        opencode_session_id: opencode_session_id.clone(),
+        status,
+        last_error: "",
+        security_fingerprint: fp,
+        created_at_ms: 1_700_000_000_000,
+        updated_at_ms: 1_700_000_000_000,
+    })?
+}
+
+priv fn aio_t_take_profile(opt: Option<triage.core.AiProfile>) -> triage.core.AiProfile {
+    match opt {
+        .Some(p) => p.clone(),
+        .None => {
+            assert false
+            triage.core.AiProfile { id: "".clone(), name: "".clone(), base_url: "".clone() }
+        },
+    }
+}
+
+priv fn aio_t_take_artifact(opt: Option<triage.core.AiArtifact>) -> triage.core.AiArtifact {
+    match opt {
+        .Some(a) => a.clone(),
+        .None => {
+            assert false
+            triage.core.AiArtifact {
+                id: "".clone(),
+                incident_id: "".clone(),
+                kind: .Brief,
+                status: .Pending,
+                content_markdown: "".clone(),
+                structured_json: "{}".clone(),
+                opencode_session_id: "".clone(),
+                error: "".clone(),
+                created_at_ms: 0,
+                updated_at_ms: 0,
+            }
+        },
+    }
+}
+
+priv fn aio_t_session_json(session_id: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("data")
+    w.begin_object()
+    w.field_str("id", session_id)
+    w.field_str("title", "Triage session")
+    w.field_str("status", "idle")
+    w.end_object()
+    w.end_object()
+    std.json.Writer.finish(move w)
+}
+
+priv fn aio_t_ack_json(message_id: str, text: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("data")
+    w.begin_object()
+    w.field_bool("accepted", true)
+    w.field_str("message_id", message_id)
+    w.field_str("text", text)
+    w.end_object()
+    w.end_object()
+    std.json.Writer.finish(move w)
+}
+
+priv fn aio_t_v2_messages_json(message_id: str, text: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("data")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("id", message_id)
+    w.field_str("type", "assistant")
+    w.key("time")
+    w.begin_object()
+    w.field_i64("created", 1_700_000_000_000)
+    w.end_object()
+    w.key("content")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("type", "text")
+    w.field_str("text", text)
+    w.end_object()
+    w.end_array()
+    w.end_object()
+    w.end_array()
+    w.end_object()
+    std.json.Writer.finish(move w)
+}
+
+priv fn aio_t_take_session(opt: Option<triage.core.IncidentAiSession>) -> triage.core.IncidentAiSession {
+    match opt {
+        .Some(s) => s.clone(),
+        .None => {
+            assert false
+            triage.core.IncidentAiSession {
+                incident_id: "".clone(),
+                ai_profile_id: "".clone(),
+                opencode_session_id: "".clone(),
+                status: .Idle,
+                last_error: "".clone(),
+                created_at_ms: 0,
+                updated_at_ms: 0,
+            }
+        },
+    }
+}
+
+priv fn aio_t_take_incident(opt: Option<triage.core.Incident>) -> triage.core.Incident {
+    match opt {
+        .Some(i) => i.clone(),
+        .None => {
+            assert false
+            triage.core.Incident {
+                id: "".clone(),
+                source_type: "".clone(),
+                correlation_key: "".clone(),
+                title: "".clone(),
+                severity: .Info,
+                status: .New,
+                activity_state: .Live,
+                created_at_ms: 0,
+                updated_at_ms: 0,
+                last_signal_at_ms: 0,
+            }
+        },
+    }
+}
+
+priv fn aio_t_take_approval(opt: Option<triage.core.AiPendingApproval>) -> triage.core.AiPendingApproval {
+    match opt {
+        .Some(a) => a.clone(),
+        .None => {
+            assert false
+            triage.core.AiPendingApproval {
+                id: "".clone(),
+                incident_id: "".clone(),
+                opencode_session_id: "".clone(),
+                opencode_request_id: "".clone(),
+                kind: .Permission,
+                title: "".clone(),
+                detail_json: "{}".clone(),
+                status: .Pending,
+                resolved_by: "".clone(),
+                resolution_json: "{}".clone(),
+                created_at_ms: 0,
+                updated_at_ms: 0,
+            }
+        },
+    }
+}
+
+priv fn aio_t_take_token(opt: Option<triage.core.AiProfileOAuthToken>) -> triage.core.AiProfileOAuthToken {
+    match opt {
+        .Some(t) => t.clone(),
+        .None => {
+            assert false
+            triage.core.AiProfileOAuthToken {
+                profile_id: "".clone(),
+                access_token: "".clone(),
+                id_token: "".clone(),
+                refresh_token: "".clone(),
+                token_type: "".clone(),
+                expires_at_ms: 0,
+                updated_at_ms: 0,
+            }
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Profile sanitization, upsert validation, secret preservation
+// ---------------------------------------------------------------------------
+
+test "ai_orchestrator profile sanitization never leaks secrets and upsert preserves values" {
+    let minimal_input: AiProfileUpsertInput = std.json.decode<AiProfileUpsertInput>("{\"name\":\"Minimal\",\"base_url\":\"https://opencode.example.com\"}")?
+    assert minimal_input.enabled
+    assert minimal_input.permission_policy == .ReadOnly
+    assert minimal_input.timeout_ms == 30_000u64
+    assert minimal_input.extra_headers.is_empty()
+    let headers: Map<str, str> = Map.new()
+    headers.insert("X-Proxy-Auth", "header-secret-val")
+    headers.insert("X-Tenant", "triage")
+
+    let input = AiProfileUpsertInput {
+        name: "Lab OpenCode",
+        is_default: true,
+        base_url: "https://opencode.example.com/",
+        auth_mode: .Bearer,
+        auth_secret: "super-secret-token",
+        oauth_config: triage.core.AiOAuthConfig {
+            issuer_url: "https://idp.example.com/",
+            client_id: "cid-1",
+            client_secret: "client-secret-xyz",
+            token_source: .IdToken,
+        },
+        extra_headers: headers,
+        timeout_ms: 50u64,
+        permission_policy: .ApprovalRequired,
+    }
+    let profile = build_ai_profile_from_upsert(.None, input, 1_700_000_000_000)?
+    assert profile.id.starts_with("prof_lab-opencode_")
+    assert profile.base_url == "https://opencode.example.com"
+    assert profile.timeout_ms == 1000u64
+    assert profile.auth_secret == "super-secret-token"
+    assert profile.auth_status == .Ready
+    assert profile.oauth_config.issuer_url == "https://idp.example.com"
+
+    let view = sanitize_ai_profile(profile.clone(), false)
+    let view_json = std.json.encode(view.clone())
+    assert !view_json.contains("super-secret-token")
+    assert !view_json.contains("client-secret-xyz")
+    assert !view_json.contains("header-secret-val")
+    assert !view_json.contains("client_secret\"")
+    assert view.auth_configured
+    assert !view.oauth_connected
+    assert view.oauth_config.client_secret_configured
+    assert view.extra_header_names.len() == 2u64
+    assert view.extra_header_names[0u64] == "X-Proxy-Auth"
+    assert view.extra_header_names[1u64] == "X-Tenant"
+
+    // Update omits secrets/headers: existing auth_secret, client_secret & header values are preserved.
+    let update_headers: Map<str, str> = Map.new()
+    update_headers.insert("X-Other", "other-value")
+    let update = AiProfileUpsertInput {
+        id: profile.id.clone(),
+        name: "Renamed OpenCode",
+        base_url: "https://opencode.example.com",
+        auth_mode: .Bearer,
+        extra_headers: update_headers,
+        remove_extra_headers: ["X-Tenant"],
+        timeout_ms: 500_000u64,
+    }
+    let updated = build_ai_profile_from_upsert(.Some(profile.clone()), update, 1_700_000_005_000)?
+    assert updated.created_at_ms == profile.created_at_ms
+    assert updated.updated_at_ms == 1_700_000_005_000
+    assert updated.auth_secret == "super-secret-token"
+    assert updated.oauth_config.client_secret == "client-secret-xyz"
+    assert updated.oauth_config.client_id == "cid-1"
+    assert updated.timeout_ms == 300_000u64
+    assert updated.extra_headers.lookup("X-Proxy-Auth") == .Some("header-secret-val")
+    assert updated.extra_headers.lookup("X-Other") == .Some("other-value")
+    assert updated.extra_headers.lookup("X-Tenant") is .None
+
+    // Explicit clears remove secrets.
+    let clear = AiProfileUpsertInput {
+        id: profile.id.clone(),
+        name: "Cleared OpenCode",
+        base_url: "https://opencode.example.com",
+        clear_auth_secret: true,
+        clear_client_secret: true,
+    }
+    let cleared = build_ai_profile_from_upsert(.Some(updated), clear, 1_700_000_006_000)?
+    assert cleared.auth_secret.is_empty()
+    assert cleared.oauth_config.client_secret.is_empty()
+
+    // Validation failures return clear messages (never header values).
+    let bad_name = try {
+        let _ = build_ai_profile_from_upsert(.None, AiProfileUpsertInput {
+            name: "   ",
+            base_url: "https://opencode.example.com",
+        }, 1)?
+        "no-error"
+    } catch {
+        err => err.describe()
+    }
+    assert bad_name.contains("name is required")
+
+    let bad_url = try {
+        let _ = build_ai_profile_from_upsert(.None, AiProfileUpsertInput {
+            name: "Bad URL",
+            base_url: "ftp://opencode.example.com",
+        }, 1)?
+        "no-error"
+    } catch {
+        err => err.describe()
+    }
+    assert bad_url.contains("http:// or https://")
+
+    let bad_headers: Map<str, str> = Map.new()
+    bad_headers.insert("X-Bad", "line1\nline2")
+    let bad_header_err = try {
+        let _ = build_ai_profile_from_upsert(.None, AiProfileUpsertInput {
+            name: "Bad Header",
+            base_url: "https://opencode.example.com",
+            extra_headers: bad_headers,
+        }, 1)?
+        "no-error"
+    } catch {
+        err => err.describe()
+    }
+    assert bad_header_err.contains("Invalid extra header: X-Bad")
+    assert !bad_header_err.contains("line1")
+
+    // New OAuth2AuthCode profile starts PendingOAuth; sanitized auth_configured is false until token exists.
+    let oauth_profile = build_ai_profile_from_upsert(.None, AiProfileUpsertInput {
+        name: "OAuth Profile",
+        base_url: "https://opencode.example.com",
+        auth_mode: .OAuth2AuthCode,
+        oauth_config: triage.core.AiOAuthConfig {
+            issuer_url: "https://idp.example.com",
+            client_id: "triage-client",
+        },
+    }, 1_700_000_007_000)?
+    assert oauth_profile.auth_status == .PendingOAuth
+    let oauth_view = sanitize_ai_profile(oauth_profile, false)
+    assert !oauth_view.auth_configured
+    assert !oauth_view.oauth_connected
+}
+
+// ---------------------------------------------------------------------------
+// 2. OAuth2 client_credentials token caching & token-source selection
+// ---------------------------------------------------------------------------
+
+test "ai_orchestrator OAuth2 client_credentials caches tokens and selects access/id token" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-ai-cc-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+        let rt = Runtime.open(aio_t_config(db_path))?
+        defer { Runtime.close(move rt) }
+
+        let profile = triage.core.AiProfile {
+            id: "prof-cc",
+            name: "Client Credentials",
+            is_default: true,
+            enabled: true,
+            base_url: "https://opencode.example.com",
+            auth_mode: .OAuth2ClientCredentials,
+            auth_status: .Ready,
+            oauth_config: triage.core.AiOAuthConfig {
+                issuer_url: "https://idp.example.com",
+                token_endpoint: "https://idp.example.com/oauth/token",
+                client_id: "triage-client",
+                client_secret: "client-secret-super",
+                scopes: "openid profile",
+                audience: "https://opencode.example.com",
+                token_source: .AccessToken,
+            },
+            timeout_ms: 5_000u64,
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+        }
+        rt.store.upsert_ai_profile(profile.clone())?
+
+        let stub_cfg = http.ClientStubConfig {
+            routes: [
+                http.StubRoute {
+                    method: .Some(.Post),
+                    matcher: .Exact { path: "/oauth/token" },
+                    reply: aio_t_json_reply(200u16, "{\"access_token\":\"at-1\",\"id_token\":\"id-1\",\"token_type\":\"Bearer\",\"expires_in\":3600}"),
+                },
+                http.StubRoute {
+                    method: .Some(.Post),
+                    matcher: .Exact { path: "/oauth/token/bad" },
+                    reply: aio_t_json_reply(401u16, "{\"error\":\"invalid_client\",\"error_description\":\"bad client\"}"),
+                },
+            ],
+            chunk_size: 0u64,
+            default_reply: .None,
+        }
+        provide { http.Client.Stub(move stub_cfg) } {
+            let cfg = resolve_profile_client_config(mut rt, profile.clone(), 1_000_000)?
+            assert cfg.auth.bearer_token == "at-1"
+            assert cfg.base_url == "https://opencode.example.com"
+            let reqs1 = http.ClientStubCtrl.requests()
+            assert reqs1.len() == 1u64
+            assert reqs1[0].url == "https://idp.example.com/oauth/token"
+            let body1 = aio_t_req_body(reqs1[0].clone())
+            assert body1.contains("grant_type=client_credentials")
+            assert body1.contains("client_id=triage-client")
+            assert body1.contains("audience=https%3A%2F%2Fopencode.example.com")
+            assert !body1.contains("id_token")
+            let tok = aio_t_take_token(rt.store.get_ai_profile_oauth_token("prof-cc")?)
+            assert tok.access_token == "at-1"
+            assert tok.id_token == "id-1"
+            assert tok.expires_at_ms == 4_600_000
+            let rp = aio_t_take_profile(rt.store.get_ai_profile("prof-cc")?)
+            assert rp.auth_status == .Ready
+
+            // Cached token: second resolution makes no network request.
+            http.ClientStubCtrl.clear_requests()
+            let cfg2 = resolve_profile_client_config(mut rt, profile.clone(), 1_001_000)?
+            assert cfg2.auth.bearer_token == "at-1"
+            assert http.ClientStubCtrl.request_count() == 0u64
+
+            // Switching token_source to IdToken selects the cached id_token.
+            let id_oauth = triage.core.AiOAuthConfig {
+                token_source: .IdToken,
+                ..profile.oauth_config.clone()
+            }
+            let id_profile = triage.core.AiProfile {
+                oauth_config: id_oauth,
+                ..profile.clone()
+            }
+            let cfg3 = resolve_profile_client_config(mut rt, id_profile, 1_002_000)?
+            assert cfg3.auth.bearer_token == "id-1"
+            assert http.ClientStubCtrl.request_count() == 0u64
+
+            // Past expiry: refreshes using client_credentials again.
+            let cfg4 = resolve_profile_client_config(mut rt, profile.clone(), 4_700_000)?
+            assert cfg4.auth.bearer_token == "at-1"
+            assert http.ClientStubCtrl.request_count() == 1u64
+            http.ClientStubCtrl.clear_requests()
+
+            // Failed token request marks profile ReauthRequired and never leaks client_secret.
+            let bad_oauth = triage.core.AiOAuthConfig {
+                token_endpoint: "https://idp.example.com/oauth/token/bad",
+                ..profile.oauth_config.clone()
+            }
+            let bad_profile = triage.core.AiProfile {
+                id: "prof-bad",
+                oauth_config: bad_oauth,
+                ..profile.clone()
+            }
+            rt.store.upsert_ai_profile(bad_profile.clone())?
+            let err_text = try {
+                let _ = resolve_profile_client_config(mut rt, bad_profile, 1_003_000)?
+                "no-error"
+            } catch {
+                err => err.describe()
+            }
+            assert err_text.contains("OAuth client credentials token request failed")
+            assert !err_text.contains("client-secret-super")
+            let bad_reloaded = aio_t_take_profile(rt.store.get_ai_profile("prof-bad")?)
+            assert bad_reloaded.auth_status == .ReauthRequired
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. OAuth2 Authorization Code + PKCE start/callback/refresh/InvalidGrant
+// ---------------------------------------------------------------------------
+
+test "ai_orchestrator OAuth2 auth_code PKCE flow, token selection, refresh and InvalidGrant" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-ai-ac-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+        let rt = Runtime.open(aio_t_config(db_path))?
+        defer { Runtime.close(move rt) }
+
+        let oauth_cfg = triage.core.AiOAuthConfig {
+            issuer_url: "https://idp.example.com",
+            client_id: "triage-client",
+            client_secret: "client-secret-ac",
+            scopes: "openid profile offline_access",
+            token_source: .IdToken,
+        }
+        let profile = triage.core.AiProfile {
+            id: "prof-oauth",
+            name: "OAuth Profile",
+            is_default: true,
+            enabled: true,
+            base_url: "https://opencode.example.com",
+            auth_mode: .OAuth2AuthCode,
+            auth_status: .PendingOAuth,
+            oauth_config: oauth_cfg.clone(),
+            timeout_ms: 5_000u64,
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+        }
+        rt.store.upsert_ai_profile(profile.clone())?
+
+        let stub_cfg = http.ClientStubConfig {
+            routes: [
+                http.StubRoute {
+                    method: .Some(.Get),
+                    matcher: .Exact { path: "/.well-known/openid-configuration" },
+                    reply: aio_t_json_reply(200u16, "{\"issuer\":\"https://idp.example.com\",\"authorization_endpoint\":\"https://idp.example.com/authorize\",\"token_endpoint\":\"https://idp.example.com/token\"}"),
+                },
+                http.StubRoute {
+                    method: .Some(.Post),
+                    matcher: .Exact { path: "/token" },
+                    reply: aio_t_json_reply(200u16, "{\"access_token\":\"at-auth\",\"id_token\":\"id-auth\",\"refresh_token\":\"rt-1\",\"token_type\":\"Bearer\",\"expires_in\":3600}"),
+                },
+                http.StubRoute {
+                    method: .Some(.Post),
+                    matcher: .Exact { path: "/token/refresh-ok" },
+                    reply: aio_t_json_reply(200u16, "{\"access_token\":\"at-refreshed\",\"id_token\":\"id-refreshed\",\"token_type\":\"Bearer\",\"expires_in\":3600}"),
+                },
+                http.StubRoute {
+                    method: .Some(.Post),
+                    matcher: .Exact { path: "/token/expired" },
+                    reply: aio_t_json_reply(400u16, "{\"error\":\"invalid_grant\",\"error_description\":\"refresh token revoked\"}"),
+                },
+            ],
+            chunk_size: 0u64,
+            default_reply: .None,
+        }
+        provide { http.Client.Stub(move stub_cfg) } {
+            let now0: i64 = 1_700_000_000_000
+            let started = ai_start_profile_oauth(mut rt, "prof-oauth", "alice", now0)?
+            assert started.state.starts_with("aioauth_")
+            assert started.authorize_url.starts_with("https://idp.example.com/authorize?")
+            assert started.authorize_url.contains("response_type=code")
+            assert started.authorize_url.contains("client_id=triage-client")
+            assert started.authorize_url.contains("redirect_uri=https%3A%2F%2Ftriage.example.com%2Fapi%2Fai%2Fprofiles%2Fprof-oauth%2Foauth%2Fcallback")
+            assert started.authorize_url.contains("code_challenge_method=S256")
+            assert started.authorize_url.contains("state=${started.state}")
+            assert !started.authorize_url.contains("client-secret-ac")
+
+            let called = ai_complete_profile_oauth_callback(mut rt, "prof-oauth", "auth-code-123", started.state, now0 + 1_000)?
+            assert called.auth_status == .Ready
+            assert called.oauth_connected
+            assert called.auth_configured
+            let called_json = std.json.encode(called)
+            assert !called_json.contains("at-auth")
+            assert !called_json.contains("id-auth")
+            assert !called_json.contains("rt-1")
+            assert !called_json.contains("client-secret-ac")
+            let tok = aio_t_take_token(rt.store.get_ai_profile_oauth_token("prof-oauth")?)
+            assert tok.access_token == "at-auth"
+            assert tok.id_token == "id-auth"
+            assert tok.refresh_token == "rt-1"
+            assert tok.expires_at_ms == now0 + 1_000 + 3_600_000
+
+            // State is single-use.
+            let replay_err = try {
+                let _ = ai_complete_profile_oauth_callback(mut rt, "prof-oauth", "auth-code-123", started.state, now0 + 2_000)?
+                "no-error"
+            } catch {
+                err => err.describe()
+            }
+            assert replay_err.contains("invalid or expired")
+
+            // Token source IdToken -> Authorization: Bearer id-auth
+            let cfg_id = resolve_profile_client_config(mut rt, profile.clone(), now0 + 10_000)?
+            assert cfg_id.auth.bearer_token == "id-auth"
+
+            // Refresh happy path (IdP does not rotate refresh_token -> old one preserved).
+            let refresh_profile = triage.core.AiProfile {
+                oauth_config: triage.core.AiOAuthConfig {
+                    token_endpoint: "https://idp.example.com/token/refresh-ok",
+                    token_source: .AccessToken,
+                    ..oauth_cfg.clone()
+                },
+                ..profile.clone()
+            }
+            rt.store.upsert_ai_profile(refresh_profile.clone())?
+            let cfg_refreshed = resolve_profile_client_config(mut rt, refresh_profile.clone(), now0 + 4_000_000)?
+            assert cfg_refreshed.auth.bearer_token == "at-refreshed"
+            let tok2 = aio_t_take_token(rt.store.get_ai_profile_oauth_token("prof-oauth")?)
+            assert tok2.access_token == "at-refreshed"
+            assert tok2.refresh_token == "rt-1"
+
+            // InvalidGrant on refresh marks ReauthRequired.
+            let expired_profile = triage.core.AiProfile {
+                oauth_config: triage.core.AiOAuthConfig {
+                    token_endpoint: "https://idp.example.com/token/expired",
+                    token_source: .IdToken,
+                    ..oauth_cfg.clone()
+                },
+                ..profile.clone()
+            }
+            rt.store.upsert_ai_profile(expired_profile.clone())?
+            let refresh_err = try {
+                let _ = resolve_profile_client_config(mut rt, expired_profile, now0 + 10_000_000)?
+                "no-error"
+            } catch {
+                err => err.describe()
+            }
+            assert refresh_err == "OAuth session expired; re-authentication required"
+            let reloaded = aio_t_take_profile(rt.store.get_ai_profile("prof-oauth")?)
+            assert reloaded.auth_status == .ReauthRequired
+
+            // Disconnect clears token and returns to PendingOAuth for auth_code profiles.
+            let disconnected = ai_disconnect_profile_oauth(mut rt, "prof-oauth", now0 + 20_000)?
+            assert disconnected.auth_status == .PendingOAuth
+            assert !disconnected.oauth_connected
+            assert rt.store.get_ai_profile_oauth_token("prof-oauth")? is .None
+            let no_auth_err = try {
+                let _ = resolve_profile_client_config(mut rt, profile.clone(), now0 + 21_000)?
+                "no-error"
+            } catch {
+                err => err.describe()
+            }
+            assert no_auth_err == "OAuth authorization required"
+        }
+    }
+}
+
+priv fn aio_t_find_body_by_suffix(reqs: [http.ClientRequest], suffix: str) -> str {
+    for i in 0..reqs.len() {
+        if reqs[i].url.ends_with(suffix) {
+            return aio_t_req_body(reqs[i].clone())
+        }
+    }
+    ""
+}
+
+priv fn aio_t_count_url_ending(reqs: [http.ClientRequest], suffix: str) -> u64 {
+    let count = 0u64
+    for i in 0..reqs.len() {
+        if reqs[i].url.ends_with(suffix) {
+            count = count + 1u64
+        }
+    }
+    count
+}
+
+priv fn aio_t_find_header_for_suffix(reqs: [http.ClientRequest], suffix: str, header_name: str) -> Option<str> {
+    for i in 0..reqs.len() {
+        if reqs[i].url.ends_with(suffix) {
+            return reqs[i].headers.get(header_name)
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// 4. Incident brief (happy path, is_test guardrail, auto gate, fail-open)
+// ---------------------------------------------------------------------------
+
+test "ai_orchestrator incident brief happy path, drill guardrail, auto gate, and fail-open" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-ai-brief-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+        let rt = Runtime.open(aio_t_config(db_path))?
+        defer { Runtime.close(move rt) }
+
+        let _ = aio_t_seed_profile(mut rt, "prof-brief", true, .ReadOnly, false)?
+        let inc = aio_t_save_incident(
+            mut rt,
+            "inc-drill",
+            true,
+            .New,
+            1_700_000_000_000,
+            .None,
+            .None,
+            .None,
+        )?
+        assert inc.is_test
+
+        let stub_cfg = http.ClientStubConfig {
+            routes: [
+                http.StubRoute {
+                    method: .Some(.Post),
+                    matcher: .Exact { path: "/api/session" },
+                    reply: aio_t_json_reply(200u16, "{\"data\":{\"id\":\"oc-brief\",\"title\":\"Triage\",\"status\":\"idle\"}}"),
+                },
+                http.StubRoute {
+                    method: .Some(.Post),
+                    matcher: .Exact { path: "/api/session/oc-brief/prompt" },
+                    reply: aio_t_json_reply(200u16, "{\"data\":{\"accepted\":true,\"message_id\":\"msg-b1\"}}"),
+                },
+                http.StubRoute {
+                    method: .Some(.Get),
+                    matcher: .Exact { path: "/api/session/oc-brief/message" },
+                    reply: aio_t_json_reply(200u16, aio_t_v2_messages_json("msg-b1", "## Summary\nLikely power event.")),
+                },
+            ],
+            chunk_size: 0u64,
+            default_reply: .None,
+        }
+        provide { http.Client.Stub(move stub_cfg) } {
+            let now_ms: i64 = 1_700_000_001_000
+            let artifact = ai_generate_incident_brief(mut rt, "inc-drill", "operator", false, now_ms)?
+            assert artifact.status == .Ready
+            assert artifact.kind == .Brief
+            assert artifact.content_markdown.contains("Likely power event")
+            assert artifact.opencode_session_id == "oc-brief"
+            assert artifact.error.is_empty()
+            let latest_opt = rt.store.get_latest_ai_artifact("inc-drill", .Brief)?
+            assert latest_opt.is_some()
+            let latest = match latest_opt {
+                .Some(a) => a,
+                .None => artifact.clone(),
+            }
+            assert latest.id == artifact.id
+            assert latest.status == .Ready
+            // Advisory/automated briefs are strictly isolated from interactive copilot sessions.
+            assert rt.store.get_incident_ai_session("inc-drill")?.is_none()
+
+            let events = rt.store.list_incident_events("inc-drill")?
+            let found_brief_event = false
+            for ev in events {
+                if ev.event_type == "ai_brief_ready" && ev.actor == "ai:opencode" {
+                    found_brief_event = true
+                }
+            }
+            assert found_brief_event
+            let sse = rt.drain_sse()
+            let found_sse = false
+            for ev in sse {
+                if ev.event == "ai.brief.updated" && ev.data.contains("\"incident_id\":\"inc-drill\"") && ev.data.contains("\"status\":\"Ready\"") {
+                    found_sse = true
+                }
+            }
+            assert found_sse
+
+            let reqs = http.ClientStubCtrl.requests()
+            assert aio_t_count_url_ending(reqs, "/api/session") == 1u64
+            let create_body = aio_t_find_body_by_suffix(reqs, "/api/session")
+            assert create_body.contains("\"agent\":\"investigator\"")
+            assert create_body.contains("\"model\":{\"providerID\":\"openai\",\"id\":\"default-model\"}")
+            // Drill incident -> permissions must deny mutating actions and allow read-only tools only.
+            assert create_body.contains("\"action\":\"*\",\"resource\":\"*\",\"effect\":\"deny\"")
+            assert create_body.contains("\"action\":\"read\",\"resource\":\"*\",\"effect\":\"allow\"")
+            assert !create_body.contains("\"effect\":\"ask\"")
+            let prompt_body = aio_t_find_body_by_suffix(reqs, "/prompt")
+            assert prompt_body.contains("TEST INCIDENT / DRILL")
+            assert prompt_body.contains("DO NOT MODIFY REAL INFRASTRUCTURE OR TRIGGER EXTERNAL ACTIONS")
+            assert prompt_body.contains("UPS on battery")
+            assert prompt_body.contains("inc-drill")
+            assert !prompt_body.contains("\"agent\"")
+            assert !prompt_body.contains("\"model\"")
+            assert aio_t_find_header_for_suffix(reqs, "/prompt", "Authorization") == .Some("Bearer tok-ai-secret")
+
+            // Auto-investigation resolves only when the path enables both enabled && auto_investigate.
+            aio_t_seed_path(mut rt, "path-auto", triage.core.EscalationAiConfig {
+                enabled: true,
+                auto_investigate: true,
+                prompt_instructions: "Check runbook A.",
+            })?;
+            let _ = aio_t_save_incident(
+                mut rt,
+                "inc-auto-brief",
+                true,
+                .New,
+                1_700_000_001_000,
+                .None,
+                .None,
+                .Some("path-auto"),
+            )?
+            http.ClientStubCtrl.clear_requests()
+            let auto_artifact = ai_generate_incident_brief(mut rt, "inc-auto-brief", "system:auto", true, now_ms + 1_000)?
+            assert auto_artifact.status == .Ready
+            let auto_reqs = http.ClientStubCtrl.requests()
+            assert aio_t_count_url_ending(auto_reqs, "/api/session") == 1u64
+            let auto_body = aio_t_find_body_by_suffix(auto_reqs, "/prompt")
+            assert auto_body.contains("Check runbook A.")
+            assert auto_body.contains("Incident Context")
+
+            // Fail-open: OpenCode HTTP 500 yields a persisted Failed artifact, timeline event and SSE without throwing.
+            let fail_stub = http.ClientStubConfig {
+                routes: [
+                    http.StubRoute {
+                        method: .Some(.Post),
+                        matcher: .Exact { path: "/api/session/oc-brief/prompt" },
+                        reply: aio_t_json_reply(500u16, "{\"error\":\"boom\"}"),
+                    },
+                ],
+                chunk_size: 0u64,
+                default_reply: .None,
+            }
+            provide { http.Client.Stub(move fail_stub) } {
+                let failed = ai_generate_incident_brief(mut rt, "inc-drill", "operator", false, now_ms + 5_000)?
+                assert failed.status == .Failed
+                assert failed.kind == .Brief
+                assert !failed.error.is_empty()
+                let failed_latest = rt.store.get_latest_ai_artifact("inc-drill", .Brief)?
+                assert failed_latest.is_some()
+                let failed_events = rt.store.list_incident_events("inc-drill")?
+                let found_failed_event = false
+                for ev in failed_events {
+                    if ev.event_type == "ai_brief_failed" && ev.actor == "ai:opencode" {
+                        found_failed_event = true
+                    }
+                }
+                assert found_failed_event
+                let failed_sse = rt.drain_sse()
+                let found_failed_sse = false
+                for ev in failed_sse {
+                    if ev.event == "ai.brief.updated" && ev.data.contains("\"status\":\"Failed\"") {
+                        found_failed_sse = true
+                    }
+                }
+                assert found_failed_sse
+
+                // Auto gate: incident without enabled path rejects auto brief generation.
+                let inc_no_path = triage.core.Incident {
+                    escalation_path_id: .None,
+                    ..inc.clone()
+                }
+                rt.store.save_incident(inc_no_path)?
+                let auto_gate_err = try {
+                    let _ = ai_generate_incident_brief(mut rt, "inc-drill", "system:auto", true, now_ms + 6_000)?
+                    "no-error"
+                } catch {
+                    err => err.describe()
+                }
+                assert auto_gate_err.contains("auto-investigation is not enabled")
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Copilot prompt, abort, reset, and SSE
+// ---------------------------------------------------------------------------
+
+test "ai_orchestrator incident prompt, abort, reset, and fail-open interrupt" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-ai-chat-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+        let rt = Runtime.open(aio_t_config(db_path))?
+        defer { Runtime.close(move rt) }
+
+        let _ = aio_t_seed_profile(mut rt, "prof-chat", true, .ApprovalRequired, false)?
+        let _ = aio_t_save_incident(
+            mut rt,
+            "inc-chat",
+            true,
+            .New,
+            1_700_000_000_000,
+            .None,
+            .None,
+            .None,
+        )?
+
+        let stub_cfg = http.ClientStubConfig {
+            routes: [
+                http.StubRoute {
+                    method: .Some(.Post),
+                    matcher: .Exact { path: "/api/session" },
+                    reply: aio_t_json_reply(200u16, "{\"data\":{\"id\":\"oc-chat\",\"title\":\"Triage\",\"status\":\"idle\"}}"),
+                },
+                http.StubRoute {
+                    method: .Some(.Post),
+                    matcher: .Exact { path: "/api/session/oc-chat/prompt" },
+                    reply: aio_t_json_reply(200u16, "{\"data\":{\"accepted\":true,\"message_id\":\"m1\"}}"),
+                },
+                http.StubRoute {
+                    method: .Some(.Get),
+                    matcher: .Exact { path: "/api/session/active" },
+                    reply: aio_t_json_reply(200u16, "{\"data\":{}}"),
+                },
+                http.StubRoute {
+                    method: .Some(.Get),
+                    matcher: .Exact { path: "/api/session/oc-chat/message" },
+                    reply: aio_t_json_reply(200u16, aio_t_v2_messages_json("m1", "Checking the power feed.")),
+                },
+                http.StubRoute {
+                    method: .Some(.Get),
+                    matcher: .Exact { path: "/api/session/oc-chat/permission" },
+                    reply: aio_t_json_reply(200u16, "{\"data\":{\"permissions\":[]}}"),
+                },
+                http.StubRoute {
+                    method: .Some(.Get),
+                    matcher: .Exact { path: "/api/session/oc-chat/form" },
+                    reply: aio_t_json_reply(200u16, "{\"data\":{\"forms\":[]}}"),
+                },
+                http.StubRoute {
+                    method: .Some(.Post),
+                    matcher: .Exact { path: "/api/session/oc-chat/interrupt" },
+                    reply: aio_t_json_reply(200u16, "{}"),
+                },
+                http.StubRoute {
+                    method: .Some(.Delete),
+                    matcher: .Exact { path: "/api/session/oc-chat" },
+                    reply: aio_t_json_reply(200u16, "{}"),
+                },
+            ],
+            chunk_size: 0u64,
+            default_reply: .None,
+        }
+        provide { http.Client.Stub(move stub_cfg) } {
+            let now_ms: i64 = 1_700_000_002_000
+            let res = ai_send_incident_prompt(
+                mut rt,
+                "inc-chat",
+                "What happened?",
+                .None,
+                .Some("custom-agent"),
+                "responder",
+                now_ms,
+            )?
+            assert res.session.status == .Idle
+            assert res.session.opencode_session_id == "oc-chat"
+            assert res.session.ai_profile_id == "prof-chat"
+            assert res.ack.accepted
+            assert res.ack.message_id == "m1"
+            assert res.ack.text == ""
+            assert res.messages.len() == 1u64
+            assert res.messages[0u64].role == "assistant"
+            assert res.messages[0u64].text == "Checking the power feed."
+            assert res.pending_approvals.is_empty()
+
+            let reqs1 = http.ClientStubCtrl.requests()
+            assert aio_t_count_url_ending(reqs1, "/api/session") == 1u64
+            let create_body1 = aio_t_find_body_by_suffix(reqs1, "/api/session")
+            assert create_body1.contains("\"agent\":\"custom-agent\"")
+            let body1 = aio_t_find_body_by_suffix(reqs1, "/prompt")
+            assert body1.contains("Incident Context")
+            assert body1.contains("TEST INCIDENT / DRILL")
+            assert body1.contains("What happened?")
+            assert !body1.contains("custom-agent")
+            let sse1 = rt.drain_sse()
+            let saw_delta = false
+            let saw_status = false
+            for ev in sse1 {
+                if ev.event == "ai.message.delta" && ev.data.contains("\"delta\":\"Checking the power feed.\"") && ev.data.contains("\"session_id\":\"oc-chat\"") {
+                    saw_delta = true
+                    assert ev.data.contains("\"done\":true")
+                }
+                if ev.event == "ai.session.status" && ev.data.contains("\"incident_id\":\"inc-chat\"") {
+                    saw_status = true
+                }
+            }
+            assert saw_delta
+            assert saw_status
+            let events1 = rt.store.list_incident_events("inc-chat")?
+            let saw_prompt_event = false
+            for ev in events1 {
+                if ev.event_type == "ai_prompt_sent" && ev.actor == "responder" {
+                    saw_prompt_event = true
+                }
+            }
+            assert saw_prompt_event
+
+            // Second prompt with the same security fingerprint (same profile/policy/agent) reuses the OpenCode session.
+            http.ClientStubCtrl.clear_requests()
+            let res2 = ai_send_incident_prompt(
+                mut rt,
+                "inc-chat",
+                "Follow up?",
+                .None,
+                .Some("custom-agent"),
+                "responder",
+                now_ms + 1_000,
+            )?
+            assert res2.session.opencode_session_id == "oc-chat"
+            assert res2.ack.accepted
+            let reqs2 = http.ClientStubCtrl.requests()
+            assert aio_t_count_url_ending(reqs2, "/api/session") == 0u64
+            assert aio_t_count_url_ending(reqs2, "/prompt") == 1u64
+            let body2 = aio_t_find_body_by_suffix(reqs2, "/prompt")
+            assert body2.contains("Follow up?")
+            assert !body2.contains("Incident Context")
+            assert body2.contains("TEST INCIDENT / DRILL")
+
+            // Abort interrupts and marks session Idle.
+            http.ClientStubCtrl.clear_requests()
+            let aborted = ai_abort_incident_session(mut rt, "inc-chat", "responder", now_ms + 2_000)?
+            assert aborted.aborted
+            let aborted_session = aio_t_take_session(aborted.session)
+            assert aborted_session.status == .Idle
+            let abort_reqs = http.ClientStubCtrl.requests()
+            assert aio_t_count_url_ending(abort_reqs, "/interrupt") == 1u64
+            let view = ai_get_incident_session_view(mut rt, "inc-chat", now_ms + 2_200)?
+            assert view.enabled
+            assert view.profile_id == "prof-chat"
+            // Test/drill incidents are forced to ReadOnly regardless of profile policy.
+            assert view.permission_policy == .ReadOnly
+            assert view.session.is_some()
+            assert view.messages.len() == 1u64
+            assert view.pending_approvals.is_empty()
+            let abort_sse = rt.drain_sse()
+            let saw_abort_sse = false
+            for ev in abort_sse {
+                if ev.event == "ai.session.status" && ev.data.contains("\"incident_id\":\"inc-chat\"") {
+                    saw_abort_sse = true
+                }
+            }
+            assert saw_abort_sse
+            let abort_events = rt.store.list_incident_events("inc-chat")?
+            let saw_abort_event = false
+            for ev in abort_events {
+                if ev.event_type == "ai_session_aborted" && ev.actor == "responder" {
+                    saw_abort_event = true
+                }
+            }
+            assert saw_abort_event
+        }
+
+        let fail_open_stub = http.ClientStubConfig {
+            routes: [
+                http.StubRoute {
+                    method: .Some(.Post),
+                    matcher: .Exact { path: "/api/session/oc-chat/interrupt" },
+                    reply: aio_t_json_reply(500u16, "{\"error\":\"offline\"}"),
+                },
+                http.StubRoute {
+                    method: .Some(.Delete),
+                    matcher: .Exact { path: "/api/session/oc-chat" },
+                    reply: aio_t_json_reply(200u16, "{}"),
+                },
+            ],
+            chunk_size: 0u64,
+            default_reply: .None,
+        }
+        provide { http.Client.Stub(move fail_open_stub) } {
+            let now_ms: i64 = 1_700_000_002_000
+            // Abort must report honestly when OpenCode interrupt fails.
+            http.ClientStubCtrl.clear_requests()
+            let aborted2 = ai_abort_incident_session(mut rt, "inc-chat", "responder", now_ms + 3_000)?
+            assert !aborted2.aborted
+            assert !aborted2.remote_confirmed
+            assert !aborted2.warning.is_empty()
+            let abort_session2 = aio_t_take_session(aborted2.session)
+            assert abort_session2.status == .Error
+            assert abort_session2.last_error == aborted2.warning
+            assert aio_t_count_url_ending(http.ClientStubCtrl.requests(), "/interrupt") == 1u64
+
+            // Seed a pending approval, then reset deletes the session and expires approvals.
+            let pending = triage.core.AiPendingApproval {
+                id: "appr-expire",
+                incident_id: "inc-chat",
+                opencode_session_id: "oc-chat",
+                opencode_request_id: "req-expire",
+                kind: .Permission,
+                title: "Pending permission",
+                detail_json: "{}",
+                status: .Pending,
+                resolved_by: "",
+                resolution_json: "{}",
+                created_at_ms: now_ms,
+                updated_at_ms: now_ms,
+            }
+            rt.store.upsert_ai_pending_approval(pending)?
+            // Session view is fail-open when OpenCode is offline: persisted session and pending approvals remain visible.
+            let offline_view = ai_get_incident_session_view(mut rt, "inc-chat", now_ms + 3_800)?
+            assert offline_view.enabled
+            assert offline_view.session.is_some()
+            assert offline_view.pending_approvals.len() == 1u64
+            assert offline_view.messages.is_empty()
+            let _ = rt.drain_sse()
+            http.ClientStubCtrl.clear_requests()
+            let reset = ai_reset_incident_session(mut rt, "inc-chat", "responder", now_ms + 4_000)?
+            assert reset.reset
+            assert reset.remote_confirmed
+            assert reset.warning.is_empty()
+            assert reset.expired_approvals == 1i64
+            assert rt.store.get_incident_ai_session("inc-chat")? is .None
+            let expired_approval = aio_t_take_approval(rt.store.get_ai_pending_approval("appr-expire")?)
+            assert expired_approval.status == .Expired
+            let reset_reqs = http.ClientStubCtrl.requests()
+            assert aio_t_count_url_ending(reset_reqs, "/api/session/oc-chat") == 1u64
+            let reset_sse = rt.drain_sse()
+            let saw_reset_sse = false
+            for ev in reset_sse {
+                if ev.event == "ai.session.status" && ev.data.contains("\"incident_id\":\"inc-chat\"") && ev.data.contains("\"status\":\"Closed\"") {
+                    saw_reset_sse = true
+                }
+            }
+            assert saw_reset_sse
+            let reset_events = rt.store.list_incident_events("inc-chat")?
+            let saw_reset_event = false
+            for ev in reset_events {
+                if ev.event_type == "ai_session_reset" && ev.actor == "responder" {
+                    saw_reset_event = true
+                }
+            }
+            assert saw_reset_event
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Approval sync & response (ReadOnly auto-reject and ApprovalRequired)
+// ---------------------------------------------------------------------------
+
+test "ai_orchestrator approvals ReadOnly auto-rejects and forbids approving mutating actions" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-ai-ro-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+        let rt = Runtime.open(aio_t_config(db_path))?
+        defer { Runtime.close(move rt) }
+
+        let _ = aio_t_seed_profile(mut rt, "prof-ro", true, .ReadOnly, false)?
+        let _ = aio_t_save_incident(mut rt, "inc-ro", false, .New, 1_700_000_000_000, .None, .None, .None)?
+        aio_t_seed_session(mut rt, "inc-ro", "prof-ro", "oc-ro", .Running)?
+
+        let stub_cfg = http.ClientStubConfig {
+            routes: [
+                http.StubRoute {
+                    method: .Some(.Get),
+                    matcher: .Exact { path: "/api/session/oc-ro/permission" },
+                    reply: aio_t_json_reply(200u16, "{\"data\":{\"permissions\":[{\"id\":\"perm-1\",\"session_id\":\"oc-ro\",\"permission\":\"bash\",\"title\":\"Run diagnostic command\",\"detail\":{\"command\":\"status\"}}]}}"),
+                },
+                http.StubRoute {
+                    method: .Some(.Get),
+                    matcher: .Exact { path: "/api/session/oc-ro/form" },
+                    reply: aio_t_json_reply(200u16, "{\"data\":{\"forms\":[]}}"),
+                },
+                http.StubRoute {
+                    method: .Some(.Post),
+                    matcher: .Exact { path: "/api/session/oc-ro/permission/perm-1/reply" },
+                    reply: aio_t_json_reply(200u16, "{}"),
+                },
+                http.StubRoute {
+                    method: .Some(.Post),
+                    matcher: .Exact { path: "/api/session/oc-ro/permission/req-ro/reply" },
+                    reply: aio_t_json_reply(200u16, "{}"),
+                },
+            ],
+            chunk_size: 0u64,
+            default_reply: .None,
+        }
+        provide { http.Client.Stub(move stub_cfg) } {
+            let now_ms: i64 = 1_700_000_003_000
+            let pending = ai_sync_incident_approvals(mut rt, "inc-ro", now_ms)
+            assert pending.is_empty()
+            let all = rt.store.list_ai_pending_approvals("inc-ro", .None)?
+            assert all.len() == 1u64
+            assert all[0u64].status == .Rejected
+            assert all[0u64].resolved_by == "policy:read_only"
+            assert all[0u64].kind == .Permission
+            assert all[0u64].opencode_request_id == "perm-1"
+            assert all[0u64].title == "Run diagnostic command"
+            assert all[0u64].detail_json.contains("status")
+            let reqs = http.ClientStubCtrl.requests()
+            let reply_body = aio_t_find_body_by_suffix(reqs, "/permission/perm-1/reply")
+            assert reply_body.contains("\"decision\":\"reject\"")
+            let sse = rt.drain_sse()
+            let saw_resolved = false
+            for ev in sse {
+                if ev.event == "ai.approval.resolved" && ev.data.contains("\"incident_id\":\"inc-ro\"") && ev.data.contains("\"status\":\"Rejected\"") {
+                    saw_resolved = true
+                }
+            }
+            assert saw_resolved
+            let events = rt.store.list_incident_events("inc-ro")?
+            let saw_audit = false
+            for ev in events {
+                if ev.event_type == "ai_approval_auto_rejected" && ev.actor == "ai:opencode" {
+                    saw_audit = true
+                }
+            }
+            assert saw_audit
+            let audit_entries = rt.store.list_audit(10u64)?
+            let saw_audit_entry = false
+            for entry in audit_entries {
+                if entry.operation_id == "ai_permission_auto_reject" && entry.target_id == all[0u64].id {
+                    saw_audit_entry = true
+                }
+            }
+            assert saw_audit_entry
+
+            // A pending permission cannot be approved under ReadOnly policy.
+            let pending_approval = triage.core.AiPendingApproval {
+                id: "appr-ro",
+                incident_id: "inc-ro",
+                opencode_session_id: "oc-ro",
+                opencode_request_id: "req-ro",
+                kind: .Permission,
+                title: "Restart service",
+                detail_json: "{}",
+                status: .Pending,
+                resolved_by: "",
+                resolution_json: "{}",
+                created_at_ms: now_ms,
+                updated_at_ms: now_ms,
+            }
+            rt.store.upsert_ai_pending_approval(pending_approval)?
+            http.ClientStubCtrl.clear_requests()
+            let err_text = try {
+                let _ = ai_respond_incident_approval(
+                    mut rt,
+                    "inc-ro",
+                    "appr-ro",
+                    "approve",
+                    "looks safe",
+                    "",
+                    "responder",
+                    now_ms + 100,
+                )?
+                "no-error"
+            } catch {
+                err => err.describe()
+            }
+            assert err_text == "permission policy read_only forbids approving mutating actions"
+            assert http.ClientStubCtrl.request_count() == 0u64
+            let still_pending = aio_t_take_approval(rt.store.get_ai_pending_approval("appr-ro")?)
+            assert still_pending.status == .Pending
+
+            // Rejecting is permitted and updates the approval.
+            let rejected = ai_respond_incident_approval(
+                mut rt,
+                "inc-ro",
+                "appr-ro",
+                "reject",
+                "not now",
+                "",
+                "responder",
+                now_ms + 200,
+            )?
+            assert rejected.status == .Rejected
+            assert rejected.resolved_by == "responder"
+            let reject_body = aio_t_find_body_by_suffix(http.ClientStubCtrl.requests(), "/permission/req-ro/reply")
+            assert reject_body.contains("\"decision\":\"reject\"")
+            assert reject_body.contains("\"message\":\"not now\"")
+        }
+    }
+}
+
+test "ai_orchestrator approvals ApprovalRequired persists, notifies SSE, and resolves permission/question" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-ai-ar-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+        let rt = Runtime.open(aio_t_config(db_path))?
+        defer { Runtime.close(move rt) }
+
+        let _ = aio_t_seed_profile(mut rt, "prof-ar", true, .ApprovalRequired, false)?
+        let _ = aio_t_save_incident(mut rt, "inc-ar", false, .New, 1_700_000_000_000, .None, .None, .None)?
+        aio_t_seed_session(mut rt, "inc-ar", "prof-ar", "oc-ar", .Running)?
+
+        let stub_cfg = http.ClientStubConfig {
+            routes: [
+                http.StubRoute {
+                    method: .Some(.Get),
+                    matcher: .Exact { path: "/api/session/oc-ar/permission" },
+                    reply: aio_t_json_reply(200u16, "{\"data\":{\"permissions\":[{\"id\":\"perm-2\",\"session_id\":\"oc-ar\",\"permission\":\"bash\",\"title\":\"Restart service?\",\"detail\":{\"command\":\"restart\"}}]}}"),
+                },
+                http.StubRoute {
+                    method: .Some(.Get),
+                    matcher: .Exact { path: "/api/session/oc-ar/form" },
+                    reply: aio_t_json_reply(200u16, "{\"data\":{\"forms\":[{\"id\":\"form-1\",\"title\":\"Which environment?\",\"detail\":{\"question\":\"env\"}}]}}"),
+                },
+                http.StubRoute {
+                    method: .Some(.Post),
+                    matcher: .Exact { path: "/api/session/oc-ar/permission/perm-2/reply" },
+                    reply: aio_t_json_reply(200u16, "{}"),
+                },
+                http.StubRoute {
+                    method: .Some(.Post),
+                    matcher: .Exact { path: "/api/session/oc-ar/form/form-1/reply" },
+                    reply: aio_t_json_reply(200u16, "{}"),
+                },
+            ],
+            chunk_size: 0u64,
+            default_reply: .None,
+        }
+        provide { http.Client.Stub(move stub_cfg) } {
+            let now_ms: i64 = 1_700_000_003_500
+            let pending = ai_sync_incident_approvals(mut rt, "inc-ar", now_ms)
+            assert pending.len() == 2u64
+            let permission_id = ""
+            let question_id = ""
+            for a in pending {
+                if a.kind == .Permission {
+                    permission_id = a.id.clone()
+                    assert a.title == "Restart service?"
+                } else {
+                    question_id = a.id.clone()
+                    assert a.title == "Which environment?"
+                }
+            }
+            assert !permission_id.is_empty()
+            assert !question_id.is_empty()
+            let session_waiting = aio_t_take_session(rt.store.get_incident_ai_session("inc-ar")?)
+            assert session_waiting.status == .WaitingApproval
+            let sse1 = rt.drain_sse()
+            let requested_count = 0u64
+            for ev in sse1 {
+                if ev.event == "ai.approval.requested" && ev.data.contains("\"incident_id\":\"inc-ar\"") {
+                    requested_count = requested_count + 1u64
+                }
+            }
+            assert requested_count == 2u64
+
+            // Re-sync is idempotent: no duplicate approvals or new SSE notifications.
+            let pending_again = ai_sync_incident_approvals(mut rt, "inc-ar", now_ms + 100)
+            assert pending_again.len() == 2u64
+            assert rt.drain_sse().is_empty()
+            let all_before = rt.store.list_ai_pending_approvals("inc-ar", .None)?
+            assert all_before.len() == 2u64
+
+            // Approve permission -> sends "once" decision, remains waiting for the pending question.
+            http.ClientStubCtrl.clear_requests()
+            let approved = ai_respond_incident_approval(
+                mut rt,
+                "inc-ar",
+                permission_id.clone(),
+                "approve",
+                "looks safe",
+                "",
+                "responder",
+                now_ms + 200,
+            )?
+            assert approved.status == .Approved
+            assert approved.resolved_by == "responder"
+            assert approved.resolution_json.contains("\"decision\":\"once\"")
+            assert approved.resolution_json.contains("\"note\":\"looks safe\"")
+            let perm_body = aio_t_find_body_by_suffix(http.ClientStubCtrl.requests(), "/permission/perm-2/reply")
+            assert perm_body.contains("\"decision\":\"once\"")
+            assert perm_body.contains("\"message\":\"looks safe\"")
+            let session_still_waiting = aio_t_take_session(rt.store.get_incident_ai_session("inc-ar")?)
+            assert session_still_waiting.status == .WaitingApproval
+
+            // Answer question -> sends answers JSON, session becomes Idle.
+            http.ClientStubCtrl.clear_requests()
+            let answered = ai_respond_incident_approval(
+                mut rt,
+                "inc-ar",
+                question_id.clone(),
+                "answer",
+                "",
+                "{\"env\":\"staging\"}",
+                "responder",
+                now_ms + 300,
+            )?
+            assert answered.status == .Answered
+            assert answered.resolved_by == "responder"
+            assert answered.resolution_json == "{\"answer\":{\"env\":\"staging\"}}"
+            let form_body = aio_t_find_body_by_suffix(http.ClientStubCtrl.requests(), "/form/form-1/reply")
+            assert form_body.contains("\"env\":\"staging\"")
+            let session_idle = aio_t_take_session(rt.store.get_incident_ai_session("inc-ar")?)
+            assert session_idle.status == .Idle
+
+            let todo = rt.store.list_ai_pending_approvals("inc-ar", .Some(.Pending))?
+            assert todo.is_empty()
+            let timeline = rt.store.list_incident_events("inc-ar")?
+            let resolved_events = 0u64
+            for ev in timeline {
+                if ev.event_type == "ai_approval_resolved" {
+                    resolved_events = resolved_events + 1u64
+                }
+            }
+            assert resolved_events == 2u64
+            let sse2 = rt.drain_sse()
+            let saw_approved_sse = false
+            let saw_answered_sse = false
+            for ev in sse2 {
+                if ev.event == "ai.approval.resolved" && ev.data.contains("\"status\":\"Approved\"") {
+                    saw_approved_sse = true
+                    // Sensitive operator notes and raw payloads must not broadcast over SSE.
+                    assert !ev.data.contains("looks safe")
+                    assert ev.data.contains("\"resolution_json\":\"{}\"")
+                }
+                if ev.event == "ai.approval.resolved" && ev.data.contains("\"status\":\"Answered\"") {
+                    saw_answered_sse = true
+                    assert !ev.data.contains("staging")
+                    assert ev.data.contains("\"resolution_json\":\"{}\"")
+                }
+                if ev.event == "ai.approval.requested" {
+                    assert ev.data.contains("\"detail_json\":\"{}\"")
+                }
+            }
+            assert saw_approved_sse
+            assert saw_answered_sse
+
+            // Error handling: already resolved, invalid decision, wrong incident.
+            let again_err = try {
+                let _ = ai_respond_incident_approval(mut rt, "inc-ar", permission_id, "approve", "", "", "responder", now_ms + 400)?
+                "no-error"
+            } catch {
+                err => err.describe()
+            }
+            assert again_err.contains("no longer pending")
+            let missing_err = try {
+                let _ = ai_respond_incident_approval(mut rt, "inc-ar", "missing", "approve", "", "", "responder", now_ms + 400)?
+                "no-error"
+            } catch {
+                err => err.describe()
+            }
+            assert missing_err.contains("approval not found")
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. Postmortem (MTTA/MTTR, terminal guard) & active incident correlation
+// ---------------------------------------------------------------------------
+
+test "ai_orchestrator postmortem computes MTTA/MTTR and rejects open incidents" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-ai-pm-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+        let rt = Runtime.open(aio_t_config(db_path))?
+        defer { Runtime.close(move rt) }
+
+        let _ = aio_t_seed_profile(mut rt, "prof-pm", true, .ReadOnly, false)?
+        let _ = aio_t_save_incident(mut rt, "inc-open", false, .New, 1_000, .None, .None, .None)?
+        let _ = aio_t_save_incident(mut rt, "inc-pm", false, .Resolved, 10_000, .Some(13_000), .Some(22_000), .None)?
+
+        let stub_cfg = http.ClientStubConfig {
+            routes: [
+                http.StubRoute {
+                    method: .Some(.Post),
+                    matcher: .Exact { path: "/api/session" },
+                    reply: aio_t_json_reply(200u16, aio_t_session_json("oc-pm")),
+                },
+                http.StubRoute {
+                    method: .Some(.Post),
+                    matcher: .Exact { path: "/api/session/oc-pm/prompt" },
+                    reply: aio_t_json_reply(200u16, "{\"data\":{\"accepted\":true,\"message_id\":\"mp1\"}}"),
+                },
+                http.StubRoute {
+                    method: .Some(.Get),
+                    matcher: .Exact { path: "/api/session/oc-pm/message" },
+                    reply: aio_t_json_reply(200u16, aio_t_v2_messages_json("mp1", "## Postmortem\nRoot cause: UPS battery fault")),
+                },
+            ],
+            chunk_size: 0u64,
+            default_reply: .None,
+        }
+        provide { http.Client.Stub(move stub_cfg) } {
+            let open_err = try {
+                let _ = ai_generate_incident_postmortem(mut rt, "inc-open", "responder", 30_000)?
+                "no-error"
+            } catch {
+                err => err.describe()
+            }
+            assert open_err.contains("resolved or false alarm")
+
+            let now_ms: i64 = 30_000
+            let artifact = ai_generate_incident_postmortem(mut rt, "inc-pm", "responder", now_ms)?
+            assert artifact.status == .Ready
+            assert artifact.kind == .Postmortem
+            assert artifact.content_markdown.contains("Root cause")
+            assert artifact.opencode_session_id == "oc-pm"
+            assert artifact.structured_json.contains("\"mtta_ms\":3000")
+            assert artifact.structured_json.contains("\"mttr_ms\":12000")
+            let prompt_body = aio_t_find_body_by_suffix(http.ClientStubCtrl.requests(), "/prompt")
+            assert prompt_body.contains("MTTA=3000 ms")
+            assert prompt_body.contains("MTTR=12000 ms")
+            assert prompt_body.contains("postmortem")
+            let events = rt.store.list_incident_events("inc-pm")?
+            let saw_pm_event = false
+            for ev in events {
+                if ev.event_type == "ai_postmortem_ready" && ev.actor == "ai:opencode" {
+                    saw_pm_event = true
+                }
+            }
+            assert saw_pm_event
+            let sse = rt.drain_sse()
+            let saw_sse = false
+            for ev in sse {
+                if ev.event == "ai.brief.updated" && ev.data.contains("\"kind\":\"Postmortem\"") && ev.data.contains("\"status\":\"Ready\"") {
+                    saw_sse = true
+                }
+            }
+            assert saw_sse
+        }
+    }
+}
+
+test "ai_orchestrator active incident correlation parses JSON and falls back to markdown" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-ai-corr-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+        let rt = Runtime.open(aio_t_config(db_path))?
+        defer { Runtime.close(move rt) }
+
+        let _ = aio_t_seed_profile(mut rt, "prof-corr", true, .ReadOnly, false)?
+        let _ = aio_t_save_incident(mut rt, "inc-c1", false, .New, 1_000, .None, .None, .None)?
+        let _ = aio_t_save_incident(mut rt, "inc-c2", false, .Acked, 2_000, .Some(3_000), .None, .None)?
+        let _ = aio_t_save_incident(mut rt, "inc-c3", false, .Resolved, 500, .Some(700), .Some(900), .None)?
+
+        let corr_text = r#"{"summary_markdown":"Shared power loss.","groups":[{"root_cause":"UPS failure","incident_ids":["inc-c1","inc-c2"],"confidence":"high","recommended_action":"Check UPS"}],"tuning_suggestions":[{"target_kind":"routing_rule","target_id":"rule-1","summary":"Group by UPS","rationale":"Same root cause"}]}"#
+        let stub_cfg = http.ClientStubConfig {
+            routes: [
+                http.StubRoute {
+                    method: .Some(.Post),
+                    matcher: .Exact { path: "/api/session" },
+                    reply: aio_t_json_reply(200u16, aio_t_session_json("oc-corr")),
+                },
+                http.StubRoute {
+                    method: .Some(.Post),
+                    matcher: .Exact { path: "/api/session/oc-corr/prompt" },
+                    reply: aio_t_json_reply(200u16, "{\"data\":{\"accepted\":true,\"message_id\":\"mc1\"}}"),
+                },
+                http.StubRoute {
+                    method: .Some(.Get),
+                    matcher: .Exact { path: "/api/session/oc-corr/message" },
+                    reply: aio_t_json_reply(200u16, aio_t_v2_messages_json("mc1", corr_text)),
+                },
+            ],
+            chunk_size: 0u64,
+            default_reply: .None,
+        }
+        provide { http.Client.Stub(move stub_cfg) } {
+            let result = ai_correlate_active_incidents(mut rt, 5_000)?
+            assert result.analyzed_incident_count == 2u64
+            assert result.summary_markdown.contains("Shared power loss")
+            assert result.groups.len() == 1u64
+            assert result.groups[0u64].root_cause == "UPS failure"
+            assert result.groups[0u64].incident_ids.len() == 2u64
+            assert result.tuning_suggestions.len() == 1u64
+            assert result.tuning_suggestions[0u64].target_kind == "routing_rule"
+            let prompt_body = aio_t_find_body_by_suffix(http.ClientStubCtrl.requests(), "/prompt")
+            assert prompt_body.contains("inc-c1")
+            assert prompt_body.contains("inc-c2")
+            assert !prompt_body.contains("inc-c3")
+            // Advisory only: incidents remain unchanged.
+            let c1 = aio_t_take_incident(rt.store.get_incident("inc-c1")?)
+            assert c1.status == .New
+        }
+
+        let fallback_stub = http.ClientStubConfig {
+            routes: [
+                http.StubRoute {
+                    method: .Some(.Post),
+                    matcher: .Exact { path: "/api/session" },
+                    reply: aio_t_json_reply(200u16, aio_t_session_json("oc-corr-2")),
+                },
+                http.StubRoute {
+                    method: .Some(.Post),
+                    matcher: .Exact { path: "/api/session/oc-corr-2/prompt" },
+                    reply: aio_t_json_reply(200u16, "{\"data\":{\"accepted\":true,\"message_id\":\"mc2\"}}"),
+                },
+                http.StubRoute {
+                    method: .Some(.Get),
+                    matcher: .Exact { path: "/api/session/oc-corr-2/message" },
+                    reply: aio_t_json_reply(200u16, aio_t_v2_messages_json("mc2", "Likely shared UPS outage.")),
+                },
+            ],
+            chunk_size: 0u64,
+            default_reply: .None,
+        }
+        provide { http.Client.Stub(move fallback_stub) } {
+            let fallback = ai_correlate_active_incidents(mut rt, 6_000)?
+            assert fallback.analyzed_incident_count == 2u64
+            assert fallback.summary_markdown == "Likely shared UPS outage."
+            assert fallback.groups.is_empty()
+            assert fallback.tuning_suggestions.is_empty()
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 8. Config drafts & simulator scenario guardrails
+// ---------------------------------------------------------------------------
+
+test "ai_orchestrator config draft validates JSON against domain models" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-ai-draft-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+        let rt = Runtime.open(aio_t_config(db_path))?
+        defer { Runtime.close(move rt) }
+
+        let _ = aio_t_seed_profile(mut rt, "prof-draft", true, .ReadOnly, false)?
+        let _ = aio_t_seed_path(mut rt, "path-1", triage.core.EscalationAiConfig { enabled: true })?;
+
+        let draft_json_text = r#"{"id":"rule-ai-1","name":"Night person","priority":10,"enabled":true,"source_type":"frigate","min_severity":"High","conditions":[{"key":"label","op":"Equals","value":"person","values":[]}],"time_window":null,"escalation_path_id":"path-1","grace_window_sec":30,"requires_ack":true,"auto_resolve_on_clear":false}"#
+        let draft_text = "Here is the draft:\n${draft_json_text}\nReview before applying."
+        let stub_cfg = http.ClientStubConfig {
+            routes: [
+                http.StubRoute {
+                    method: .Some(.Post),
+                    matcher: .Exact { path: "/api/session" },
+                    reply: aio_t_json_reply(200u16, aio_t_session_json("oc-draft-1")),
+                },
+                http.StubRoute {
+                    method: .Some(.Post),
+                    matcher: .Exact { path: "/api/session/oc-draft-1/prompt" },
+                    reply: aio_t_json_reply(200u16, "{\"data\":{\"accepted\":true,\"message_id\":\"md1\"}}"),
+                },
+                http.StubRoute {
+                    method: .Some(.Get),
+                    matcher: .Exact { path: "/api/session/oc-draft-1/message" },
+                    reply: aio_t_json_reply(200u16, aio_t_v2_messages_json("md1", draft_text)),
+                },
+            ],
+            chunk_size: 0u64,
+            default_reply: .None,
+        }
+        provide { http.Client.Stub(move stub_cfg) } {
+            let result = ai_generate_config_draft(mut rt, "routing_rule", "page on person at night", .None, 7_000)?
+            assert result.kind == "routing_rule"
+            assert result.valid
+            assert result.validation_errors.is_empty()
+            assert result.explanation.contains("Here is the draft")
+            let rule: triage.core.RoutingRule = std.json.decode<triage.core.RoutingRule>(result.draft_json)?
+            assert rule.id == "rule-ai-1"
+            assert rule.name == "Night person"
+            assert rule.priority == 10
+            assert rule.min_severity == .Some(.High)
+            assert rule.conditions.len() == 1u64
+            assert rule.conditions[0u64].op == .Equals
+            assert rule.escalation_path_id == "path-1"
+            assert rule.grace_window_sec == 30u64
+            let prompt_body = aio_t_find_body_by_suffix(http.ClientStubCtrl.requests(), "/prompt")
+            assert prompt_body.contains("path-1")
+            assert prompt_body.contains("routing_rule")
+        }
+
+        // Invalid JSON response -> valid: false with validation errors.
+        let invalid_stub = http.ClientStubConfig {
+            routes: [
+                http.StubRoute {
+                    method: .Some(.Post),
+                    matcher: .Exact { path: "/api/session" },
+                    reply: aio_t_json_reply(200u16, aio_t_session_json("oc-draft-2")),
+                },
+                http.StubRoute {
+                    method: .Some(.Post),
+                    matcher: .Exact { path: "/api/session/oc-draft-2/prompt" },
+                    reply: aio_t_json_reply(200u16, "{\"data\":{\"accepted\":true,\"message_id\":\"md2\"}}"),
+                },
+                http.StubRoute {
+                    method: .Some(.Get),
+                    matcher: .Exact { path: "/api/session/oc-draft-2/message" },
+                    reply: aio_t_json_reply(200u16, aio_t_v2_messages_json("md2", "No JSON draft here.")),
+                },
+            ],
+            chunk_size: 0u64,
+            default_reply: .None,
+        }
+        provide { http.Client.Stub(move invalid_stub) } {
+            let result = ai_generate_config_draft(mut rt, "message_template", "notify by SMS", .None, 7_100)?
+            assert result.kind == "message_template"
+            assert !result.valid
+            assert !result.validation_errors.is_empty()
+            assert result.draft_json == "{}"
+        }
+
+        // Schema-valid JSON with empty id/name -> semantic validation errors.
+        let semantic_text = r#"{"id":"","name":"","channel":"HardwareSms","title_template":"","body_template":"hi","max_length":100}"#
+        let semantic_stub = http.ClientStubConfig {
+            routes: [
+                http.StubRoute {
+                    method: .Some(.Post),
+                    matcher: .Exact { path: "/api/session" },
+                    reply: aio_t_json_reply(200u16, aio_t_session_json("oc-draft-3")),
+                },
+                http.StubRoute {
+                    method: .Some(.Post),
+                    matcher: .Exact { path: "/api/session/oc-draft-3/prompt" },
+                    reply: aio_t_json_reply(200u16, "{\"data\":{\"accepted\":true,\"message_id\":\"md3\"}}"),
+                },
+                http.StubRoute {
+                    method: .Some(.Get),
+                    matcher: .Exact { path: "/api/session/oc-draft-3/message" },
+                    reply: aio_t_json_reply(200u16, aio_t_v2_messages_json("md3", semantic_text)),
+                },
+            ],
+            chunk_size: 0u64,
+            default_reply: .None,
+        }
+        provide { http.Client.Stub(move semantic_stub) } {
+            let result = ai_generate_config_draft(mut rt, "message_template", "notify by SMS", .None, 7_200)?
+            assert !result.valid
+            let has_id_err = false
+            let has_name_err = false
+            for e in result.validation_errors {
+                if e.contains("id must not be empty") {
+                    has_id_err = true
+                }
+                if e.contains("name must not be empty") {
+                    has_name_err = true
+                }
+            }
+            assert has_id_err
+            assert has_name_err
+        }
+    }
+}
+
+test "ai_orchestrator simulator scenario always forces is_test and dry_run true" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-ai-sim-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+        let rt = Runtime.open(aio_t_config(db_path))?
+        defer { Runtime.close(move rt) }
+
+        let _ = aio_t_seed_profile(mut rt, "prof-sim", true, .ReadOnly, false)?
+        let scenario_text = r#"{"title":"Power Drill","description":"Simulated power loss","source_type":"alertmanager","severity":"High","correlation_key":"gameday-1","is_test":false,"dry_run":false,"time_scale":30,"signals":[{"kind":"Trigger","delay_sec":5,"severity":"High","summary":"UPS on battery","attributes":{"host":"ups.example.com"}}]}"#
+        let stub_cfg = http.ClientStubConfig {
+            routes: [
+                http.StubRoute {
+                    method: .Some(.Post),
+                    matcher: .Exact { path: "/api/session" },
+                    reply: aio_t_json_reply(200u16, aio_t_session_json("oc-sim")),
+                },
+                http.StubRoute {
+                    method: .Some(.Post),
+                    matcher: .Exact { path: "/api/session/oc-sim/prompt" },
+                    reply: aio_t_json_reply(200u16, "{\"data\":{\"accepted\":true,\"message_id\":\"ms1\"}}"),
+                },
+                http.StubRoute {
+                    method: .Some(.Get),
+                    matcher: .Exact { path: "/api/session/oc-sim/message" },
+                    reply: aio_t_json_reply(200u16, aio_t_v2_messages_json("ms1", scenario_text)),
+                },
+            ],
+            chunk_size: 0u64,
+            default_reply: .None,
+        }
+        provide { http.Client.Stub(move stub_cfg) } {
+            let scenario = ai_generate_simulator_scenario(mut rt, "simulate a power loss drill", .None, 8_000)?
+            assert scenario.is_test
+            assert scenario.dry_run
+            assert scenario.title == "Power Drill"
+            assert scenario.source_type == "alertmanager"
+            assert scenario.correlation_key == "gameday-1"
+            assert scenario.signals.len() == 1u64
+            assert scenario.signals[0u64].kind == "Trigger"
+            assert scenario.signals[0u64].attributes.lookup("host") == .Some("ups.example.com")
+            let prompt_body = aio_t_find_body_by_suffix(http.ClientStubCtrl.requests(), "/prompt")
+            assert prompt_body.contains("is_test=true")
+            assert prompt_body.contains("dry_run=true")
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 9. Snapshot analysis double opt-in and local Frigate fetch
+// ---------------------------------------------------------------------------
+
+test "ai_orchestrator snapshot analysis requires double opt-in and analyzes local snapshot" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-ai-snap-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+        let rt = Runtime.open(aio_t_config(db_path))?
+        defer { Runtime.close(move rt) }
+
+        let profile = aio_t_seed_profile(mut rt, "prof-snap", true, .ReadOnly, false)?
+        aio_t_seed_path(mut rt, "path-snap", triage.core.EscalationAiConfig {
+            enabled: true,
+            allow_media_evidence_override: .Some(true),
+        })?;
+        aio_t_seed_path(mut rt, "path-no-media", triage.core.EscalationAiConfig {
+            enabled: true,
+        })?;
+        let base_inc = aio_t_save_incident(
+            mut rt,
+            "inc-snap",
+            false,
+            .New,
+            1_700_000_000_000,
+            .None,
+            .None,
+            .Some("path-snap"),
+        )?
+        let snapshot_ref = triage.core.EvidenceRef {
+            kind: "camera_snapshot",
+            id: "evt-1",
+            label: "Camera front snapshot",
+            local_path: "/sources/frigate/events/evt-1/snapshot.jpg",
+        }
+        let snap_inc = triage.core.Incident {
+            evidence_refs: [snapshot_ref],
+            ..base_inc.clone()
+        }
+        rt.store.save_incident(snap_inc.clone())?
+
+        let empty_stub = http.ClientStubConfig {
+            routes: [],
+            chunk_size: 0u64,
+            default_reply: .None,
+        }
+        provide { http.Client.Stub(move empty_stub) } {
+            // Profile allow_media_evidence=false -> double opt-in fails even with path override true.
+            let err1 = try {
+                let _ = ai_analyze_incident_snapshot(mut rt, "inc-snap", "responder", 1_700_000_001_000)?
+                "no-error"
+            } catch {
+                err => err.describe()
+            }
+            assert err1 == "media evidence analysis is disabled by policy (requires double opt-in on profile and escalation path)"
+
+            // Profile allows media, but path override is not explicitly true -> still fails.
+            let profile_allowed = triage.core.AiProfile {
+                allow_media_evidence: true,
+                ..profile.clone()
+            }
+            rt.store.upsert_ai_profile(profile_allowed)?
+            let inc_no_media = triage.core.Incident {
+                escalation_path_id: .Some("path-no-media"),
+                ..snap_inc.clone()
+            }
+            rt.store.save_incident(inc_no_media)?
+            let err2 = try {
+                let _ = ai_analyze_incident_snapshot(mut rt, "inc-snap", "responder", 1_700_000_001_000)?
+                "no-error"
+            } catch {
+                err => err.describe()
+            }
+            assert err2 == "media evidence analysis is disabled by policy (requires double opt-in on profile and escalation path)"
+
+            // Both opt-ins satisfied but incident has no snapshot evidence -> clean failure.
+            rt.store.save_incident(snap_inc.clone())?
+            let no_evidence_inc = aio_t_save_incident(
+                mut rt,
+                "inc-nosnap",
+                false,
+                .New,
+                1_700_000_000_000,
+                .None,
+                .None,
+                .Some("path-snap"),
+            )?
+            let no_snap_err = try {
+                let _ = ai_analyze_incident_snapshot(mut rt, no_evidence_inc.id, "responder", 1_700_000_001_000)?
+                "no-error"
+            } catch {
+                err => err.describe()
+            }
+            assert no_snap_err.contains("no camera snapshot evidence")
+        }
+
+        let snap_stub = http.ClientStubConfig {
+            routes: [
+                http.StubRoute {
+                    method: .Some(.Get),
+                    matcher: .Exact { path: "/api/events/evt-1/snapshot.jpg" },
+                    reply: .Ok {
+                        status: 200u16,
+                        headers: http.ClientHeaders.new(),
+                        body: std.bytes.of_str("JPEGDATA"),
+                    },
+                },
+                http.StubRoute {
+                    method: .Some(.Post),
+                    matcher: .Exact { path: "/api/session" },
+                    reply: aio_t_json_reply(200u16, aio_t_session_json("oc-snap")),
+                },
+                http.StubRoute {
+                    method: .Some(.Post),
+                    matcher: .Exact { path: "/api/session/oc-snap/prompt" },
+                    reply: aio_t_json_reply(200u16, "{\"data\":{\"accepted\":true,\"message_id\":\"msnap1\"}}"),
+                },
+                http.StubRoute {
+                    method: .Some(.Get),
+                    matcher: .Exact { path: "/api/session/oc-snap/message" },
+                    reply: aio_t_json_reply(200u16, aio_t_v2_messages_json("msnap1", "Snapshot shows a green door.")),
+                },
+            ],
+            chunk_size: 0u64,
+            default_reply: .None,
+        }
+        provide { http.Client.Stub(move snap_stub) } {
+            let now_ms: i64 = 1_700_000_002_000
+            let artifact = ai_analyze_incident_snapshot(mut rt, "inc-snap", "responder", now_ms)?
+            assert artifact.status == .Ready
+            assert artifact.kind == .SnapshotAnalysis
+            assert artifact.content_markdown.contains("green door")
+            assert artifact.opencode_session_id == "oc-snap"
+            let reqs = http.ClientStubCtrl.requests()
+            let saw_frigate_get = false
+            for i in 0..reqs.len() {
+                if reqs[i].url == "http://frigate.example.com:5000/api/events/evt-1/snapshot.jpg" {
+                    saw_frigate_get = true
+                }
+                assert !reqs[i].url.contains("/v1/push")
+                assert !reqs[i].url.contains("/apns")
+                assert !reqs[i].url.contains("/sms")
+            }
+            assert saw_frigate_get
+            let prompt_body = aio_t_find_body_by_suffix(reqs, "/prompt")
+            assert prompt_body.contains("\"files\":[")
+            assert prompt_body.contains("\"uri\":\"data:image/jpeg;base64,SlBFR0RBVEE=\"")
+            assert prompt_body.contains("\"name\":\"incident-snapshot.jpg\"")
+            assert !prompt_body.contains("\"attachments\"")
+            assert !prompt_body.contains("\"data_base64\"")
+            assert prompt_body.contains("attached camera snapshot")
+            let events = rt.store.list_incident_events("inc-snap")?
+            let saw_snapshot_event = false
+            for ev in events {
+                if ev.event_type == "ai_snapshot_ready" && ev.actor == "ai:opencode" {
+                    saw_snapshot_event = true
+                    assert !ev.payload_json.contains("SlBFR0RBVEE=")
+                }
+            }
+            assert saw_snapshot_event
+            let sse = rt.drain_sse()
+            let saw_sse = false
+            for ev in sse {
+                if ev.event == "ai.brief.updated" && ev.data.contains("\"kind\":\"SnapshotAnalysis\"") && ev.data.contains("\"status\":\"Ready\"") {
+                    saw_sse = true
+                }
+            }
+            assert saw_sse
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 10. Effective config/manual override/context guardrail, pairing/test/agents
+// ---------------------------------------------------------------------------
+
+test "ai_orchestrator effective config override, manual fallback, and context prompt guardrails" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-ai-eff-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+        let rt = Runtime.open(aio_t_config(db_path))?
+        defer { Runtime.close(move rt) }
+
+        let def_profile = aio_t_seed_profile(mut rt, "prof-def", true, .ReadOnly, true)?
+        let _ = aio_t_seed_profile(mut rt, "prof-alt", false, .ApprovalRequired, true)?
+        let base_inc = aio_t_save_incident(mut rt, "inc-eff", true, .New, 1_000, .None, .None, .None)?
+        let attrs: Map<str, str> = Map.new()
+        attrs.insert("camera", "front")
+        let ev = triage.core.IncidentEvent {
+            id: "ev-1",
+            incident_id: "inc-eff",
+            event_type: "incident_created",
+            actor: "source:alertmanager",
+            message: "Power lost",
+            payload_json: "{}",
+            created_at_ms: 1_000,
+        }
+        let timeline: Vec<triage.core.IncidentEvent> = []
+        timeline.push(ev)
+        let inc = triage.core.Incident {
+            attributes: attrs,
+            evidence_refs: [triage.core.EvidenceRef {
+                kind: "camera_snapshot",
+                id: "evt-1",
+                label: "Camera snapshot",
+                local_path: "/sources/frigate/events/evt-1/snapshot.jpg",
+            }],
+            ..base_inc.clone()
+        }
+        rt.store.save_incident(inc.clone())?
+
+        // Manual fallback without a path: default profile, auto disabled, media disabled.
+        let manual = resolve_incident_ai_effective(mut rt, inc.clone(), .None)
+        assert manual.is_some()
+        let manual_eff = match manual {
+            .Some(e) => e,
+            .None => {
+                assert false
+                triage.core.EffectiveAiConfig { profile: def_profile.clone() }
+            },
+        }
+        assert manual_eff.profile.id == "prof-def"
+        assert !manual_eff.auto_investigate
+        assert !manual_eff.allow_media_evidence
+        assert resolve_incident_ai_for_auto(mut rt, inc.clone()) is .None
+
+        // Manual profile override picks alternate profile and its policy.
+        let override = resolve_incident_ai_effective(mut rt, inc.clone(), .Some("prof-alt"))
+        assert override.is_some()
+        let override_eff = match override {
+            .Some(e) => e,
+            .None => triage.core.EffectiveAiConfig { profile: def_profile.clone() },
+        }
+        assert override_eff.profile.id == "prof-alt"
+        assert override_eff.permission_policy == .ApprovalRequired
+
+        // Enabled path with auto_investigate + media double opt-in; path policy override preserved.
+        aio_t_seed_path(mut rt, "path-ai", triage.core.EscalationAiConfig {
+            enabled: true,
+            auto_investigate: true,
+            permission_policy_override: .Some(.ReadOnly),
+            allow_media_evidence_override: .Some(true),
+            prompt_instructions: "Runbook X",
+        })?;
+        let inc_with_path = triage.core.Incident {
+            escalation_path_id: .Some("path-ai"),
+            ..inc.clone()
+        }
+        rt.store.save_incident(inc_with_path.clone())?
+        let auto = resolve_incident_ai_for_auto(mut rt, inc_with_path.clone())
+        assert auto.is_some()
+        let auto_eff = match auto {
+            .Some(e) => e,
+            .None => triage.core.EffectiveAiConfig { profile: def_profile.clone() },
+        }
+        assert auto_eff.profile.id == "prof-def"
+        assert auto_eff.auto_investigate
+        assert auto_eff.allow_media_evidence
+        assert auto_eff.permission_policy == .ReadOnly
+        assert auto_eff.prompt_instructions == "Runbook X"
+        let manual_override_path = resolve_incident_ai_effective(mut rt, inc_with_path.clone(), .Some("prof-alt"))
+        assert manual_override_path.is_some()
+        let mop = match manual_override_path {
+            .Some(e) => e,
+            .None => triage.core.EffectiveAiConfig { profile: def_profile.clone() },
+        }
+        assert mop.profile.id == "prof-alt"
+        assert mop.permission_policy == .ReadOnly
+        assert mop.allow_media_evidence
+
+        // Disabled path -> manual fallback allowed, auto not allowed, media disabled.
+        aio_t_seed_path(mut rt, "path-off", triage.core.EscalationAiConfig {
+            enabled: false,
+            auto_investigate: true,
+            allow_media_evidence_override: .Some(true),
+        })?;
+        let inc_off = triage.core.Incident {
+            escalation_path_id: .Some("path-off"),
+            ..inc.clone()
+        }
+        rt.store.save_incident(inc_off.clone())?
+        assert resolve_incident_ai_for_auto(mut rt, inc_off.clone()) is .None
+        let manual_off = resolve_incident_ai_effective(mut rt, inc_off.clone(), .None)
+        assert manual_off.is_some()
+        let mo = match manual_off {
+            .Some(e) => e,
+            .None => triage.core.EffectiveAiConfig { profile: def_profile.clone() },
+        }
+        assert !mo.auto_investigate
+        assert !mo.allow_media_evidence
+
+        // Context prompt includes drill guardrail and hides media path unless allowed.
+        let eff_no_media = triage.core.EffectiveAiConfig {
+            profile: def_profile.clone(),
+            auto_investigate: false,
+            agent: "investigator",
+            model: "default-model",
+            permission_policy: .ReadOnly,
+            allow_media_evidence: false,
+            prompt_instructions: "Check power first.",
+        }
+        let prompt_hidden = build_incident_context_prompt(inc.clone(), timeline, eff_no_media, "Investigate now")
+        assert prompt_hidden.starts_with("[TEST INCIDENT / DRILL")
+        assert prompt_hidden.contains("DO NOT MODIFY REAL INFRASTRUCTURE OR TRIGGER EXTERNAL ACTIONS")
+        assert prompt_hidden.contains("UPS on battery")
+        assert prompt_hidden.contains("camera: front")
+        assert prompt_hidden.contains("Power lost")
+        assert prompt_hidden.contains("Check power first.")
+        assert prompt_hidden.contains("Investigate now")
+        assert prompt_hidden.contains("disabled by policy")
+        assert !prompt_hidden.contains("/sources/frigate/events/evt-1/snapshot.jpg")
+        let eff_media = triage.core.EffectiveAiConfig {
+            allow_media_evidence: true,
+            ..eff_no_media.clone()
+        }
+        let prompt_media_ok = build_incident_context_prompt(inc.clone(), timeline, eff_media, "Inspect snapshot")
+        assert prompt_media_ok.contains("/sources/frigate/events/evt-1/snapshot.jpg")
+        // Non-test incident omits the drill banner.
+        let regular_inc = triage.core.Incident {
+            is_test: false,
+            ..inc.clone()
+        }
+        let prompt_regular = build_incident_context_prompt(regular_inc, timeline, eff_no_media, "Investigate")
+        assert !prompt_regular.contains("TEST INCIDENT / DRILL")
+    }
+}
+
+test "ai_orchestrator profile pairing, connection test, agents, and OAuth 401 ReauthRequired" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-ai-ops-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+        let rt = Runtime.open(aio_t_config(db_path))?
+        defer { Runtime.close(move rt) }
+
+        let _ = aio_t_seed_profile(mut rt, "prof-ops", true, .ReadOnly, false)?
+        let stub_cfg = http.ClientStubConfig {
+            routes: [
+                http.StubRoute {
+                    method: .Some(.Get),
+                    matcher: .Exact { path: "/auth/connect/pair-code-1" },
+                    reply: aio_t_json_reply(200u16, "{\"data\":{\"token\":\"paired-token\",\"token_type\":\"Bearer\"}}"),
+                },
+                http.StubRoute {
+                    method: .Some(.Get),
+                    matcher: .Exact { path: "/api/info" },
+                    reply: aio_t_json_reply(200u16, "{\"data\":{\"version\":\"2.4.0\",\"instance_id\":\"inst-1\",\"ready\":true}}"),
+                },
+                http.StubRoute {
+                    method: .Some(.Get),
+                    matcher: .Exact { path: "/api/agent" },
+                    reply: aio_t_json_reply(200u16, "{\"data\":{\"agents\":[{\"id\":\"investigator\",\"name\":\"Investigator\",\"description\":\"desc\",\"mode\":\"primary\"}]}}"),
+                },
+            ],
+            chunk_size: 0u64,
+            default_reply: .None,
+        }
+        provide { http.Client.Stub(move stub_cfg) } {
+            let paired = ai_pair_profile(mut rt, "prof-ops", "pair-code-1", 1_700_000_010_000)?
+            assert paired.paired
+            assert paired.profile.auth_mode == .Bearer
+            assert paired.profile.auth_status == .Ready
+            assert paired.profile.auth_configured
+            assert !std.json.encode(paired.profile).contains("paired-token")
+            let stored = aio_t_take_profile(rt.store.get_ai_profile("prof-ops")?)
+            assert stored.auth_secret == "paired-token"
+
+            let tested = ai_test_profile(mut rt, "prof-ops", 1_700_000_011_000)
+            assert tested.ok
+            assert tested.version == "2.4.0"
+            assert tested.instance_id == "inst-1"
+            assert tested.ready
+            assert tested.latency_ms >= 0
+            assert tested.auth_status == .Ready
+            assert tested.error.is_empty()
+            let info_reqs = http.ClientStubCtrl.requests()
+            let saw_info_auth = false
+            for i in 0..info_reqs.len() {
+                if info_reqs[i].url.ends_with("/api/info") && info_reqs[i].headers.get("Authorization") == .Some("Bearer paired-token") {
+                    saw_info_auth = true
+                }
+            }
+            assert saw_info_auth
+
+            let agents = ai_list_profile_agents(mut rt, "prof-ops", 1_700_000_012_000)?
+            assert agents.agents.len() == 1u64
+            assert agents.agents[0u64].id == "investigator"
+            assert agents.agents[0u64].name == "Investigator"
+
+            let missing = ai_test_profile(mut rt, "does-not-exist", 1_700_000_013_000)
+            assert !missing.ok
+            assert missing.error.contains("not found")
+        }
+
+        // OAuth profile 401 marks ReauthRequired without leaking token.
+        let rp = triage.core.AiProfile {
+            id: "prof-reauth",
+            name: "Reauth Profile",
+            is_default: false,
+            enabled: true,
+            base_url: "https://opencode.example.com",
+            auth_mode: .OAuth2ClientCredentials,
+            auth_status: .Ready,
+            oauth_config: triage.core.AiOAuthConfig {
+                issuer_url: "https://idp.example.com",
+                token_endpoint: "https://idp.example.com/token",
+                client_id: "cid",
+                client_secret: "csecret",
+            },
+            timeout_ms: 5_000u64,
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+        }
+        rt.store.upsert_ai_profile(rp.clone())?
+        rt.store.upsert_ai_profile_oauth_token(triage.core.AiProfileOAuthToken {
+            profile_id: "prof-reauth",
+            access_token: "oauth-access-secret",
+            id_token: "",
+            refresh_token: "",
+            token_type: "Bearer",
+            expires_at_ms: 5_000_000_000_000,
+            updated_at_ms: 1_700_000_010_000,
+        })?
+        let unauth_stub = http.ClientStubConfig {
+            routes: [
+                http.StubRoute {
+                    method: .Some(.Get),
+                    matcher: .Exact { path: "/api/info" },
+                    reply: aio_t_json_reply(401u16, "{\"error\":\"unauthorized\"}"),
+                },
+            ],
+            chunk_size: 0u64,
+            default_reply: .None,
+        }
+        provide { http.Client.Stub(move unauth_stub) } {
+            let tested = ai_test_profile(mut rt, "prof-reauth", 1_700_000_011_000)
+            assert !tested.ok
+            assert tested.auth_status == .ReauthRequired
+            assert tested.error.contains("unauthorized")
+            assert !tested.error.contains("oauth-access-secret")
+            let reloaded = aio_t_take_profile(rt.store.get_ai_profile("prof-reauth")?)
+            assert reloaded.auth_status == .ReauthRequired
+        }
+    }
+}
+
+// __APPEND_TESTS__
+
+test "ai_orchestrator permissions ruleset, disabled profile refusal, session binding, and question reject" {
+    let ro = aio_permissions_for_policy(.ReadOnly, false, false)
+    assert ro.len() > 5u64
+    assert ro[0u64].action == "*"
+    assert ro[0u64].resource == "*"
+    assert ro[0u64].effect == "deny"
+    assert ro[1u64].action == "read"
+    assert ro[1u64].effect == "allow"
+    assert ro[2u64].action == "list"
+    assert ro[3u64].action == "grep"
+    assert ro[4u64].action == "glob"
+    assert ro[5u64].action == "external_directory"
+    assert ro[5u64].effect == "deny"
+    let saw_env_deny = false
+    for idx in 5u64..ro.len() {
+        if ro[idx].action == "read" && ro[idx].resource == "*.env" && ro[idx].effect == "deny" {
+            saw_env_deny = true
+        }
+    }
+    assert saw_env_deny
+    let drill_rules = aio_permissions_for_policy(.ApprovalRequired, true, false)
+    assert drill_rules[0u64].effect == "deny"
+    let auto_rules = aio_permissions_for_policy(.ApprovalRequired, false, true)
+    assert auto_rules[0u64].effect == "deny"
+    let interactive_rules = aio_permissions_for_policy(.ApprovalRequired, false, false)
+    assert interactive_rules[0u64].effect == "ask"
+    assert interactive_rules[1u64].effect == "allow"
+    assert interactive_rules[5u64].action == "external_directory"
+    assert interactive_rules[5u64].effect == "ask"
+
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-ai-policy-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+        let rt = Runtime.open(aio_t_config(db_path))?
+        defer { Runtime.close(move rt) }
+
+        let prof = aio_t_seed_profile(mut rt, "prof-pol", true, .ApprovalRequired, false)?
+        let _ = aio_t_save_incident(mut rt, "inc-pol", false, .New, 1_700_000_000_000, .None, .None, .None)?
+        aio_t_seed_session(mut rt, "inc-pol", "prof-pol", "oc-pol", .Running)?
+        let now_ms: i64 = 1_700_000_003_000
+        rt.store.upsert_ai_pending_approval(triage.core.AiPendingApproval {
+            id: "appr-old-session",
+            incident_id: "inc-pol",
+            opencode_session_id: "oc-old",
+            opencode_request_id: "perm-1",
+            kind: .Permission,
+            title: "Old session approval",
+            detail_json: "{}",
+            status: .Pending,
+            resolved_by: "",
+            resolution_json: "{}",
+            created_at_ms: now_ms,
+            updated_at_ms: now_ms,
+        })?
+
+        let stub_cfg = http.ClientStubConfig {
+            routes: [
+                http.StubRoute {
+                    method: .Some(.Get),
+                    matcher: .Exact { path: "/api/session/oc-pol/permission" },
+                    reply: aio_t_json_reply(200u16, "{\"data\":{\"permissions\":[{\"id\":\"perm-1\",\"session_id\":\"oc-pol\",\"permission\":\"bash\",\"title\":\"Run\"}]}}"),
+                },
+                http.StubRoute {
+                    method: .Some(.Get),
+                    matcher: .Exact { path: "/api/session/oc-pol/form" },
+                    reply: aio_t_json_reply(200u16, "{\"data\":{\"forms\":[{\"id\":\"form-1\",\"title\":\"Question\"}]}}"),
+                },
+                http.StubRoute {
+                    method: .Some(.Post),
+                    matcher: .Exact { path: "/api/session/oc-pol/permission/perm-1/reply" },
+                    reply: aio_t_json_reply(200u16, "{}"),
+                },
+                http.StubRoute {
+                    method: .Some(.Delete),
+                    matcher: .Exact { path: "/api/session/oc-q/form/form-q" },
+                    reply: aio_t_json_reply(200u16, "{}"),
+                },
+            ],
+            chunk_size: 0u64,
+            default_reply: .None,
+        }
+        provide { http.Client.Stub(move stub_cfg) } {
+            // Approval bound to another OpenCode session is refused.
+            let wrong_session_err = try {
+                let _ = ai_respond_incident_approval(
+                    mut rt,
+                    "inc-pol",
+                    "appr-old-session",
+                    "approve",
+                    "",
+                    "",
+                    "responder",
+                    now_ms + 100,
+                )?
+                "no-error"
+            } catch {
+                err => err.describe(),
+            }
+            assert wrong_session_err.contains("does not belong to the active session")
+
+            // Disabled profile: sync is skipped with zero HTTP requests and responses are refused.
+            rt.store.upsert_ai_profile(triage.core.AiProfile {
+                enabled: false,
+                ..prof.clone()
+            })?
+            rt.store.upsert_ai_pending_approval(triage.core.AiPendingApproval {
+                id: "appr-disabled",
+                incident_id: "inc-pol",
+                opencode_session_id: "oc-pol",
+                opencode_request_id: "perm-dis",
+                kind: .Permission,
+                title: "Disabled profile approval",
+                detail_json: "{}",
+                status: .Pending,
+                resolved_by: "",
+                resolution_json: "{}",
+                created_at_ms: now_ms,
+                updated_at_ms: now_ms,
+            })?
+            http.ClientStubCtrl.clear_requests()
+            let _ = ai_sync_incident_approvals(mut rt, "inc-pol", now_ms + 200)
+            assert http.ClientStubCtrl.request_count() == 0u64
+            let disabled_err = try {
+                let _ = ai_respond_incident_approval(
+                    mut rt,
+                    "inc-pol",
+                    "appr-disabled",
+                    "approve",
+                    "",
+                    "",
+                    "responder",
+                    now_ms + 300,
+                )?
+                "no-error"
+            } catch {
+                err => err.describe(),
+            }
+            assert disabled_err.contains("no enabled AI profile available for this session")
+            assert http.ClientStubCtrl.request_count() == 0u64
+
+            // Re-enable; path ai_config ReadOnly override forces ReadOnly for an ApprovalRequired profile.
+            rt.store.upsert_ai_profile(prof.clone())?
+            aio_t_seed_path(mut rt, "path-ro", triage.core.EscalationAiConfig {
+                enabled: true,
+                permission_policy_override: .Some(.ReadOnly),
+            })?
+            let .Some(inc_pol) = rt.store.get_incident("inc-pol")? else {
+                assert false
+                return
+            }
+            rt.store.save_incident(triage.core.Incident {
+                escalation_path_id: .Some("path-ro"),
+                ..inc_pol
+            })?
+            http.ClientStubCtrl.clear_requests()
+            let path_policy_err = try {
+                let _ = ai_respond_incident_approval(
+                    mut rt,
+                    "inc-pol",
+                    "appr-disabled",
+                    "approve",
+                    "",
+                    "",
+                    "responder",
+                    now_ms + 400,
+                )?
+                "no-error"
+            } catch {
+                err => err.describe(),
+            }
+            assert path_policy_err == "permission policy read_only forbids approving mutating actions"
+            assert http.ClientStubCtrl.request_count() == 0u64
+
+            // Question reject cancels the pending form and stores .Rejected (not .Answered).
+            let _ = aio_t_save_incident(mut rt, "inc-q", false, .New, 1_700_000_000_000, .None, .None, .None)?
+            aio_t_seed_session(mut rt, "inc-q", "prof-pol", "oc-q", .Running)?
+            rt.store.upsert_ai_pending_approval(triage.core.AiPendingApproval {
+                id: "appr-q",
+                incident_id: "inc-q",
+                opencode_session_id: "oc-q",
+                opencode_request_id: "form-q",
+                kind: .Question,
+                title: "Proceed?",
+                detail_json: "{\"sensitive\":\"tool payload\"}",
+                status: .Pending,
+                resolved_by: "",
+                resolution_json: "{}",
+                created_at_ms: now_ms,
+                updated_at_ms: now_ms,
+            })?
+            http.ClientStubCtrl.clear_requests()
+            let rejected_q = ai_respond_incident_approval(
+                mut rt,
+                "inc-q",
+                "appr-q",
+                "reject",
+                "not useful",
+                "",
+                "responder",
+                now_ms + 500,
+            )?
+            assert rejected_q.status == .Rejected
+            assert rejected_q.resolved_by == "responder"
+            let q_reqs = http.ClientStubCtrl.requests()
+            let saw_cancel_form = false
+            for r in q_reqs {
+                if r.url.ends_with("/api/session/oc-q/form/form-q") {
+                    saw_cancel_form = true
+                }
+                assert !r.url.ends_with("/form/form-q/reply")
+            }
+            assert saw_cancel_form
+            let q_sse = rt.drain_sse()
+            let saw_q_resolved = false
+            for ev in q_sse {
+                if ev.event == "ai.approval.resolved" && ev.data.contains("\"status\":\"Rejected\"") {
+                    saw_q_resolved = true
+                    assert !ev.data.contains("not useful")
+                    assert !ev.data.contains("tool payload")
+                    assert ev.data.contains("\"detail_json\":\"{}\"")
+                    assert ev.data.contains("\"resolution_json\":\"{}\"")
+                }
+            }
+            assert saw_q_resolved
+
+            // Test/drill incidents forbid approving mutating permission requests.
+            let _ = aio_t_save_incident(mut rt, "inc-drill-approval", true, .New, 1_700_000_000_000, .None, .None, .None)?
+            aio_t_seed_session(mut rt, "inc-drill-approval", "prof-pol", "oc-drill-a", .Running)?
+            rt.store.upsert_ai_pending_approval(triage.core.AiPendingApproval {
+                id: "appr-drill",
+                incident_id: "inc-drill-approval",
+                opencode_session_id: "oc-drill-a",
+                opencode_request_id: "perm-drill",
+                kind: .Permission,
+                title: "Mutate drill",
+                detail_json: "{}",
+                status: .Pending,
+                resolved_by: "",
+                resolution_json: "{}",
+                created_at_ms: now_ms,
+                updated_at_ms: now_ms,
+            })?
+            http.ClientStubCtrl.clear_requests()
+            let drill_err = try {
+                let _ = ai_respond_incident_approval(
+                    mut rt,
+                    "inc-drill-approval",
+                    "appr-drill",
+                    "approve",
+                    "",
+                    "",
+                    "responder",
+                    now_ms + 600,
+                )?
+                "no-error"
+            } catch {
+                err => err.describe(),
+            }
+            assert drill_err == "test/drill incidents forbid approving mutating actions"
+            assert http.ClientStubCtrl.request_count() == 0u64
+        }
+    }
+}
+
+test "ai_orchestrator credential clearing, callback token_source validation, and AI allowlist" {
+    let old_headers: Map<str, str> = Map.new()
+    old_headers.insert("X-Old-Secret", "old-header-value")
+    let created = build_ai_profile_from_upsert(.None, AiProfileUpsertInput {
+        name: "Credential Test",
+        base_url: "https://opencode.example.com/",
+        auth_mode: .Bearer,
+        auth_secret: "old-auth-secret",
+        extra_headers: old_headers,
+        oauth_config: triage.core.AiOAuthConfig {
+            issuer_url: "https://idp.example.com/",
+            token_endpoint: "https://idp.example.com/token",
+            client_id: "cid-1",
+            client_secret: "old-client-secret",
+            scopes: "openid profile offline_access",
+            token_source: .IdToken,
+        },
+    }, 1_700_000_000_000)?
+    assert created.oauth_config.client_secret == "old-client-secret"
+
+    // Same destination and same OAuth identity preserves secrets.
+    let renamed = build_ai_profile_from_upsert(.Some(created.clone()), AiProfileUpsertInput {
+        id: created.id.clone(),
+        name: "Renamed",
+        base_url: "https://opencode.example.com",
+        auth_mode: .OAuth2AuthCode,
+    }, 1_700_000_001_000)?
+    assert renamed.auth_secret == "old-auth-secret"
+    assert renamed.oauth_config.client_secret == "old-client-secret"
+    assert renamed.extra_headers.lookup("X-Old-Secret") == .Some("old-header-value")
+    assert renamed.auth_status == .PendingOAuth
+
+    // Changing an OAuth identity field clears an omitted client_secret.
+    let changed_issuer = build_ai_profile_from_upsert(.Some(created.clone()), AiProfileUpsertInput {
+        id: created.id.clone(),
+        name: "Changed Issuer",
+        base_url: "https://opencode.example.com",
+        auth_mode: .OAuth2AuthCode,
+        oauth_config: triage.core.AiOAuthConfig {
+            issuer_url: "https://idp2.example.com",
+        },
+    }, 1_700_000_002_000)?
+    assert changed_issuer.oauth_config.client_secret == ""
+    assert changed_issuer.auth_secret == "old-auth-secret"
+    assert ai_profile_needs_oauth_reset(created.clone(), changed_issuer.clone())
+
+    // Explicit new client_secret on identity change is accepted.
+    let changed_issuer_new_secret = build_ai_profile_from_upsert(.Some(created.clone()), AiProfileUpsertInput {
+        id: created.id.clone(),
+        name: "Changed Issuer New Secret",
+        base_url: "https://opencode.example.com",
+        auth_mode: .OAuth2AuthCode,
+        oauth_config: triage.core.AiOAuthConfig {
+            issuer_url: "https://idp2.example.com",
+            client_secret: "new-client-secret",
+        },
+    }, 1_700_000_002_500)?
+    assert changed_issuer_new_secret.oauth_config.client_secret == "new-client-secret"
+
+    // Changing destination clears old auth_secret and old extra_headers values.
+    let new_headers: Map<str, str> = Map.new()
+    new_headers.insert("X-New", "new-value")
+    let moved = build_ai_profile_from_upsert(.Some(created.clone()), AiProfileUpsertInput {
+        id: created.id.clone(),
+        name: "Moved",
+        base_url: "https://opencode2.example.com",
+        auth_mode: .Bearer,
+        extra_headers: new_headers,
+    }, 1_700_000_003_000)?
+    assert moved.auth_secret == ""
+    assert moved.extra_headers.lookup("X-Old-Secret") is .None
+    assert moved.extra_headers.lookup("X-New") == .Some("new-value")
+
+    // Explicit new secret after destination change is accepted.
+    let moved_explicit = build_ai_profile_from_upsert(.Some(created.clone()), AiProfileUpsertInput {
+        id: created.id.clone(),
+        name: "Moved Explicit",
+        base_url: "https://opencode2.example.com",
+        auth_mode: .Bearer,
+        auth_secret: "new-auth-secret",
+    }, 1_700_000_003_500)?
+    assert moved_explicit.auth_secret == "new-auth-secret"
+    assert moved_explicit.extra_headers.is_empty()
+
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-ai-cb-token-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+        let rt = Runtime.open(aio_t_config(db_path))?
+        defer { Runtime.close(move rt) }
+
+        let prof = triage.core.AiProfile {
+            id: "prof-cb",
+            name: "OAuth Callback",
+            is_default: true,
+            enabled: true,
+            base_url: "https://opencode.example.com",
+            auth_mode: .OAuth2AuthCode,
+            auth_status: .PendingOAuth,
+            oauth_config: triage.core.AiOAuthConfig {
+                issuer_url: "https://idp.example.com",
+                authorization_endpoint: "https://idp.example.com/authorize",
+                token_endpoint: "https://idp.example.com/token",
+                client_id: "cid-cb",
+                client_secret: "csec-cb",
+                scopes: "openid profile offline_access",
+                token_source: .IdToken,
+            },
+            timeout_ms: 5_000u64,
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+        }
+        rt.store.upsert_ai_profile(prof.clone())?
+
+        let stub_cfg = http.ClientStubConfig {
+            routes: [
+                http.StubRoute {
+                    method: .Some(.Post),
+                    matcher: .Exact { path: "/token" },
+                    reply: aio_t_json_reply(200u16, "{\"access_token\":\"only-access-token\",\"token_type\":\"Bearer\",\"expires_in\":3600}"),
+                },
+            ],
+            chunk_size: 0u64,
+            default_reply: .None,
+        }
+        provide { http.Client.Stub(move stub_cfg) } {
+            let now0: i64 = 1_700_000_010_000
+            let started = ai_start_profile_oauth(mut rt, "prof-cb", "alice", now0)?
+            let cb_err = try {
+                let _ = ai_complete_profile_oauth_callback(mut rt, "prof-cb", "code-cb", started.state.clone(), now0 + 1000)?
+                "no-error"
+            } catch {
+                err => err.describe(),
+            }
+            assert cb_err.contains("missing_token_source")
+            assert rt.store.get_ai_profile_oauth_token("prof-cb")? is .None
+            let after = aio_t_take_profile(rt.store.get_ai_profile("prof-cb")?)
+            assert after.auth_status == .PendingOAuth
+        }
+
+        // Optional destination allowlist enforcement.
+        rt.config.ai_allowed_hosts = ["opencode.example.com", "idp.example.com"]
+        let allowed_profile = triage.core.AiProfile {
+            id: "prof-allowed",
+            name: "Allowed",
+            is_default: false,
+            enabled: true,
+            base_url: "https://opencode.example.com",
+            auth_mode: .Bearer,
+            auth_secret: "tok-allowed",
+            auth_status: .Ready,
+            timeout_ms: 5_000u64,
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+        }
+        let empty_stub = http.ClientStubConfig {
+            routes: [],
+            chunk_size: 0u64,
+            default_reply: .None,
+        }
+        provide { http.Client.Stub(move empty_stub) } {
+            let cfg = resolve_profile_client_config(mut rt, allowed_profile.clone(), 2_000)?
+            assert cfg.auth.bearer_token == "tok-allowed"
+            let disallowed_base = triage.core.AiProfile {
+                id: "prof-disallowed",
+                base_url: "https://evil.example.com",
+                ..allowed_profile.clone()
+            }
+            let base_err = try {
+                let _ = resolve_profile_client_config(mut rt, disallowed_base, 2_000)?
+                "no-error"
+            } catch {
+                err => err.describe(),
+            }
+            assert base_err.contains("TRIAGE_AI_ALLOWED_HOSTS")
+
+            let disallowed_oauth = triage.core.AiProfile {
+                id: "prof-disallowed-oauth",
+                auth_mode: .OAuth2ClientCredentials,
+                oauth_config: triage.core.AiOAuthConfig {
+                    issuer_url: "https://idp.example.com",
+                    token_endpoint: "https://evil.example.com/token",
+                    client_id: "cid",
+                    client_secret: "csec",
+                },
+                ..allowed_profile.clone()
+            }
+            let oauth_err = try {
+                let _ = resolve_profile_client_config(mut rt, disallowed_oauth, 2_000)?
+                "no-error"
+            } catch {
+                err => err.describe(),
+            }
+            assert oauth_err.contains("OAuth endpoint host is not allowed by TRIAGE_AI_ALLOWED_HOSTS")
+            assert validate_ai_profile_allowed_hosts(allowed_profile, ["*"]) == ""
+        }
+    }
+}
+
+test "ai_orchestrator V2 reply filtering and auto-brief prepare/execute/commit split" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-ai-autobrief-split-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+        let rt = Runtime.open(aio_t_config(db_path))?
+        defer { Runtime.close(move rt) }
+
+        let _ = aio_t_seed_profile(mut rt, "prof-auto-v2", true, .ReadOnly, false)?
+        aio_t_seed_path(mut rt, "path-auto-v2", triage.core.EscalationAiConfig {
+            enabled: true,
+            auto_investigate: true,
+        })?
+        let inc = aio_t_save_incident(
+            mut rt,
+            "inc-auto-v2",
+            false,
+            .New,
+            1_700_000_000_000,
+            .None,
+            .None,
+            .Some("path-auto-v2"),
+        )?
+        rt.maybe_enqueue_auto_brief(inc.clone())
+        assert rt.pending_auto_briefs.len() == 1u64
+
+        let stub_cfg = http.ClientStubConfig {
+            routes: [
+                http.StubRoute {
+                    method: .Some(.Post),
+                    matcher: .Exact { path: "/api/session" },
+                    reply: aio_t_json_reply(200u16, aio_t_session_json("oc-auto-v2")),
+                },
+                http.StubRoute {
+                    method: .Some(.Post),
+                    matcher: .Exact { path: "/api/session/oc-auto-v2/prompt" },
+                    reply: aio_t_json_reply(200u16, "{\"data\":{\"id\":\"u-auto\",\"type\":\"user\",\"text\":\"PROMPT ECHO\"}}"),
+                },
+                http.StubRoute {
+                    method: .Some(.Post),
+                    matcher: .Exact { path: "/api/session/oc-auto-v2/wait" },
+                    reply: aio_t_json_reply(405u16, "{\"error\":\"method not allowed\"}"),
+                },
+                http.StubRoute {
+                    method: .Some(.Get),
+                    matcher: .Exact { path: "/api/session/oc-auto-v2/message" },
+                    reply: aio_t_json_reply(
+                        200u16,
+                        "{\"data\":[{\"id\":\"u-auto\",\"type\":\"user\",\"text\":\"PROMPT ECHO\",\"time\":{\"created\":100}},{\"id\":\"a-auto\",\"type\":\"assistant\",\"time\":{\"created\":200},\"content\":[{\"type\":\"reasoning\",\"text\":\"HIDDEN REASONING\"},{\"type\":\"text\",\"text\":\"Final brief\"},{\"type\":\"tool\",\"text\":\"TOOL OUTPUT\"}]}]}",
+                    ),
+                },
+            ],
+            chunk_size: 0u64,
+            default_reply: .None,
+        }
+        provide { http.Client.Stub(move stub_cfg) } {
+            let now_ms: i64 = 1_700_000_004_000
+            http.ClientStubCtrl.clear_requests()
+            // Step 1: prepare under runtime lock, no HTTP yet.
+            let .Some(job) = aio_prepare_next_auto_brief(mut rt, now_ms) else {
+                assert false
+                return
+            }
+            assert rt.pending_auto_briefs.is_empty()
+            assert http.ClientStubCtrl.request_count() == 0u64
+            let running = aio_t_take_artifact(rt.store.get_latest_ai_artifact("inc-auto-v2", .Brief)?)
+            assert running.status == .Running
+            assert running.id == job.running_artifact_id
+            // Step 2: execute outside the lock (no Runtime argument).
+            let outcome = aio_execute_prompt_job(job.clone())
+            assert outcome.error.is_empty()
+            assert outcome.reply == "Final brief"
+            assert !outcome.reply.contains("HIDDEN REASONING")
+            assert !outcome.reply.contains("TOOL OUTPUT")
+            assert !outcome.reply.contains("PROMPT ECHO")
+            assert outcome.created_session
+            assert http.ClientStubCtrl.request_count() > 0u64
+            // Wait 405 was swallowed and message fallback still succeeded.
+            let reqs = http.ClientStubCtrl.requests()
+            let saw_wait = false
+            for r in reqs {
+                if r.url.ends_with("/api/experimental/session/oc-auto-v2/wait") {
+                    saw_wait = true
+                }
+            }
+            assert saw_wait
+            // Step 3: commit under runtime lock persists artifact/timeline/SSE without polluting interactive session.
+            let _ = rt.drain_sse()
+            let _ = aio_commit_auto_brief(mut rt, job, outcome, now_ms)
+            let final_art = aio_t_take_artifact(rt.store.get_latest_ai_artifact("inc-auto-v2", .Brief)?)
+            assert final_art.status == .Ready
+            assert final_art.content_markdown == "Final brief"
+            assert final_art.opencode_session_id == "oc-auto-v2"
+            assert rt.store.get_incident_ai_session("inc-auto-v2")?.is_none()
+            let events = rt.store.list_incident_events("inc-auto-v2")?
+            let saw_ready = false
+            for ev in events {
+                if ev.event_type == "ai_brief_ready" {
+                    saw_ready = true
+                }
+            }
+            assert saw_ready
+            let sse = rt.drain_sse()
+            let saw_brief_sse = false
+            for ev in sse {
+                if ev.event == "ai.brief.updated" && ev.data.contains("\"status\":\"Ready\"") {
+                    saw_brief_sse = true
+                }
+            }
+            assert saw_brief_sse
+        }
+
+        // Stale pre-existing assistant message + user prompt must never be returned as reply.
+        let stale_inc = aio_t_save_incident(mut rt, "inc-stale", false, .New, 1_700_000_000_000, .None, .None, .None)?
+        let stale_prof = aio_t_take_profile(rt.store.get_ai_profile("prof-auto-v2")?)
+        let stale_eff = triage.core.EffectiveAiConfig {
+            profile: stale_prof.clone(),
+            auto_investigate: false,
+            agent: stale_prof.default_agent.clone(),
+            model: stale_prof.default_model.clone(),
+            permission_policy: stale_prof.permission_policy,
+            allow_media_evidence: false,
+            prompt_instructions: "",
+        }
+        let stale_fp = aio_session_security_fingerprint(stale_eff.clone(), false)
+        let stale_sess = triage.core.IncidentAiSession {
+            incident_id: "inc-stale",
+            ai_profile_id: "prof-auto-v2",
+            opencode_session_id: "oc-stale",
+            status: .Idle,
+            last_error: "",
+            session_generation: 1,
+            security_fingerprint: stale_fp.clone(),
+            created_at_ms: 1_700_000_000_000,
+            updated_at_ms: 1_700_000_000_000,
+        }
+        rt.store.upsert_incident_ai_session(stale_sess.clone())?
+        let stale_stub = http.ClientStubConfig {
+            routes: [
+                http.StubRoute {
+                    method: .Some(.Post),
+                    matcher: .Exact { path: "/api/session/oc-stale/prompt" },
+                    reply: aio_t_json_reply(200u16, "{\"data\":{\"id\":\"u-stale\",\"type\":\"user\",\"text\":\"new user prompt\"}}"),
+                },
+                http.StubRoute {
+                    method: .Some(.Get),
+                    matcher: .Exact { path: "/api/session/oc-stale/message" },
+                    reply: aio_t_json_reply(
+                        200u16,
+                        "{\"data\":[{\"id\":\"stale-1\",\"type\":\"assistant\",\"time\":{\"created\":100},\"content\":[{\"type\":\"text\",\"text\":\"STALE OLD ANSWER\"}]},{\"id\":\"u-stale\",\"type\":\"user\",\"text\":\"new user prompt\",\"time\":{\"created\":900}}]}",
+                    ),
+                },
+            ],
+            chunk_size: 0u64,
+            default_reply: .None,
+        }
+        provide { http.Client.Stub(move stale_stub) } {
+            let stale_now: i64 = 1_700_000_005_000
+            let stale_job = AutoBriefJob {
+                incident: stale_inc,
+                timeline: [],
+                effective_ai_config: stale_eff,
+                cached_oauth_token: .None,
+                existing_session: .Some(stale_sess),
+                session_generation: 1,
+                security_fingerprint: stale_fp,
+                running_artifact_id: "",
+                prompt_text: "new user prompt",
+                attachments: [],
+                is_automated: false,
+                now_ms: stale_now,
+                allowed_ai_hosts: [],
+            }
+            let stale_out = aio_execute_prompt_job(stale_job)
+            assert stale_out.reply.is_empty()
+            assert stale_out.error.contains("no response text")
+            assert !stale_out.error.contains("STALE OLD ANSWER")
+        }
+    }
+}
+
+test "ai_orchestrator Wave 7 hardening: credential gen, idempotency lock, session gen, form validation, interrupt=false, approval reconciliation, and empty OIDC issuer" {
+    // 1. Empty OIDC issuer rejected (Finding #15).
+    let empty_issuer_stub = http.ClientStubConfig {
+        routes: [
+            http.StubRoute {
+                method: .Some(.Get),
+                matcher: .Exact { path: "/.well-known/openid-configuration" },
+                reply: aio_t_json_reply(200u16, "{\"authorization_endpoint\":\"https://idp.example.com/auth\",\"token_endpoint\":\"https://idp.example.com/token\"}"),
+            },
+        ],
+        chunk_size: 0u64,
+        default_reply: .None,
+    }
+    provide { http.Client.Stub(move empty_issuer_stub) } {
+        let disc_err = try {
+            let _ = discover_oidc_endpoints("https://idp.example.com", 5_000u64)?
+            ""
+        } catch {
+            err => err.describe(),
+        }
+        assert disc_err.contains("issuer missing")
+    }
+
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-ai-wave7-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+        let rt = Runtime.open(aio_t_config(db_path))?
+        defer { Runtime.close(move rt) }
+
+        let now_ms: i64 = 1_700_000_010_000
+        let admin = Principal {
+            actor: "owner",
+            scopes: [.Admin],
+            auth_method: "static_token",
+        }
+
+        // 2. Changing base_url clears omitted OAuth client_secret (Finding #3) and bumps credential_generation (Finding #5).
+        let empty_stub = http.ClientStubConfig { routes: [], chunk_size: 0u64, default_reply: .None }
+        let cc_create = provide { http.Client.Stub(move empty_stub) } {
+            execute_operation(
+                mut rt,
+                admin.clone(),
+                "ai_profiles_create",
+                "{\"id\":\"prof-cc\",\"name\":\"CC\",\"enabled\":true,\"is_default\":true,\"base_url\":\"https://opencode.example.com\",\"auth_mode\":\"OAuth2ClientCredentials\",\"oauth_config\":{\"issuer_url\":\"https://idp.example.com\",\"token_endpoint\":\"https://idp.example.com/token\",\"client_id\":\"cid\",\"client_secret\":\"top-secret-cc\"}}",
+                .Some("k-cc-create"),
+                now_ms,
+            )
+        }
+        assert cc_create.status == 201u16
+        let cc_before = aio_t_take_profile(rt.store.get_ai_profile("prof-cc")?)
+        assert cc_before.oauth_config.client_secret == "top-secret-cc"
+        assert cc_before.credential_generation == now_ms
+
+        let empty_stub2 = http.ClientStubConfig { routes: [], chunk_size: 0u64, default_reply: .None }
+        let cc_update = provide { http.Client.Stub(move empty_stub2) } {
+            execute_operation(
+                mut rt,
+                admin.clone(),
+                "ai_profiles_update",
+                "{\"id\":\"prof-cc\",\"name\":\"CC\",\"enabled\":true,\"is_default\":true,\"base_url\":\"https://other.example.com\",\"auth_mode\":\"OAuth2ClientCredentials\",\"oauth_config\":{\"issuer_url\":\"https://idp.example.com\",\"token_endpoint\":\"https://idp.example.com/token\",\"client_id\":\"cid\"}}",
+                .Some("k-cc-update"),
+                now_ms + 100,
+            )
+        }
+        assert cc_update.status == 200u16
+        let cc_after = aio_t_take_profile(rt.store.get_ai_profile("prof-cc")?)
+        assert cc_after.oauth_config.client_secret.is_empty()
+        assert cc_after.credential_generation == now_ms + 1
+
+        // Switching OAuth auth_mode triggers atomic OAuth reset (Finding #2).
+        let cc_as_auth_code = triage.core.AiProfile { auth_mode: .OAuth2AuthCode, ..cc_after.clone() }
+        assert ai_profile_needs_oauth_reset(cc_after.clone(), cc_as_auth_code)
+
+        // ReadOnly profile is NEVER widened by path ApprovalRequired override (Finding #3).
+        let ro_prof = triage.core.AiProfile {
+            id: "prof-ro-strict",
+            name: "RO Strict",
+            base_url: "https://opencode.example.com",
+            permission_policy: .ReadOnly,
+            enabled: true,
+        }
+        let eff_ro = triage.core.resolve_effective_ai_config(
+            .Some(triage.core.EscalationAiConfig {
+                enabled: true,
+                ai_profile_id: .Some("prof-ro-strict"),
+                permission_policy_override: .Some(.ApprovalRequired),
+            }),
+            [ro_prof],
+        )
+        match eff_ro {
+            .Some(e) => assert e.permission_policy == .ReadOnly,
+            .None => assert false,
+        }
+
+        // Stale credential_generation must NOT persist refreshed token!
+        let stale_res = AiAuthResolution {
+            cfg: OpenCodeClientConfig { base_url: "https://opencode.example.com" },
+            token_update: .Some(triage.core.AiProfileOAuthToken {
+                profile_id: "prof-cc",
+                access_token: "stale-tok",
+                updated_at_ms: now_ms + 200,
+            }),
+        }
+        let _ = aio_commit_auth_resolution(mut rt, cc_before, stale_res, now_ms + 200)
+        assert rt.store.get_ai_profile_oauth_token("prof-cc")?.is_none()
+
+        // 3. Atomic idempotency reservation rejects concurrent duplicates with 409 InFlight (Finding #6),
+        //    and ai_abort_prepared_work releases slot, incident lock, and reservation (Findings #7 & #8).
+        let _ = aio_t_seed_profile(mut rt, "prof-w7", true, .ApprovalRequired, false)?
+        let _ = aio_t_save_incident(mut rt, "inc-w7", false, .New, now_ms, .None, .None, .None)?
+        let prep1 = ai_prepare_operation(
+            mut rt,
+            admin.clone(),
+            "incidents_ai_prompt",
+            "{\"incident_id\":\"inc-w7\",\"profile_id\":\"prof-w7\",\"prompt\":\"Check logs\"}",
+            .Some("k-idem-race"),
+            now_ms + 300,
+        )
+        assert rt.ai_worker_in_flight == 1u64
+        // Concurrent request with same key -> 409 idempotency_in_progress
+        let prep_dup = ai_prepare_operation(
+            mut rt,
+            admin.clone(),
+            "incidents_ai_prompt",
+            "{\"incident_id\":\"inc-w7\",\"profile_id\":\"prof-w7\",\"prompt\":\"Check logs\"}",
+            .Some("k-idem-race"),
+            now_ms + 301,
+        )
+        match prep_dup {
+            .Immediate { outcome } => {
+                assert outcome.status == 409u16
+                assert outcome.body_json.contains("idempotency_in_progress")
+            },
+            .Work { .. } => assert false,
+        }
+        // Concurrent request with DIFFERENT key on same incident -> 409 ai_prompt_in_progress (Finding #7)
+        let prep_inc_busy = ai_prepare_operation(
+            mut rt,
+            admin.clone(),
+            "incidents_ai_prompt",
+            "{\"incident_id\":\"inc-w7\",\"profile_id\":\"prof-w7\",\"prompt\":\"Second prompt\"}",
+            .Some("k-idem-other"),
+            now_ms + 302,
+        )
+        match prep_inc_busy {
+            .Immediate { outcome } => {
+                assert outcome.status == 409u16
+                assert outcome.body_json.contains("ai_prompt_in_progress")
+            },
+            .Work { .. } => assert false,
+        }
+        // Aborting prepared work releases worker slot, incident lock, AND idempotency reservation (Finding #8).
+        // Calling abort twice is idempotent and never double-decrements capacity (Wave 8 Finding #7).
+        match prep1 {
+            .Work { work_id, ctx, target_id, work } => {
+                ai_abort_prepared_work(mut rt, work_id.clone(), ctx.clone(), target_id.clone(), work.clone(), "worker timeout", now_ms + 310)
+                ai_abort_prepared_work(mut rt, work_id, ctx, target_id, work, "duplicate timeout", now_ms + 311)
+            },
+            .Immediate { .. } => assert false,
+        }
+        assert rt.ai_worker_in_flight == 0u64
+        // Control operations (abort/approvals) remain unblocked even when all 4 heavy prompt slots are saturated (Wave 8 Finding #8).
+        rt.ai_worker_in_flight = 4u64
+        let ctrl_prep = ai_prepare_operation(
+            mut rt,
+            admin.clone(),
+            "incidents_ai_abort",
+            "{\"incident_id\":\"inc-w7\"}",
+            .Some("k-ctrl-unblocked"),
+            now_ms + 315,
+        )
+        match ctrl_prep {
+            .Immediate { outcome } => assert outcome.status == 200u16,
+            .Work { work_id, ctx, target_id, work } => {
+                ai_abort_prepared_work(mut rt, work_id, ctx, target_id, work, "cleanup", now_ms + 316)
+            },
+        }
+        rt.ai_worker_in_flight = 0u64
+        // Retrying with the same key now succeeds cleanly!
+        let prep_retry = ai_prepare_operation(
+            mut rt,
+            admin.clone(),
+            "incidents_ai_prompt",
+            "{\"incident_id\":\"inc-w7\",\"profile_id\":\"prof-w7\",\"prompt\":\"Check logs\"}",
+            .Some("k-idem-race"),
+            now_ms + 320,
+        )
+        match prep_retry {
+            .Work { work_id, ctx, target_id, work } => {
+                // Resetting the incident bumps generation so stale commit is rejected (Finding #7).
+                let (_, gen_after) = rt.store.reset_incident_ai_session_atomic("inc-w7", now_ms + 330)?
+                assert gen_after > 1
+                let stale_commit = ai_commit_operation(
+                    mut rt,
+                    work_id.clone(),
+                    ctx.clone(),
+                    target_id.clone(),
+                    work.clone(),
+                    AiWorkExecution.PromptChat {
+                        outcome: AiPromptExecution {
+                            session: .Some(triage.core.IncidentAiSession {
+                                incident_id: "inc-w7",
+                                ai_profile_id: "prof-w7",
+                                opencode_session_id: "oc-stale-resurrect",
+                                status: .Idle,
+                                ..triage.core.IncidentAiSession { incident_id: "inc-w7", ai_profile_id: "prof-w7", opencode_session_id: "oc-stale-resurrect" }
+                            }),
+                            reply: "should be discarded",
+                            ..AiPromptExecution {}
+                        },
+                        approvals: AiApprovalsRemote {},
+                        sent_ok: true,
+                    },
+                    now_ms + 340,
+                )
+                assert stale_commit.status == 409u16
+                assert rt.store.get_incident_ai_session("inc-w7")?.is_none()
+                // A late cancel after commit is a no-op (mutually exclusive via work_id).
+                ai_abort_prepared_work(mut rt, work_id, ctx, target_id, work, "late cancel", now_ms + 345)
+                assert rt.ai_worker_in_flight == 0u64
+            },
+            .Immediate { .. } => assert false,
+        }
+
+        // 4. Server-side V2 Form.Reply validation (Finding #10).
+        let detail_v2 = "{\"fields\":[{\"key\":\"host\",\"type\":\"string\",\"required\":true},{\"key\":\"retries\",\"type\":\"integer\",\"required\":true},{\"key\":\"dry_run\",\"type\":\"boolean\",\"required\":true},{\"key\":\"zones\",\"type\":\"multiselect\",\"required\":true}]}"
+        let bad_form = try {
+            let _ = aio_validate_and_normalize_form_answer(detail_v2.clone(), "{\"answer\":{\"host\":\"db-1\",\"retries\":\"not-an-int\"}}", "")?
+            "ok"
+        } catch {
+            err => err.describe(),
+        }
+        assert bad_form.contains("retries")
+        let good_form = aio_validate_and_normalize_form_answer(
+            detail_v2,
+            "{\"answer\":{\"host\":\"db-1\",\"retries\":3,\"dry_run\":true,\"zones\":[\"eu\"]}}",
+            "",
+        )?
+        assert good_form.contains("\"host\":\"db-1\"")
+        assert good_form.contains("\"retries\":3")
+
+        // 5. Abort with {"interrupted":false} reports remote_confirmed=false (Finding #13) +
+        //    Approval reconciliation expires disappeared requests and sibling permissions on reject (Finding #14).
+        let gen_now = rt.store.get_incident_ai_generation("inc-w7")?
+        let prof_w7_fp = match rt.store.get_ai_profile("prof-w7")? {
+            .Some(p) => aio_profile_session_binding(p),
+            .None => "",
+        }
+        let sess_rec = triage.core.IncidentAiSession {
+            incident_id: "inc-w7",
+            ai_profile_id: "prof-w7",
+            opencode_session_id: "oc-w7",
+            status: .WaitingApproval,
+            last_error: "",
+            session_generation: gen_now,
+            security_fingerprint: prof_w7_fp,
+            created_at_ms: now_ms,
+            updated_at_ms: now_ms,
+        }
+        rt.store.upsert_incident_ai_session(sess_rec)?
+        rt.store.upsert_ai_pending_approval(triage.core.AiPendingApproval {
+            id: "appr-keep",
+            incident_id: "inc-w7",
+            opencode_session_id: "oc-w7",
+            opencode_request_id: "perm-1",
+            kind: .Permission,
+            title: "Run check",
+            detail_json: "{\"action\":\"bash\",\"resources\":[\"ls\"]}",
+            status: .Pending,
+            created_at_ms: now_ms,
+            updated_at_ms: now_ms,
+        })?
+        rt.store.upsert_ai_pending_approval(triage.core.AiPendingApproval {
+            id: "appr-sib",
+            incident_id: "inc-w7",
+            opencode_session_id: "oc-w7",
+            opencode_request_id: "perm-2",
+            kind: .Permission,
+            title: "Sibling check",
+            detail_json: "{\"action\":\"bash\",\"resources\":[\"pwd\"]}",
+            status: .Pending,
+            created_at_ms: now_ms,
+            updated_at_ms: now_ms,
+        })?
+        rt.store.upsert_ai_pending_approval(triage.core.AiPendingApproval {
+            id: "appr-gone",
+            incident_id: "inc-w7",
+            opencode_session_id: "oc-w7",
+            opencode_request_id: "perm-gone",
+            kind: .Permission,
+            title: "Disappeared",
+            detail_json: "{\"action\":\"bash\",\"resources\":[\"id\"]}",
+            status: .Pending,
+            created_at_ms: now_ms,
+            updated_at_ms: now_ms,
+        })?
+
+        let rec_stub = http.ClientStubConfig {
+            routes: [
+                http.StubRoute {
+                    method: .Some(.Post),
+                    matcher: .Exact { path: "/api/session/oc-w7/interrupt" },
+                    reply: aio_t_json_reply(200u16, "{\"interrupted\":false}"),
+                },
+                http.StubRoute {
+                    method: .Some(.Get),
+                    matcher: .Exact { path: "/api/session/oc-w7/permission" },
+                    reply: aio_t_json_reply(200u16, "{\"data\":[{\"id\":\"perm-1\",\"sessionID\":\"oc-w7\",\"action\":\"bash\",\"resources\":[\"ls\"]},{\"id\":\"perm-2\",\"sessionID\":\"oc-w7\",\"action\":\"bash\",\"resources\":[\"pwd\"]} ]}"),
+                },
+                http.StubRoute {
+                    method: .Some(.Get),
+                    matcher: .Exact { path: "/api/session/oc-w7/form" },
+                    reply: aio_t_json_reply(200u16, "{\"data\":[]}"),
+                },
+                http.StubRoute {
+                    method: .Some(.Post),
+                    matcher: .Exact { path: "/api/session/oc-w7/permission/perm-1/reply" },
+                    reply: aio_t_json_reply(200u16, "{\"ok\":true}"),
+                },
+            ],
+            chunk_size: 0u64,
+            default_reply: .None,
+        }
+        provide { http.Client.Stub(move rec_stub) } {
+            // Sync reconciles perm-gone -> Expired!
+            let remaining = ai_sync_incident_approvals(mut rt, "inc-w7", now_ms + 400)
+            assert remaining.len() == 2u64
+            let gone_row = rt.store.get_ai_pending_approval("appr-gone")?
+            match gone_row {
+                .Some(r) => assert r.status == .Expired,
+                .None => assert false,
+            }
+
+            // Rejecting perm-1 also expires sibling perm-2!
+            let rejected = ai_respond_incident_approval(mut rt, "inc-w7", "appr-keep", "reject", "no", "{}", "owner", now_ms + 450)?
+            assert rejected.status == .Rejected
+            let sib_row = rt.store.get_ai_pending_approval("appr-sib")?
+            match sib_row {
+                .Some(r) => assert r.status == .Expired,
+                .None => assert false,
+            }
+
+            // Interrupt returning {"interrupted":false} reports remote_confirmed=false!
+            let abort_res = ai_abort_incident_session(mut rt, "inc-w7", "owner", now_ms + 500)?
+            assert !abort_res.aborted
+            assert !abort_res.remote_confirmed
+            assert abort_res.warning.contains("no active execution")
+        }
+    }
+}
+
+test "wave 9 hardening: profile binding, atomic replacement recovery, active lock/lease, approval sync order, V2 active probe, OAuth refresh CAS" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-ai-w9-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+        let rt = Runtime.open(aio_t_config(db_path))?
+        defer { Runtime.close(move rt) }
+
+        let now_ms: i64 = 1_700_000_000_000
+        let owner = Principal {
+            actor: "owner",
+            scopes: [.Admin],
+            auth_method: "static_token",
+        }
+
+        // Seed profile, escalation path, and incident
+        let prof = triage.core.AiProfile {
+            id: "prof-w9",
+            name: "Wave 9 OpenCode",
+            is_default: true,
+            enabled: true,
+            base_url: "https://opencode-a.example.com",
+            auth_mode: .Bearer,
+            auth_secret: "tok-a",
+            auth_status: .Ready,
+            default_agent: "agent-a",
+            permission_policy: .ApprovalRequired,
+            credential_generation: 1,
+            created_at_ms: now_ms,
+            updated_at_ms: now_ms,
+        }
+        rt.store.upsert_ai_profile(prof.clone())?
+        rt.store.upsert_escalation_path(triage.core.EscalationPath {
+            id: "path-w9",
+            name: "Wave 9 AI Path",
+            description: "Wave 9 test path",
+            steps: [],
+            ai_config: .Some(triage.core.EscalationAiConfig {
+                enabled: true,
+                auto_investigate: false,
+                ai_profile_id: .Some("prof-w9"),
+                permission_policy_override: .Some(.ApprovalRequired),
+            }),
+        }, now_ms)?
+        let _ = aio_t_save_incident(
+            mut rt,
+            "inc-w9",
+            false,
+            .New,
+            now_ms,
+            .None,
+            .None,
+            .Some("path-w9"),
+        )?
+
+        // 1. Finding 1: session fingerprint includes URL, auth_mode, credential_generation, created_at_ms.
+        let eff_a = triage.core.EffectiveAiConfig {
+            profile: prof.clone(),
+            agent: "agent-a",
+            permission_policy: .ApprovalRequired,
+        }
+        let fp_a = aio_session_security_fingerprint(eff_a.clone(), false)
+        assert fp_a.contains("url=https://opencode-a.example.com")
+        assert fp_a.contains("cgen=1")
+        assert fp_a.contains("pcreated=${now_ms}")
+        let prof_b = triage.core.AiProfile {
+            base_url: "https://opencode-b.example.com",
+            ..prof.clone()
+        }
+        let fp_b = aio_session_security_fingerprint(triage.core.EffectiveAiConfig {
+            profile: prof_b,
+            ..eff_a
+        }, false)
+        assert fp_a != fp_b
+
+        // Register a session bound to prof-w9 (gen 1) and add a pending approval.
+        let sess1 = triage.core.IncidentAiSession {
+            incident_id: "inc-w9",
+            ai_profile_id: "prof-w9",
+            opencode_session_id: "oc-w9-1",
+            status: .Idle,
+            last_error: "",
+            session_generation: 1,
+            security_fingerprint: fp_a.clone(),
+            created_at_ms: now_ms,
+            updated_at_ms: now_ms,
+        }
+        assert ai_register_prompt_session(mut rt, "inc-w9", sess1.clone(), prof.clone(), 1, now_ms)
+        assert ai_is_incident_session_current(mut rt, "inc-w9", "oc-w9-1", 1)
+        rt.store.upsert_ai_pending_approval(triage.core.AiPendingApproval {
+            id: "appr-w9-1",
+            incident_id: "inc-w9",
+            opencode_session_id: "oc-w9-1",
+            opencode_request_id: "req-w9-1",
+            kind: .Permission,
+            title: "Run tool",
+            detail_json: "{}",
+            status: .Pending,
+            created_at_ms: now_ms,
+            updated_at_ms: now_ms,
+        })?
+
+        // Updating profile base_url invalidates existing session, expires approvals, and bumps generation.
+        assert rt.store.update_ai_profile_atomic(triage.core.AiProfile {
+            base_url: "https://opencode-b.example.com",
+            updated_at_ms: now_ms + 10,
+            ..prof.clone()
+        }, true)?
+        assert rt.store.get_incident_ai_session("inc-w9")? is .None
+        assert !ai_is_incident_session_current(mut rt, "inc-w9", "oc-w9-1", 1)
+        match rt.store.get_ai_pending_approval("appr-w9-1")? {
+            .Some(a) => assert a.status == .Expired,
+            .None => assert false,
+        }
+        // Stale profile snapshot is rejected by ai_register_prompt_session and aio_load_session_profile!
+        let cur_gen = rt.store.get_incident_ai_generation("inc-w9")?
+        assert !ai_register_prompt_session(mut rt, "inc-w9", sess1.clone(), prof.clone(), cur_gen, now_ms + 20)
+        let .Some(prof_now) = rt.store.get_ai_profile("prof-w9")? else {
+            assert false
+            return
+        }
+        assert !aio_session_matches_profile(sess1.clone(), prof_now.clone())
+
+        // 2. Finding 2: Failed session replacement leaves incident cleanly resettable (no 409 stuck state).
+        let eff_now = triage.core.EffectiveAiConfig {
+            profile: prof_now.clone(),
+            agent: "agent-a",
+            permission_policy: .ApprovalRequired,
+        }
+        let fp_now = aio_session_security_fingerprint(eff_now, false)
+        let sess2 = triage.core.IncidentAiSession {
+            incident_id: "inc-w9",
+            ai_profile_id: "prof-w9",
+            opencode_session_id: "oc-w9-2",
+            status: .Idle,
+            last_error: "",
+            session_generation: cur_gen,
+            security_fingerprint: fp_now.clone(),
+            created_at_ms: now_ms + 30,
+            updated_at_ms: now_ms + 30,
+        }
+        assert ai_register_prompt_session(mut rt, "inc-w9", sess2, prof_now.clone(), cur_gen, now_ms + 30)
+        // Prepare a non-reusable replacement prompt (agent override changes fingerprint).
+        let prep_rep = ai_prepare_operation(
+            mut rt,
+            owner.clone(),
+            "incidents_ai_prompt",
+            "{\"incident_id\":\"inc-w9\",\"prompt\":\"Switch agent\",\"agent\":\"agent-other\"}",
+            .Some("idem-w9-rep"),
+            now_ms + 40,
+        )
+        match prep_rep {
+            .Work { work_id, ctx, target_id, work } => {
+                // Verify ApprovalRequired policy is preserved (never downgraded to ReadOnly by probe)!
+                match work.clone() {
+                    AiWork.Prompt { policy, job, .. } => {
+                        assert policy == .ApprovalRequired
+                        assert job.effective_ai_config.permission_policy == .ApprovalRequired
+                    },
+                    _ => assert false,
+                }
+                // Displaced session was atomically removed when generation bumped!
+                assert rt.store.get_incident_ai_session("inc-w9")? is .None
+                // Simulate remote session creation failure!
+                let failed_exec = AiWorkExecution.PromptChat {
+                    outcome: AiPromptExecution {
+                        error: "failed to create OpenCode session: network error",
+                        ..AiPromptExecution {}
+                    },
+                    approvals: AiApprovalsRemote {},
+                    sent_ok: false,
+                }
+                let commit_out = ai_commit_operation(mut rt, work_id, ctx, target_id, work, failed_exec, now_ms + 50)
+                assert commit_out.status >= 400u16
+                // Subsequent reset MUST succeed (200), NEVER 409 session_reset!
+                let reset_prep = ai_prepare_operation(
+                    mut rt,
+                    owner.clone(),
+                    "incidents_ai_reset",
+                    "{\"incident_id\":\"inc-w9\"}",
+                    .Some("idem-w9-reset-after-fail"),
+                    now_ms + 60,
+                )
+                match reset_prep {
+                    .Immediate { outcome } => assert outcome.status == 200u16,
+                    .Work { .. } => assert false,
+                }
+            },
+            .Immediate { .. } => assert false,
+        }
+
+        // 3. Finding 3: Active incident lock & active idempotency lease cannot be reclaimed past 10 minutes!
+        let prep_long = ai_prepare_operation(
+            mut rt,
+            owner.clone(),
+            "incidents_ai_prompt",
+            "{\"incident_id\":\"inc-w9\",\"prompt\":\"Long running prompt\"}",
+            .Some("idem-w9-long"),
+            now_ms + 100,
+        )
+        match prep_long {
+            .Work { work_id, ctx, target_id, work } => {
+                let late_ms = now_ms + 100 + 700_000 // > 10 minutes later while still active!
+                // Same idempotency key is rejected as in-progress (not reclaimed!)
+                let dup_idem = ai_prepare_operation(
+                    mut rt,
+                    owner.clone(),
+                    "incidents_ai_prompt",
+                    "{\"incident_id\":\"inc-w9\",\"prompt\":\"Long running prompt\"}",
+                    .Some("idem-w9-long"),
+                    late_ms,
+                )
+                match dup_idem {
+                    .Immediate { outcome } => {
+                        assert outcome.status == 409u16
+                        assert outcome.body_json.contains("idempotency_in_progress")
+                    },
+                    .Work { .. } => assert false,
+                }
+                // Different idempotency key for same incident is also rejected while work_id is active!
+                let dup_inc = ai_prepare_operation(
+                    mut rt,
+                    owner.clone(),
+                    "incidents_ai_prompt",
+                    "{\"incident_id\":\"inc-w9\",\"prompt\":\"Second concurrent prompt\"}",
+                    .Some("idem-w9-other"),
+                    late_ms,
+                )
+                match dup_inc {
+                    .Immediate { outcome } => {
+                        assert outcome.status == 409u16
+                        assert outcome.body_json.contains("ai_prompt_in_progress")
+                    },
+                    .Work { .. } => assert false,
+                }
+                ai_abort_prepared_work(mut rt, work_id, ctx, target_id, work, "cleanup", late_ms + 10)
+            },
+            .Immediate { .. } => assert false,
+        }
+
+        // 4. Finding 4: Out-of-order approval sync does not expire newly-discovered approvals,
+        //    and a reconcile-expired approval recovers if still active upstream.
+        let gen_a = rt.store.get_incident_ai_generation("inc-w9")?
+        let sess_a = triage.core.IncidentAiSession {
+            incident_id: "inc-w9",
+            ai_profile_id: "prof-w9",
+            opencode_session_id: "oc-w9-appr",
+            status: .WaitingApproval,
+            last_error: "",
+            session_generation: gen_a,
+            security_fingerprint: fp_now.clone(),
+            created_at_ms: now_ms + 200,
+            updated_at_ms: now_ms + 200,
+        }
+        assert ai_register_prompt_session(mut rt, "inc-w9", sess_a.clone(), prof_now.clone(), gen_a, now_ms + 200)
+        // Snapshot A taken BEFORE perm-new exists (empty snapshot).
+        let empty_snap: Vec<triage.core.AiPendingApproval> = []
+        // Sync B arrives first and stores perm-new.
+        rt.store.upsert_ai_pending_approval(triage.core.AiPendingApproval {
+            id: "appr-new",
+            incident_id: "inc-w9",
+            opencode_session_id: "oc-w9-appr",
+            opencode_request_id: "perm-new",
+            kind: .Permission,
+            title: "New perm",
+            detail_json: "{}",
+            status: .Pending,
+            created_at_ms: now_ms + 210,
+            updated_at_ms: now_ms + 210,
+        })?
+        // Slow Sync A finishes late with empty active_perm_ids — MUST NOT expire appr-new!
+        let stale_remote = AiApprovalsRemote {
+            cfg_ok: true,
+            perms_fetch_ok: true,
+            forms_fetch_ok: true,
+            active_perm_ids: [],
+            active_form_ids: [],
+            permissions: [],
+            forms: [],
+            ..AiApprovalsRemote {}
+        }
+        let after_stale = aio_commit_approvals_remote(
+            mut rt,
+            "inc-w9",
+            sess_a.clone(),
+            .ApprovalRequired,
+            stale_remote,
+            empty_snap,
+            now_ms + 220,
+        )
+        assert after_stale.len() == 1u64
+        assert after_stale[0u64].id == "appr-new"
+        assert after_stale[0u64].status == .Pending
+
+        // If an approval was erroneously marked Expired by system:reconcile, a fresh sync recovers it!
+        let exp_snap_rec = triage.core.AiPendingApproval {
+            id: "appr-rec",
+            incident_id: "inc-w9",
+            opencode_session_id: "oc-w9-appr",
+            opencode_request_id: "perm-rec",
+            kind: .Permission,
+            title: "Recovered perm",
+            detail_json: "{}",
+            status: .Expired,
+            resolved_by: "system:reconcile",
+            resolution_json: "{\"reason\":\"disappeared_upstream\"}",
+            created_at_ms: now_ms + 205,
+            updated_at_ms: now_ms + 215,
+        }
+        rt.store.upsert_ai_pending_approval(exp_snap_rec.clone())?
+        let rec_remote = AiApprovalsRemote {
+            cfg_ok: true,
+            perms_fetch_ok: true,
+            forms_fetch_ok: true,
+            active_perm_ids: ["perm-new", "perm-rec"],
+            active_form_ids: [],
+            permissions: [AiRemotePermission {
+                permission: OpenCodePendingPermission {
+                    id: "perm-rec",
+                    session_id: "oc-w9-appr",
+                    permission: "bash",
+                    title: "Recovered perm",
+                    detail_json: "{}",
+                },
+                auto_reject_reply_ok: false,
+            }],
+            forms: [],
+            ..AiApprovalsRemote {}
+        }
+        let recovered = aio_commit_approvals_remote(
+            mut rt,
+            "inc-w9",
+            sess_a.clone(),
+            .ApprovalRequired,
+            rec_remote,
+            after_stale,
+            now_ms + 230,
+        )
+        assert recovered.len() == 2u64
+        match rt.store.get_ai_pending_approval("appr-rec")? {
+            .Some(r) => {
+                assert r.status == .Pending
+                assert r.resolved_by == ""
+            },
+            .None => assert false,
+        }
+        // A slow sync whose snapshot saw appr-rec as Expired MUST NOT re-expire the recovered Pending row!
+        let slow_after_rec = aio_commit_approvals_remote(
+            mut rt,
+            "inc-w9",
+            sess_a.clone(),
+            .ApprovalRequired,
+            AiApprovalsRemote {
+                cfg_ok: true,
+                perms_fetch_ok: true,
+                forms_fetch_ok: true,
+                active_perm_ids: ["perm-new"],
+                active_form_ids: [],
+                permissions: [],
+                forms: [],
+                ..AiApprovalsRemote {}
+            },
+            [exp_snap_rec],
+            now_ms + 235,
+        )
+        assert slow_after_rec.len() == 2u64
+        match rt.store.get_ai_pending_approval("appr-rec")? {
+            .Some(r) => assert r.status == .Pending,
+            .None => assert false,
+        }
+
+        // Verify unrecognized or "active" status strings never falsely report idle.
+        assert aio_remote_status_is_running("active") == .Some(true)
+        assert aio_remote_status_is_running("running") == .Some(true)
+        assert aio_remote_status_is_running("idle") == .Some(false)
+        assert aio_remote_status_is_running("some_future_state") is .None
+        assert aio_remote_status_is_running("") is .None
+
+        // 5. Finding 6: V2 `/api/session/active` probe & unknown-status preserves still_running = true.
+        let v2_probe_stub = http.ClientStubConfig {
+            routes: [
+                http.StubRoute {
+                    method: .Some(.Post),
+                    matcher: .Exact { path: "/api/experimental/session/ses_run/wait" },
+                    reply: aio_t_json_reply(504u16, "{\"error\":\"timeout\"}"),
+                },
+                http.StubRoute {
+                    method: .Some(.Get),
+                    matcher: .Exact { path: "/api/session/active" },
+                    reply: aio_t_json_reply(200u16, "{\"data\":{\"ses_run\":{\"type\":\"running\"}}}"),
+                },
+                http.StubRoute {
+                    method: .Some(.Get),
+                    matcher: .Exact { path: "/api/session/ses_run/message" },
+                    reply: aio_t_json_reply(200u16, "{\"data\":[]}"),
+                },
+            ],
+            chunk_size: 0u64,
+            default_reply: .None,
+        }
+        provide { http.Client.Stub(move v2_probe_stub) } {
+            let probe_cfg = OpenCodeClientConfig { base_url: "https://opencode-b.example.com" }
+            assert opencode_is_session_active(probe_cfg.clone(), "ses_run")?
+            assert !opencode_is_session_active(probe_cfg.clone(), "ses_other")?
+            let (_, _, _, still_running) = aio_wait_and_collect_reply(
+                probe_cfg,
+                "ses_run",
+                OpenCodePromptAck { accepted: true, message_id: "m1" },
+                [],
+            )
+            assert still_running
+        }
+        // When both `/api/session/active` fails AND `GET /api/session/{id}` has no `status` (real V2 Session.Info),
+        // fallback MUST treat status as unknown and keep still_running = true!
+        let v2_missing_status_stub = http.ClientStubConfig {
+            routes: [
+                http.StubRoute {
+                    method: .Some(.Get),
+                    matcher: .Exact { path: "/api/session/ses_unknown" },
+                    reply: aio_t_json_reply(200u16, "{\"data\":{\"id\":\"ses_unknown\",\"title\":\"No status field\"}}"),
+                },
+                http.StubRoute {
+                    method: .Some(.Get),
+                    matcher: .Exact { path: "/api/session/ses_unknown/message" },
+                    reply: aio_t_json_reply(200u16, "{\"data\":[]}"),
+                },
+            ],
+            chunk_size: 0u64,
+            default_reply: .None,
+        }
+        provide { http.Client.Stub(move v2_missing_status_stub) } {
+            let probe_cfg = OpenCodeClientConfig { base_url: "https://opencode-b.example.com" }
+            let (_, _, _, still_running) = aio_wait_and_collect_reply(
+                probe_cfg,
+                "ses_unknown",
+                OpenCodePromptAck { accepted: true, message_id: "m1" },
+                [],
+            )
+            assert still_running
+        }
+
+        // 6. Finding 7: Per-profile single-flight OAuth refresh coordination + CAS token revision guard!
+        let oauth_prof = triage.core.AiProfile {
+            id: "prof-oauth-w9",
+            name: "OAuth OpenCode",
+            enabled: true,
+            base_url: "https://opencode-oauth.example.com",
+            auth_mode: .OAuth2AuthCode,
+            oauth_config: triage.core.AiOAuthConfig {
+                token_endpoint: "https://idp.example.com/token",
+                client_id: "triage-client",
+                ..triage.core.AiOAuthConfig {}
+            },
+            auth_status: .Ready,
+            credential_generation: 1,
+            created_at_ms: now_ms,
+            updated_at_ms: now_ms,
+        }
+        rt.store.upsert_ai_profile(oauth_prof.clone())?
+        rt.store.upsert_ai_profile_oauth_token(triage.core.AiProfileOAuthToken {
+            profile_id: "prof-oauth-w9",
+            access_token: "at-old",
+            refresh_token: "rt-1",
+            expires_at_ms: now_ms + 10_000, // expiring (< 60s)
+            updated_at_ms: now_ms,
+        })?
+        // Worker 1 acquires refresh lease; Worker 2 sees InProgress!
+        // A mismatched destination snapshot is rejected immediately with ProfileChanged!
+        let stale_oauth_snap = triage.core.AiProfile {
+            base_url: "https://old-opencode.example.com",
+            ..oauth_prof.clone()
+        }
+        assert ai_oauth_refresh_begin(mut rt, stale_oauth_snap, now_ms + 499) is .ProfileChanged
+        let b1 = ai_oauth_refresh_begin(mut rt, oauth_prof.clone(), now_ms + 500)
+        let lease1 = match b1 {
+            .Acquired { lease_id, .. } => lease_id,
+            _ => {
+                assert false
+                ""
+            },
+        }
+        assert ai_oauth_refresh_begin(mut rt, oauth_prof.clone(), now_ms + 501) is .InProgress
+
+        // Worker 1 commits rotated token (rt-2, Ready).
+        let fresh_tok = triage.core.AiProfileOAuthToken {
+            profile_id: "prof-oauth-w9",
+            access_token: "at-new",
+            refresh_token: "rt-2",
+            expires_at_ms: now_ms + 3_600_000,
+            updated_at_ms: now_ms + 550,
+        }
+        let ok_res = AiAuthResolution {
+            cfg: OpenCodeClientConfig { base_url: "https://opencode-oauth.example.com" },
+            token_update: .Some(fresh_tok),
+            status_update: .Some(.Ready),
+            base_token_updated_at_ms: now_ms,
+            base_refresh_token: "rt-1",
+            ..AiAuthResolution { cfg: OpenCodeClientConfig { base_url: "https://opencode-oauth.example.com" } }
+        }
+        let _ = ai_oauth_refresh_commit(mut rt, oauth_prof.clone(), lease1, ok_res, now_ms + 550)
+
+        // Worker 2 retrying now immediately gets Fresh without calling IdP!
+        match ai_oauth_refresh_begin(mut rt, oauth_prof.clone(), now_ms + 560) {
+            .Fresh { token } => assert token.access_token == "at-new",
+            _ => assert false,
+        }
+
+        // A late stale worker that got invalid_grant on rt-1 MUST NOT mark profile ReauthRequired!
+        let stale_fail = AiAuthResolution {
+            cfg: OpenCodeClientConfig { base_url: "https://opencode-oauth.example.com" },
+            error: "OAuth session expired; re-authentication required",
+            token_update: .None,
+            status_update: .Some(.ReauthRequired),
+            base_token_updated_at_ms: now_ms,
+            base_refresh_token: "rt-1",
+            oauth_invalid_grant: true,
+        }
+        let _ = aio_commit_auth_resolution(mut rt, oauth_prof.clone(), stale_fail, now_ms + 600)
+        let .Some(oauth_after) = rt.store.get_ai_profile("prof-oauth-w9")? else {
+            assert false
+            return
+        }
+        assert oauth_after.auth_status == .Ready
+        let .Some(tok_after) = rt.store.get_ai_profile_oauth_token("prof-oauth-w9")? else {
+            assert false
+            return
+        }
+        assert tok_after.access_token == "at-new"
+        assert tok_after.refresh_token == "rt-2"
+    }
+}
+
+test "AI reset and abort reject nonexistent incidents before staging timeline events" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-ai-missing-incident-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+        let rt = Runtime.open(aio_t_config(db_path))?
+        defer { Runtime.close(move rt) }
+
+        let admin = Principal {
+            actor: "owner",
+            scopes: [.Admin],
+            auth_method: "static_token",
+        }
+        let reset_prep = ai_prepare_operation(
+            mut rt,
+            admin.clone(),
+            "incidents_ai_reset",
+            "{\"incident_id\":\"inc-missing-reset\"}",
+            .Some("idem-reset-missing"),
+            1_000,
+        )
+        match reset_prep {
+            .Immediate { outcome } => assert outcome.status == 404u16,
+            _ => assert false,
+        }
+        let abort_prep = ai_prepare_operation(
+            mut rt,
+            admin.clone(),
+            "incidents_ai_abort",
+            "{\"incident_id\":\"inc-missing-abort\"}",
+            .Some("idem-abort-missing"),
+            1_001,
+        )
+        match abort_prep {
+            .Immediate { outcome } => assert outcome.status == 404u16,
+            _ => assert false,
+        }
+        assert rt.ai_commit_events.is_empty()
+        let events = try { rt.store.list_incident_events("inc-missing-reset")? } catch {
+            triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => [],
+        }
+        assert events.is_empty()
+    }
+}

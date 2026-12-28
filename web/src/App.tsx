@@ -221,13 +221,20 @@ function Screens() {
   );
 }
 
+/** Strips optional `?query` suffixes from hash locations so routes like `#/settings?ai_oauth=connected` match `/settings`. */
+function useCleanHashLocation(): ReturnType<typeof useHashLocation> {
+  const [location, navigate] = useHashLocation();
+  const q = location.indexOf("?");
+  return [q >= 0 ? location.slice(0, q) : location, navigate];
+}
+
 /** Hash routes, so any static host can serve the console and a sign-in redirect always finds it. */
 export function App() {
   return (
     <LocaleProvider>
       <QueryClientProvider client={queryClient}>
         <SessionProvider>
-          <Router hook={useHashLocation}>
+          <Router hook={useCleanHashLocation}>
             <Screens />
           </Router>
           <Toaster

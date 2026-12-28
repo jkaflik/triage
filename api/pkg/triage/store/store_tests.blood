@@ -883,3 +883,1156 @@ test "v5 source_monitors migration, composite PK, and CRUD" {
         assert store.list_source_monitors(.None, .None)?.is_empty()
     }
 }
+
+test "AI store CRUD: profiles, oauth tokens/states, sessions, artifacts and pending approvals" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-store-ai-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+
+        {
+            let store = Store.open(db_path)?
+            defer { Store.close(move store) }
+
+            // --- AI profiles full roundtrip ---
+            let extra: Map<str, str> = Map.new()
+            extra.insert("X-Org", "triage")
+            let p1 = triage.core.AiProfile {
+                id: "prof-1",
+                name: "Primary",
+                is_default: true,
+                enabled: true,
+                base_url: "https://opencode.example.com",
+                auth_mode: .OAuth2AuthCode,
+                auth_secret: "",
+                oauth_config: triage.core.AiOAuthConfig {
+                    issuer_url: "https://idp.example.com",
+                    authorization_endpoint: "https://idp.example.com/authorize",
+                    token_endpoint: "https://idp.example.com/token",
+                    client_id: "triage-client",
+                    client_secret: "client-secret",
+                    scopes: "openid profile email offline_access",
+                    audience: "opencode",
+                    token_source: .IdToken,
+                },
+                extra_headers: extra,
+                auth_status: .PendingOAuth,
+                default_agent: "triage",
+                default_model: "model-1",
+                location_directory: "eu-west-1",
+                allow_media_evidence: true,
+                permission_policy: .ApprovalRequired,
+                timeout_ms: 45_000u64,
+                created_at_ms: 1_000,
+                updated_at_ms: 1_000,
+            }
+            store.upsert_ai_profile(p1)?
+            let .Some(loaded_p1) = store.get_ai_profile("prof-1")? else {
+                assert false
+                return
+            }
+            assert loaded_p1.name == "Primary"
+            assert loaded_p1.is_default
+            assert loaded_p1.enabled
+            assert loaded_p1.base_url == "https://opencode.example.com"
+            assert loaded_p1.auth_mode == .OAuth2AuthCode
+            assert loaded_p1.oauth_config.token_source == .IdToken
+            assert loaded_p1.oauth_config.client_id == "triage-client"
+            assert loaded_p1.oauth_config.audience == "opencode"
+            assert loaded_p1.extra_headers.lookup("X-Org") == .Some("triage")
+            assert loaded_p1.auth_status == .PendingOAuth
+            assert loaded_p1.default_agent == "triage"
+            assert loaded_p1.default_model == "model-1"
+            assert loaded_p1.location_directory == "eu-west-1"
+            assert loaded_p1.allow_media_evidence
+            assert loaded_p1.permission_policy == .ApprovalRequired
+            assert loaded_p1.timeout_ms == 45_000u64
+            assert loaded_p1.created_at_ms == 1_000
+            assert loaded_p1.updated_at_ms == 1_000
+
+            // OAuth token for prof-1, then update profile and verify token survives (no FK cascade)
+            store.upsert_ai_profile_oauth_token(triage.core.AiProfileOAuthToken {
+                profile_id: "prof-1",
+                access_token: "at-1",
+                id_token: "id-1",
+                refresh_token: "rt-1",
+                token_type: "Bearer",
+                expires_at_ms: 9_000,
+                updated_at_ms: 1_200,
+            })?
+            store.upsert_ai_profile(triage.core.AiProfile {
+                id: "prof-1",
+                name: "Primary Renamed",
+                is_default: true,
+                enabled: true,
+                base_url: "https://opencode.example.com",
+                default_agent: "triage",
+                default_model: "model-1",
+                created_at_ms: 1_000,
+                updated_at_ms: 1_500,
+            })?
+            let .Some(updated_p1) = store.get_ai_profile("prof-1")? else {
+                assert false
+                return
+            }
+            assert updated_p1.name == "Primary Renamed"
+            assert updated_p1.updated_at_ms == 1_500
+            assert store.get_ai_profile_oauth_token("prof-1")? is .Some(_)
+
+            // Single-default invariant: upserting a new default clears previous default
+            store.upsert_ai_profile(triage.core.AiProfile {
+                id: "prof-2",
+                name: "Secondary",
+                is_default: true,
+                enabled: true,
+                base_url: "https://secondary.example.com",
+                default_model: "model-2",
+                created_at_ms: 1_600,
+                updated_at_ms: 1_600,
+            })?
+            let .Some(after_default2_p1) = store.get_ai_profile("prof-1")? else {
+                assert false
+                return
+            }
+            assert !after_default2_p1.is_default
+            let .Some(after_default2_p2) = store.get_ai_profile("prof-2")? else {
+                assert false
+                return
+            }
+            assert after_default2_p2.is_default
+            let profiles = store.list_ai_profiles()?
+            assert profiles.len() == 2u64
+            assert profiles[0].id == "prof-2"
+            assert profiles[1].id == "prof-1"
+
+            // Switch default back to prof-1
+            store.upsert_ai_profile(triage.core.AiProfile {
+                id: "prof-1",
+                name: "Primary Renamed",
+                is_default: true,
+                enabled: true,
+                base_url: "https://opencode.example.com",
+                default_agent: "triage",
+                default_model: "model-1",
+                created_at_ms: 1_000,
+                updated_at_ms: 1_800,
+            })?
+            let .Some(again_default_p1) = store.get_ai_profile("prof-1")? else {
+                assert false
+                return
+            }
+            assert again_default_p1.is_default
+            let .Some(no_longer_default_p2) = store.get_ai_profile("prof-2")? else {
+                assert false
+                return
+            }
+            assert !no_longer_default_p2.is_default
+
+            // Auth status update
+            assert store.set_ai_profile_auth_status("prof-1", .Ready, 2_500)?
+            let .Some(status_updated) = store.get_ai_profile("prof-1")? else {
+                assert false
+                return
+            }
+            assert status_updated.auth_status == .Ready
+            assert status_updated.updated_at_ms == 2_500
+            assert !store.set_ai_profile_auth_status("prof-missing", .Ready, 2_500)?
+
+            // OAuth token CRUD
+            let .Some(tok1) = store.get_ai_profile_oauth_token("prof-1")? else {
+                assert false
+                return
+            }
+            assert tok1.access_token == "at-1"
+            assert tok1.id_token == "id-1"
+            assert tok1.refresh_token == "rt-1"
+            assert tok1.token_type == "Bearer"
+            assert tok1.expires_at_ms == 9_000
+            assert tok1.updated_at_ms == 1_200
+            store.upsert_ai_profile_oauth_token(triage.core.AiProfileOAuthToken {
+                profile_id: "prof-1",
+                access_token: "at-2",
+                id_token: "id-2",
+                refresh_token: "rt-2",
+                token_type: "Bearer",
+                expires_at_ms: 11_000,
+                updated_at_ms: 2_600,
+            })?
+            let .Some(tok2) = store.get_ai_profile_oauth_token("prof-1")? else {
+                assert false
+                return
+            }
+            assert tok2.access_token == "at-2"
+            assert tok2.expires_at_ms == 11_000
+            assert store.get_ai_profile_oauth_token("prof-2")? is .None
+            assert store.delete_ai_profile_oauth_token("prof-1")?
+            assert !store.delete_ai_profile_oauth_token("prof-1")?
+            assert store.get_ai_profile_oauth_token("prof-1")? is .None
+
+            // OAuth authorization states: single-use atomic consume + expiry cleanup
+            store.save_ai_profile_oauth_state(triage.core.AiProfileOAuthState {
+                state: "st-1",
+                profile_id: "prof-1",
+                code_verifier: "verifier-1",
+                redirect_uri: "https://triage.example.com/api/ai/oauth/callback",
+                created_by: "owner",
+                expires_at_ms: 10_000,
+            })?
+            store.save_ai_profile_oauth_state(triage.core.AiProfileOAuthState {
+                state: "st-expired",
+                profile_id: "prof-1",
+                code_verifier: "verifier-exp",
+                redirect_uri: "https://triage.example.com/api/ai/oauth/callback",
+                created_by: "owner",
+                expires_at_ms: 4_000,
+            })?
+            store.save_ai_profile_oauth_state(triage.core.AiProfileOAuthState {
+                state: "st-expired-2",
+                profile_id: "prof-1",
+                code_verifier: "verifier-exp2",
+                redirect_uri: "https://triage.example.com/api/ai/oauth/callback",
+                created_by: "owner",
+                expires_at_ms: 3_000,
+            })?
+            store.save_ai_profile_oauth_state(triage.core.AiProfileOAuthState {
+                state: "st-future",
+                profile_id: "prof-1",
+                code_verifier: "verifier-future",
+                redirect_uri: "https://triage.example.com/api/ai/oauth/callback",
+                created_by: "admin",
+                expires_at_ms: 20_000,
+            })?
+            let .Some(consumed) = store.consume_ai_profile_oauth_state("st-1", 5_000)? else {
+                assert false
+                return
+            }
+            assert consumed.state == "st-1"
+            assert consumed.profile_id == "prof-1"
+            assert consumed.code_verifier == "verifier-1"
+            assert consumed.redirect_uri == "https://triage.example.com/api/ai/oauth/callback"
+            assert consumed.created_by == "owner"
+            assert consumed.expires_at_ms == 10_000
+            // Second consumption of same state must fail
+            assert store.consume_ai_profile_oauth_state("st-1", 5_000)? is .None
+            // Expired state is consumed/deleted and rejected
+            assert store.consume_ai_profile_oauth_state("st-expired", 5_000)? is .None
+            // Only st-expired-2 remains expired (st-expired was already cleaned up by consume)
+            assert store.purge_expired_ai_profile_oauth_states(5_000)? == 1
+            assert store.purge_expired_ai_profile_oauth_states(5_000)? == 0
+            let .Some(future_state) = store.consume_ai_profile_oauth_state("st-future", 5_000)? else {
+                assert false
+                return
+            }
+            assert future_state.created_by == "admin"
+            assert store.consume_ai_profile_oauth_state("st-future", 5_001)? is .None
+
+            // Seed two incidents for FK-bound session/artifact/approval rows
+            store.save_incident(triage.core.Incident {
+                id: "inc-ai-1",
+                source_type: "test",
+                correlation_key: "corr-ai-1",
+                title: "AI incident one",
+                severity: .Warning,
+                status: .New,
+                activity_state: .Live,
+                created_at_ms: 1_000,
+                updated_at_ms: 1_000,
+                last_signal_at_ms: 1_000,
+            })?
+            store.save_incident(triage.core.Incident {
+                id: "inc-ai-2",
+                source_type: "test",
+                correlation_key: "corr-ai-2",
+                title: "AI incident two",
+                severity: .High,
+                status: .New,
+                activity_state: .Live,
+                created_at_ms: 1_000,
+                updated_at_ms: 1_000,
+                last_signal_at_ms: 1_000,
+            })?
+
+            // Incident AI sessions
+            store.upsert_incident_ai_session(triage.core.IncidentAiSession {
+                incident_id: "inc-ai-1",
+                ai_profile_id: "prof-1",
+                opencode_session_id: "oc-sess-1",
+                status: .Idle,
+                created_at_ms: 1_000,
+                updated_at_ms: 1_000,
+            })?
+            store.upsert_incident_ai_session(triage.core.IncidentAiSession {
+                incident_id: "inc-ai-2",
+                ai_profile_id: "prof-1",
+                opencode_session_id: "oc-sess-2",
+                status: .Error,
+                last_error: "boom",
+                created_at_ms: 1_000,
+                updated_at_ms: 2_000,
+            })?
+            let .Some(sess1) = store.get_incident_ai_session("inc-ai-1")? else {
+                assert false
+                return
+            }
+            assert sess1.ai_profile_id == "prof-1"
+            assert sess1.opencode_session_id == "oc-sess-1"
+            assert sess1.status == .Idle
+            assert sess1.last_error == ""
+            let active1 = store.list_active_incident_ai_sessions()?
+            assert active1.len() == 1u64
+            assert active1[0].incident_id == "inc-ai-1"
+            store.upsert_incident_ai_session(triage.core.IncidentAiSession {
+                incident_id: "inc-ai-1",
+                ai_profile_id: "prof-1",
+                opencode_session_id: "oc-sess-1",
+                status: .WaitingApproval,
+                created_at_ms: 1_000,
+                updated_at_ms: 2_200,
+            })?
+            let active2 = store.list_active_incident_ai_sessions()?
+            assert active2.len() == 1u64
+            assert active2[0].status == .WaitingApproval
+            store.upsert_incident_ai_session(triage.core.IncidentAiSession {
+                incident_id: "inc-ai-2",
+                ai_profile_id: "prof-1",
+                opencode_session_id: "oc-sess-2",
+                status: .Closed,
+                last_error: "boom",
+                created_at_ms: 1_000,
+                updated_at_ms: 2_300,
+            })?
+            let active3 = store.list_active_incident_ai_sessions()?
+            assert active3.len() == 1u64
+            assert active3[0].incident_id == "inc-ai-1"
+            assert store.delete_incident_ai_session("inc-ai-1")?
+            assert !store.delete_incident_ai_session("inc-ai-1")?
+            assert store.get_incident_ai_session("inc-ai-1")? is .None
+            assert store.list_active_incident_ai_sessions()?.is_empty()
+            // Restore an active session for reopen persistence check
+            store.upsert_incident_ai_session(triage.core.IncidentAiSession {
+                incident_id: "inc-ai-1",
+                ai_profile_id: "prof-1",
+                opencode_session_id: "oc-sess-1b",
+                status: .Running,
+                created_at_ms: 1_000,
+                updated_at_ms: 2_400,
+            })?
+
+            // AI artifacts
+            store.upsert_ai_artifact(triage.core.AiArtifact {
+                id: "art-1",
+                incident_id: "inc-ai-1",
+                kind: .Brief,
+                status: .Running,
+                opencode_session_id: "oc-sess-1b",
+                created_at_ms: 2_500,
+                updated_at_ms: 2_500,
+            })?
+            store.upsert_ai_artifact(triage.core.AiArtifact {
+                id: "art-2",
+                incident_id: "inc-ai-1",
+                kind: .Brief,
+                status: .Ready,
+                content_markdown: "# Brief",
+                structured_json: "{\"key\":1}",
+                opencode_session_id: "oc-sess-1b",
+                created_at_ms: 3_000,
+                updated_at_ms: 3_000,
+            })?
+            store.upsert_ai_artifact(triage.core.AiArtifact {
+                id: "art-3",
+                incident_id: "inc-ai-1",
+                kind: .Postmortem,
+                status: .Ready,
+                content_markdown: "Postmortem body",
+                created_at_ms: 2_700,
+                updated_at_ms: 2_700,
+            })?
+            let .Some(art2) = store.get_ai_artifact("art-2")? else {
+                assert false
+                return
+            }
+            assert art2.kind == .Brief
+            assert art2.status == .Ready
+            assert art2.content_markdown == "# Brief"
+            assert art2.structured_json == "{\"key\":1}"
+            assert art2.opencode_session_id == "oc-sess-1b"
+            let .Some(latest_brief) = store.get_latest_ai_artifact("inc-ai-1", .Brief)? else {
+                assert false
+                return
+            }
+            assert latest_brief.id == "art-2"
+            assert store.get_latest_ai_artifact("inc-ai-1", .Correlation)? is .None
+            assert store.list_ai_artifacts("inc-ai-1")?.len() == 3u64
+            assert store.list_ai_artifacts("inc-ai-2")?.is_empty()
+            // Upsert updates existing artifact and latest pointer
+            store.upsert_ai_artifact(triage.core.AiArtifact {
+                id: "art-1",
+                incident_id: "inc-ai-1",
+                kind: .Brief,
+                status: .Ready,
+                content_markdown: "Updated brief",
+                structured_json: "{\"key\":2}",
+                opencode_session_id: "oc-sess-1b",
+                created_at_ms: 2_500,
+                updated_at_ms: 4_000,
+            })?
+            let .Some(latest_brief2) = store.get_latest_ai_artifact("inc-ai-1", .Brief)? else {
+                assert false
+                return
+            }
+            assert latest_brief2.id == "art-1"
+            assert latest_brief2.content_markdown == "Updated brief"
+            assert store.list_ai_artifacts("inc-ai-1")?.len() == 3u64
+
+            // AI pending approvals
+            store.upsert_ai_pending_approval(triage.core.AiPendingApproval {
+                id: "app-1",
+                incident_id: "inc-ai-1",
+                opencode_session_id: "oc-sess-1b",
+                opencode_request_id: "req-1",
+                kind: .Permission,
+                title: "Run diagnostic command",
+                detail_json: "{\"command\":\"status\"}",
+                status: .Pending,
+                created_at_ms: 1_000,
+                updated_at_ms: 1_000,
+            })?
+            store.upsert_ai_pending_approval(triage.core.AiPendingApproval {
+                id: "app-2",
+                incident_id: "inc-ai-1",
+                opencode_session_id: "oc-sess-1b",
+                opencode_request_id: "req-2",
+                kind: .Question,
+                title: "Which host?",
+                status: .Pending,
+                created_at_ms: 2_000,
+                updated_at_ms: 2_000,
+            })?
+            store.upsert_ai_pending_approval(triage.core.AiPendingApproval {
+                id: "app-3",
+                incident_id: "inc-ai-2",
+                opencode_session_id: "oc-sess-2",
+                opencode_request_id: "req-3",
+                kind: .Permission,
+                title: "Other incident approval",
+                status: .Pending,
+                created_at_ms: 3_000,
+                updated_at_ms: 3_000,
+            })?
+            let .Some(app1) = store.get_ai_pending_approval("app-1")? else {
+                assert false
+                return
+            }
+            assert app1.kind == .Permission
+            assert app1.title == "Run diagnostic command"
+            assert app1.detail_json == "{\"command\":\"status\"}"
+            assert app1.status == .Pending
+            let all_inc1 = store.list_ai_pending_approvals("inc-ai-1", .None)?
+            assert all_inc1.len() == 2u64
+            assert all_inc1[0].id == "app-2"
+            assert all_inc1[1].id == "app-1"
+            assert store.list_ai_pending_approvals("inc-ai-1", .Some(.Pending))?.len() == 2u64
+            assert store.list_ai_pending_approvals("inc-ai-1", .Some(.Approved))?.is_empty()
+            // Resolve app-1 -> Approved
+            store.upsert_ai_pending_approval(triage.core.AiPendingApproval {
+                id: "app-1",
+                incident_id: "inc-ai-1",
+                opencode_session_id: "oc-sess-1b",
+                opencode_request_id: "req-1",
+                kind: .Permission,
+                title: "Run diagnostic command",
+                detail_json: "{\"command\":\"status\"}",
+                status: .Approved,
+                resolved_by: "operator",
+                resolution_json: "{\"approved\":true}",
+                created_at_ms: 1_000,
+                updated_at_ms: 2_500,
+            })?
+            let approved_list = store.list_ai_pending_approvals("inc-ai-1", .Some(.Approved))?
+            assert approved_list.len() == 1u64
+            assert approved_list[0].id == "app-1"
+            assert approved_list[0].resolved_by == "operator"
+            assert approved_list[0].resolution_json == "{\"approved\":true}"
+            // Expire remaining pending approvals for incident (approved row untouched)
+            assert store.expire_pending_approvals_for_incident("inc-ai-1", 5_000)? == 1
+            let .Some(app2) = store.get_ai_pending_approval("app-2")? else {
+                assert false
+                return
+            }
+            assert app2.status == .Expired
+            assert app2.updated_at_ms == 5_000
+            let .Some(app1_after) = store.get_ai_pending_approval("app-1")? else {
+                assert false
+                return
+            }
+            assert app1_after.status == .Approved
+            assert app1_after.updated_at_ms == 2_500
+            let .Some(app3_before) = store.get_ai_pending_approval("app-3")? else {
+                assert false
+                return
+            }
+            assert app3_before.status == .Pending
+            assert store.expire_pending_approvals_for_incident("inc-ai-2", 5_000)? == 1
+
+            // Deleting a profile cascades its OAuth token and state rows
+            store.upsert_ai_profile_oauth_token(triage.core.AiProfileOAuthToken {
+                profile_id: "prof-1",
+                access_token: "cascade-token",
+                updated_at_ms: 6_000,
+            })?
+            store.save_ai_profile_oauth_state(triage.core.AiProfileOAuthState {
+                state: "st-cascade",
+                profile_id: "prof-1",
+                code_verifier: "verifier-cascade",
+                redirect_uri: "https://triage.example.com/api/ai/oauth/callback",
+                created_by: "owner",
+                expires_at_ms: 99_000,
+            })?
+            // Bind a second session to prof-2 so we verify both cascade invalidation on prof-1 delete
+            // and persistence across restart for surviving prof-2.
+            store.upsert_incident_ai_session(triage.core.IncidentAiSession {
+                incident_id: "inc-ai-2",
+                ai_profile_id: "prof-2",
+                opencode_session_id: "oc-survive",
+                status: .Running,
+                last_error: "",
+                created_at_ms: 4_100,
+                updated_at_ms: 4_100,
+            })?
+            assert store.delete_ai_profile("prof-1")?
+            assert !store.delete_ai_profile("prof-1")?
+            assert store.get_ai_profile("prof-1")? is .None
+            assert store.get_ai_profile_oauth_token("prof-1")? is .None
+            assert store.consume_ai_profile_oauth_state("st-cascade", 5_000)? is .None
+            assert store.get_incident_ai_session("inc-ai-1")? is .None
+            assert store.list_ai_profiles()?.len() == 1u64
+        }
+
+        // Reopen to verify all AI tables persisted across restart
+        {
+            let s2 = Store.open(db_path)?
+            defer { Store.close(move s2) }
+            assert s2.applied_schema_version()? == CURRENT_SCHEMA_VERSION
+            assert s2.list_ai_profiles()?.len() == 1u64
+            let .Some(prof2) = s2.get_ai_profile("prof-2")? else {
+                assert false
+                return
+            }
+            assert prof2.name == "Secondary"
+            assert !prof2.is_default
+            assert s2.get_incident_ai_session("inc-ai-1")? is .None
+            let .Some(sess) = s2.get_incident_ai_session("inc-ai-2")? else {
+                assert false
+                return
+            }
+            assert sess.status == .Running
+            assert s2.list_active_incident_ai_sessions()?.len() == 1u64
+            assert s2.list_ai_artifacts("inc-ai-1")?.len() == 3u64
+            let .Some(latest_brief) = s2.get_latest_ai_artifact("inc-ai-1", .Brief)? else {
+                assert false
+                return
+            }
+            assert latest_brief.id == "art-1"
+            assert latest_brief.content_markdown == "Updated brief"
+            let .Some(app3) = s2.get_ai_pending_approval("app-3")? else {
+                assert false
+                return
+            }
+            assert app3.status == .Expired
+        }
+    }
+}
+
+test "v4 database migrates losslessly to v6 with AI tables and escalation ai_config" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-store-v4-v5-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("legacy-v4.db")?
+
+        // Seed a real v4 database (no ai tables, no escalation_paths.ai_config_json column)
+        {
+            let db = bsqlite.Database.open_rw(db_path)?
+            defer { bsqlite.Database.close(move db) }
+            let _ = db.exec("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at_ms INTEGER NOT NULL)")?
+            apply_v1(mut db)?
+            apply_v2(mut db)?
+            apply_v3(mut db)?
+            apply_v4(mut db)?
+            let _ = db.exec_params(
+                "INSERT INTO escalation_paths (id, name, description, updated_at_ms) VALUES (?, ?, ?, ?)",
+                [val_text("path-v4"), val_text("Legacy v4 path"), val_text("legacy"), val_i64(1_000)],
+            )?
+            let _ = db.exec_params(
+                "INSERT INTO escalation_steps (escalation_path_id, step_index, delay_sec, channel, target_contact_ids_json, target_group_ids_json, template_id, repeat_every_sec, on_delivery_error, cancel_template_id, destination_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    val_text("path-v4"),
+                    val_i64(0),
+                    val_i64(0),
+                    val_text("ios_push"),
+                    val_text("[\"c-owner\"]"),
+                    val_text("[]"),
+                    val_text("tpl-push"),
+                    .Null,
+                    val_text("advance_immediately"),
+                    .Null,
+                    .Null,
+                ],
+            )?
+            let _ = db.exec_params(
+                "INSERT INTO incidents (id, source_type, source_id, correlation_key, title, summary, severity, status, activity_state, requires_ack, is_test, dry_run, time_scale, attributes_json, evidence_refs_json, signal_count, created_at_ms, updated_at_ms, last_signal_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    val_text("inc-v4"),
+                    val_text("alertmanager"),
+                    val_text("default"),
+                    val_text("corr-v4"),
+                    val_text("Legacy v4 incident"),
+                    val_text(""),
+                    val_text("critical"),
+                    val_text("new"),
+                    val_text("live"),
+                    val_bool(true),
+                    val_bool(false),
+                    val_bool(false),
+                    val_i64(1),
+                    val_text("{}"),
+                    val_text("[]"),
+                    val_i64(1),
+                    val_i64(1_000),
+                    val_i64(1_000),
+                    val_i64(1_000),
+                ],
+            )?
+        }
+
+        {
+            let s1 = Store.open(db_path)?
+            defer { Store.close(move s1) }
+            assert s1.applied_schema_version()? == 10
+            assert CURRENT_SCHEMA_VERSION == 10
+
+            let mig = query_sql(mut s1.db, "SELECT name FROM schema_migrations WHERE version = 10", [])?
+            assert mig.len() == 1u64
+            assert col_str(mig, 0u64, 0u64)? == "v10_byo_opencode_ai"
+
+            let ai_tables: Vec<str> = [
+                "ai_profiles",
+                "ai_profile_oauth_tokens",
+                "ai_profile_oauth_states",
+                "incident_ai_sessions",
+                "ai_artifacts",
+                "ai_pending_approvals",
+            ]
+            for name in ai_tables {
+                let tbl = query_sql(
+                    mut s1.db,
+                    "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?",
+                    [val_text(name)],
+                )?
+                assert tbl.len() == 1u64
+            }
+            let ai_indexes: Vec<str> = [
+                "idx_ai_profile_oauth_states_exp",
+                "idx_incident_ai_sessions_oc",
+                "idx_ai_artifacts_inc_kind",
+                "idx_ai_pending_approvals_inc",
+            ]
+            for idx_name in ai_indexes {
+                let idx = query_sql(
+                    mut s1.db,
+                    "SELECT name FROM sqlite_master WHERE type = 'index' AND name = ?",
+                    [val_text(idx_name)],
+                )?
+                assert idx.len() == 1u64
+            }
+
+            let path_cols = query_sql(mut s1.db, "PRAGMA table_info(escalation_paths)", [])?
+            let found_ai_config_col = false
+            for i in 0..path_cols.len() {
+                if col_str(path_cols, i, 1u64)? == "ai_config_json" {
+                    found_ai_config_col = true
+                }
+            }
+            assert found_ai_config_col
+
+            // Existing v4 data preserved losslessly
+            let .Some(inc) = s1.get_incident("inc-v4")? else {
+                assert false
+                return
+            }
+            assert inc.title == "Legacy v4 incident"
+            assert inc.severity == .Critical
+            let .Some(path_v4) = s1.get_escalation_path("path-v4")? else {
+                assert false
+                return
+            }
+            assert path_v4.name == "Legacy v4 path"
+            assert path_v4.steps.len() == 1u64
+            assert path_v4.steps[0].channel == .IosPush
+            assert path_v4.steps[0].template_id == "tpl-push"
+            assert path_v4.ai_config is .None
+
+            // EscalationPath with ai_config persists and roundtrips
+            let ai_cfg = triage.core.EscalationAiConfig {
+                enabled: true,
+                auto_investigate: true,
+                ai_profile_id: .Some("prof-1"),
+                agent_override: "triage-agent",
+                model_override: "model-x",
+                permission_policy_override: .Some(.ApprovalRequired),
+                allow_media_evidence_override: .Some(true),
+                prompt_instructions: "Summarize first.",
+            }
+            s1.upsert_escalation_path(triage.core.EscalationPath {
+                id: "path-ai",
+                name: "AI Path",
+                description: "Path with AI",
+                steps: [],
+                ai_config: .Some(ai_cfg),
+            }, 2_000)?
+            let .Some(path_ai) = s1.get_escalation_path("path-ai")? else {
+                assert false
+                return
+            }
+            let .Some(cfg_loaded) = path_ai.ai_config else {
+                assert false
+                return
+            }
+            assert cfg_loaded.enabled
+            assert cfg_loaded.auto_investigate
+            assert cfg_loaded.ai_profile_id == .Some("prof-1")
+            assert cfg_loaded.agent_override == "triage-agent"
+            assert cfg_loaded.model_override == "model-x"
+            assert cfg_loaded.permission_policy_override == .Some(.ApprovalRequired)
+            assert cfg_loaded.allow_media_evidence_override == .Some(true)
+            assert cfg_loaded.prompt_instructions == "Summarize first."
+
+            // Clearing ai_config persists as NULL -> .None
+            s1.upsert_escalation_path(triage.core.EscalationPath {
+                id: "path-ai-clear",
+                name: "AI Cleared Path",
+                description: "",
+                steps: [],
+                ai_config: .Some(triage.core.EscalationAiConfig { enabled: true, ai_profile_id: .Some("prof-1") }),
+            }, 2_000)?
+            s1.upsert_escalation_path(triage.core.EscalationPath {
+                id: "path-ai-clear",
+                name: "AI Cleared Path",
+                description: "",
+                steps: [],
+                ai_config: .None,
+            }, 2_100)?
+            let .Some(path_cleared) = s1.get_escalation_path("path-ai-clear")? else {
+                assert false
+                return
+            }
+            assert path_cleared.ai_config is .None
+            let listed = s1.list_escalation_paths()?
+            assert listed.len() == 3u64
+            let seen_ai = false
+            let seen_v4 = false
+            let seen_clear = false
+            for i in 0..listed.len() {
+                if listed[i].id == "path-ai" {
+                    assert listed[i].ai_config is .Some(_)
+                    seen_ai = true
+                } else if listed[i].id == "path-v4" {
+                    assert listed[i].ai_config is .None
+                    seen_v4 = true
+                } else if listed[i].id == "path-ai-clear" {
+                    assert listed[i].ai_config is .None
+                    seen_clear = true
+                }
+            }
+            assert seen_ai
+            assert seen_v4
+            assert seen_clear
+        }
+
+        // Reopen to verify v10 migration idempotency and persistence
+        {
+            let s2 = Store.open(db_path)?
+            defer { Store.close(move s2) }
+            assert s2.applied_schema_version()? == CURRENT_SCHEMA_VERSION
+            let .Some(path_ai) = s2.get_escalation_path("path-ai")? else {
+                assert false
+                return
+            }
+            let .Some(cfg) = path_ai.ai_config else {
+                assert false
+                return
+            }
+            assert cfg.enabled
+            assert cfg.ai_profile_id == .Some("prof-1")
+            assert cfg.permission_policy_override == .Some(.ApprovalRequired)
+            assert cfg.allow_media_evidence_override == .Some(true)
+            assert cfg.prompt_instructions == "Summarize first."
+            let .Some(path_v4) = s2.get_escalation_path("path-v4")? else {
+                assert false
+                return
+            }
+            assert path_v4.ai_config is .None
+            assert path_v4.steps.len() == 1u64
+            let .Some(inc) = s2.get_incident("inc-v4")? else {
+                assert false
+                return
+            }
+            assert inc.title == "Legacy v4 incident"
+        }
+    }
+}
+
+test "AI store transactional OAuth disconnect and credential clearing" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-store-ai-oauth-tx-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+        let store = Store.open(db_path)?
+        defer { Store.close(move store) }
+
+        store.upsert_ai_profile(triage.core.AiProfile {
+            id: "prof-tx",
+            name: "Transactional OAuth",
+            is_default: true,
+            enabled: true,
+            base_url: "https://opencode.example.com",
+            auth_mode: .OAuth2AuthCode,
+            auth_status: .Ready,
+            oauth_config: triage.core.AiOAuthConfig {
+                issuer_url: "https://idp.example.com",
+                client_id: "triage-client",
+                client_secret: "secret",
+            },
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+        })?
+        store.upsert_ai_profile_oauth_token(triage.core.AiProfileOAuthToken {
+            profile_id: "prof-tx",
+            access_token: "at-tx",
+            id_token: "id-tx",
+            refresh_token: "rt-tx",
+            token_type: "Bearer",
+            expires_at_ms: 99_000,
+            updated_at_ms: 1_000,
+        })?
+        store.save_ai_profile_oauth_state(triage.core.AiProfileOAuthState {
+            state: "state-tx-1",
+            profile_id: "prof-tx",
+            code_verifier: "verifier-tx-1",
+            redirect_uri: "https://triage.example.com/api/ai/profiles/prof-tx/oauth/callback",
+            created_by: "owner",
+            expires_at_ms: 99_000,
+        })?
+        store.save_ai_profile_oauth_state(triage.core.AiProfileOAuthState {
+            state: "state-tx-2",
+            profile_id: "prof-tx",
+            code_verifier: "verifier-tx-2",
+            redirect_uri: "https://triage.example.com/api/ai/profiles/prof-tx/oauth/callback",
+            created_by: "owner",
+            expires_at_ms: 99_000,
+        })?
+
+        assert store.disconnect_ai_profile_oauth("prof-tx", .PendingOAuth, 5_000)?
+        assert store.get_ai_profile_oauth_token("prof-tx")? is .None
+        assert store.consume_ai_profile_oauth_state("state-tx-1", 5_000)? is .None
+        assert store.consume_ai_profile_oauth_state("state-tx-2", 5_000)? is .None
+        let .Some(updated) = store.get_ai_profile("prof-tx")? else {
+            assert false
+            return
+        }
+        assert updated.auth_status == .PendingOAuth
+        assert updated.updated_at_ms == 5_000
+        assert !store.disconnect_ai_profile_oauth("prof-missing", .PendingOAuth, 5_000)?
+
+        store.upsert_ai_profile_oauth_token(triage.core.AiProfileOAuthToken {
+            profile_id: "prof-tx",
+            access_token: "at-tx-2",
+            updated_at_ms: 6_000,
+        })?
+        store.save_ai_profile_oauth_state(triage.core.AiProfileOAuthState {
+            state: "state-tx-3",
+            profile_id: "prof-tx",
+            code_verifier: "verifier-tx-3",
+            redirect_uri: "https://triage.example.com/cb",
+            created_by: "owner",
+            expires_at_ms: 99_000,
+        })?
+        assert store.clear_ai_profile_oauth_credentials("prof-tx")?
+        assert store.get_ai_profile_oauth_token("prof-tx")? is .None
+        assert store.consume_ai_profile_oauth_state("state-tx-3", 7_000)? is .None
+        assert store.get_ai_profile("prof-tx")? is .Some(_)
+        assert !store.clear_ai_profile_oauth_credentials("prof-tx")?
+    }
+}
+
+test "v5 database with populated source_monitors migrates losslessly to v6 with AI tables" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-store-v5-v6-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("legacy-v5.db")?
+
+        // Seed a real populated v5 database (with ClickHouse + PromQL source_monitors,
+        // composite PKs, an escalation path, and an incident — no v6 AI tables yet).
+        {
+            let db = bsqlite.Database.open_rw(db_path)?
+            defer { bsqlite.Database.close(move db) }
+            let _ = db.exec("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at_ms INTEGER NOT NULL)")?
+            apply_v1(mut db)?
+            apply_v2(mut db)?
+            apply_v3(mut db)?
+            apply_v4(mut db)?
+            apply_v5(mut db)?
+            let _ = db.exec_params(
+                "INSERT INTO source_monitors (id, source_type, source_id, name, enabled, interval_sec, for_consecutive, clear_after_misses, severity, title_template, summary_template, static_attributes_json, spec_json, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    val_text("mon-shared"),
+                    val_text("clickhouse"),
+                    val_text("analytics-eu"),
+                    val_text("Slow ClickHouse Queries"),
+                    val_i64(1),
+                    val_i64(60),
+                    val_i64(2),
+                    val_i64(1),
+                    val_text("High"),
+                    val_text("ClickHouse lag"),
+                    val_text("Query latency elevated"),
+                    val_text("{\"env\":\"prod\"}"),
+                    val_text("{\"query\":\"SELECT count() FROM system.processes\"}"),
+                    val_i64(5_000),
+                ],
+            )?
+            let _ = db.exec_params(
+                "INSERT INTO source_monitors (id, source_type, source_id, name, enabled, interval_sec, for_consecutive, clear_after_misses, severity, title_template, summary_template, static_attributes_json, spec_json, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    val_text("mon-shared"),
+                    val_text("clickhouse"),
+                    val_text("analytics-us"),
+                    val_text("US ClickHouse Queries"),
+                    val_i64(1),
+                    val_i64(120),
+                    val_i64(1),
+                    val_i64(2),
+                    val_text("Critical"),
+                    val_text("US ClickHouse lag"),
+                    val_text("US latency elevated"),
+                    val_text("{\"region\":\"us\"}"),
+                    val_text("{\"query\":\"SELECT 1\"}"),
+                    val_i64(5_100),
+                ],
+            )?
+            let _ = db.exec_params(
+                "INSERT INTO escalation_paths (id, name, description, updated_at_ms) VALUES (?, ?, ?, ?)",
+                [
+                    val_text("path-v5"),
+                    val_text("V5 Path"),
+                    val_text("Pre-AI path"),
+                    val_i64(5_000),
+                ],
+            )?
+            let _ = db.exec_params(
+                "INSERT INTO incidents (id, source_type, source_id, correlation_key, title, summary, severity, status, activity_state, requires_ack, is_test, dry_run, time_scale, escalation_path_id, routing_rule_id, grace_until_ms, attributes_json, evidence_refs_json, signal_count, created_at_ms, updated_at_ms, last_signal_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    val_text("inc-v5"),
+                    val_text("clickhouse"),
+                    val_text("analytics-eu"),
+                    val_text("ch:mon-shared"),
+                    val_text("V5 ClickHouse Incident"),
+                    val_text("Active before v6 upgrade"),
+                    val_text("high"),
+                    val_text("new"),
+                    val_text("live"),
+                    val_bool(true),
+                    val_bool(false),
+                    val_bool(false),
+                    val_i64(1),
+                    val_text("path-v5"),
+                    val_text("rule-v5"),
+                    val_opt_i64(.None),
+                    val_text("{\"monitor\":\"mon-shared\"}"),
+                    val_text("[]"),
+                    val_i64(1),
+                    val_i64(5_200),
+                    val_i64(5_200),
+                    val_i64(5_200),
+                ],
+            )?
+        }
+
+        // Open and verify v5 -> v6 upgrade preserves all monitors, composite PKs, paths, and incidents.
+        {
+            let s1 = Store.open(db_path)?
+            defer { Store.close(move s1) }
+            assert s1.applied_schema_version()? == 10
+            let m5 = query_sql(mut s1.db, "SELECT name FROM schema_migrations WHERE version = 5", [])?
+            let m10 = query_sql(mut s1.db, "SELECT name FROM schema_migrations WHERE version = 10", [])?
+            assert m5.len() == 1u64 && col_str(m5, 0u64, 0u64)? == "v5_source_monitors"
+            assert m10.len() == 1u64 && col_str(m10, 0u64, 0u64)? == "v10_byo_opencode_ai"
+
+            let .Some(eu) = s1.get_source_monitor("clickhouse", "analytics-eu", "mon-shared")? else {
+                assert false
+                return
+            }
+            assert eu.name == "Slow ClickHouse Queries"
+            assert eu.spec_json.contains("system.processes")
+            let .Some(us) = s1.get_source_monitor("clickhouse", "analytics-us", "mon-shared")? else {
+                assert false
+                return
+            }
+            assert us.name == "US ClickHouse Queries"
+            assert us.severity == "Critical"
+            assert s1.list_source_monitors(.Some("clickhouse"), .None)?.len() == 2u64
+
+            let .Some(path) = s1.get_escalation_path("path-v5")? else {
+                assert false
+                return
+            }
+            assert path.ai_config is .None
+            let .Some(inc) = s1.get_incident("inc-v5")? else {
+                assert false
+                return
+            }
+            assert inc.title == "V5 ClickHouse Incident"
+
+            // Persist a v6 AI profile and ensure both v5 and v6 data survive reopen.
+            s1.upsert_ai_profile(triage.core.AiProfile {
+                id: "prof-v6",
+                name: "Post-Upgrade OpenCode",
+                base_url: "https://opencode.example.com",
+                created_at_ms: 6_000,
+                updated_at_ms: 6_000,
+            })?
+        }
+
+        {
+            let s2 = Store.open(db_path)?
+            defer { Store.close(move s2) }
+            assert s2.applied_schema_version()? == CURRENT_SCHEMA_VERSION
+            assert s2.list_source_monitors(.Some("clickhouse"), .None)?.len() == 2u64
+            assert s2.get_incident("inc-v5")? is .Some(_)
+            assert s2.get_ai_profile("prof-v6")? is .Some(_)
+        }
+    }
+}
+
+test "pre-merge v6_byo_opencode_ai database upgrades losslessly to v10 with Raft tables" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-store-premerge-v6-ai-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("premerge.db")?
+
+        // Create a populated database, then reshape it to match a pre-merge v6_byo_opencode_ai DB
+        // (AI tables + data present, Raft v6..v9 tables absent, schema_migrations max version = 6).
+        {
+            let s0 = Store.open(db_path)?
+            defer { Store.close(move s0) }
+            s0.upsert_ai_profile(triage.core.AiProfile {
+                id: "prof-premerge",
+                name: "Existing BYO OpenCode",
+                is_default: true,
+                enabled: true,
+                base_url: "https://opencode.example.com",
+                default_agent: "sre-triage",
+                default_model: "anthropic/claude-sonnet-4",
+                created_at_ms: 1_000,
+                updated_at_ms: 1_000,
+            })?
+            s0.upsert_escalation_path(triage.core.EscalationPath {
+                id: "path-premerge",
+                name: "Premerge AI Path",
+                description: "",
+                steps: [],
+                ai_config: .Some(triage.core.EscalationAiConfig {
+                    enabled: true,
+                    auto_investigate: true,
+                    ai_profile_id: .Some("prof-premerge"),
+                }),
+            }, 1_000)?
+        }
+        {
+            let db = bsqlite.Database.open_rw(db_path)?
+            defer { bsqlite.Database.close(move db) }
+            let _ = db.exec("DROP TABLE IF EXISTS local_effect_fences")?
+            let _ = db.exec("DROP TABLE IF EXISTS effect_ledger")?
+            let _ = db.exec("DROP TABLE IF EXISTS effect_fences")?
+            let _ = db.exec("DROP TABLE IF EXISTS minority_emergency_log")?
+            let _ = db.exec("DROP TABLE IF EXISTS raft_snapshots")?
+            let _ = db.exec("DROP TABLE IF EXISTS raft_log")?
+            let _ = db.exec("DROP TABLE IF EXISTS raft_meta")?
+            let _ = db.exec("DELETE FROM schema_migrations WHERE version >= 6")?
+            let _ = db.exec("INSERT INTO schema_migrations (version, name, applied_at_ms) VALUES (6, 'v6_byo_opencode_ai', 0)")?
+        }
+
+        // Reopen: must upgrade cleanly to v10 with all Raft tables AND all pre-existing AI data intact!
+        {
+            let s1 = Store.open(db_path)?
+            defer { Store.close(move s1) }
+            assert s1.applied_schema_version()? == CURRENT_SCHEMA_VERSION
+            let m6 = query_sql(mut s1.db, "SELECT name FROM schema_migrations WHERE version = 6", [])?
+            let m9 = query_sql(mut s1.db, "SELECT name FROM schema_migrations WHERE version = 9", [])?
+            let m10 = query_sql(mut s1.db, "SELECT name FROM schema_migrations WHERE version = 10", [])?
+            assert m6.len() == 1u64 && col_str(m6, 0u64, 0u64)? == "v6_raft_ha"
+            assert m9.len() == 1u64 && col_str(m9, 0u64, 0u64)? == "v9_local_effect_fences"
+            assert m10.len() == 1u64 && col_str(m10, 0u64, 0u64)? == "v10_byo_opencode_ai"
+
+            let _ = s1.load_raft_meta()?
+            let .Some(prof) = s1.get_ai_profile("prof-premerge")? else { assert false; return }
+            assert prof.name == "Existing BYO OpenCode"
+            assert prof.default_model == "anthropic/claude-sonnet-4"
+            let .Some(path) = s1.get_escalation_path("path-premerge")? else { assert false; return }
+            let .Some(ai_cfg) = path.ai_config else { assert false; return }
+            assert ai_cfg.enabled && ai_cfg.ai_profile_id == .Some("prof-premerge")
+        }
+    }
+}
+
+test "idempotency reservation lease ownership prevents stale overwrite or release" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-store-idem-lease-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+        let store = Store.open(db_path)?
+        defer { Store.close(move store) }
+
+        assert store.try_reserve_idempotency("alice", "incidents_ai_prompt", "k1", "hash1", 1_000, "lease-1")? is .Reserved
+        // In-flight reservation is invisible to get_idempotency
+        assert store.get_idempotency("alice", "incidents_ai_prompt", "k1")? is .None
+        // Stale reclaim after > 10 minutes transfers ownership to lease-2
+        assert store.try_reserve_idempotency("alice", "incidents_ai_prompt", "k1", "hash1", 700_000, "lease-2")? is .Reserved
+        // Old lease-1 cannot release or finalize lease-2's reservation
+        assert !store.release_idempotency_reservation("alice", "incidents_ai_prompt", "k1", "hash1", "lease-1")?
+        assert !store.finalize_idempotency_reservation(IdempotencyRecord {
+            key: "k1",
+            operation_id: "incidents_ai_prompt",
+            actor: "alice",
+            request_hash: "hash1",
+            response_json: "{\"stale\":true}",
+            status_code: 200,
+            created_at_ms: 700_001,
+        }, "lease-1")?
+        // Current owner lease-2 finalizes cleanly
+        assert store.finalize_idempotency_reservation(IdempotencyRecord {
+            key: "k1",
+            operation_id: "incidents_ai_prompt",
+            actor: "alice",
+            request_hash: "hash1",
+            response_json: "{\"fresh\":true}",
+            status_code: 200,
+            created_at_ms: 700_002,
+        }, "lease-2")?
+        // Subsequent stale finalize cannot overwrite completed result either
+        assert !store.finalize_idempotency_reservation(IdempotencyRecord {
+            key: "k1",
+            operation_id: "incidents_ai_prompt",
+            actor: "alice",
+            request_hash: "hash1",
+            response_json: "{\"stale\":true}",
+            status_code: 200,
+            created_at_ms: 700_003,
+        }, "lease-1")?
+        let .Some(saved) = store.get_idempotency("alice", "incidents_ai_prompt", "k1")? else {
+            assert false
+            return
+        }
+        assert saved.response_json == "{\"fresh\":true}"
+    }
+}

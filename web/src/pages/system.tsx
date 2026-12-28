@@ -1,12 +1,26 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { cn } from "cn";
-import { ChevronRightIcon, GlobeIcon, MoonIcon, SearchIcon, SunIcon, SunMoonIcon, Trash2Icon } from "lucide-react";
-import { useState, type ChangeEvent, type ReactNode } from "react";
+import {
+  AlertCircleIcon,
+  CheckCircle2Icon,
+  ChevronRightIcon,
+  GlobeIcon,
+  MoonIcon,
+  SearchIcon,
+  SunIcon,
+  SunMoonIcon,
+  Trash2Icon,
+  XIcon,
+} from "lucide-react";
+import { useEffect, useState, type ChangeEvent, type ReactNode } from "react";
+import { toast } from "sonner";
 import { Link } from "wouter";
 import { ActorMention } from "@/components/actor";
+import { AiProfilesPanel } from "@/components/ai-profiles-panel";
 import { TextField } from "@/components/forms";
 import { TimeAgo } from "@/components/incident-badges";
 import { CopyButton, EmptyState, Facts, Loaded, Page, PageHeader, Panel, Picker, Section } from "@/components/kit";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -477,6 +491,83 @@ function ProfileSection() {
   );
 }
 
+export interface AiOAuthNotice {
+  status: "connected" | "error";
+  profileId?: string;
+  reasonCode?: string;
+  reason?: string;
+}
+
+const AI_OAUTH_ERROR_MESSAGES: Record<string, string> = {
+  oauth_denied: "Authorization was denied by the identity provider.",
+  invalid_state: "The OAuth session state was invalid or expired. Please try connecting again.",
+  token_exchange_failed: "Failed to exchange the authorization code for tokens. Check the OAuth client configuration and try again.",
+  missing_token_source: "The identity provider response did not include the configured token type.",
+};
+
+const AI_OAUTH_DEFAULT_ERROR = "Check the profile OAuth settings and try connecting again.";
+const AI_OAUTH_QUERY_KEYS = ["ai_oauth", "profile_id", "reason"] as const;
+
+export function formatAiOAuthErrorReason(code: string): string {
+  return AI_OAUTH_ERROR_MESSAGES[code] ?? AI_OAUTH_DEFAULT_ERROR;
+}
+
+/** Reads `?ai_oauth=connected|error&profile_id=...&reason=...` from either window search or hash query. */
+export function parseAiOAuthNotice(search: string, hash = ""): AiOAuthNotice | null {
+  const hashQueryIndex = hash.indexOf("?");
+  const sources = [
+    search.startsWith("?") ? search.slice(1) : search,
+    hashQueryIndex >= 0 ? hash.slice(hashQueryIndex + 1) : "",
+  ];
+  for (const raw of sources) {
+    if (!raw) continue;
+    const params = new URLSearchParams(raw);
+    const status = params.get("ai_oauth");
+    const profileId = params.get("profile_id")?.trim() || undefined;
+    if (status === "connected") {
+      return profileId ? { status: "connected", profileId } : { status: "connected" };
+    }
+    if (status === "error") {
+      const reasonCode = params.get("reason")?.trim() || undefined;
+      if (reasonCode) {
+        return {
+          status: "error",
+          ...(profileId ? { profileId } : {}),
+          reasonCode,
+          reason: formatAiOAuthErrorReason(reasonCode),
+        };
+      }
+      return profileId ? { status: "error", profileId } : { status: "error" };
+    }
+  }
+  return null;
+}
+
+export function clearAiOAuthQuery(): void {
+  if (typeof window === "undefined") return;
+  const searchParams = new URLSearchParams(window.location.search);
+  let changed = AI_OAUTH_QUERY_KEYS.some((key) => searchParams.has(key));
+  for (const key of AI_OAUTH_QUERY_KEYS) searchParams.delete(key);
+
+  let nextHash = window.location.hash;
+  const hashQueryIndex = nextHash.indexOf("?");
+  if (hashQueryIndex >= 0) {
+    const hashPath = nextHash.slice(0, hashQueryIndex);
+    const hashParams = new URLSearchParams(nextHash.slice(hashQueryIndex + 1));
+    if (AI_OAUTH_QUERY_KEYS.some((key) => hashParams.has(key))) {
+      changed = true;
+      for (const key of AI_OAUTH_QUERY_KEYS) hashParams.delete(key);
+      const rest = hashParams.toString();
+      nextHash = rest ? `${hashPath}?${rest}` : hashPath;
+    }
+  }
+
+  if (!changed) return;
+  const nextSearch = searchParams.toString();
+  const nextUrl = `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ""}${nextHash}`;
+  window.history.replaceState(window.history.state, "", nextUrl);
+}
+
 export function SettingsPage() {
   const { me, demo } = useApi();
   const admin = useIsAdmin();
@@ -484,12 +575,59 @@ export function SettingsPage() {
   const { theme, setTheme } = useTheme();
   const { preference, setPreference, t } = useI18n();
   const [url, setUrl] = useState(baseUrl);
+  const [oauthNotice, setOauthNotice] = useState<AiOAuthNotice | null>(null);
   const urlError = url.trim() && !/^https?:\/\/[^/\s]+/.test(url.trim()) ? t("settings.serverAddressError") : undefined;
   const authMethodKey = AUTH_METHOD_KEYS[me.auth_method];
   const displayName = me.profile?.display_name?.trim();
+
+  useEffect(() => {
+    const notice = parseAiOAuthNotice(window.location.search, window.location.hash);
+    if (!notice) return;
+    setOauthNotice(notice);
+    clearAiOAuthQuery();
+    if (notice.status === "connected") {
+      toast.success("OpenCode OAuth connected.");
+    } else {
+      toast.error(notice.reason ? `OpenCode OAuth failed: ${notice.reason}` : "OpenCode OAuth failed.");
+    }
+  }, []);
+
   return (
     <Page narrow>
       <PageHeader title={t("settings.title")} description={t("settings.description")} />
+      {oauthNotice && (
+        <Alert
+          variant={oauthNotice.status === "error" ? "destructive" : "default"}
+          className={oauthNotice.status === "connected" ? "border-ok/30 bg-ok/5" : undefined}
+        >
+          {oauthNotice.status === "connected" ? (
+            <CheckCircle2Icon className="text-ok" aria-hidden="true" />
+          ) : (
+            <AlertCircleIcon aria-hidden="true" />
+          )}
+          <AlertTitle className="flex items-center justify-between gap-2">
+            <span>
+              {oauthNotice.status === "connected"
+                ? "OpenCode OAuth connected"
+                : "OpenCode OAuth connection failed"}
+            </span>
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon-xs"
+              aria-label="Dismiss OAuth notice"
+              onClick={() => setOauthNotice(null)}
+            >
+              <XIcon />
+            </Button>
+          </AlertTitle>
+          <AlertDescription>
+            {oauthNotice.status === "connected"
+              ? "Your OpenCode backend profile is authenticated and ready to use."
+              : oauthNotice.reason || "Check the profile OAuth settings and try connecting again."}
+          </AlertDescription>
+        </Alert>
+      )}
       <ProfileSection />
       <Section title={t("settings.session")}>
         <Panel className="flex flex-col gap-5 p-5">
@@ -526,6 +664,7 @@ export function SettingsPage() {
           </Button>
         </Panel>
       </Section>
+      <AiProfilesPanel />
       <Section title={t("settings.appearance")}>
         <ToggleGroup type="single" variant="outline" value={theme} onValueChange={(v) => v && setTheme(v as Theme)} aria-label={t("settings.themeAria")} className="bg-card">
           <ToggleGroupItem value="light"><SunIcon />{t("settings.themeLight")}</ToggleGroupItem>
