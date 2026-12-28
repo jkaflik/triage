@@ -182,7 +182,15 @@ test "opencode_list_agents and session CRUD lifecycle" {
                 matcher: .Exact { path: "/api/agent" },
                 reply: oc_test_json_reply(
                     200u16,
-                    "{\"data\":[{\"id\":\"build\",\"name\":\"Build\",\"description\":\"Coding agent\",\"mode\":\"primary\"}]}",
+                    "{\"data\":[{\"id\":\"build\",\"name\":\"Build\",\"description\":\"Coding agent\",\"mode\":\"primary\",\"hidden\":false},{\"id\":\"compaction\",\"name\":\"Compaction\",\"mode\":\"primary\",\"hidden\":true}]}",
+                ),
+            },
+            http.StubRoute {
+                method: .Some(.Get),
+                matcher: .Exact { path: "/api/model" },
+                reply: oc_test_json_reply(
+                    200u16,
+                    "{\"data\":[{\"id\":\"claude-sonnet-4\",\"modelID\":\"claude-sonnet-4-20250514\",\"providerID\":\"anthropic\",\"name\":\"Claude Sonnet 4\",\"family\":\"claude\",\"status\":\"active\",\"enabled\":true,\"variants\":[{\"id\":\"low\"},{\"id\":\"high\"}]},{\"id\":\"anthropic/claude-sonnet-4\",\"modelID\":\"anthropic/claude-sonnet-4\",\"providerID\":\"openrouter\",\"name\":\"Claude Sonnet 4 (OpenRouter)\",\"family\":\"claude\",\"status\":\"active\",\"enabled\":true,\"variants\":[]},{\"id\":\"bare-no-provider\",\"name\":\"Malformed\",\"status\":\"active\",\"enabled\":true,\"variants\":[]},{\"id\":\"disabled-model\",\"modelID\":\"disabled-model\",\"providerID\":\"openai\",\"name\":\"Disabled\",\"status\":\"active\",\"enabled\":false,\"variants\":[]}]}",
                 ),
             },
             http.StubRoute {
@@ -227,6 +235,37 @@ test "opencode_list_agents and session CRUD lifecycle" {
         assert agents[0].description == "Coding agent"
         assert agents[0].mode == "primary"
 
+        let models = try {
+            opencode_list_models(cfg)?
+        } catch {
+            err => {
+                let _ = err.describe()
+                assert false
+                return
+            },
+        }
+        assert models.len() == 2u64
+        assert models[0].id == "anthropic/claude-sonnet-4"
+        assert models[0].provider_id == "anthropic"
+        assert models[0].model_id == "claude-sonnet-4"
+        assert models[0].name == "Claude Sonnet 4"
+        assert models[0].family == "claude"
+        assert models[0].status == "active"
+        assert models[0].variants.len() == 2u64
+        assert models[0].variants[0] == "low"
+        assert models[0].variants[1] == "high"
+
+        // Namespaced model ID preserves outer provider and round-trips through opencode_parse_model_ref.
+        assert models[1].id == "openrouter/anthropic/claude-sonnet-4"
+        assert models[1].provider_id == "openrouter"
+        assert models[1].model_id == "anthropic/claude-sonnet-4"
+        let rt_ref = opencode_parse_model_ref(models[1].id.clone())
+        assert rt_ref == .Some(OpenCodeModelRef {
+            providerID: "openrouter",
+            id: "anthropic/claude-sonnet-4",
+            variant: "",
+        })
+
         let created = try {
             opencode_create_session(cfg, "Investigate", "/workspace/custom")?
         } catch {
@@ -267,11 +306,57 @@ test "opencode_list_agents and session CRUD lifecycle" {
         assert deleted_ok
 
         let reqs = http.ClientStubCtrl.requests()
-        assert reqs.len() == 4u64
-        let create_body = oc_test_req_body(reqs[1])
+        assert reqs.len() == 5u64
+        let create_body = oc_test_req_body(reqs[2])
         assert create_body.contains("\"title\":\"Investigate\"")
         assert create_body.contains("\"directory\":\"/workspace/custom\"")
         assert create_body.contains("\"permissions\":[]")
+    }
+}
+
+test "opencode_list_agents and opencode_list_models forward location[directory]" {
+    let stub_cfg = http.ClientStubConfig {
+        routes: [
+            http.StubRoute {
+                method: .Some(.Get),
+                matcher: .Prefix { prefix: "/api/agent" },
+                reply: oc_test_json_reply(200u16, "{\"data\":[{\"id\":\"build\",\"name\":\"Build\",\"mode\":\"primary\"}]}"),
+            },
+            http.StubRoute {
+                method: .Some(.Get),
+                matcher: .Prefix { prefix: "/api/model" },
+                reply: oc_test_json_reply(200u16, "{\"data\":[{\"id\":\"gpt-5.4\",\"providerID\":\"openai\",\"name\":\"GPT-5.4\",\"enabled\":true,\"variants\":[]}]}"),
+            },
+        ],
+        chunk_size: 0u64,
+        default_reply: .None,
+    }
+    provide { http.Client.Stub(move stub_cfg) } {
+        let base_cfg = oc_test_cfg("http://127.0.0.1:4096")
+        let cfg = OpenCodeClientConfig {
+            location_directory: "/srv/runbooks",
+            ..base_cfg.clone()
+        }
+        let agents = try { opencode_list_agents(cfg)? } catch { _ => { assert false; return } }
+        let models = try { opencode_list_models(cfg)? } catch { _ => { assert false; return } }
+        assert agents.len() == 1u64
+        assert models.len() == 1u64
+
+        let empty_dir_cfg = OpenCodeClientConfig {
+            location_directory: "   ",
+            ..base_cfg
+        }
+        let agents2 = try { opencode_list_agents(empty_dir_cfg)? } catch { _ => { assert false; return } }
+        let models2 = try { opencode_list_models(empty_dir_cfg)? } catch { _ => { assert false; return } }
+        assert agents2.len() == 1u64
+        assert models2.len() == 1u64
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 4u64
+        assert reqs[0].url.contains("location%5Bdirectory%5D=%2Fsrv%2Frunbooks")
+        assert reqs[1].url.contains("location%5Bdirectory%5D=%2Fsrv%2Frunbooks")
+        assert !reqs[2].url.contains("location")
+        assert !reqs[3].url.contains("location")
     }
 }
 

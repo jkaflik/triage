@@ -271,6 +271,11 @@ test "AI HTTP E2E pairing, connection test, agents list, and OAuth2 callback red
                     reply: ai_http_json_reply(200u16, "{\"data\":[{\"id\":\"investigator\",\"name\":\"Investigator\",\"description\":\"Read-only incident triage\",\"mode\":\"primary\"}]}"),
                 },
                 http.StubRoute {
+                    method: .Some(.Get),
+                    matcher: .Exact { path: "/api/model" },
+                    reply: ai_http_json_reply(200u16, "{\"data\":[{\"id\":\"claude-sonnet-4\",\"modelID\":\"claude-sonnet-4\",\"providerID\":\"anthropic\",\"name\":\"Claude Sonnet 4\",\"family\":\"claude\",\"status\":\"active\",\"enabled\":true,\"variants\":[{\"id\":\"high\"}]}]}"),
+                },
+                http.StubRoute {
                     method: .Some(.Post),
                     matcher: .Exact { path: "/oauth/token" },
                     reply: ai_http_json_reply(200u16, "{\"access_token\":\"oauth-access-e2e\",\"refresh_token\":\"oauth-refresh-e2e\",\"expires_in\":3600,\"token_type\":\"Bearer\"}"),
@@ -338,6 +343,18 @@ test "AI HTTP E2E pairing, connection test, agents list, and OAuth2 callback red
             let agents_res = std.json.decode<AiProfileAgentsOutput>(ai_http_body(r_agents))?
             assert agents_res.agents.len() == 1u64
             assert agents_res.agents[0u64].id == "investigator"
+
+            // List models
+            let r_models = srv.call(
+                http.TestReq.get("/api/ai/profiles/prof-pair/models")
+                    .bearer("tok-config-write")
+            )
+            assert r_models.status == 200u16
+            let models_res = std.json.decode<AiProfileModelsOutput>(ai_http_body(r_models))?
+            assert models_res.models.len() == 1u64
+            assert models_res.models[0u64].id == "anthropic/claude-sonnet-4"
+            assert models_res.models[0u64].variants.len() == 1u64
+            assert models_res.models[0u64].variants[0u64] == "high"
 
             // OAuth2 Authorization Code + PKCE flow via HTTP callback redirect
             let oauth_prof_json = """

@@ -1,7 +1,9 @@
+import { cn } from "cn";
 import {
   AlertTriangleIcon,
   BotIcon,
   CheckIcon,
+  ChevronRightIcon,
   Loader2Icon,
   MessageCircleQuestionIcon,
   RotateCcwIcon,
@@ -12,10 +14,12 @@ import {
 } from "lucide-react";
 import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { AiMarkdown } from "@/components/incident-ai-brief";
+import { CopyButton } from "@/components/kit";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
+import { fullTime, time } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
 import {
   aiDeltaMatchesSession,
@@ -62,12 +66,16 @@ type FormAnswerValue = string | boolean | string[];
 type FormAnswerMap = Record<string, FormAnswerValue>;
 
 interface ParsedApprovalDetail {
+  /** True only when actionable hydrated details exist (gates Approve / Approve Always). */
   hasDetails: boolean;
+  /** True whenever detail_json contains any non-empty payload that should be inspectable. */
+  hasNonEmptyPayload: boolean;
   action?: string;
   resources: string[];
   message?: string;
+  reason?: string;
+  command?: string;
   formattedJson: string;
-  hasExtraJson: boolean;
 }
 
 const QUESTION_FIELD_TYPES = new Set<QuestionFieldType>([
@@ -78,8 +86,6 @@ const QUESTION_FIELD_TYPES = new Set<QuestionFieldType>([
   "multiselect",
   "external",
 ]);
-
-const STRUCTURED_DETAIL_KEYS = new Set(["action", "resources", "message", "description", "question", "fields"]);
 
 function nonEmptyString(value: unknown): string | undefined {
   if (typeof value !== "string") return undefined;
@@ -248,50 +254,142 @@ function formatAnswerSummary(fields: ParsedQuestionField[], answer: Record<strin
     .join(", ");
 }
 
+/** True when a JSON value is a non-empty payload worth surfacing in Raw request disclosure. */
+function hasInspectablePayload(value: unknown): boolean {
+  if (value === null || value === undefined) return false;
+  if (typeof value === "string") return value.trim().length > 0;
+  if (Array.isArray(value)) return value.some((item) => hasInspectablePayload(item));
+  if (typeof value === "object") {
+    return Object.values(value as Record<string, unknown>).some((entry) => hasInspectablePayload(entry));
+  }
+  return true;
+}
+
+/** True when a `resources` entry is an actionable string or non-empty structured resource object. */
+function hasActionableResourceEntry(value: unknown): boolean {
+  if (nonEmptyString(value)) return true;
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    return Object.values(value as Record<string, unknown>).some((entry) => hasActionableResourceEntry(entry));
+  }
+  return false;
+}
+
 function parseApprovalDetail(detailJson: string): ParsedApprovalDetail {
   const trimmed = detailJson?.trim() ?? "";
   if (!trimmed) {
-    return { hasDetails: false, resources: [], formattedJson: "", hasExtraJson: false };
+    return { hasDetails: false, hasNonEmptyPayload: false, resources: [], formattedJson: "" };
   }
   let parsed: unknown;
   try {
     parsed = JSON.parse(trimmed);
   } catch {
-    return { hasDetails: true, resources: [], formattedJson: trimmed, hasExtraJson: true };
+    return { hasDetails: false, hasNonEmptyPayload: true, resources: [], formattedJson: trimmed };
   }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-    const nonEmpty = Array.isArray(parsed) ? parsed.length > 0 : Boolean(parsed);
+    const inspectable = hasInspectablePayload(parsed);
     return {
-      hasDetails: nonEmpty,
+      hasDetails: false,
+      hasNonEmptyPayload: inspectable,
       resources: [],
-      formattedJson: JSON.stringify(parsed, null, 2),
-      hasExtraJson: nonEmpty,
+      formattedJson: inspectable ? JSON.stringify(parsed, null, 2) : "",
     };
   }
   const obj = parsed as Record<string, unknown>;
-  const action = nonEmptyString(obj.action);
+  const action = nonEmptyString(obj.action) ?? nonEmptyString(obj.permission) ?? nonEmptyString(obj.tool);
   const resources = Array.isArray(obj.resources)
     ? obj.resources.map((item) => nonEmptyString(item)).filter((item): item is string => Boolean(item))
     : [];
   const message = nonEmptyString(obj.message) ?? nonEmptyString(obj.description) ?? nonEmptyString(obj.question);
+  const reason = nonEmptyString(obj.reason);
+  const command = nonEmptyString(obj.command);
+  const hasActionableResources = Array.isArray(obj.resources)
+    ? obj.resources.some((item) => hasActionableResourceEntry(item))
+    : hasActionableResourceEntry(obj.resources);
   const hasDetails =
     Boolean(action) ||
-    resources.length > 0 ||
+    hasActionableResources ||
     Boolean(message) ||
+    Boolean(reason) ||
+    Boolean(command) ||
     (Array.isArray(obj.fields) && obj.fields.length > 0) ||
     Boolean(nonEmptyString(obj.title)) ||
     Boolean(nonEmptyString(obj.tool)) ||
-    Boolean(nonEmptyString(obj.command)) ||
     Boolean(nonEmptyString(obj.permission));
-  const hasExtraJson = Object.keys(obj).some((key) => !STRUCTURED_DETAIL_KEYS.has(key));
+  const hasNonEmptyPayload = Object.keys(obj).length > 0 && hasInspectablePayload(obj);
   return {
     hasDetails,
+    hasNonEmptyPayload,
     action,
     resources,
     message,
-    formattedJson: JSON.stringify(obj, null, 2),
-    hasExtraJson,
+    reason,
+    command,
+    formattedJson: hasNonEmptyPayload ? JSON.stringify(obj, null, 2) : "",
   };
+}
+
+/**
+ * True when the request holds any non-empty key or value that is not literally rendered by the
+ * structured summary fields. The raw request then starts open so nobody approves unseen details.
+ */
+function hasUnshownApprovalFields(
+  detailJson: string,
+  rendered: {
+    action?: string;
+    command?: string;
+    resources: string[];
+    message?: string;
+    reason?: string;
+    title?: string;
+  },
+): boolean {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(detailJson);
+  } catch {
+    return true;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return true;
+  const shownTitle = rendered.title?.trim();
+  const shownReason = rendered.reason && rendered.reason !== rendered.message ? rendered.reason : rendered.message;
+  for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+    if (value === null || value === undefined) continue;
+    if (typeof value === "string" && value.trim() === "") continue;
+    if (key === "resources" && Array.isArray(value) && value.length === 0) continue;
+
+    if (key === "action" || key === "permission" || key === "tool") {
+      if (typeof value !== "string" || value.trim() !== rendered.action) return true;
+      continue;
+    }
+    if (key === "command") {
+      if (typeof value !== "string" || value.trim() !== rendered.command) return true;
+      continue;
+    }
+    if (key === "resources") {
+      if (!Array.isArray(value)) return true;
+      for (const item of value) {
+        if (typeof item !== "string") return true;
+        const trimmed = item.trim();
+        if (trimmed && !rendered.resources.includes(trimmed)) return true;
+      }
+      continue;
+    }
+    if (key === "message" || key === "description" || key === "question") {
+      if (typeof value !== "string" || value.trim() !== rendered.message) return true;
+      continue;
+    }
+    if (key === "reason") {
+      if (typeof value !== "string" || value.trim() !== shownReason) return true;
+      continue;
+    }
+    if (key === "title") {
+      if (typeof value !== "string" || value.trim() !== shownTitle) return true;
+      continue;
+    }
+    // Any other key (including `fields` on a Permission request, `cwd`, `env`, `args`, etc.) is unrendered.
+    return true;
+  }
+  return false;
 }
 
 function mergeStreamedMessages(server: OpenCodeMessage[], streamed: OpenCodeMessage[]): OpenCodeMessage[] {
@@ -357,12 +455,33 @@ function SessionStatusPill({ status }: { status: AiSessionStatus }) {
   );
 }
 
-function MessageBlock({ message }: { message: OpenCodeMessage }) {
+function MessageTime({ at }: { at: number }) {
+  const { locale } = useI18n();
+  if (!at) return null;
+  return (
+    <time dateTime={new Date(at).toISOString()} title={fullTime(at, locale)}>
+      {time(at, locale)}
+    </time>
+  );
+}
+
+/** `continued` drops the name and avatar when the same side is still talking. */
+function MessageBlock({ message, continued }: { message: OpenCodeMessage; continued: boolean }) {
   const role = (message.role || "assistant").toLowerCase();
   if (role === "user") {
     return (
-      <div data-ai-message={message.id} data-role="user" className="flex justify-end">
-        <div className="max-w-[85%] rounded-lg rounded-br-sm border border-primary/15 bg-primary/8 px-3 py-2 text-sm/6 whitespace-pre-wrap text-foreground">
+      <div
+        data-ai-message={message.id}
+        data-role="user"
+        className={cn("flex flex-col items-end gap-1.5", continued ? "mt-2" : "mt-6 first:mt-0")}
+      >
+        {!continued && (
+          <p className="flex items-center gap-2 text-xs text-muted-foreground">
+            <span className="font-medium text-foreground">Responder</span>
+            <MessageTime at={message.created_at_ms} />
+          </p>
+        )}
+        <div className="max-w-[85%] rounded-lg border border-primary/20 bg-primary/8 px-3.5 py-2.5 text-sm/6 break-words whitespace-pre-wrap text-foreground dark:bg-primary/14">
           {message.text}
         </div>
       </div>
@@ -370,27 +489,125 @@ function MessageBlock({ message }: { message: OpenCodeMessage }) {
   }
   if (role === "assistant") {
     return (
-      <div data-ai-message={message.id} data-role="assistant" className="flex items-start gap-2.5">
-        <span
-          className="mt-0.5 grid size-6 shrink-0 place-items-center rounded-md bg-muted text-muted-foreground"
-          aria-hidden="true"
-        >
-          <BotIcon className="size-3.5" />
-        </span>
-        <div className="min-w-0 flex-1 text-sm/6 text-foreground/90">
+      <div
+        data-ai-message={message.id}
+        data-role="assistant"
+        className={cn("grid grid-cols-[1.75rem_minmax(0,1fr)] gap-x-3", continued ? "mt-3" : "mt-6 first:mt-0")}
+      >
+        {!continued && (
+          <span
+            className="grid size-7 place-items-center rounded-md bg-muted text-muted-foreground"
+            aria-hidden="true"
+          >
+            <BotIcon className="size-4" />
+          </span>
+        )}
+        <div className="col-start-2 flex min-w-0 flex-col gap-1.5">
+          {!continued && (
+            <p className="flex h-7 items-center gap-2 text-xs text-muted-foreground">
+              <span className="font-medium text-foreground">OpenCode</span>
+              <MessageTime at={message.created_at_ms} />
+            </p>
+          )}
           {message.text ? (
-            <AiMarkdown content={message.text} />
+            <AiMarkdown content={message.text} className="max-w-[75ch]" />
           ) : (
-            <span className="text-muted-foreground">…</span>
+            <span className="text-sm/6 text-muted-foreground">…</span>
           )}
         </div>
       </div>
     );
   }
   return (
-    <div data-ai-message={message.id} data-role={role} className="rounded-md border bg-muted/30 px-3 py-2 text-xs text-muted-foreground">
-      <span className="font-mono uppercase">{role}</span>
-      {message.text && <p className="mt-1 text-sm/6 whitespace-pre-wrap text-foreground/80">{message.text}</p>}
+    <div
+      data-ai-message={message.id}
+      data-role={role}
+      className="mt-4 rounded-md border bg-muted/30 px-3 py-2 text-xs text-muted-foreground first:mt-0"
+    >
+      <span className="font-mono">{role}</span>
+      {message.text && <p className="mt-1 text-sm/6 break-words whitespace-pre-wrap text-foreground/80">{message.text}</p>}
+    </div>
+  );
+}
+
+/** What OpenCode wants to run: the tool, then the exact command or resources, then the raw request. */
+function PermissionRequest({
+  detail,
+  detailJson,
+  title,
+  showRawJson,
+}: {
+  detail: ParsedApprovalDetail;
+  detailJson: string;
+  title: string;
+  showRawJson: boolean;
+}) {
+  const { action, command, resources, message, reason, formattedJson } = detail;
+  const shell = /^(bash|sh|shell|zsh)$/i.test(action ?? "");
+  const lines = [...(command ? [command] : []), ...resources];
+  const unshown =
+    showRawJson &&
+    hasUnshownApprovalFields(detailJson, {
+      action,
+      command,
+      resources,
+      message,
+      reason,
+      title,
+    });
+  const codeLine = (line: string, key: string) => (
+    <code key={key} className="flex gap-2 font-mono text-xs/5 text-foreground">
+      {shell && (
+        <span aria-hidden="true" className="text-muted-foreground select-none">
+          $
+        </span>
+      )}
+      {/* Wraps like a terminal: breaking only at hyphens would split flags such as `--since`. */}
+      <span className="min-w-0 break-all whitespace-pre-wrap">{line}</span>
+    </code>
+  );
+
+  if (!action && lines.length === 0 && !showRawJson) return null;
+  return (
+    <div data-approval-detail={showRawJson ? "" : undefined} className="overflow-hidden rounded-md border bg-background">
+      {(action || lines.length > 0) && (
+        <div className="flex min-h-9 flex-wrap items-center justify-between gap-2 border-b bg-muted/40 py-1.5 pr-2 pl-3 last:border-b-0">
+          <div className="flex min-w-0 flex-wrap items-center gap-2 text-xs text-muted-foreground">
+            <span>Permission</span>
+            {action && (
+              <Badge
+                variant="outline"
+                data-approval-action
+                className="h-auto max-w-full shrink bg-card text-left font-mono text-[11px] break-all [overflow-wrap:anywhere] whitespace-normal"
+              >
+                {action}
+              </Badge>
+            )}
+          </div>
+          {lines.length > 0 && <CopyButton text={lines.join("\n")} label="Copy request" />}
+        </div>
+      )}
+      {lines.length > 0 && (
+        <div className="flex max-h-60 flex-col gap-1.5 overflow-auto px-3 py-2.5">
+          {command && codeLine(command, "command")}
+          {resources.length > 0 && (
+            <div data-approval-resources className="flex flex-col gap-1.5">
+              {resources.map((resource, index) => codeLine(resource, `${resource}:${index}`))}
+            </div>
+          )}
+        </div>
+      )}
+      {showRawJson && (
+        <details key={detailJson} open={unshown} className="group not-first:border-t">
+          <summary className="flex w-fit cursor-pointer list-none items-center gap-1.5 rounded-sm px-3 py-2 text-xs text-muted-foreground outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring [&::-webkit-details-marker]:hidden">
+            <ChevronRightIcon className="size-3.5 transition-transform group-open:rotate-90" aria-hidden="true" />
+            Raw request
+          </summary>
+          <pre className="max-h-48 overflow-auto px-3 pb-3 font-mono text-[11px]/5 break-words [overflow-wrap:anywhere] whitespace-pre-wrap text-muted-foreground">
+            {formattedJson}
+          </pre>
+        </details>
+      )}
     </div>
   );
 }
@@ -459,10 +676,18 @@ function ApprovalCard({
         : undefined;
 
   const showRawJson =
-    parsedDetail.hasDetails &&
-    parsedDetail.hasExtraJson &&
+    parsedDetail.hasNonEmptyPayload &&
     Boolean(parsedDetail.formattedJson) &&
-    (isPermission || !hasStructuredFields);
+    (isPermission ||
+      (!hasStructuredFields &&
+        hasUnshownApprovalFields(approval.detail_json, {
+          action: parsedDetail.action,
+          command: parsedDetail.command,
+          resources: parsedDetail.resources,
+          message: parsedDetail.message,
+          reason: parsedDetail.reason,
+          title: approval.title,
+        })));
 
   const setFieldValue = (key: string, value: FormAnswerValue) => {
     setFormValues((previous) => ({ ...previous, [key]: value }));
@@ -482,30 +707,24 @@ function ApprovalCard({
     <div
       data-ai-approval={approval.id}
       data-approval-kind={approval.kind}
-      className="flex flex-col gap-3 rounded-lg border border-warning/35 bg-card p-3.5 shadow-xs"
+      className="flex flex-col gap-3.5 rounded-lg border border-warning/35 bg-card p-4 shadow-xs"
     >
-      <div className="flex flex-wrap items-start justify-between gap-2">
-        <div className="flex min-w-0 items-start gap-2.5">
+      <div className="flex flex-wrap items-start justify-between gap-x-4 gap-y-2">
+        <div className="flex min-w-0 items-start gap-3">
           <span
-            className="mt-0.5 grid size-6 shrink-0 place-items-center rounded-md bg-warning/14 text-warning"
+            className="grid size-9 shrink-0 place-items-center rounded-md bg-warning/14 text-warning"
             aria-hidden="true"
           >
-            {isPermission ? <ShieldAlertIcon className="size-3.5" /> : <MessageCircleQuestionIcon className="size-3.5" />}
+            {isPermission ? <ShieldAlertIcon className="size-4" /> : <MessageCircleQuestionIcon className="size-4" />}
           </span>
           <div className="flex min-w-0 flex-col gap-0.5">
-            <p className="text-[10px] font-medium tracking-wide text-muted-foreground uppercase">
-              {isPermission ? "Permission Request" : "Question"}
+            <p className="flex items-center gap-2 text-xs text-muted-foreground">
+              <span>{isPermission ? "Permission Request" : "Question"}</span>
+              <MessageTime at={approval.created_at_ms} />
             </p>
-            <div className="flex flex-wrap items-center gap-2">
-              <p className="text-sm font-medium text-foreground">
-                {approval.title || (isPermission ? "Approval needed" : "Copilot question")}
-              </p>
-              {isPermission && parsedDetail.action && (
-                <Badge variant="outline" data-approval-action className="font-mono text-[11px]">
-                  {parsedDetail.action}
-                </Badge>
-              )}
-            </div>
+            <p className="font-semibold break-words [overflow-wrap:anywhere] text-foreground">
+              {approval.title || (isPermission ? "Approval needed" : "Copilot question")}
+            </p>
           </div>
         </div>
         {isPermission && readOnly && (
@@ -516,31 +735,32 @@ function ApprovalCard({
       </div>
 
       {parsedDetail.message && (
-        <p data-approval-message className="text-xs/5 text-foreground/85">
+        <p data-approval-message className="max-w-[75ch] text-sm/6 break-words [overflow-wrap:anywhere] text-foreground/90">
           {parsedDetail.message}
         </p>
       )}
-
-      {isPermission && parsedDetail.resources.length > 0 && (
-        <div data-approval-resources className="flex flex-col gap-1">
-          {parsedDetail.resources.map((resource, index) => (
-            <code
-              key={`${resource}:${index}`}
-              className="block rounded-md bg-muted/60 px-2.5 py-1 font-mono text-[11px]/5 break-all text-foreground/90"
-            >
-              {resource}
-            </code>
-          ))}
-        </div>
+      {parsedDetail.reason && parsedDetail.reason !== parsedDetail.message && (
+        <p data-approval-reason className="max-w-[75ch] text-sm/6 break-words [overflow-wrap:anywhere] text-foreground/90">
+          {parsedDetail.reason}
+        </p>
       )}
 
-      {showRawJson && (
-        <pre
-          data-approval-detail
-          className="max-h-40 overflow-auto rounded-md bg-muted/50 px-3 py-2 font-mono text-[11px]/5 break-words whitespace-pre-wrap text-muted-foreground"
-        >
-          {parsedDetail.formattedJson}
-        </pre>
+      {isPermission ? (
+        <PermissionRequest
+          detail={parsedDetail}
+          detailJson={approval.detail_json}
+          title={approval.title}
+          showRawJson={showRawJson}
+        />
+      ) : (
+        showRawJson && (
+          <pre
+            data-approval-detail
+            className="max-h-40 overflow-auto rounded-md border bg-background px-3 py-2 font-mono text-[11px]/5 break-words whitespace-pre-wrap text-muted-foreground"
+          >
+            {parsedDetail.formattedJson}
+          </pre>
+        )
       )}
 
       {isPermission ? (
@@ -939,23 +1159,27 @@ export function IncidentAiCopilot({ incident }: { incident: Incident }) {
 
   return (
     <section data-ai-copilot className="overflow-hidden rounded-lg border bg-card">
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b px-4 py-3">
-        <div className="flex min-w-0 items-center gap-2.5">
-          <span className="grid size-8 shrink-0 place-items-center rounded-md bg-primary/8 text-primary" aria-hidden="true">
+      <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-3 border-b px-5 py-3.5">
+        <div className="flex min-w-0 items-center gap-3">
+          <span className="grid size-9 shrink-0 place-items-center rounded-md bg-primary/12 text-ring" aria-hidden="true">
             <BotIcon className="size-4" />
           </span>
           <div className="flex min-w-0 flex-col gap-0.5">
-            <div className="flex flex-wrap items-center gap-2">
-              <h2 className="text-sm font-semibold">Copilot</h2>
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+              <h2 className="mr-0.5 text-sm font-semibold">Copilot</h2>
               <SessionStatusPill status={status} />
-              <Badge variant="outline" className="text-[10px] tracking-wide text-muted-foreground uppercase">
+              <Badge variant="outline" className="text-muted-foreground">
                 {readOnly ? "Read-only" : "Approval required"}
               </Badge>
             </div>
-            <p className="text-xs text-muted-foreground">Ask about this incident. Actions require your approval.</p>
+            <p className="text-xs text-muted-foreground">
+              {readOnly
+                ? "Ask about this incident. OpenCode can look things up but not act."
+                : "Ask about this incident. OpenCode asks before it acts."}
+            </p>
           </div>
         </div>
-        <div className="flex items-center gap-1.5">
+        <div className="-ml-2.5 flex items-center gap-1.5 sm:ml-0">
           {running && (
             <Button
               type="button"
@@ -989,7 +1213,7 @@ export function IncidentAiCopilot({ incident }: { incident: Incident }) {
       {incident.is_test && (
         <div
           data-ai-drill-mode
-          className="flex items-center gap-2 border-b bg-hatch px-4 py-2 text-xs font-medium text-drill"
+          className="flex items-center gap-2 border-b bg-hatch px-5 py-2 text-xs font-medium text-drill"
         >
           <ShieldAlertIcon className="size-3.5 shrink-0" aria-hidden="true" />
           Drill mode — read-only guidance
@@ -997,8 +1221,14 @@ export function IncidentAiCopilot({ incident }: { incident: Incident }) {
       )}
 
       {pendingApprovals.length > 0 && (
-        <div data-ai-approvals className="flex flex-col gap-2.5 border-b bg-warning/6 p-4">
-          <p className="text-[11px] font-medium tracking-wide text-muted-foreground uppercase">Decision needed</p>
+        <div data-ai-approvals className="flex flex-col gap-3 border-b bg-warning/6 p-5">
+          <div className="flex items-center gap-2 text-sm font-semibold text-warning">
+            <span className="size-1.5 rounded-full bg-current" aria-hidden="true" />
+            <h3>Decision needed</h3>
+            {pendingApprovals.length > 1 && (
+              <span className="font-normal tabular-nums">{pendingApprovals.length}</span>
+            )}
+          </div>
           {pendingApprovals.map((approval) => (
             <ApprovalCard
               key={approval.id}
@@ -1019,16 +1249,22 @@ export function IncidentAiCopilot({ incident }: { incident: Incident }) {
         </div>
       )}
 
-      <div data-ai-transcript className="flex min-h-24 flex-col gap-3 p-4">
+      <div data-ai-transcript className="flex min-h-24 flex-col p-5">
         {messages.length === 0 ? (
           <p className="py-3 text-sm text-muted-foreground">No messages yet. Ask Copilot about this incident.</p>
         ) : (
-          messages.map((message, index) => <MessageBlock key={`${message.id}:${index}`} message={message} />)
+          messages.map((message, index) => (
+            <MessageBlock
+              key={`${message.id}:${index}`}
+              message={message}
+              continued={index > 0 && (messages[index - 1]?.role || "assistant") === (message.role || "assistant")}
+            />
+          ))
         )}
       </div>
 
       <form
-        className="flex flex-col gap-2 border-t p-3"
+        className="flex flex-col gap-2 border-t px-5 py-4"
         onSubmit={(event) => {
           event.preventDefault();
           submitPrompt();
@@ -1061,10 +1297,7 @@ export function IncidentAiCopilot({ incident }: { incident: Incident }) {
             Send
           </Button>
         </div>
-        <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground">
-          <span>Requests go through Triage. Approvals are required before actions.</span>
-          <span className="font-mono">⌘/Ctrl + Enter to send</span>
-        </div>
+        <p className="text-right text-xs text-muted-foreground">⌘/Ctrl + Enter to send</p>
         {send.error && (
           <p role="alert" className="text-xs text-destructive/90">
             {send.error.message}

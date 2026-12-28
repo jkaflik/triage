@@ -42,6 +42,7 @@ describe("AI query keys", () => {
   it("builds stable, scoped query keys for profiles and incident AI resources", () => {
     expect(keys.aiProfiles).toEqual(["ai-profiles"]);
     expect(keys.aiProfileAgents("prof-1")).toEqual(["ai-profile-agents", "prof-1"]);
+    expect(keys.aiProfileModels("prof-1")).toEqual(["ai-profile-models", "prof-1"]);
     expect(keys.incidentAiBrief("inc-1")).toEqual(["incident-ai-brief", "inc-1"]);
     expect(keys.incidentAiSession("inc-1")).toEqual(["incident-ai-session", "inc-1"]);
     expect(keys.incidentAiApprovals("inc-1")).toEqual(["incident-ai-approvals", "inc-1"]);

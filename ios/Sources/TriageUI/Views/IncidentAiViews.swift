@@ -391,82 +391,100 @@ public struct IncidentAiBriefCard: View {
         }
     }
 
+    /// Everything in the header keeps its ideal width. When large text or a long translation runs out of room,
+    /// the actions move below the title instead of squeezing it.
     private var headerRow: some View {
-        HStack(spacing: 8) {
-            HStack(spacing: 6) {
-                Image(systemName: "sparkles")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(TriageTheme.accentText)
-                Text(L("AI Brief"))
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(TriageTheme.text)
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 4) {
+                titleBlock
+                Spacer(minLength: 4)
+                refreshButton
+                copilotButton
             }
-            if let brief = model.brief {
-                briefStatusPill(brief)
-            }
-            Spacer(minLength: 4)
-            Button {
-                Task { await model.refreshBrief() }
-            } label: {
-                Group {
-                    if model.isRefreshingBrief {
-                        ProgressView().controlSize(.mini)
-                    } else {
-                        Image(systemName: "arrow.clockwise")
-                            .font(.subheadline.weight(.medium))
-                    }
+            VStack(alignment: .leading, spacing: 6) {
+                titleBlock
+                HStack(spacing: 6) {
+                    copilotButton
+                    refreshButton
                 }
-                .foregroundStyle(TriageTheme.textSecondary)
-                .frame(width: 30, height: 30)
-                .background(TriageTheme.surfaceRaised, in: Circle())
             }
-            .buttonStyle(.plain)
-            .disabled(model.isRefreshingBrief || model.brief?.status == .running)
-            .accessibilityLabel(L("Refresh brief"))
-
-            Button(action: openCopilot) {
-                HStack(spacing: 5) {
-                    Image(systemName: "bubble.left.and.text.bubble.right")
-                        .imageScale(.small)
-                    Text(L("Copilot"))
-                }
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(TriageTheme.text)
-                .padding(.horizontal, 10)
-                .frame(height: 30)
-                .background(TriageTheme.surfaceRaised, in: .capsule)
-                .overlay(Capsule().strokeBorder(TriageTheme.border, lineWidth: 1))
-            }
-            .buttonStyle(.plain)
         }
     }
 
-    @ViewBuilder
-    private func briefStatusPill(_ brief: AiArtifact) -> some View {
-        switch brief.status {
-        case .running, .pending:
-            HStack(spacing: 4) {
-                ProgressView().controlSize(.mini).tint(TriageTheme.caution)
-                Text(L("Running"))
+    private var titleBlock: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 7) {
+            Image(systemName: "sparkles")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(TriageTheme.accentText)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(L("AI Brief"))
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(TriageTheme.text)
+                    .accessibilityAddTraits(.isHeader)
+                if let brief = model.brief { statusLine(brief) }
             }
-            .font(.caption.weight(.semibold))
-            .foregroundStyle(TriageTheme.caution)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 3)
-            .background(TriageTheme.caution.opacity(0.11), in: .capsule)
-            .fixedSize()
-        case .ready:
-            HStack(spacing: 5) {
-                Badge(text: L("Ready"), symbol: "checkmark.circle.fill", tint: TriageTheme.positive)
-                RelativeTime(date: brief.updatedAt, isCompact: true)
-                    .font(.caption)
-                    .foregroundStyle(TriageTheme.textSecondary)
-            }
-        case .failed:
-            Badge(text: L("Failed"), symbol: "exclamationmark.triangle.fill", tint: TriageTheme.accentText)
-        case .unknown:
-            EmptyView()
         }
+        .lineLimit(1)
+        .fixedSize()
+    }
+
+    @ViewBuilder
+    private func statusLine(_ brief: AiArtifact) -> some View {
+        Group {
+            switch brief.status {
+            case .running, .pending:
+                HStack(spacing: 5) {
+                    PulsingDot(color: TriageTheme.caution, isActive: true)
+                    Text(L("Running"))
+                }
+                .foregroundStyle(TriageTheme.caution)
+            case .ready:
+                HStack(spacing: 4) {
+                    Text(L("Ready")).foregroundStyle(TriageTheme.positive)
+                    Text(verbatim: "·")
+                    RelativeTime(date: brief.updatedAt, isCompact: true)
+                }
+                .foregroundStyle(TriageTheme.textSecondary)
+            case .failed:
+                Text(L("Failed")).foregroundStyle(TriageTheme.accentText)
+            case .unknown:
+                EmptyView()
+            }
+        }
+        .font(.caption.weight(.medium))
+        .accessibilityElement(children: .combine)
+    }
+
+    private var refreshButton: some View {
+        Button {
+            Task { await model.refreshBrief() }
+        } label: {
+            ZStack {
+                Image(systemName: "arrow.clockwise")
+                    .font(.subheadline.weight(.medium))
+                    .opacity(model.isRefreshingBrief ? 0 : 1)
+                if model.isRefreshingBrief { ProgressView().controlSize(.mini) }
+            }
+            .foregroundStyle(TriageTheme.textSecondary)
+            .frame(width: 40, height: 44)
+            .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .disabled(model.isRefreshingBrief || model.brief?.status == .running)
+        .accessibilityLabel(L("Refresh brief"))
+        .padding(.vertical, -4)
+    }
+
+    private var copilotButton: some View {
+        Button(action: openCopilot) {
+            AiPillLabel(
+                title: L("Copilot"), symbol: "bubble.left.and.text.bubble.right",
+                tint: TriageTheme.text, fill: TriageTheme.surface, border: TriageTheme.border
+            )
+        }
+        .buttonStyle(.plain)
+        .padding(.vertical, -4)
     }
 
     @ViewBuilder
@@ -486,12 +504,74 @@ public struct IncidentAiBriefCard: View {
                 Text(message.isEmpty ? L("Couldn’t generate a brief.") : message)
                     .font(.subheadline)
                     .foregroundStyle(TriageTheme.accentText)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         } else if model.enabled {
             Text(L("No brief yet. Generate one or open Copilot."))
                 .font(.subheadline)
                 .foregroundStyle(TriageTheme.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
         }
+    }
+}
+
+// MARK: - Shared AI Controls
+
+/// Small capsule control that never wraps. It looks 32pt tall and takes touches across 44pt.
+private struct AiPillLabel: View {
+    let title: String
+    let symbol: String
+    var tint = TriageTheme.textSecondary
+    var fill = TriageTheme.surfaceRaised
+    var border = Color.clear
+
+    var body: some View {
+        HStack(spacing: 5) {
+            Image(systemName: symbol).imageScale(.small)
+            Text(title).lineLimit(1)
+        }
+        .font(.caption.weight(.semibold))
+        .foregroundStyle(tint)
+        .padding(.horizontal, 11)
+        .frame(minHeight: 32)
+        .background(fill, in: .capsule)
+        .overlay(Capsule().strokeBorder(border, lineWidth: 1))
+        .fixedSize()
+        .frame(minHeight: 44)
+        .contentShape(.rect)
+    }
+}
+
+/// 44pt decision button. The filled one is neutral: crimson fill stays with the incident's own primary action.
+private struct AiDecisionButtonStyle: ButtonStyle {
+    var isProminent = false
+    @Environment(\.isEnabled) private var isEnabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        configuration.label
+            .font(.subheadline.weight(.semibold))
+            .padding(.horizontal, 8)
+            .frame(maxWidth: .infinity, minHeight: 44)
+            .foregroundStyle(isProminent ? TriageTheme.background : TriageTheme.text)
+            .background(isProminent ? TriageTheme.text : TriageTheme.surface, in: shape)
+            .overlay(shape.strokeBorder(isProminent ? Color.clear : TriageTheme.border, lineWidth: 1))
+            .opacity(isEnabled ? (configuration.isPressed ? 0.8 : 1) : 0.45)
+            .contentShape(.rect)
+    }
+}
+
+extension View {
+    /// Shared look of every answer field.
+    fileprivate func aiFieldChrome(isInvalid: Bool = false) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+        return textFieldStyle(.plain)
+            .font(.subheadline)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .frame(minHeight: 44)
+            .background(TriageTheme.surface, in: shape)
+            .overlay(shape.strokeBorder(isInvalid ? TriageTheme.accentText : TriageTheme.border, lineWidth: 1))
     }
 }
 
@@ -676,7 +756,7 @@ func formFieldValidationError(for field: ParsedAiFormField, value: AiFormDraftVa
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
         guard let parsed = Double(trimmed), parsed.isFinite else {
-            return "Enter a valid number."
+            return L("Enter a valid number.")
         }
         return nil
     case "integer":
@@ -684,7 +764,7 @@ func formFieldValidationError(for field: ParsedAiFormField, value: AiFormDraftVa
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
         guard Int(trimmed) != nil else {
-            return "Enter a whole number."
+            return L("Enter a whole number.")
         }
         return nil
     default:
@@ -758,19 +838,186 @@ func buildFormReplyJSON(
 /// Returns `true` only when `approval.detailJSON` contains substantive, hydrated request details.
 func hasActionableApprovalDetails(_ approval: AiPendingApproval) -> Bool {
     guard let object = parseJSONObject(from: approval.detailJSON) else { return false }
-    for key in ["action", "message", "description", "title", "tool", "command", "summary"] {
+    for key in ["action", "permission", "message", "description", "title", "tool", "command", "summary", "reason"] {
         if nonEmptyTrimmed(object[key]) != nil {
             return true
         }
     }
     if let resources = object["resources"] as? [Any],
-       resources.contains(where: { nonEmptyTrimmed($0) != nil }) {
+       resources.contains(where: { item in
+           if nonEmptyTrimmed(item) != nil { return true }
+           if let dict = item as? [String: Any], !dict.isEmpty { return true }
+           return false
+       }) {
         return true
     }
     if let fields = object["fields"] as? [Any], !fields.isEmpty {
         return true
     }
     return false
+}
+
+/// Structured representation of an OpenCode V2 approval payload so responders see every
+/// consequential field (tool, command, resources, message, reason) plus a full raw-JSON disclosure.
+struct AiApprovalDetails: Equatable, Sendable {
+    let tool: String?
+    let command: String?
+    let resources: [String]
+    let message: String?
+    let reason: String?
+    let rawPrettyJSON: String?
+    let hasUnshownDetails: Bool
+
+    var isShellTool: Bool {
+        guard let tool else { return false }
+        return ["bash", "sh", "shell", "zsh"].contains(tool.lowercased())
+    }
+
+    var requestLines: [String] {
+        var lines: [String] = []
+        if let command { lines.append(command) }
+        lines.append(contentsOf: resources)
+        return lines
+    }
+
+    var isEmpty: Bool {
+        tool == nil && command == nil && resources.isEmpty && message == nil && reason == nil && rawPrettyJSON == nil
+    }
+
+    static func parse(from rawJSON: String, title: String = "", isPermission: Bool = true) -> AiApprovalDetails {
+        let trimmed = rawJSON.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed != "{}" else {
+            return AiApprovalDetails(
+                tool: nil,
+                command: nil,
+                resources: [],
+                message: nil,
+                reason: nil,
+                rawPrettyJSON: nil,
+                hasUnshownDetails: false
+            )
+        }
+        guard let data = trimmed.data(using: .utf8),
+              let parsed = try? JSONSerialization.jsonObject(with: data)
+        else {
+            return AiApprovalDetails(
+                tool: nil,
+                command: nil,
+                resources: [],
+                message: nil,
+                reason: nil,
+                rawPrettyJSON: trimmed,
+                hasUnshownDetails: true
+            )
+        }
+
+        let pretty: String
+        if let prettyData = try? JSONSerialization.data(
+            withJSONObject: parsed,
+            options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        ),
+           let prettyString = String(data: prettyData, encoding: .utf8) {
+            pretty = prettyString
+        } else {
+            pretty = trimmed
+        }
+
+        guard let object = parsed as? [String: Any] else {
+            let nonEmpty = (parsed as? [Any]).map { !$0.isEmpty } ?? true
+            return AiApprovalDetails(
+                tool: nil,
+                command: nil,
+                resources: [],
+                message: nil,
+                reason: nil,
+                rawPrettyJSON: nonEmpty ? pretty : nil,
+                hasUnshownDetails: nonEmpty
+            )
+        }
+
+        let tool = nonEmptyTrimmed(object["action"])
+            ?? nonEmptyTrimmed(object["permission"])
+            ?? nonEmptyTrimmed(object["tool"])
+        let command = nonEmptyTrimmed(object["command"])
+        let resources: [String] = (object["resources"] as? [Any])?.compactMap { nonEmptyTrimmed($0) } ?? []
+        let message = nonEmptyTrimmed(object["message"])
+            ?? nonEmptyTrimmed(object["description"])
+            ?? nonEmptyTrimmed(object["question"])
+            ?? nonEmptyTrimmed(object["prompt"])
+            ?? nonEmptyTrimmed(object["summary"])
+        let rawReason = nonEmptyTrimmed(object["reason"])
+        let reason = (rawReason != nil && rawReason != message) ? rawReason : nil
+
+        let shownTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let shownReason = reason ?? message
+        var unshown = false
+
+        for (key, value) in object {
+            if value is NSNull { continue }
+            if let s = value as? String, s.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { continue }
+            if (key == "resources" || key == "fields"), let arr = value as? [Any], arr.isEmpty { continue }
+
+            switch key {
+            case "action", "permission", "tool":
+                guard let trimmed = nonEmptyTrimmed(value), trimmed == tool else {
+                    unshown = true
+                    break
+                }
+            case "command":
+                guard let trimmed = nonEmptyTrimmed(value), trimmed == command else {
+                    unshown = true
+                    break
+                }
+            case "resources":
+                guard let arr = value as? [Any] else {
+                    unshown = true
+                    break
+                }
+                for item in arr {
+                    guard let s = item as? String else {
+                        unshown = true
+                        break
+                    }
+                    let itemTrimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !itemTrimmed.isEmpty && !resources.contains(itemTrimmed) {
+                        unshown = true
+                        break
+                    }
+                }
+            case "message", "description", "question", "prompt", "summary":
+                guard let trimmed = nonEmptyTrimmed(value), trimmed == message else {
+                    unshown = true
+                    break
+                }
+            case "reason":
+                guard let trimmed = nonEmptyTrimmed(value), trimmed == shownReason else {
+                    unshown = true
+                    break
+                }
+            case "title":
+                guard let trimmed = nonEmptyTrimmed(value), !shownTitle.isEmpty, trimmed == shownTitle else {
+                    unshown = true
+                    break
+                }
+            case "fields":
+                // Structured question forms render `fields`; on permission requests they are unrepresented.
+                if isPermission { unshown = true }
+            default:
+                unshown = true
+            }
+            if unshown { break }
+        }
+
+        return AiApprovalDetails(
+            tool: tool,
+            command: command,
+            resources: resources,
+            message: message,
+            reason: reason,
+            rawPrettyJSON: object.isEmpty ? nil : pretty,
+            hasUnshownDetails: unshown
+        )
+    }
 }
 
 /// Extracts a concise single-line preview from OpenCode V2 `Permission.Request` / `Form.Request` details.
@@ -799,6 +1046,142 @@ func extractApprovalPreview(from rawJSON: String) -> String? {
 
 // MARK: - Pending Approvals Banner
 
+/// What the agent asks to run or know: tool, command/resources, plus a complete Raw request disclosure
+/// that auto-expands whenever the payload holds fields not shown in the summary.
+private struct AiRequestDetail: View {
+    let details: AiApprovalDetails
+    let isPermission: Bool
+    @ViewState private var isCommandExpanded = false
+    @ViewState private var isRawExpanded: Bool
+
+    private static let collapsedLines = 4
+
+    init(details: AiApprovalDetails, isPermission: Bool) {
+        self.details = details
+        self.isPermission = isPermission
+        self._isRawExpanded = ViewState(initialValue: details.hasUnshownDetails)
+    }
+
+    private var formattedLines: String {
+        let prefix = details.isShellTool ? "$ " : ""
+        return details.requestLines.map { "\(prefix)\($0)" }.joined(separator: "\n")
+    }
+
+    private var isLongCommand: Bool {
+        formattedLines.count > 140
+            || formattedLines.split(separator: "\n", omittingEmptySubsequences: false).count > Self.collapsedLines
+    }
+
+    private var showsRawSection: Bool {
+        details.rawPrettyJSON != nil && (isPermission || details.hasUnshownDetails)
+    }
+
+    private var showsBox: Bool {
+        details.tool != nil || !details.requestLines.isEmpty || showsRawSection
+    }
+
+    var body: some View {
+        if showsBox {
+            let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+            VStack(alignment: .leading, spacing: 0) {
+                if let tool = details.tool {
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Text(L("Permission"))
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(TriageTheme.textSecondary)
+                        Text(tool)
+                            .font(.caption2.monospaced().weight(.medium))
+                            .foregroundStyle(TriageTheme.text)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(TriageTheme.background, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                    .strokeBorder(TriageTheme.border, lineWidth: 1)
+                            )
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    if !details.requestLines.isEmpty || showsRawSection {
+                        Divider().overlay(TriageTheme.border)
+                    }
+                }
+
+                if !details.requestLines.isEmpty {
+                    Text(formattedLines)
+                        .font(isPermission ? .caption.monospaced() : .caption)
+                        .foregroundStyle(TriageTheme.text)
+                        .lineLimit(isLongCommand && !isCommandExpanded ? Self.collapsedLines : nil)
+                        .truncationMode(.middle)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(10)
+                    if isLongCommand {
+                        Divider().overlay(TriageTheme.border)
+                        Button {
+                            withAnimation(.snappy(duration: 0.2)) { isCommandExpanded.toggle() }
+                        } label: {
+                            HStack(spacing: 5) {
+                                Text(isCommandExpanded ? L("Show less") : L("Show full request"))
+                                Image(systemName: isCommandExpanded ? "chevron.up" : "chevron.down").imageScale(.small)
+                            }
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(TriageTheme.textSecondary)
+                            .frame(maxWidth: .infinity, minHeight: 40)
+                            .contentShape(.rect)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    if showsRawSection {
+                        Divider().overlay(TriageTheme.border)
+                    }
+                }
+
+                if showsRawSection, let rawJSON = details.rawPrettyJSON {
+                    Button {
+                        withAnimation(.snappy(duration: 0.2)) { isRawExpanded.toggle() }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: isRawExpanded ? "chevron.down" : "chevron.right")
+                                .font(.caption2.weight(.semibold))
+                            Text(L("Raw request"))
+                                .font(.caption2.weight(.medium))
+                            Spacer(minLength: 0)
+                        }
+                        .foregroundStyle(TriageTheme.textSecondary)
+                        .padding(.horizontal, 10)
+                        .frame(maxWidth: .infinity, minHeight: 34)
+                        .contentShape(.rect)
+                    }
+                    .buttonStyle(.plain)
+
+                    if isRawExpanded {
+                        Text(rawJSON)
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(TriageTheme.textSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 10)
+                            .padding(.bottom, 10)
+                    }
+                }
+            }
+            .background(TriageTheme.surface, in: shape)
+            .overlay(shape.strokeBorder(TriageTheme.border, lineWidth: 1))
+            .onChange(of: details.hasUnshownDetails) { _, hasUnshown in
+                if hasUnshown { isRawExpanded = true }
+            }
+            .onChange(of: details.rawPrettyJSON) { _, _ in
+                if details.hasUnshownDetails { isRawExpanded = true }
+            }
+        }
+    }
+}
+
 /// Prominent decision banner rendered immediately whenever the AI session awaits human input.
 public struct IncidentAiApprovalsBanner: View {
     @Bindable private var model: IncidentAiModel
@@ -814,50 +1197,81 @@ public struct IncidentAiApprovalsBanner: View {
         if !items.isEmpty {
             Card(isUrgent: true, padding: 14) {
                 VStack(alignment: .leading, spacing: 12) {
-                    HStack(spacing: 6) {
-                        Image(systemName: "hand.raised.fill")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(TriageTheme.accentText)
-                        Text(items.count == 1 ? L("AI approval needed") : L("AI approvals needed (\(items.count))"))
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(TriageTheme.text)
-                        Spacer(minLength: 0)
-                        if model.permissionPolicy == .readOnly {
-                            Badge(text: L("Read-only"), symbol: "lock.fill", tint: TriageTheme.slate)
-                        }
-                    }
-
+                    header(items)
                     ForEach(items) { approval in
-                        approvalRow(approval)
-                        if approval.id != items.last?.id {
+                        if approval.id != items.first?.id {
                             Divider().overlay(TriageTheme.accentBorder)
                         }
+                        approvalRow(approval, showsKind: items.count > 1)
                     }
                 }
             }
         }
     }
 
-    private func approvalRow(_ approval: AiPendingApproval) -> some View {
-        let isBusy = model.respondingApprovalIDs.contains(approval.id)
-
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 6) {
-                kindBadge(approval.kind)
-                Spacer(minLength: 0)
-            }
-            Text(approval.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                 ? L("Pending AI request") : approval.title)
-                .font(.subheadline.weight(.semibold))
+    private func header(_ items: [AiPendingApproval]) -> some View {
+        let title = HStack(spacing: 7) {
+            Image(systemName: "hand.raised.fill")
+                .foregroundStyle(TriageTheme.accentText)
+                .accessibilityHidden(true)
+            Text(items.count == 1 ? L("AI approval needed") : L("AI approvals needed (\(items.count))"))
                 .foregroundStyle(TriageTheme.text)
-            if let detail = Self.detailPreview(from: approval.detailJSON) {
-                Text(detail)
-                    .font(.caption.monospaced())
-                    .foregroundStyle(TriageTheme.textSecondary)
-                    .lineLimit(3)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(8)
-                    .background(TriageTheme.surface.opacity(0.85), in: .rect(cornerRadius: 8, style: .continuous))
+                .accessibilityAddTraits(.isHeader)
+        }
+        .font(.subheadline.weight(.semibold))
+
+        let badges = HStack(spacing: 6) {
+            if model.permissionPolicy == .readOnly {
+                Badge(text: L("Read-only"), symbol: "lock.fill", tint: TriageTheme.slate)
+            }
+            if items.count == 1, let only = items.first { kindBadge(only.kind) }
+        }
+
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: 8) {
+                title.lineLimit(1).fixedSize()
+                Spacer(minLength: 0)
+                badges
+            }
+            VStack(alignment: .leading, spacing: 8) {
+                title
+                badges
+            }
+        }
+    }
+
+    private func approvalRow(_ approval: AiPendingApproval, showsKind: Bool) -> some View {
+        let isBusy = model.respondingApprovalIDs.contains(approval.id)
+        let isPermission = approval.kind != .question
+        let details = AiApprovalDetails.parse(
+            from: approval.detailJSON,
+            title: approval.title,
+            isPermission: isPermission
+        )
+
+        return VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: 6) {
+                if showsKind { kindBadge(approval.kind) }
+                Text(approval.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                     ? L("Pending AI request") : approval.title)
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(TriageTheme.text)
+                    .fixedSize(horizontal: false, vertical: true)
+                if let message = details.message {
+                    Text(message)
+                        .font(.caption)
+                        .foregroundStyle(TriageTheme.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if let reason = details.reason {
+                    Text(reason)
+                        .font(.caption)
+                        .foregroundStyle(TriageTheme.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if !details.isEmpty {
+                    AiRequestDetail(details: details, isPermission: isPermission)
+                }
             }
 
             if approval.kind == .question {
@@ -882,11 +1296,11 @@ public struct IncidentAiApprovalsBanner: View {
     private func permissionControls(_ approval: AiPendingApproval, isBusy: Bool, canApprove: Bool) -> some View {
         let hasDetails = hasActionableApprovalDetails(approval)
 
-        return VStack(alignment: .leading, spacing: 6) {
+        return VStack(alignment: .leading, spacing: 8) {
             if !hasDetails {
                 HStack(spacing: 6) {
                     ProgressView().controlSize(.mini)
-                    Text("Loading details…")
+                    Text(L("Loading details…"))
                         .font(.caption)
                         .foregroundStyle(TriageTheme.textSecondary)
                 }
@@ -895,11 +1309,9 @@ public struct IncidentAiApprovalsBanner: View {
                 Button {
                     Task { await model.respondApproval(approval, decision: "approve") }
                 } label: {
-                    BusyLabel(title: L("Approve"), symbol: "checkmark", isBusy: isBusy, tint: .white)
+                    BusyLabel(title: L("Approve"), symbol: "checkmark", isBusy: isBusy, tint: TriageTheme.background)
                 }
-                .buttonStyle(PrimaryButtonStyle(fill: TriageTheme.accent, label: .white))
-                .frame(height: 44)
-                .clipShape(.rect(cornerRadius: TriageTheme.controlRadius, style: .continuous))
+                .buttonStyle(AiDecisionButtonStyle(isProminent: true))
                 .disabled(isBusy || !canApprove || !hasDetails)
 
                 Button {
@@ -907,7 +1319,7 @@ public struct IncidentAiApprovalsBanner: View {
                 } label: {
                     BusyLabel(title: L("Reject"), symbol: "xmark", isBusy: false, tint: TriageTheme.text)
                 }
-                .buttonStyle(SecondaryButtonStyle(minHeight: 44, label: TriageTheme.text, fill: TriageTheme.surface, border: TriageTheme.border))
+                .buttonStyle(AiDecisionButtonStyle())
                 .disabled(isBusy)
             }
         }
@@ -932,12 +1344,7 @@ public struct IncidentAiApprovalsBanner: View {
 
         return VStack(alignment: .leading, spacing: 8) {
             TextField(L("Type your answer…"), text: binding)
-                .textFieldStyle(.plain)
-                .font(.subheadline)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 10)
-                .background(TriageTheme.surface, in: .rect(cornerRadius: 10, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(TriageTheme.border))
+                .aiFieldChrome()
                 .disabled(isBusy)
 
             HStack(spacing: 8) {
@@ -952,11 +1359,9 @@ public struct IncidentAiApprovalsBanner: View {
                         }
                     }
                 } label: {
-                    BusyLabel(title: L("Send Answer"), symbol: "paperplane.fill", isBusy: isBusy, tint: .white)
+                    BusyLabel(title: L("Send Answer"), symbol: "paperplane.fill", isBusy: isBusy, tint: TriageTheme.background)
                 }
-                .buttonStyle(PrimaryButtonStyle(fill: TriageTheme.text, label: TriageTheme.background))
-                .frame(height: 44)
-                .clipShape(.rect(cornerRadius: TriageTheme.controlRadius, style: .continuous))
+                .buttonStyle(AiDecisionButtonStyle(isProminent: true))
                 .disabled(isBusy || trimmed.isEmpty)
 
                 dismissQuestionButton(approval, isBusy: isBusy)
@@ -987,11 +1392,9 @@ public struct IncidentAiApprovalsBanner: View {
                         }
                     }
                 } label: {
-                    BusyLabel(title: L("Send Answer"), symbol: "paperplane.fill", isBusy: isBusy, tint: .white)
+                    BusyLabel(title: L("Send Answer"), symbol: "paperplane.fill", isBusy: isBusy, tint: TriageTheme.background)
                 }
-                .buttonStyle(PrimaryButtonStyle(fill: TriageTheme.text, label: TriageTheme.background))
-                .frame(height: 44)
-                .clipShape(.rect(cornerRadius: TriageTheme.controlRadius, style: .continuous))
+                .buttonStyle(AiDecisionButtonStyle(isProminent: true))
                 .disabled(isBusy || replyJSON == nil)
 
                 dismissQuestionButton(approval, isBusy: isBusy)
@@ -1010,7 +1413,7 @@ public struct IncidentAiApprovalsBanner: View {
         } label: {
             Text(L("Dismiss")).lineLimit(1)
         }
-        .buttonStyle(SecondaryButtonStyle(minHeight: 44, label: TriageTheme.text, fill: TriageTheme.surface, border: TriageTheme.border))
+        .buttonStyle(AiDecisionButtonStyle())
         .disabled(isBusy)
     }
 
@@ -1024,6 +1427,7 @@ public struct IncidentAiApprovalsBanner: View {
                 Toggle(isOn: boolBinding(approvalID: approvalID, field: field)) {
                     fieldHeaderLabel(field)
                 }
+                .tint(TriageTheme.positive)
                 .disabled(isBusy)
                 if let description = field.description {
                     Text(description)
@@ -1041,13 +1445,8 @@ public struct IncidentAiApprovalsBanner: View {
                 switch field.type {
                 case "multiselect":
                     if field.options.isEmpty {
-                        TextField("Comma-separated values", text: multiTextBinding(approvalID: approvalID, field: field))
-                            .textFieldStyle(.plain)
-                            .font(.subheadline)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 10)
-                            .background(TriageTheme.surface, in: .rect(cornerRadius: 10, style: .continuous))
-                            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(TriageTheme.border))
+                        TextField(L("Comma-separated values"), text: multiTextBinding(approvalID: approvalID, field: field))
+                            .aiFieldChrome()
                             .disabled(isBusy)
                     } else {
                         let selected = Set(parseMultiselectValues(from: currentValue))
@@ -1062,15 +1461,10 @@ public struct IncidentAiApprovalsBanner: View {
                     }
                 case "number", "integer":
                     let fieldView = TextField(
-                        field.type == "integer" ? "Enter a whole number" : "Enter a number",
+                        field.type == "integer" ? L("Enter a whole number") : L("Enter a number"),
                         text: textBinding(approvalID: approvalID, field: field)
                     )
-                    .textFieldStyle(.plain)
-                    .font(.subheadline)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 10)
-                    .background(TriageTheme.surface, in: .rect(cornerRadius: 10, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(errorMessage == nil ? TriageTheme.border : TriageTheme.accentBorder))
+                    .aiFieldChrome(isInvalid: errorMessage != nil)
                     .disabled(isBusy)
                     #if os(iOS)
                     fieldView.keyboardType(.numbersAndPunctuation)
@@ -1097,12 +1491,7 @@ public struct IncidentAiApprovalsBanner: View {
                         }
                     } else {
                         TextField(field.title ?? field.key, text: textBinding(approvalID: approvalID, field: field))
-                            .textFieldStyle(.plain)
-                            .font(.subheadline)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 10)
-                            .background(TriageTheme.surface, in: .rect(cornerRadius: 10, style: .continuous))
-                            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(TriageTheme.border))
+                            .aiFieldChrome()
                             .disabled(isBusy)
                     }
                 }
@@ -1137,17 +1526,18 @@ public struct IncidentAiApprovalsBanner: View {
                 .foregroundStyle(isSelected ? TriageTheme.background : TriageTheme.text)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 6)
-                .frame(maxWidth: .infinity)
+                .frame(maxWidth: .infinity, minHeight: 44)
                 .background(
                     isSelected ? TriageTheme.text : TriageTheme.surface,
-                    in: .rect(cornerRadius: 8, style: .continuous)
+                    in: .rect(cornerRadius: 10, style: .continuous)
                 )
                 .overlay(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
                         .strokeBorder(isSelected ? TriageTheme.text : TriageTheme.border, lineWidth: 1)
                 )
         }
         .buttonStyle(.plain)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
         .disabled(isDisabled)
     }
 
@@ -1213,6 +1603,8 @@ public struct IncidentAiApprovalsBanner: View {
 
 /// Lightweight conversational Copilot sheet launched from `IncidentDetailView`.
 public struct IncidentAiCopilotSheet: View {
+    private static let transcriptEnd = "transcript-end"
+
     private let incident: Incident
     @Bindable private var model: IncidentAiModel
     @ViewState private var draft = ""
@@ -1228,18 +1620,17 @@ public struct IncidentAiCopilotSheet: View {
         draft.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    private var canSend: Bool {
+        !trimmedDraft.isEmpty && !model.isSendingPrompt && !model.isResetting
+    }
+
     public var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
+                if incident.isTest { drillStrip }
                 statusBar
                 Divider().overlay(TriageTheme.border)
                 transcript
-                if !model.activePendingApprovals.isEmpty {
-                    IncidentAiApprovalsBanner(model: model)
-                        .padding(.horizontal, TriageTheme.gutter)
-                        .padding(.vertical, 8)
-                }
-                Divider().overlay(TriageTheme.border)
                 composer
             }
             .background(TriageTheme.background)
@@ -1266,59 +1657,80 @@ public struct IncidentAiCopilotSheet: View {
         #endif
     }
 
-    private var statusBar: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
-                sessionStatusBadge
-                if model.permissionPolicy == .readOnly {
-                    Badge(text: L("Read-only"), symbol: "lock.fill", tint: TriageTheme.slate)
-                }
-                Spacer(minLength: 4)
-                if model.isSessionRunning {
-                    Button {
-                        Task { await model.abort() }
-                    } label: {
-                        Label(L("Stop"), systemImage: "stop.fill")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(TriageTheme.accentText)
-                            .padding(.horizontal, 10)
-                            .frame(height: 28)
-                            .background(TriageTheme.accentWash, in: .capsule)
-                            .overlay(Capsule().strokeBorder(TriageTheme.accentBorder, lineWidth: 1))
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(model.isAborting || model.isResetting)
-                }
-                if model.session != nil || !model.messages.isEmpty {
-                    Button {
-                        confirmsReset = true
-                    } label: {
-                        Label(L("Reset"), systemImage: "arrow.counterclockwise")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(TriageTheme.textSecondary)
-                            .padding(.horizontal, 10)
-                            .frame(height: 28)
-                            .background(TriageTheme.surfaceRaised, in: .capsule)
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(model.isResetting)
-                }
-            }
+    // MARK: Status
 
-            if incident.isTest {
-                Notice(
-                    message: L("Test drill incident. AI responses stay isolated to this drill."),
-                    symbol: "flask.fill",
-                    tint: TriageTheme.slate
-                )
+    /// Spans the full width above everything else, so a drill can't be mistaken for a real incident.
+    private var drillStrip: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 7) {
+            Image(systemName: "flask.fill").imageScale(.small)
+            Text(L("Test drill incident. AI responses stay isolated to this drill."))
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .font(.caption.weight(.medium))
+        .foregroundStyle(TriageTheme.slate)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, TriageTheme.gutter)
+        .padding(.vertical, 8)
+        .background(TriageTheme.slate.opacity(0.12))
+        .overlay(alignment: .bottom) { TriageTheme.border.frame(height: 1) }
+        .accessibilityElement(children: .combine)
+    }
+
+    private var statusBar: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 6) {
+                    statusBadges
+                    Spacer(minLength: 8)
+                    sessionActions
+                }
+                VStack(alignment: .leading, spacing: 0) {
+                    HStack(spacing: 6) { statusBadges }.padding(.top, 8)
+                    HStack(spacing: 6) { sessionActions }
+                }
             }
+            .frame(minHeight: 44)
+
             if let error = model.actionError {
-                Notice(message: error, tint: TriageTheme.accentText)
+                Notice(message: error, tint: TriageTheme.accentText).padding(.bottom, 8)
             }
         }
         .padding(.horizontal, TriageTheme.gutter)
-        .padding(.vertical, 10)
+        .padding(.vertical, 2)
         .background(TriageTheme.surface)
+    }
+
+    @ViewBuilder
+    private var statusBadges: some View {
+        sessionStatusBadge
+        if model.permissionPolicy == .readOnly {
+            Badge(text: L("Read-only"), symbol: "lock.fill", tint: TriageTheme.slate)
+        }
+    }
+
+    @ViewBuilder
+    private var sessionActions: some View {
+        if model.isSessionRunning {
+            Button {
+                Task { await model.abort() }
+            } label: {
+                AiPillLabel(
+                    title: L("Stop"), symbol: "stop.fill", tint: TriageTheme.accentText,
+                    fill: TriageTheme.accentWash, border: TriageTheme.accentBorder
+                )
+            }
+            .buttonStyle(.plain)
+            .disabled(model.isAborting || model.isResetting)
+        }
+        if model.session != nil || !model.messages.isEmpty {
+            Button {
+                confirmsReset = true
+            } label: {
+                AiPillLabel(title: L("Reset"), symbol: "arrow.counterclockwise")
+            }
+            .buttonStyle(.plain)
+            .disabled(model.isResetting)
+        }
     }
 
     @ViewBuilder
@@ -1326,8 +1738,8 @@ public struct IncidentAiCopilotSheet: View {
         let status = model.session?.status ?? .idle
         switch status {
         case .running:
-            HStack(spacing: 5) {
-                ProgressView().controlSize(.mini).tint(TriageTheme.caution)
+            HStack(spacing: 6) {
+                PulsingDot(color: TriageTheme.caution, isActive: true)
                 Text(L("Running"))
             }
             .font(.caption.weight(.semibold))
@@ -1349,121 +1761,137 @@ public struct IncidentAiCopilotSheet: View {
         }
     }
 
+    // MARK: Transcript
+
     private var transcript: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 12) {
-                    if model.messages.isEmpty && model.streamingText.isEmpty {
-                        emptyPromptState
-                    } else {
-                        ForEach(model.messages) { message in
-                            messageBubble(message).id(message.id)
-                        }
-                        if !model.streamingText.isEmpty {
-                            streamingBubble(model.streamingText).id("streaming-assistant")
-                        } else if model.isSendingPrompt || model.session?.status == .running {
-                            HStack(spacing: 8) {
-                                ProgressView().controlSize(.small)
-                                Text(L("Thinking…"))
-                                    .font(.subheadline)
-                                    .foregroundStyle(TriageTheme.textSecondary)
+                VStack(alignment: .leading, spacing: 20) {
+                    if !model.messages.isEmpty || !model.streamingText.isEmpty {
+                        LazyVStack(alignment: .leading, spacing: 20) {
+                            ForEach(model.messages) { message in
+                                messageRow(message).id(message.id)
                             }
-                            .padding(.horizontal, 4)
-                            .id("thinking-indicator")
+                            if !model.streamingText.isEmpty {
+                                assistantRow(model.streamingText, isStreaming: true)
+                            }
+                        }
+                    } else if model.activePendingApprovals.isEmpty, !isThinking {
+                        emptyPromptState
+                    }
+                    if isThinking {
+                        HStack(spacing: 8) {
+                            ProgressView().controlSize(.small)
+                            Text(L("Thinking…"))
+                                .font(.subheadline)
+                                .foregroundStyle(TriageTheme.textSecondary)
                         }
                     }
+                    // Part of the conversation, so a long form scrolls instead of being cut off by the keyboard.
+                    // Kept out of the lazy stack to preserve half-written answers.
+                    IncidentAiApprovalsBanner(model: model)
                 }
                 .padding(TriageTheme.gutter)
+                Color.clear.frame(height: 1).id(Self.transcriptEnd)
             }
-            .onChange(of: model.messages.count) { _, _ in
-                if let last = model.messages.last?.id {
-                    withAnimation(.snappy(duration: 0.2)) { proxy.scrollTo(last, anchor: .bottom) }
-                }
+            #if os(iOS)
+            .scrollDismissesKeyboard(.interactively)
+            #endif
+            .onAppear { proxy.scrollTo(Self.transcriptEnd, anchor: .bottom) }
+            .onChange(of: model.messages.count) { _, _ in scrollToEnd(proxy) }
+            .onChange(of: model.activePendingApprovals.count) { old, new in
+                if new > old { scrollToEnd(proxy) }
             }
             .onChange(of: model.streamingText) { _, newValue in
                 guard !newValue.isEmpty else { return }
-                proxy.scrollTo("streaming-assistant", anchor: .bottom)
+                proxy.scrollTo(Self.transcriptEnd, anchor: .bottom)
             }
         }
     }
 
+    private var isThinking: Bool {
+        model.streamingText.isEmpty && (model.isSendingPrompt || model.session?.status == .running)
+    }
+
+    private func scrollToEnd(_ proxy: ScrollViewProxy) {
+        withAnimation(.snappy(duration: 0.2)) { proxy.scrollTo(Self.transcriptEnd, anchor: .bottom) }
+    }
+
     private var emptyPromptState: some View {
-        VStack(spacing: 10) {
+        VStack(spacing: 8) {
             Image(systemName: "sparkles")
-                .font(.title2)
+                .font(.title3.weight(.semibold))
                 .foregroundStyle(TriageTheme.accentText)
+                .frame(width: 48, height: 48)
+                .background(TriageTheme.accentWash, in: .circle)
+                .overlay(Circle().strokeBorder(TriageTheme.accentBorder, lineWidth: 1))
+                .padding(.bottom, 4)
+                .accessibilityHidden(true)
             Text(L("Ask Copilot about this incident"))
                 .font(.headline)
                 .foregroundStyle(TriageTheme.text)
-                .multilineTextAlignment(.center)
             Text(L("Summarize signals, explore likely causes, or ask what to check next."))
                 .font(.subheadline)
                 .foregroundStyle(TriageTheme.textSecondary)
-                .multilineTextAlignment(.center)
         }
+        .multilineTextAlignment(.center)
         .frame(maxWidth: .infinity)
         .padding(.vertical, 48)
         .padding(.horizontal, 16)
     }
 
-    private func messageBubble(_ message: OpenCodeMessage) -> some View {
-        let isUser = message.role.lowercased() == "user"
-        return VStack(alignment: isUser ? .trailing : .leading, spacing: 4) {
-            Text(isUser ? L("You") : L("Assistant"))
-                .font(.caption2.weight(.semibold))
-                .foregroundStyle(TriageTheme.textSecondary)
-            Group {
-                if isUser {
-                    Text(message.text)
-                        .font(.subheadline)
-                        .foregroundStyle(TriageTheme.text)
-                        .textSelection(.enabled)
-                } else {
-                    AiMarkdownText(markdown: message.text)
-                }
-            }
-            .padding(12)
-            .background(
-                isUser ? TriageTheme.surfaceRaised : TriageTheme.surface,
-                in: .rect(cornerRadius: 14, style: .continuous)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .strokeBorder(TriageTheme.border, lineWidth: 1)
-            )
+    @ViewBuilder
+    private func messageRow(_ message: OpenCodeMessage) -> some View {
+        if message.role.lowercased() == "user" {
+            userBubble(message.text)
+        } else {
+            assistantRow(message.text)
         }
-        .frame(maxWidth: .infinity, alignment: isUser ? .trailing : .leading)
     }
 
-    private func streamingBubble(_ text: String) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
+    private func userBubble(_ text: String) -> some View {
+        HStack(spacing: 0) {
+            Spacer(minLength: 48)
+            Text(text)
+                .font(.subheadline)
+                .foregroundStyle(TriageTheme.text)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .background(TriageTheme.surfaceRaised, in: .rect(cornerRadius: 18, style: .continuous))
+                .accessibilityLabel("\(L("You")): \(text)")
+        }
+    }
+
+    /// Answers read like a document: full width, no box around them.
+    private func assistantRow(_ text: String, isStreaming: Bool = false) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
-                PulsingDot(color: TriageTheme.accentText, isActive: true)
-                Text(L("Assistant"))
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(TriageTheme.textSecondary)
+                if isStreaming {
+                    PulsingDot(color: TriageTheme.accentText, isActive: true)
+                } else {
+                    Image(systemName: "sparkles").foregroundStyle(TriageTheme.accentText).accessibilityHidden(true)
+                }
+                Text(L("Assistant")).foregroundStyle(TriageTheme.textSecondary)
             }
+            .font(.caption.weight(.semibold))
             AiMarkdownText(markdown: text)
-                .padding(12)
-                .background(TriageTheme.surface, in: .rect(cornerRadius: 14, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .strokeBorder(TriageTheme.accentBorder, lineWidth: 1)
-                )
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
+    // MARK: Composer
+
     private var composer: some View {
-        HStack(alignment: .bottom, spacing: 10) {
+        HStack(alignment: .bottom, spacing: 4) {
             TextField(L("Ask Copilot…"), text: $draft, axis: .vertical)
                 .textFieldStyle(.plain)
                 .font(.subheadline)
                 .lineLimit(1...5)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 10)
-                .background(TriageTheme.surface, in: .rect(cornerRadius: 12, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(TriageTheme.border))
+                .padding(.leading, 16)
+                .padding(.vertical, 12)
+                .frame(minHeight: 44)
 
             Button {
                 let text = trimmedDraft
@@ -1474,85 +1902,216 @@ public struct IncidentAiCopilotSheet: View {
                     }
                 }
             } label: {
-                Group {
+                ZStack {
                     if model.isSendingPrompt {
-                        ProgressView().controlSize(.small).tint(.white)
+                        ProgressView().controlSize(.small)
                     } else {
                         Image(systemName: "arrow.up")
                             .font(.subheadline.weight(.bold))
-                            .foregroundStyle(.white)
+                            .foregroundStyle(canSend ? TriageTheme.background : TriageTheme.textSecondary)
                     }
                 }
-                .frame(width: 36, height: 36)
-                .background(TriageTheme.accent, in: Circle())
-                .opacity(trimmedDraft.isEmpty || model.isSendingPrompt || model.isResetting ? 0.45 : 1)
+                .frame(width: 34, height: 34)
+                .background(canSend ? TriageTheme.text : TriageTheme.surfaceRaised, in: .circle)
+                .frame(width: 44, height: 44)
+                .contentShape(.rect)
             }
             .buttonStyle(.plain)
-            .disabled(trimmedDraft.isEmpty || model.isSendingPrompt || model.isResetting)
+            .disabled(!canSend)
             .accessibilityLabel(L("Send"))
         }
+        .background(TriageTheme.surface, in: .rect(cornerRadius: 22, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).strokeBorder(TriageTheme.border, lineWidth: 1))
         .padding(.horizontal, TriageTheme.gutter)
         .padding(.vertical, 10)
         .background(TriageTheme.background)
+        .overlay(alignment: .top) { TriageTheme.border.frame(height: 1) }
     }
 }
 
-// MARK: - Markdown Helper
+// MARK: - Markdown
+
+/// The Markdown that briefs and answers use, reduced to what a phone can show at a glance.
+enum AiMarkdownBlock: Equatable {
+    /// A heading, or a bold lead-in such as `**Summary:**`, which briefs use as one.
+    case heading(String, isTitle: Bool)
+    case paragraph(String)
+    case item(marker: String, text: String, level: Int)
+    case quote(String)
+    case code(String)
+    case divider
+
+    static func parse(_ markdown: String) -> [AiMarkdownBlock] {
+        var blocks: [AiMarkdownBlock] = []
+        /// Whether the next plain line continues the block above it.
+        var isOpen = false
+        var fence: (marker: String, lines: [String])?
+
+        for line in markdown.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n") {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+
+            if let open = fence {
+                if trimmed == open.marker {
+                    blocks.append(.code(open.lines.joined(separator: "\n")))
+                    fence = nil
+                } else {
+                    fence?.lines.append(line)
+                }
+                continue
+            }
+            if trimmed.hasPrefix("```") || trimmed.hasPrefix("~~~") {
+                fence = (String(trimmed.prefix(3)), [])
+                isOpen = false
+            } else if trimmed.isEmpty {
+                isOpen = false
+            } else if trimmed.hasPrefix("|") {
+                // Tables keep their columns aligned as text.
+                if isOpen, case .code(let table) = blocks.last {
+                    blocks[blocks.count - 1] = .code(table + "\n" + trimmed)
+                } else {
+                    blocks.append(.code(trimmed))
+                }
+                isOpen = true
+            } else if trimmed.wholeMatch(of: /(?:-\s*){3,}|(?:\*\s*){3,}|(?:_\s*){3,}/) != nil {
+                blocks.append(.divider)
+                isOpen = false
+            } else if let match = trimmed.wholeMatch(of: /(#{1,6})\s+(.+?)\s*#*/) {
+                blocks.append(.heading(plainHeading(String(match.2)), isTitle: match.1.count == 1))
+                isOpen = false
+            } else if let match = line.wholeMatch(of: /(\s*)([-*+•]|\d{1,3}[.)])\s+(.+)/) {
+                let indent = match.1.reduce(0) { $0 + ($1 == "\t" ? 4 : 1) }
+                let marker = match.2.first?.isNumber == true ? "\(match.2.dropLast())." : "•"
+                blocks.append(.item(marker: marker, text: String(match.3), level: min(indent / 2, 3)))
+                isOpen = true
+            } else if trimmed.hasPrefix(">") {
+                let text = trimmed.drop { $0 == ">" || $0 == " " }
+                if isOpen, case .quote(let previous) = blocks.last {
+                    blocks[blocks.count - 1] = .quote(previous + "\n" + text)
+                } else {
+                    blocks.append(.quote(String(text)))
+                }
+                isOpen = true
+            } else if let lead = leadIn(trimmed) {
+                blocks.append(.heading(lead.label, isTitle: false))
+                if !lead.rest.isEmpty { blocks.append(.paragraph(lead.rest)) }
+                isOpen = !lead.rest.isEmpty
+            } else {
+                switch isOpen ? blocks.last : nil {
+                case .paragraph(let previous): blocks[blocks.count - 1] = .paragraph(previous + "\n" + trimmed)
+                case .quote(let previous): blocks[blocks.count - 1] = .quote(previous + "\n" + trimmed)
+                case .item(let marker, let previous, let level):
+                    blocks[blocks.count - 1] = .item(marker: marker, text: previous + "\n" + trimmed, level: level)
+                default: blocks.append(.paragraph(trimmed))
+                }
+                isOpen = true
+            }
+        }
+        // A fence stays open while an answer is still streaming in.
+        if let fence, !fence.lines.isEmpty { blocks.append(.code(fence.lines.joined(separator: "\n"))) }
+        return blocks
+    }
+
+    /// Splits `**Label:** text` and `**Label**: text`; a line that is only bold counts as a label too.
+    private static func leadIn(_ line: String) -> (label: String, rest: String)? {
+        guard let match = line.wholeMatch(of: /\*\*([^*]{1,48})\*\*(:?)\s*(.*)/) else { return nil }
+        var label = match.1.trimmingCharacters(in: .whitespaces)
+        let rest = String(match.3)
+        guard label.hasSuffix(":") || !match.2.isEmpty || rest.isEmpty else { return nil }
+        if label.hasSuffix(":") { label.removeLast() }
+        return label.isEmpty ? nil : (label, rest)
+    }
+
+    private static func plainHeading(_ text: String) -> String {
+        guard let lead = leadIn(text), lead.rest.isEmpty else { return text }
+        return lead.label
+    }
+
+    /// Inline Markdown as styled text, or the text as it is when it can't be parsed.
+    static func inline(_ markdown: String) -> AttributedString {
+        guard var text = try? AttributedString(
+            markdown: markdown, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+        ) else {
+            return AttributedString(markdown)
+        }
+        for run in text.runs {
+            if run.inlinePresentationIntent?.contains(.code) == true {
+                text[run.range].font = .footnote.monospaced()
+                text[run.range].backgroundColor = TriageTheme.surfaceRaised
+            }
+            // The text comes from a model that reads untrusted alerts: only web links may be opened.
+            if let scheme = run.link?.scheme?.lowercased(), scheme == "https" || scheme == "http" { continue }
+            if run.link != nil { text[run.range].link = nil }
+        }
+        return text
+    }
+}
 
 private struct AiMarkdownText: View {
     let markdown: String
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            let blocks = markdown.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
-            ForEach(Array(blocks.enumerated()), id: \.offset) { _, line in
-                lineView(line)
+        let blocks = AiMarkdownBlock.parse(markdown)
+        VStack(alignment: .leading, spacing: 0) {
+            ForEach(Array(blocks.enumerated()), id: \.offset) { index, block in
+                view(block).padding(.top, index == 0 ? 0 : Self.gap(from: blocks[index - 1], to: block))
             }
         }
+        .font(.subheadline)
+        .foregroundStyle(TriageTheme.text)
+        .tint(TriageTheme.accentText)
         .frame(maxWidth: .infinity, alignment: .leading)
         .textSelection(.enabled)
     }
 
-    @ViewBuilder
-    private func lineView(_ raw: String) -> some View {
-        let trimmed = raw.trimmingCharacters(in: .whitespaces)
-        if trimmed.isEmpty {
-            Spacer().frame(height: 2)
-        } else if trimmed.hasPrefix("### ") {
-            inlineText(String(trimmed.dropFirst(4)))
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(TriageTheme.text)
-        } else if trimmed.hasPrefix("## ") {
-            inlineText(String(trimmed.dropFirst(3)))
-                .font(.subheadline.weight(.bold))
-                .foregroundStyle(TriageTheme.text)
-        } else if trimmed.hasPrefix("# ") {
-            inlineText(String(trimmed.dropFirst(2)))
-                .font(.headline)
-                .foregroundStyle(TriageTheme.text)
-        } else if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") {
-            HStack(alignment: .firstTextBaseline, spacing: 6) {
-                Text("•")
-                    .font(.subheadline.weight(.bold))
-                    .foregroundStyle(TriageTheme.textSecondary)
-                inlineText(String(trimmed.dropFirst(2)))
-                    .font(.subheadline)
-                    .foregroundStyle(TriageTheme.text)
-            }
-        } else {
-            inlineText(raw)
-                .font(.subheadline)
-                .foregroundStyle(TriageTheme.text)
+    /// Headings sit close to what they introduce, and sections stand apart.
+    private static func gap(from previous: AiMarkdownBlock, to next: AiMarkdownBlock) -> CGFloat {
+        switch (previous, next) {
+        case (.heading, _): 4
+        case (_, .heading): 12
+        case (.item, .item): 5
+        default: 8
         }
     }
 
-    private func inlineText(_ value: String) -> Text {
-        if let attributed = try? AttributedString(
-            markdown: value,
-            options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)
-        ) {
-            return Text(attributed)
+    @ViewBuilder
+    private func view(_ block: AiMarkdownBlock) -> some View {
+        switch block {
+        case .heading(let text, let isTitle):
+            inline(text)
+                .font(isTitle ? .subheadline.weight(.semibold) : .caption.weight(.semibold))
+                .foregroundStyle(isTitle ? TriageTheme.text : TriageTheme.textSecondary)
+                .accessibilityAddTraits(.isHeader)
+        case .paragraph(let text):
+            inline(text)
+        case .item(let marker, let text, let level):
+            HStack(alignment: .firstTextBaseline, spacing: 7) {
+                Text(verbatim: marker)
+                    .monospacedDigit()
+                    .foregroundStyle(TriageTheme.textSecondary)
+                    .fixedSize()
+                inline(text)
+            }
+            .padding(.leading, CGFloat(level) * 14)
+            .accessibilityElement(children: .combine)
+        case .quote(let text):
+            inline(text)
+                .foregroundStyle(TriageTheme.textSecondary)
+                .padding(.leading, 11)
+                .overlay(alignment: .leading) { Capsule().fill(TriageTheme.border).frame(width: 3) }
+        case .code(let text):
+            let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+            ScrollView(.horizontal, showsIndicators: false) {
+                Text(verbatim: text).font(.caption.monospaced()).fixedSize().padding(10)
+            }
+            .background(TriageTheme.surfaceRaised.opacity(0.6), in: shape)
+            .clipShape(shape)
+            .overlay(shape.strokeBorder(TriageTheme.border, lineWidth: 1))
+        case .divider:
+            Divider().overlay(TriageTheme.border)
         }
-        return Text(value)
+    }
+
+    private func inline(_ text: String) -> some View {
+        Text(AiMarkdownBlock.inline(text)).fixedSize(horizontal: false, vertical: true)
     }
 }

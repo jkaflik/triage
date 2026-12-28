@@ -286,8 +286,38 @@ describe("IncidentAiBrief", () => {
     expect(screen.getByText("Next steps")).toBeTruthy();
     expect(screen.getByText("Check largest log files")).toBeTruthy();
     expect(screen.getByText("Rotate logs")).toBeTruthy();
-    expect(screen.getByText("Disk usage is high on node-b.")).toBeTruthy();
+    // Bold renders as an element, so the sentence spans several text nodes.
+    const strong = screen.getByText("high");
+    expect(strong.tagName).toBe("STRONG");
+    expect(strong.closest("p")?.textContent).toBe("Disk usage is high on node-b.");
     expect(screen.getByText("Review volume mounts")).toBeTruthy();
+  });
+
+  it("renders lead labels as sections and inline markdown as escaped elements", () => {
+    mockBriefQuery(
+      makeBriefView({
+        brief: makeArtifact({
+          content_markdown:
+            "**Summary:** `checkout-api` slowed down, see `pg_pool_timeout`.\n" +
+            "**Likely root cause:** pool_size_max is too low <img src=x onerror=alert(1)>\n\n" +
+            "**Next actions:**\n1. Read the *latest* logs\n\n2. Follow the [runbook](javascript:alert(1))",
+        }),
+      }),
+    );
+    const { container } = render(<IncidentAiBrief incident={makeIncident()} />);
+
+    for (const name of ["Summary", "Likely root cause", "Next actions"]) {
+      expect(screen.getByRole("heading", { name })).toBeTruthy();
+    }
+    expect(Array.from(container.querySelectorAll("code"), (el) => el.textContent)).toEqual([
+      "checkout-api",
+      "pg_pool_timeout",
+    ]);
+    expect(screen.getByText("pool_size_max is too low <img src=x onerror=alert(1)>")).toBeTruthy();
+    expect(screen.getByText("latest").tagName).toBe("EM");
+    expect(container.querySelectorAll("ol > li")).toHaveLength(2);
+    expect(container.textContent).not.toContain("**");
+    expect(container.querySelector("img, a")).toBeNull();
   });
 
   it("falls back to markdown prose when structured_json is malformed", () => {
@@ -570,6 +600,23 @@ describe("IncidentAiCopilot", () => {
     expect(mutate.respond).toHaveBeenLastCalledWith({ approval_id: "ap-1", decision: "reject" });
   });
 
+  it("shows the reason and command, and opens the raw request only when it holds more", () => {
+    const base = { permission: "bash", command: "uptime", reason: "Check the load average." };
+    mockSessionQuery(makeSessionView({ pending_approvals: [makeApproval({ detail_json: JSON.stringify(base) })] }));
+    const plain = render(<IncidentAiCopilot incident={makeIncident()} />);
+    expect(screen.getByText("Check the load average.")).toBeTruthy();
+    expect(screen.getByText("uptime")).toBeTruthy();
+    expect(plain.container.querySelector("[data-approval-action]")?.textContent).toBe("bash");
+    expect(plain.container.querySelector("details")?.open).toBe(false);
+    plain.unmount();
+
+    const detail_json = JSON.stringify({ ...base, cwd: "/srv/app" });
+    mockSessionQuery(makeSessionView({ pending_approvals: [makeApproval({ detail_json })] }));
+    const extra = render(<IncidentAiCopilot incident={makeIncident()} />);
+    expect(extra.container.querySelector("details")?.open).toBe(true);
+    expect(extra.container.querySelector("details")?.textContent).toContain("/srv/app");
+  });
+
   it("enforces the read-only policy on Permission requests", () => {
     const approval = makeApproval({ id: "ap-ro", kind: "Permission", title: "Delete pod" });
     mockSessionQuery(
@@ -738,12 +785,111 @@ describe("IncidentAiCopilot", () => {
     const resources = container.querySelector("[data-approval-resources]")?.textContent ?? "";
     expect(resources).toContain("systemctl status nginx");
     expect(resources).toContain("journalctl -u nginx -n 50");
-    expect(container.querySelector("[data-approval-detail]")).toBeNull();
+    // Full raw payload disclosure is always available on permission requests, collapsed when all fields are rendered.
+    const rawDetails = container.querySelector("[data-approval-detail] details") as HTMLDetailsElement | null;
+    expect(rawDetails).not.toBeNull();
+    expect(rawDetails?.open).toBe(false);
 
     const approve = screen.getByRole("button", { name: "Approve" }) as HTMLButtonElement;
     const approveAlways = screen.getByRole("button", { name: "Approve Always" }) as HTMLButtonElement;
     expect(approve.disabled).toBe(false);
     expect(approveAlways.disabled).toBe(false);
+  });
+
+  it("auto-expands Raw request whenever a permission payload contains unrendered fields or values", () => {
+    const cases: Array<{ name: string; detail: Record<string, unknown>; expectedToken: string }> = [
+      {
+        name: "object-valued resources",
+        detail: { action: "fs_read", resources: [{ path: "/etc/secret.conf", mode: "ro" }] },
+        expectedToken: "/etc/secret.conf",
+      },
+      {
+        name: "message plus distinct description",
+        detail: { action: "bash", message: "Inspect logs", description: "Includes auth headers" },
+        expectedToken: "Includes auth headers",
+      },
+      {
+        name: "fields key on permission request",
+        detail: { action: "deploy", fields: [{ name: "force", type: "boolean" }] },
+        expectedToken: '"force"',
+      },
+      {
+        name: "unrecognized key only (cwd)",
+        detail: { cwd: "/srv/app" },
+        expectedToken: "/srv/app",
+      },
+      {
+        name: "object-valued resources without array wrapper",
+        detail: { resources: { path: "/etc/triage.conf" } },
+        expectedToken: "/etc/triage.conf",
+      },
+    ];
+
+    for (const testCase of cases) {
+      const approval = makeApproval({
+        id: `ap-unshown-${testCase.name}`,
+        kind: "Permission",
+        title: "Verify request transparency",
+        detail_json: JSON.stringify(testCase.detail),
+      });
+      mockSessionQuery(makeSessionView({ pending_approvals: [approval] }));
+      const view = render(<IncidentAiCopilot incident={makeIncident()} />);
+      const rawDetails = view.container.querySelector("[data-approval-detail] details") as HTMLDetailsElement | null;
+      expect(rawDetails, testCase.name).not.toBeNull();
+      expect(rawDetails?.open, testCase.name).toBe(true);
+      expect(rawDetails?.textContent, testCase.name).toContain(testCase.expectedToken);
+      view.unmount();
+    }
+  });
+
+  it("keeps Approve disabled for non-actionable payloads (blank/primitive resources, primitives, malformed JSON)", () => {
+    const cases = [
+      JSON.stringify({ resources: ["   "] }),
+      JSON.stringify({ resources: [false] }),
+      JSON.stringify({ resources: [0] }),
+      "false",
+      "0",
+      "null",
+      "not-json",
+    ];
+    for (const detail_json of cases) {
+      const approval = makeApproval({
+        id: `ap-non-actionable-${detail_json}`,
+        kind: "Permission",
+        title: "Non-actionable payload",
+        detail_json,
+      });
+      mockSessionQuery(makeSessionView({ pending_approvals: [approval] }));
+      const view = render(<IncidentAiCopilot incident={makeIncident()} />);
+      const approve = screen.getByRole("button", { name: "Approve" }) as HTMLButtonElement;
+      const approveAlways = screen.getByRole("button", { name: "Approve Always" }) as HTMLButtonElement;
+      expect(approve.disabled, detail_json).toBe(true);
+      expect(approveAlways.disabled, detail_json).toBe(true);
+      view.unmount();
+    }
+  });
+
+  it("renders adversarial unmatched Markdown delimiters in linear time and preserves snake_case headings", () => {
+    const distinctBackticks = Array.from({ length: 80 }, (_, idx) => "`".repeat(idx + 1)).join(" a ");
+    const unmatchedBrackets = "[".repeat(8192);
+    const repeatedBackticks = "prefix " + "`".repeat(2400) + " trailing";
+    mockBriefQuery(
+      makeBriefView({
+        brief: makeArtifact({
+          id: "b-md",
+          content_markdown: `## pg_pool_timeout\n\n${repeatedBackticks}\n\n${distinctBackticks}\n\n${unmatchedBrackets}\n\n## **Summary:**\n\nDone.`,
+        }),
+      }),
+    );
+    const start = performance.now();
+    const { container, unmount } = render(<IncidentAiBrief incident={makeIncident()} />);
+    const elapsedMs = performance.now() - start;
+    expect(elapsedMs).toBeLessThan(250);
+    const headings = Array.from(container.querySelectorAll("h3")).map((h) => h.textContent);
+    expect(headings).toContain("pg_pool_timeout");
+    expect(headings).toContain("Summary");
+    expect(container.textContent).toContain("trailing");
+    unmount();
   });
 
   it("disables Approve and Approve Always when a Permission approval has redacted detail_json", () => {

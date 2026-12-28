@@ -62,11 +62,11 @@ public struct IncidentDetailView: View {
                 header(incident)
                 if let error = store.actionError { Notice(message: error) }
                 if let error = store.contextErrors[incidentID] { Notice(message: error, symbol: "wifi.exclamationmark") }
-                if !aiModel.activePendingApprovals.isEmpty {
-                    IncidentAiApprovalsBanner(model: aiModel)
-                }
                 if aiModel.isVisible {
-                    IncidentAiBriefCard(model: aiModel) { showsCopilot = true }
+                    VStack(spacing: 12) {
+                        IncidentAiApprovalsBanner(model: aiModel)
+                        IncidentAiBriefCard(model: aiModel) { showsCopilot = true }
+                    }
                 }
                 if let context {
                     EscalationCard(

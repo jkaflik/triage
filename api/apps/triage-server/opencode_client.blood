@@ -69,6 +69,17 @@ pub struct OpenCodeAgentInfo {
 }
 
 @derive(Eq, Show, std.Json)
+pub struct OpenCodeModelInfo {
+    pub id: str = "",
+    pub provider_id: str = "",
+    pub model_id: str = "",
+    pub name: str = "",
+    pub family: str = "",
+    pub status: str = "",
+    pub variants: Vec<str> = [],
+}
+
+@derive(Eq, Show, std.Json)
 pub struct OpenCodeSessionInfo {
     pub id: str = "",
     pub title: str = "",
@@ -777,9 +788,18 @@ pub fn opencode_redeem_pairing_code(
     }
 }
 
+priv fn oc_with_location_query(path: str, location_directory: str) -> str {
+    let dir = location_directory.trim()
+    if dir.is_empty() {
+        return path.clone()
+    }
+    "${path}?location%5Bdirectory%5D=${url_encode_param(dir)}"
+}
+
 /// Lists available agents (`GET {base}/api/agent`).
 pub fn opencode_list_agents(cfg: OpenCodeClientConfig) -> Vec<OpenCodeAgentInfo> needs { http.Client } fails { OpenCodeError } {
-    let req = oc_build_get_req(cfg, "/api/agent")?
+    let path = oc_with_location_query("/api/agent", cfg.location_directory)
+    let req = oc_build_get_req(cfg, path)?
     let resp = oc_exec_request(req, "GET /api/agent")?
     let raw = std.text.from_utf8_lossy(resp.body)
     let root = oc_parse_json_root(raw)?
@@ -791,13 +811,105 @@ pub fn opencode_list_agents(cfg: OpenCodeClientConfig) -> Vec<OpenCodeAgentInfo>
         match arr.at_view(i) {
             .Some(item) => {
                 if item.is_object() {
+                    if oc_json_bool_or(item, "hidden", false) {
+                        continue
+                    }
                     let id = oc_json_str_first2(item, "id", "name")
+                    if id.trim().is_empty() {
+                        continue
+                    }
                     let name = oc_json_str_first2(item, "name", "id")
                     out.push(OpenCodeAgentInfo {
                         id,
                         name,
                         description: oc_json_str(item, "description"),
                         mode: oc_json_str(item, "mode"),
+                    })
+                }
+            },
+            .None => {},
+        }
+    }
+    out
+}
+
+/// Lists available chat models (`GET {base}/api/model`) exposed by the OpenCode instance.
+pub fn opencode_list_models(cfg: OpenCodeClientConfig) -> Vec<OpenCodeModelInfo> needs { http.Client } fails { OpenCodeError } {
+    let path = oc_with_location_query("/api/model", cfg.location_directory)
+    let req = oc_build_get_req(cfg, path)?
+    let resp = oc_exec_request(req, "GET /api/model")?
+    let raw = std.text.from_utf8_lossy(resp.body)
+    let root = oc_parse_json_root(raw)?
+    let payload = oc_unwrap_data(root)
+    let arr = oc_extract_list(payload, "models", "items", "")?
+    let out: Vec<OpenCodeModelInfo> = []
+    let n = arr.len()
+    for i in 0..n {
+        match arr.at_view(i) {
+            .Some(item) => {
+                if item.is_object() {
+                    if !oc_json_bool_or(item, "enabled", true) {
+                        continue
+                    }
+                    let raw_provider = oc_json_str_first3(item, "providerID", "provider_id", "provider").trim().clone()
+                    let raw_model = oc_json_str_first3(item, "id", "modelID", "model_id").trim().clone()
+                    if raw_model.is_empty() {
+                        continue
+                    }
+                    let provider_id = raw_provider.clone()
+                    let model_id = raw_model.clone()
+                    let full_id = ""
+                    if !provider_id.is_empty() {
+                        // Always compose `providerID/id` even when `id` contains slashes (e.g. openrouter + anthropic/claude-sonnet-4).
+                        full_id = "${provider_id}/${model_id}"
+                    } else {
+                        match opencode_parse_model_ref(model_id.clone()) {
+                            .Some(parsed_ref) => {
+                                provider_id = parsed_ref.providerID
+                                model_id = parsed_ref.id
+                                full_id = "${provider_id}/${model_id}"
+                            },
+                            .None => continue,
+                        }
+                    }
+                    let name = oc_json_str_first2(item, "name", "id")
+                    let family = oc_json_str(item, "family")
+                    let status = oc_json_str(item, "status")
+                    let variants: Vec<str> = []
+                    match item.get_view("variants") {
+                        .Some(var_list) => {
+                            if var_list.is_array() {
+                                let vn = var_list.len()
+                                for vi in 0..vn {
+                                    match var_list.at_view(vi) {
+                                        .Some(vitem) => {
+                                            let vid = if vitem.is_object() {
+                                                oc_json_str_first2(vitem, "id", "name").trim().clone()
+                                            } else {
+                                                match vitem.as_str() {
+                                                    .Some(s) => s.trim().clone(),
+                                                    .None => "",
+                                                }
+                                            }
+                                            if !vid.is_empty() && !variants.contains(vid.clone()) {
+                                                variants.push(vid)
+                                            }
+                                        },
+                                        .None => {},
+                                    }
+                                }
+                            }
+                        },
+                        .None => {},
+                    }
+                    out.push(OpenCodeModelInfo {
+                        id: full_id,
+                        provider_id,
+                        model_id,
+                        name,
+                        family,
+                        status,
+                        variants,
                     })
                 }
             },

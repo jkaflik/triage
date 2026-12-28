@@ -685,6 +685,20 @@ export interface AiProfileAgentsOutput {
   agents: OpenCodeAgentInfo[];
 }
 
+export interface OpenCodeModelInfo {
+  id: string;
+  provider_id: string;
+  model_id: string;
+  name: string;
+  family: string;
+  status: string;
+  variants: string[];
+}
+
+export interface AiProfileModelsOutput {
+  models: OpenCodeModelInfo[];
+}
+
 export interface AiProfilePairResult {
   profile: AiProfileView;
   paired: boolean;

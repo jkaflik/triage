@@ -1,5 +1,6 @@
 import { AlertCircleIcon, CheckCircle2Icon, SparklesIcon } from "lucide-react";
 import { useState, type ComponentProps } from "react";
+import { AiMarkdown } from "@/components/incident-ai-brief";
 import { CopyButton, Picker } from "@/components/kit";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -104,6 +105,7 @@ export function AiConfigDraftDialog({
     );
   };
 
+  const canApply = Boolean(result?.valid && onApplyJson);
   const formattedJson = result ? formatDraftJson(result.draft_json) : "";
 
   return (
@@ -117,7 +119,7 @@ export function AiConfigDraftDialog({
       <DialogContent className="flex max-h-[85vh] flex-col gap-0 p-0 sm:max-w-2xl">
         <DialogHeader className="border-b px-6 py-4">
           <DialogTitle className="flex items-center gap-2 text-base">
-            <SparklesIcon className="size-4 text-muted-foreground" aria-hidden="true" />
+            <SparklesIcon className="size-4 text-ring" aria-hidden="true" />
             {meta.title}
           </DialogTitle>
           <DialogDescription>{meta.description}</DialogDescription>
@@ -178,7 +180,7 @@ export function AiConfigDraftDialog({
               </div>
 
               {result.explanation && (
-                <p className="text-sm leading-relaxed text-foreground">{result.explanation}</p>
+                <AiMarkdown content={result.explanation} />
               )}
 
               {result.validation_errors.length > 0 && (
@@ -206,10 +208,18 @@ export function AiConfigDraftDialog({
           <Button type="button" variant="outline" onClick={() => setOpen(false)}>
             Close
           </Button>
+          <Button
+            type="button"
+            variant={canApply ? "outline" : "default"}
+            disabled={!prompt.trim() || draftMutation.isPending}
+            onClick={generate}
+          >
+            {draftMutation.isPending && <Spinner data-icon="inline-start" />}
+            {result ? "Regenerate" : "Generate draft"}
+          </Button>
           {result && onApplyJson && (
             <Button
               type="button"
-              variant="secondary"
               disabled={!result.valid}
               onClick={() => {
                 onApplyJson(formattedJson);
@@ -219,14 +229,6 @@ export function AiConfigDraftDialog({
               Apply draft
             </Button>
           )}
-          <Button
-            type="button"
-            disabled={!prompt.trim() || draftMutation.isPending}
-            onClick={generate}
-          >
-            {draftMutation.isPending && <Spinner data-icon="inline-start" />}
-            {result ? "Regenerate" : "Generate draft"}
-          </Button>
         </DialogFooter>
       </DialogContent>
     </Dialog>

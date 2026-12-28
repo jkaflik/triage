@@ -109,3 +109,4 @@ capture_screen "ios-incidents.png" "" 0
 capture_screen "ios-incident-promql.png" "inc_disk_pressure" 165
 capture_screen "ios-incident-frigate.png" "inc_front_entrance" 0
 capture_screen "ios-incident-clickhouse.png" "inc_clickhouse_errors" 140
+capture_screen "ios-incident-ai.png" "inc_api_latency" 104

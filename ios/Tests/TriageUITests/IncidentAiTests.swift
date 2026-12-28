@@ -592,3 +592,140 @@ private enum AiTestFixtures {
         #expect(afterInvalidate == 0)
     }
 }
+
+@Suite struct AiMarkdownTests {
+    @Test func splitsABriefIntoLabelledSections() {
+        let brief = """
+        **Summary:** `checkout-api` latency jumped.
+
+        **Likely cause**: pool saturation
+        on the replica.
+
+        **Next steps:**
+        - Inspect **logs**
+          for timeouts
+        - Prepare rollback
+          1. Tag it
+        """
+        #expect(AiMarkdownBlock.parse(brief) == [
+            .heading("Summary", isTitle: false),
+            .paragraph("`checkout-api` latency jumped."),
+            .heading("Likely cause", isTitle: false),
+            .paragraph("pool saturation\non the replica."),
+            .heading("Next steps", isTitle: false),
+            .item(marker: "•", text: "Inspect **logs**\nfor timeouts", level: 0),
+            .item(marker: "•", text: "Prepare rollback", level: 0),
+            .item(marker: "1.", text: "Tag it", level: 1),
+        ])
+    }
+
+    @Test func keepsOrdinaryBoldTextInline() {
+        #expect(AiMarkdownBlock.parse("**Do not** restart it.") == [.paragraph("**Do not** restart it.")])
+        #expect(AiMarkdownBlock.parse("#hashtag -5 and 2.5") == [.paragraph("#hashtag -5 and 2.5")])
+    }
+
+    @Test func rendersCodeWhileItIsStillStreaming() {
+        #expect(AiMarkdownBlock.parse("Run:\n```sh\nls -la\n# done") == [.paragraph("Run:"), .code("ls -la\n# done")])
+        #expect(AiMarkdownBlock.parse("```\na\n\nb\n```\nAfter") == [.code("a\n\nb"), .paragraph("After")])
+        #expect(AiMarkdownBlock.parse("# Title\n---\n> quoted\n| a | b |") == [
+            .heading("Title", isTitle: true), .divider, .quote("quoted"), .code("| a | b |"),
+        ])
+        #expect(AiMarkdownBlock.parse(" \n\n").isEmpty)
+    }
+
+    @Test func inlineTextDropsMarkupAndOnlyOpensWebLinks() {
+        #expect(String(AiMarkdownBlock.inline("**bold** and `code`").characters) == "bold and code")
+        #expect(String(AiMarkdownBlock.inline("open **bold").characters) == "open **bold")
+        let links = AiMarkdownBlock.inline("[web](https://example.com) [call](tel:123)").runs.compactMap(\.link?.scheme)
+        #expect(links == ["https"])
+    }
+
+    @Test func approvalDetailsExposeAllStructuredFieldsAndFlagUnrenderedData() {
+        let standard = AiApprovalDetails.parse(
+            from: #"{"permission":"bash","command":"kubectl logs deploy/checkout-api","reason":"Check timeouts"}"#,
+            title: "Inspect logs",
+            isPermission: true
+        )
+        #expect(standard.tool == "bash")
+        #expect(standard.command == "kubectl logs deploy/checkout-api")
+        #expect(standard.reason == "Check timeouts")
+        #expect(standard.isShellTool)
+        #expect(!standard.hasUnshownDetails)
+        #expect(standard.rawPrettyJSON?.contains("kubectl logs") == true)
+
+        // Combination of action + command + resources + reason preserves EVERY field independently.
+        let combined = AiApprovalDetails.parse(
+            from: #"{"action":"exec","command":"pg_stat_activity","resources":["payments-db-ro-1"],"reason":"Check active locks"}"#,
+            title: "Inspect DB",
+            isPermission: true
+        )
+        #expect(combined.tool == "exec")
+        #expect(combined.command == "pg_stat_activity")
+        #expect(combined.resources == ["payments-db-ro-1"])
+        #expect(combined.reason == "Check active locks")
+        #expect(!combined.hasUnshownDetails)
+
+        // Extra parameters, object resources, distinct message+description, or fields on permission auto-flag unshown details.
+        let withExtra = AiApprovalDetails.parse(
+            from: #"{"action":"bash","command":"uptime","cwd":"/srv/app"}"#,
+            isPermission: true
+        )
+        #expect(withExtra.hasUnshownDetails)
+        #expect(withExtra.rawPrettyJSON?.contains("/srv/app") == true)
+
+        let withObjResources = AiApprovalDetails.parse(
+            from: #"{"action":"fs_read","resources":[{"path":"/etc/secret.conf"}]}"#,
+            isPermission: true
+        )
+        #expect(withObjResources.hasUnshownDetails)
+        #expect(withObjResources.rawPrettyJSON?.contains("/etc/secret.conf") == true)
+
+        let withDistinctDescription = AiApprovalDetails.parse(
+            from: #"{"action":"bash","message":"Check logs","description":"Includes auth headers"}"#,
+            isPermission: true
+        )
+        #expect(withDistinctDescription.hasUnshownDetails)
+
+        let withPermissionFields = AiApprovalDetails.parse(
+            from: #"{"action":"deploy","fields":[{"name":"force","type":"boolean"}]}"#,
+            isPermission: true
+        )
+        #expect(withPermissionFields.hasUnshownDetails)
+
+        // Non-string values on recognized keys (e.g. array command) must NEVER compare as nil == nil.
+        let withArrayCommand = AiApprovalDetails.parse(
+            from: #"{"permission":"bash","command":["echo","hello"]}"#,
+            isPermission: true
+        )
+        #expect(withArrayCommand.tool == "bash")
+        #expect(withArrayCommand.command == nil)
+        #expect(withArrayCommand.hasUnshownDetails)
+        #expect(withArrayCommand.rawPrettyJSON?.contains("hello") == true)
+
+        let withObjectTool = AiApprovalDetails.parse(
+            from: #"{"action":{"name":"bash"},"reason":{"text":"debug"}}"#,
+            isPermission: true
+        )
+        #expect(withObjectTool.hasUnshownDetails)
+
+        // Empty array on a string-typed key like `command` must still flag unshown details.
+        let withEmptyArrayCommand = AiApprovalDetails.parse(
+            from: #"{"permission":"bash","command":[]}"#,
+            isPermission: true
+        )
+        #expect(withEmptyArrayCommand.hasUnshownDetails)
+
+        // Malformed JSON and JSON primitives must NEVER unlock Approve.
+        for nonActionable in ["not-json", "null", "false", "0", "[]", "{}"] {
+            let approval = AiPendingApproval(
+                id: "non-actionable",
+                incidentID: "inc_1",
+                kind: .permission,
+                title: "Pending",
+                detailJSON: nonActionable,
+                status: .pending
+            )
+            #expect(!hasActionableApprovalDetails(approval))
+        }
+    }
+}

@@ -2,21 +2,23 @@ import { cn } from "cn";
 import {
   AlertCircleIcon,
   CheckCircle2Icon,
+  CheckIcon,
   ExternalLinkIcon,
   KeyRoundIcon,
   PencilIcon,
   PlugZapIcon,
   PlusIcon,
+  ServerIcon,
   ShieldCheckIcon,
   SparklesIcon,
   Trash2Icon,
   UnlinkIcon,
   XIcon,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { toast } from "sonner";
 import { SwitchField, TextField } from "@/components/forms";
-import { CommandButton, EmptyState, Loaded, Panel, Picker, Section } from "@/components/kit";
+import { CommandButton, CopyButton, EmptyState, Loaded, Panel, Picker, Section } from "@/components/kit";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -41,8 +43,10 @@ import {
 import { Field, FieldDescription, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { Spinner } from "@/components/ui/spinner";
+import { OpenCodeAgentField, OpenCodeModelField } from "@/components/opencode-autocomplete";
 import {
   useAiProfileAgents,
+  useAiProfileModels,
   useAiProfiles,
   useCreateAiProfile,
   useDeleteAiProfile,
@@ -292,7 +296,34 @@ function buildOAuthReturnTo(): string | undefined {
   return `${window.location.pathname}${query ? `?${query}` : ""}#/settings`;
 }
 
-/** Presentational profile row, exported so tests can render it without live queries. */
+function ProfileFact({
+  label,
+  mono,
+  fallback,
+  children,
+}: {
+  label: string;
+  mono?: boolean;
+  /** Shown when the profile leaves this unset. */
+  fallback?: string;
+  children?: ReactNode;
+}) {
+  return (
+    <div className="grid min-w-0 grid-cols-[7.5rem_minmax(0,1fr)] content-start gap-x-3 gap-y-0.5 @sm:grid-cols-1">
+      <dt className="text-xs/5 text-muted-foreground @sm:text-xs">{label}</dt>
+      <dd
+        className={cn(
+          "min-w-0 leading-5 [overflow-wrap:anywhere]",
+          children ? mono && "pt-px font-mono text-[0.8125rem]" : "text-muted-foreground",
+        )}
+      >
+        {children || fallback}
+      </dd>
+    </div>
+  );
+}
+
+/** Presentational profile card, exported so tests can render it without live queries. */
 export function AiProfileRow({
   profile,
   canWrite = true,
@@ -327,203 +358,224 @@ export function AiProfileRow({
   const writeTitle = (fallback?: string) => (canWrite ? fallback : "Requires config:write permission");
   const writeBtnClass = !canWrite ? "pointer-events-auto cursor-not-allowed" : undefined;
 
+  const usesSecret = profile.auth_mode === "Basic" || profile.auth_mode === "Bearer";
+  const needsOAuth = !profile.oauth_connected || profile.auth_status !== "Ready";
+  const saved = [
+    profile.auth_mode === "OAuth2AuthCode" && profile.oauth_connected && "OAuth connected",
+    isOAuthMode(profile.auth_mode) && profile.oauth_config?.client_secret_configured && "Client secret saved",
+    usesSecret && profile.auth_configured && "Secret saved",
+  ].filter((label): label is string => Boolean(label));
+  const hasAccessActions = Boolean(onPair) || (profile.auth_mode === "OAuth2AuthCode" && Boolean(onStartOAuth || onDisconnectOAuth));
+
   return (
-    <li className="flex flex-col gap-3 px-5 py-4">
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div className="flex min-w-0 flex-1 flex-col gap-1">
-          <div className="flex flex-wrap items-center gap-2">
-            <span className={cn("font-semibold", !profile.enabled && "text-muted-foreground")}>
+    <li data-ai-profile={profile.id} className="@container overflow-hidden rounded-lg border bg-card">
+      <div className="flex flex-col gap-4 p-5">
+        <div className="flex flex-wrap items-start justify-between gap-x-6 gap-y-3">
+          <div className="flex min-h-8 min-w-0 flex-1 basis-64 flex-wrap items-center gap-x-2 gap-y-1.5">
+            <h3
+              className={cn(
+                "mr-1 min-w-0 text-base/6 font-semibold tracking-[-0.01em] break-words",
+                !profile.enabled && "text-muted-foreground",
+              )}
+            >
               {profile.name}
-            </span>
-            {profile.is_default && <Badge variant="default">Default</Badge>}
-            {!profile.enabled && <Badge variant="secondary">Disabled</Badge>}
-            <Badge variant={statusMeta.variant}>{statusMeta.label}</Badge>
+            </h3>
+            {profile.is_default && <Badge variant="secondary">Default</Badge>}
+            {!profile.enabled && <Badge variant="outline" className="text-muted-foreground">Disabled</Badge>}
+            <Badge variant={statusMeta.variant}>
+              <span className="size-1.5 rounded-full bg-current" aria-hidden="true" />
+              {statusMeta.label}
+            </Badge>
           </div>
-          <p className="truncate font-mono text-xs text-muted-foreground">{profile.base_url}</p>
-          <div className="mt-1 flex flex-wrap items-center gap-1.5 text-xs">
-            <Badge variant="outline" className="font-normal">
-              {aiAuthModeLabel(profile.auth_mode)}
-            </Badge>
-            <Badge variant="secondary" className="font-normal">
+          <div className="flex shrink-0 items-center gap-1">
+            {onTest && (
+              <Button type="button" variant="outline" size="sm" disabled={testing} onClick={onTest}>
+                {testing ? <Spinner data-icon="inline-start" /> : <PlugZapIcon data-icon="inline-start" />}
+                Test connection
+              </Button>
+            )}
+            {onEdit && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon-sm"
+                disabled={!canWrite}
+                aria-label={`Edit ${profile.name}`}
+                title={writeTitle(`Edit ${profile.name}`)}
+                className={writeBtnClass}
+                onClick={onEdit}
+              >
+                <PencilIcon />
+              </Button>
+            )}
+            {onDelete && (
+              <AlertDialog>
+                <AlertDialogTrigger asChild>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon-sm"
+                    disabled={!canWrite || deleting}
+                    aria-label={`Delete ${profile.name}`}
+                    title={writeTitle(`Delete ${profile.name}`)}
+                    className={cn("text-destructive", writeBtnClass)}
+                  >
+                    {deleting ? <Spinner /> : <Trash2Icon />}
+                  </Button>
+                </AlertDialogTrigger>
+                <AlertDialogContent>
+                  <AlertDialogHeader>
+                    <AlertDialogTitle>Delete {profile.name}?</AlertDialogTitle>
+                    <AlertDialogDescription>
+                      Escalation paths referencing this profile will stop using it until reassigned or switched to the default profile.
+                    </AlertDialogDescription>
+                  </AlertDialogHeader>
+                  <AlertDialogFooter>
+                    <AlertDialogCancel>Cancel</AlertDialogCancel>
+                    <AlertDialogAction onClick={onDelete}>Delete profile</AlertDialogAction>
+                  </AlertDialogFooter>
+                </AlertDialogContent>
+              </AlertDialog>
+            )}
+          </div>
+        </div>
+
+        <div className="flex min-h-9 items-center gap-2.5 rounded-md border bg-background py-1.5 pr-1.5 pl-3">
+          <ServerIcon className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+          <span className="min-w-0 flex-1 font-mono text-[0.8125rem]/5 break-all">{profile.base_url}</span>
+          <CopyButton text={profile.base_url} label={`Copy URL of ${profile.name}`} />
+        </div>
+
+        <dl className="grid gap-x-6 gap-y-2.5 text-sm @sm:gap-y-4 @sm:grid-cols-2 @xl:grid-cols-3">
+          <ProfileFact label="Auth">{aiAuthModeLabel(profile.auth_mode)}</ProfileFact>
+          <ProfileFact label="Permission policy">
+            <span className="flex flex-wrap items-center gap-x-2 gap-y-1">
               {aiPermissionPolicyLabel(profile.permission_policy)}
-            </Badge>
-            {profile.allow_media_evidence && (
-              <Badge variant="info" className="font-normal">
-                <ShieldCheckIcon aria-hidden="true" />
-                Media opt-in
-              </Badge>
-            )}
-            {profile.auth_configured && (profile.auth_mode === "Basic" || profile.auth_mode === "Bearer") && (
-              <Badge variant="secondary" className="font-normal">
-                Secret saved
-              </Badge>
-            )}
-            {isOAuthMode(profile.auth_mode) && profile.oauth_config?.client_secret_configured && (
-              <Badge variant="secondary" className="font-normal">
-                Client secret saved
-              </Badge>
-            )}
-            {profile.auth_mode === "OAuth2AuthCode" && profile.oauth_connected && (
-              <Badge variant="ok" className="font-normal">
-                OAuth connected
-              </Badge>
-            )}
-            {profile.default_agent && (
-              <Badge variant="outline" className="font-mono font-normal">
-                agent:{profile.default_agent}
-              </Badge>
-            )}
+              {profile.allow_media_evidence && (
+                <Badge variant="info" title="Snapshots may be sent to this server when the escalation path also allows it.">
+                  <ShieldCheckIcon aria-hidden="true" />
+                  Media opt-in
+                </Badge>
+              )}
+            </span>
+          </ProfileFact>
+          <ProfileFact label="Agent" mono fallback="Server default">{profile.default_agent}</ProfileFact>
+          <ProfileFact label="Model" mono fallback="Server default">{profile.default_model}</ProfileFact>
+          <ProfileFact label="Directory" mono fallback="Server default">{profile.location_directory}</ProfileFact>
+          <ProfileFact label="Proxy headers" mono fallback="None">
             {savedHeaders.length > 0 && (
-              <span className="inline-flex flex-wrap items-center gap-1 text-muted-foreground">
-                <span>Headers ({savedHeaders.length}):</span>
+              <span className="flex flex-col">
                 {savedHeaders.map((headerName) => (
-                  <Badge key={headerName} variant="outline" className="font-mono font-normal">
-                    {headerName}
-                  </Badge>
+                  <span key={headerName}>{headerName}</span>
                 ))}
               </span>
             )}
-          </div>
-        </div>
+          </ProfileFact>
+        </dl>
 
-        <div className="flex flex-wrap items-center gap-1.5">
-          {onTest && (
-            <Button type="button" variant="outline" size="sm" disabled={testing} onClick={onTest}>
-              {testing ? <Spinner data-icon="inline-start" /> : <PlugZapIcon data-icon="inline-start" />}
-              Test connection
-            </Button>
-          )}
-          {onPair && (
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              disabled={!canWrite}
-              title={writeTitle()}
-              className={writeBtnClass}
-              onClick={onPair}
-            >
-              <KeyRoundIcon data-icon="inline-start" />
-              Pair with code
-            </Button>
-          )}
-          {profile.auth_mode === "OAuth2AuthCode" && onStartOAuth && (
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              disabled={!canWrite || oauthStarting}
-              title={writeTitle()}
-              className={writeBtnClass}
-              onClick={onStartOAuth}
-            >
-              {oauthStarting ? <Spinner data-icon="inline-start" /> : <ExternalLinkIcon data-icon="inline-start" />}
-              {profile.oauth_connected ? "Reconnect OAuth" : "Connect with OAuth"}
-            </Button>
-          )}
-          {profile.auth_mode === "OAuth2AuthCode" && profile.oauth_connected && onDisconnectOAuth && (
-            <AlertDialog>
-              <AlertDialogTrigger asChild>
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="sm"
-                  disabled={!canWrite || oauthDisconnecting}
-                  title={writeTitle("Disconnect")}
-                  className={writeBtnClass}
-                >
-                  {oauthDisconnecting ? <Spinner data-icon="inline-start" /> : <UnlinkIcon data-icon="inline-start" />}
-                  Disconnect
-                </Button>
-              </AlertDialogTrigger>
-              <AlertDialogContent>
-                <AlertDialogHeader>
-                  <AlertDialogTitle>Disconnect OAuth for {profile.name}?</AlertDialogTitle>
-                  <AlertDialogDescription>
-                    Stored OAuth tokens for this profile will be removed. You will need to connect again before running AI requests.
-                  </AlertDialogDescription>
-                </AlertDialogHeader>
-                <AlertDialogFooter>
-                  <AlertDialogCancel>Cancel</AlertDialogCancel>
-                  <AlertDialogAction onClick={onDisconnectOAuth}>Disconnect</AlertDialogAction>
-                </AlertDialogFooter>
-              </AlertDialogContent>
-            </AlertDialog>
-          )}
-          {onEdit && (
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon-sm"
-              disabled={!canWrite}
-              aria-label={`Edit ${profile.name}`}
-              title={writeTitle(`Edit ${profile.name}`)}
-              className={writeBtnClass}
-              onClick={onEdit}
-            >
-              <PencilIcon />
-            </Button>
-          )}
-          {onDelete && (
-            <AlertDialog>
-              <AlertDialogTrigger asChild>
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="icon-sm"
-                  disabled={!canWrite || deleting}
-                  aria-label={`Delete ${profile.name}`}
-                  title={writeTitle(`Delete ${profile.name}`)}
-                  className={cn("text-destructive", writeBtnClass)}
-                >
-                  {deleting ? <Spinner /> : <Trash2Icon />}
-                </Button>
-              </AlertDialogTrigger>
-              <AlertDialogContent>
-                <AlertDialogHeader>
-                  <AlertDialogTitle>Delete {profile.name}?</AlertDialogTitle>
-                  <AlertDialogDescription>
-                    Escalation paths referencing this profile will stop using it until reassigned or switched to the default profile.
-                  </AlertDialogDescription>
-                </AlertDialogHeader>
-                <AlertDialogFooter>
-                  <AlertDialogCancel>Cancel</AlertDialogCancel>
-                  <AlertDialogAction onClick={onDelete}>Delete profile</AlertDialogAction>
-                </AlertDialogFooter>
-              </AlertDialogContent>
-            </AlertDialog>
-          )}
-        </div>
+        {testResult && (
+          <div
+            role="status"
+            className={cn(
+              "flex items-start gap-2 rounded-md border px-3 py-2 text-xs",
+              testResult.ok
+                ? "border-ok/30 bg-ok/5 text-foreground"
+                : "border-critical/30 bg-critical/5 text-critical",
+            )}
+          >
+            {testResult.ok ? (
+              <CheckCircle2Icon className="mt-px size-3.5 shrink-0 text-ok" aria-hidden="true" />
+            ) : (
+              <AlertCircleIcon className="mt-px size-3.5 shrink-0 text-critical" aria-hidden="true" />
+            )}
+            {testResult.ok ? (
+              <>
+                <span className="font-medium">Connection ok</span>
+                <span className="text-muted-foreground">
+                  {testResult.ready ? "Ready" : "Not ready"}
+                  {testResult.version ? ` · v${testResult.version}` : ""}
+                  {` · ${testResult.latency_ms} ms`}
+                  {testResult.instance_id ? ` · ${testResult.instance_id}` : ""}
+                </span>
+              </>
+            ) : (
+              <span>{testResult.error || `Connection failed (${testResult.latency_ms} ms)`}</span>
+            )}
+          </div>
+        )}
       </div>
 
-      {testResult && (
-        <div
-          role="status"
-          className={cn(
-            "flex flex-wrap items-center gap-x-3 gap-y-1 rounded-md border px-3 py-2 text-xs",
-            testResult.ok
-              ? "border-ok/30 bg-ok/5 text-foreground"
-              : "border-critical/30 bg-critical/5 text-critical",
+      {(saved.length > 0 || hasAccessActions) && (
+        <div className="flex flex-wrap items-center justify-between gap-x-6 gap-y-2 border-t bg-muted/30 py-2 pr-3 pl-5">
+          {saved.length > 0 && (
+            <ul className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-muted-foreground">
+              {saved.map((label) => (
+                <li key={label} className="flex items-center gap-1.5">
+                  <CheckIcon className="size-3.5 text-ok" aria-hidden="true" />
+                  {label}
+                </li>
+              ))}
+            </ul>
           )}
-        >
-          {testResult.ok ? (
-            <CheckCircle2Icon className="size-3.5 shrink-0 text-ok" aria-hidden="true" />
-          ) : (
-            <AlertCircleIcon className="size-3.5 shrink-0 text-critical" aria-hidden="true" />
-          )}
-          {testResult.ok ? (
-            <>
-              <span className="font-medium">Connection ok</span>
-              <span className="text-muted-foreground">
-                {testResult.ready ? "Ready" : "Not ready"}
-                {testResult.version ? ` · v${testResult.version}` : ""}
-                {` · ${testResult.latency_ms} ms`}
-                {testResult.instance_id ? ` · ${testResult.instance_id}` : ""}
-              </span>
-            </>
-          ) : (
-            <span>{testResult.error || `Connection failed (${testResult.latency_ms} ms)`}</span>
-          )}
+          <div className="-ml-2.5 flex flex-wrap items-center gap-1 @xl:ml-auto">
+            {onPair && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                disabled={!canWrite}
+                title={writeTitle()}
+                className={writeBtnClass}
+                onClick={onPair}
+              >
+                <KeyRoundIcon data-icon="inline-start" />
+                Pair with code
+              </Button>
+            )}
+            {profile.auth_mode === "OAuth2AuthCode" && onStartOAuth && (
+              <Button
+                type="button"
+                variant={needsOAuth ? "outline" : "ghost"}
+                size="sm"
+                disabled={!canWrite || oauthStarting}
+                title={writeTitle()}
+                className={writeBtnClass}
+                onClick={onStartOAuth}
+              >
+                {oauthStarting ? <Spinner data-icon="inline-start" /> : <ExternalLinkIcon data-icon="inline-start" />}
+                {profile.oauth_connected ? "Reconnect OAuth" : "Connect with OAuth"}
+              </Button>
+            )}
+            {profile.auth_mode === "OAuth2AuthCode" && profile.oauth_connected && onDisconnectOAuth && (
+              <AlertDialog>
+                <AlertDialogTrigger asChild>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    disabled={!canWrite || oauthDisconnecting}
+                    title={writeTitle("Disconnect")}
+                    className={writeBtnClass}
+                  >
+                    {oauthDisconnecting ? <Spinner data-icon="inline-start" /> : <UnlinkIcon data-icon="inline-start" />}
+                    Disconnect
+                  </Button>
+                </AlertDialogTrigger>
+                <AlertDialogContent>
+                  <AlertDialogHeader>
+                    <AlertDialogTitle>Disconnect OAuth for {profile.name}?</AlertDialogTitle>
+                    <AlertDialogDescription>
+                      Stored OAuth tokens for this profile will be removed. You will need to connect again before running AI requests.
+                    </AlertDialogDescription>
+                  </AlertDialogHeader>
+                  <AlertDialogFooter>
+                    <AlertDialogCancel>Cancel</AlertDialogCancel>
+                    <AlertDialogAction onClick={onDisconnectOAuth}>Disconnect</AlertDialogAction>
+                  </AlertDialogFooter>
+                </AlertDialogContent>
+              </AlertDialog>
+            )}
+          </div>
         </div>
       )}
     </li>
@@ -570,28 +622,26 @@ export function AiProfilesList({
     );
   }
   return (
-    <Panel className="overflow-hidden">
-      <ul className="divide-y">
-        {profiles.map((profile) => (
-          <AiProfileRow
-            key={profile.id}
-            profile={profile}
-            canWrite={canWrite}
-            testResult={testResults[profile.id]}
-            testing={testingId === profile.id}
-            oauthStarting={oauthStartingId === profile.id}
-            oauthDisconnecting={oauthDisconnectingId === profile.id}
-            deleting={deletingId === profile.id}
-            onTest={onTest ? () => onTest(profile) : undefined}
-            onPair={onPair ? () => onPair(profile) : undefined}
-            onStartOAuth={onStartOAuth ? () => onStartOAuth(profile) : undefined}
-            onDisconnectOAuth={onDisconnectOAuth ? () => onDisconnectOAuth(profile) : undefined}
-            onEdit={onEdit ? () => onEdit(profile) : undefined}
-            onDelete={onDelete ? () => onDelete(profile) : undefined}
-          />
-        ))}
-      </ul>
-    </Panel>
+    <ul className="flex flex-col gap-4">
+      {profiles.map((profile) => (
+        <AiProfileRow
+          key={profile.id}
+          profile={profile}
+          canWrite={canWrite}
+          testResult={testResults[profile.id]}
+          testing={testingId === profile.id}
+          oauthStarting={oauthStartingId === profile.id}
+          oauthDisconnecting={oauthDisconnectingId === profile.id}
+          deleting={deletingId === profile.id}
+          onTest={onTest ? () => onTest(profile) : undefined}
+          onPair={onPair ? () => onPair(profile) : undefined}
+          onStartOAuth={onStartOAuth ? () => onStartOAuth(profile) : undefined}
+          onDisconnectOAuth={onDisconnectOAuth ? () => onDisconnectOAuth(profile) : undefined}
+          onEdit={onEdit ? () => onEdit(profile) : undefined}
+          onDelete={onDelete ? () => onDelete(profile) : undefined}
+        />
+      ))}
+    </ul>
   );
 }
 
@@ -690,8 +740,11 @@ function AiProfileDialog({
 
   const createProfile = useCreateAiProfile();
   const updateProfile = useUpdateAiProfile();
-  const agentsQuery = useAiProfileAgents(open && editing ? editing.id : null);
+  const discoveryProfileId = open && editing ? editing.id : null;
+  const agentsQuery = useAiProfileAgents(discoveryProfileId);
+  const modelsQuery = useAiProfileModels(discoveryProfileId);
   const agents = agentsQuery.data?.agents ?? [];
+  const models = modelsQuery.data?.models ?? [];
 
   const patch = (partial: Partial<AiProfileDraft>) => setDraft((prev) => ({ ...prev, ...partial }));
   const errors = validateDraft(draft);
@@ -1080,38 +1133,27 @@ function AiProfileDialog({
               <div className="flex flex-col gap-4 border-t pt-5">
                 <h3 className="text-sm font-medium">Agent &amp; policy</h3>
                 <div className="grid gap-4 sm:grid-cols-2">
-                  <div className="flex flex-col gap-2">
-                    <TextField
-                      id="ai-profile-default-agent"
-                      label="Default agent"
-                      mono
-                      placeholder="build"
-                      value={draft.default_agent}
-                      onChange={(default_agent) => patch({ default_agent })}
-                    />
-                    {editing && agents.length > 0 && (
-                      <Picker
-                        aria-label="Pick discovered OpenCode agent"
-                        size="sm"
-                        value={agents.some((a) => a.id === draft.default_agent) ? draft.default_agent : ""}
-                        none="Select from server agents…"
-                        options={agents.map((a) => ({
-                          value: a.id,
-                          label: a.name ? `${a.name} (${a.id})` : a.id,
-                        }))}
-                        onChange={(value) => {
-                          if (value) patch({ default_agent: value });
-                        }}
-                      />
-                    )}
-                  </div>
-                  <TextField
+                  <OpenCodeAgentField
+                    id="ai-profile-default-agent"
+                    label="Default agent"
+                    placeholder="build"
+                    value={draft.default_agent}
+                    onChange={(default_agent) => patch({ default_agent })}
+                    agents={agents}
+                    loading={agentsQuery.isLoading}
+                    loadError={agentsQuery.isError}
+                    hasProfile={Boolean(editing)}
+                  />
+                  <OpenCodeModelField
                     id="ai-profile-default-model"
                     label="Default model"
-                    mono
                     placeholder="provider/model"
                     value={draft.default_model}
                     onChange={(default_model) => patch({ default_model })}
+                    models={models}
+                    loading={modelsQuery.isLoading}
+                    loadError={modelsQuery.isError}
+                    hasProfile={Boolean(editing)}
                   />
                 </div>
 

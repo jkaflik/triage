@@ -12,6 +12,7 @@ import type {
   AiOAuthStartResult,
   AiPendingApproval,
   AiProfileAgentsOutput,
+  AiProfileModelsOutput,
   AiProfilePairResult,
   AiProfileTestResult,
   AiProfileUpsertInput,
@@ -67,6 +68,7 @@ export const keys = {
   clickHouseSchema: (sourceId: string, database = "") => ["clickhouse-schema", sourceId, database] as const,
   aiProfiles: ["ai-profiles"] as const,
   aiProfileAgents: (id: string) => ["ai-profile-agents", id] as const,
+  aiProfileModels: (id: string) => ["ai-profile-models", id] as const,
   incidentAiBrief: (id: string) => ["incident-ai-brief", id] as const,
   incidentAiSession: (id: string) => ["incident-ai-session", id] as const,
   incidentAiApprovals: (id: string) => ["incident-ai-approvals", id] as const,
@@ -779,6 +781,21 @@ export function useAiProfileAgents(profileId: string | null) {
     queryKey: keys.aiProfileAgents(trimmed),
     queryFn: () => client.query<AiProfileAgentsOutput>(`/api/ai/profiles/${encodeURIComponent(trimmed)}/agents`),
     enabled: canRead && !demo && Boolean(trimmed),
+    staleTime: 60_000,
+    retry: false,
+  });
+}
+
+/** Lists chat models exposed by an OpenCode profile. Disabled without `config:read`, profileId, or in demo mode. */
+export function useAiProfileModels(profileId: string | null) {
+  const { client, demo } = useApi();
+  const canRead = useCan("config:read");
+  const trimmed = profileId?.trim() ?? "";
+  return useQuery({
+    queryKey: keys.aiProfileModels(trimmed),
+    queryFn: () => client.query<AiProfileModelsOutput>(`/api/ai/profiles/${encodeURIComponent(trimmed)}/models`),
+    enabled: canRead && !demo && Boolean(trimmed),
+    staleTime: 60_000,
     retry: false,
   });
 }
@@ -926,6 +943,7 @@ export function useUpdateAiProfile() {
       refresh: ["ai-profiles"],
       onDone: (_output, input) => {
         void queryClient.invalidateQueries({ queryKey: keys.aiProfileAgents(input.id) });
+        void queryClient.invalidateQueries({ queryKey: keys.aiProfileModels(input.id) });
       },
     },
   );
@@ -939,6 +957,7 @@ export function useDeleteAiProfile() {
       refresh: ["ai-profiles"],
       onDone: (_output, id) => {
         void queryClient.removeQueries({ queryKey: keys.aiProfileAgents(id) });
+        void queryClient.removeQueries({ queryKey: keys.aiProfileModels(id) });
       },
     },
   );
@@ -952,6 +971,7 @@ export function usePairAiProfile() {
       refresh: ["ai-profiles"],
       onDone: (_output, input) => {
         void queryClient.invalidateQueries({ queryKey: keys.aiProfileAgents(input.id) });
+        void queryClient.invalidateQueries({ queryKey: keys.aiProfileModels(input.id) });
       },
     },
   );
@@ -981,6 +1001,7 @@ export function useDisconnectAiProfileOAuth() {
       refresh: ["ai-profiles"],
       onDone: (_output, id) => {
         void queryClient.invalidateQueries({ queryKey: keys.aiProfileAgents(id) });
+        void queryClient.invalidateQueries({ queryKey: keys.aiProfileModels(id) });
       },
     },
   );

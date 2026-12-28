@@ -8,6 +8,7 @@ import {
   normalizeAiConfigForSave,
   PathAiBadge,
   PathAiConfigSection,
+  resolveEffectiveAiProfile,
 } from "./paths";
 
 const smsStep: EscalationStep = {
@@ -152,5 +153,28 @@ describe("escalation path ai_config", () => {
     expect(html).toContain("Runbook / prompt instructions");
     expect(html).toContain("Double opt-in");
     expect(html).toContain("Check upstream latency first.");
+  });
+
+  it("resolves effective AI profile identically to backend (enabled only, default then first enabled)", () => {
+    const disabledDefault: AiProfileView = { ...aiProfile, id: "disabled-def", is_default: true, enabled: false };
+    const firstEnabled: AiProfileView = { ...aiProfile, id: "enabled-1", is_default: false, enabled: true };
+    const secondEnabled: AiProfileView = { ...aiProfile, id: "enabled-2", is_default: false, enabled: true };
+    const enabledDefault: AiProfileView = { ...aiProfile, id: "enabled-def", is_default: true, enabled: true };
+
+    expect(resolveEffectiveAiProfile([disabledDefault, firstEnabled, secondEnabled], null)?.id).toBe("enabled-1");
+    expect(resolveEffectiveAiProfile([disabledDefault, firstEnabled, enabledDefault], null)?.id).toBe("enabled-def");
+    expect(resolveEffectiveAiProfile([disabledDefault, firstEnabled], "disabled-def")).toBeUndefined();
+    expect(resolveEffectiveAiProfile([disabledDefault, firstEnabled], " enabled-1 ")).toBeUndefined();
+    expect(resolveEffectiveAiProfile([disabledDefault, firstEnabled], "   ")).toBeUndefined();
+    expect(resolveEffectiveAiProfile([disabledDefault, firstEnabled], "enabled-1")?.id).toBe("enabled-1");
+
+    const disabledExplicitHtml = renderToStaticMarkup(
+      <PathAiConfigSection
+        config={{ ...enabledAiConfig, ai_profile_id: "disabled-def" }}
+        profiles={[disabledDefault, firstEnabled]}
+        onChange={() => {}}
+      />,
+    );
+    expect(disabledExplicitHtml).toContain("Selected profile is disabled or unavailable.");
   });
 });
