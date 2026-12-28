@@ -1,6 +1,29 @@
 namespace triage.server
 
 @derive(Eq, Show)
+pub struct AiBootstrapConfig {
+    pub enabled: bool = false,
+    pub profile_name: str = "Default OpenCode",
+    pub base_url: str = "",
+    pub auth_mode: str = "none",
+    pub auth_secret: str = "",
+    pub oauth_issuer_url: str = "",
+    pub oauth_authorization_endpoint: str = "",
+    pub oauth_token_endpoint: str = "",
+    pub oauth_client_id: str = "",
+    pub oauth_client_secret: str = "",
+    pub oauth_scopes: str = "openid profile email offline_access",
+    pub oauth_audience: str = "",
+    pub oauth_token_source: str = "access_token",
+    pub default_agent: str = "",
+    pub default_model: str = "",
+    pub location_directory: str = "",
+    pub permission_policy: str = "read_only",
+    pub allow_media_evidence: bool = false,
+    pub timeout_ms: u64 = 30_000u64,
+}
+
+@derive(Eq, Show)
 pub struct RuntimeConfig {
     pub db_path: str,
     pub public_base_url: str = "http://localhost:8080",
@@ -22,6 +45,8 @@ pub struct RuntimeConfig {
     pub mqtt_allowed_hosts: Vec<str> = [],
     pub frigate_allowed_hosts: Vec<str> = [],
     pub prometheus_allowed_hosts: Vec<str> = [],
+    pub ai_allowed_hosts: Vec<str> = [],
+    pub ai_bootstrap: AiBootstrapConfig = AiBootstrapConfig {},
     pub default_correlation_window_ms: i64 = 900_000,
     pub enable_stream_pipe: bool = false,
     pub simulate_push_failure: bool = false,
@@ -96,12 +121,76 @@ pub linear struct Runtime {
     pub piped_conns: Set<http.ConnId>,
     pub blocked_pipe_conns: Set<http.ConnId>,
     pub pending_sse: Vec<LiveEvent>,
+    pub pending_auto_briefs: Vec<str>,
+    pub ai_briefs_in_flight: u64 = 0u64,
+    pub ai_worker_in_flight: u64 = 0u64,
+    pub ai_control_in_flight: u64 = 0u64,
+    pub active_ai_work_ids: Set<str>,
+    pub in_flight_ai_incidents: Map<str, (str, i64)>,
+    pub active_idem_leases: Map<str, str>,
+    pub oauth_refresh_in_flight: Map<str, (str, i64)>,
     pub recent_dispatches: Vec<DispatchedNotification>,
     pub callback_log: Vec<triage.core.SourceCallback>,
 }
 
+priv fn bootstrap_env_ai_profile(mut store: triage.store.Store, boot: AiBootstrapConfig) needs { std.sys.Fs } {
+    if !boot.enabled || boot.base_url.trim().is_empty() {
+        return
+    }
+    let existing = try { store.list_ai_profiles()? } catch {
+        triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => return,
+    }
+    if !existing.is_empty() {
+        return
+    }
+    let mode = triage.core.ai_auth_mode_from_str(boot.auth_mode) ?? .None
+    let tok_src = triage.core.ai_oauth_token_source_from_str(boot.oauth_token_source) ?? .AccessToken
+    let policy = triage.core.ai_permission_policy_from_str(boot.permission_policy) ?? .ReadOnly
+    let auth_status: triage.core.AiAuthStatus = if mode == .OAuth2AuthCode { .PendingOAuth } else { .Ready }
+    let timeout = if boot.timeout_ms < 1_000u64 {
+        1_000u64
+    } else if boot.timeout_ms > 300_000u64 {
+        300_000u64
+    } else {
+        boot.timeout_ms
+    }
+    let prof = triage.core.AiProfile {
+        id: "env-default",
+        name: if boot.profile_name.trim().is_empty() { "Default OpenCode" } else { boot.profile_name.trim() },
+        is_default: true,
+        enabled: true,
+        base_url: boot.base_url.trim(),
+        auth_mode: mode,
+        auth_secret: boot.auth_secret.clone(),
+        oauth_config: triage.core.AiOAuthConfig {
+            issuer_url: boot.oauth_issuer_url.trim(),
+            authorization_endpoint: boot.oauth_authorization_endpoint.trim(),
+            token_endpoint: boot.oauth_token_endpoint.trim(),
+            client_id: boot.oauth_client_id.trim(),
+            client_secret: boot.oauth_client_secret.clone(),
+            scopes: boot.oauth_scopes.trim(),
+            audience: boot.oauth_audience.trim(),
+            token_source: tok_src,
+        },
+        extra_headers: Map.new(),
+        auth_status,
+        default_agent: boot.default_agent.trim(),
+        default_model: boot.default_model.trim(),
+        location_directory: boot.location_directory.trim(),
+        allow_media_evidence: boot.allow_media_evidence,
+        permission_policy: policy,
+        timeout_ms: timeout,
+        created_at_ms: 0,
+        updated_at_ms: 0,
+    }
+    let _ = try { store.upsert_ai_profile(prof)?; true } catch {
+        triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => false,
+    }
+}
+
 pub fn Runtime.open(config: RuntimeConfig) -> Runtime needs { std.sys.Fs } fails { triage.store.Error } {
     let store = triage.store.Store.open(config.db_path)?
+    bootstrap_env_ai_profile(mut store, config.ai_bootstrap)
     let rt = Runtime {
         store,
         config: config.clone(),
@@ -124,6 +213,14 @@ pub fn Runtime.open(config: RuntimeConfig) -> Runtime needs { std.sys.Fs } fails
         piped_conns: Set.new(),
         blocked_pipe_conns: Set.new(),
         pending_sse: [],
+        pending_auto_briefs: [],
+        ai_briefs_in_flight: 0u64,
+        ai_worker_in_flight: 0u64,
+        ai_control_in_flight: 0u64,
+        active_ai_work_ids: Set.new(),
+        in_flight_ai_incidents: Map.new(),
+        active_idem_leases: Map.new(),
+        oauth_refresh_in_flight: Map.new(),
         recent_dispatches: [],
         callback_log: [],
     }
@@ -131,7 +228,7 @@ pub fn Runtime.open(config: RuntimeConfig) -> Runtime needs { std.sys.Fs } fails
 }
 
 pub fn Runtime.close(move rt: Runtime) needs { std.sys.Fs } {
-    let Runtime { store, config: _, metrics: m, seq: _, last_heartbeat_ms: _, last_sse_keepalive_ms: _, mqtt_connected: _, mqtt_session_id: _, mqtt_config_gen: _, mqtt_config_dirty: _, monitors_config_dirty: _, monitors_config_ver: _, active_mqtt_broker: _, active_mqtt_topic_prefix: _, discover_in_flight: _, frigate_available: _, frigate_session_profile: _, pending_mqtt_acks: _, piped_conns: _, blocked_pipe_conns: _, pending_sse: _, recent_dispatches: _, callback_log: _ } = rt
+    let Runtime { store, config: _, metrics: m, seq: _, last_heartbeat_ms: _, last_sse_keepalive_ms: _, mqtt_connected: _, mqtt_session_id: _, mqtt_config_gen: _, mqtt_config_dirty: _, monitors_config_dirty: _, monitors_config_ver: _, active_mqtt_broker: _, active_mqtt_topic_prefix: _, discover_in_flight: _, frigate_available: _, frigate_session_profile: _, pending_mqtt_acks: _, piped_conns: _, blocked_pipe_conns: _, pending_sse: _, pending_auto_briefs: _, ai_briefs_in_flight: _, ai_worker_in_flight: _, ai_control_in_flight: _, active_ai_work_ids: _, in_flight_ai_incidents: _, active_idem_leases: _, oauth_refresh_in_flight: _, recent_dispatches: _, callback_log: _ } = rt
     triage.store.Store.close(move store)
     ServerMetrics.close(move m)
 }
@@ -301,6 +398,9 @@ pub fn Runtime.ingest_signal(
             if outcome.callback is .Some(cb_kind) {
                 rt.record_source_callback(updated_inc, cb_kind, "source:${sig.source_type}", "")
             }
+            if upgraded_escalation && !updated_inc.status.is_terminal() {
+                rt.maybe_enqueue_auto_brief(updated_inc)
+            }
             rt.queue_sse("incident.updated", std.json.encode(updated_inc), now_ms)
             return .Updated(updated_inc)
         }
@@ -342,9 +442,44 @@ pub fn Runtime.ingest_signal(
     rt.metrics.incidents_created.inc()
     if !inc.status.is_terminal() {
         rt.metrics.active_incidents.inc()
+        rt.maybe_enqueue_auto_brief(inc)
     }
     rt.queue_sse("incident.created", std.json.encode(inc), now_ms)
     .Created(inc)
+}
+
+/// Queues an incident for asynchronous AI First-Responder Brief generation if its EscalationPath
+/// explicitly enables `auto_investigate`. Never blocks or delays signal ingestion or step-0 paging.
+pub fn Runtime.maybe_enqueue_auto_brief(mut rt: Runtime, inc: triage.core.Incident) needs { std.sys.Fs } {
+    if resolve_incident_ai_for_auto(mut rt, inc.clone()) is .None {
+        return
+    }
+    if !rt.pending_auto_briefs.contains(inc.id) && rt.pending_auto_briefs.len() < 64u64 {
+        rt.pending_auto_briefs.push(inc.id.clone())
+    }
+}
+
+/// Drains up to `max_count` queued auto-brief jobs in fail-open mode (after due escalations).
+/// Uses the same prepare -> outbound HTTP outside-lock -> commit helpers as the ticker's
+/// off-mutex path so tests exercise the exact production pipeline.
+pub fn Runtime.run_pending_auto_briefs(
+    mut rt: Runtime,
+    max_count: u64,
+    now_ms: i64,
+) -> u64 needs { std.sys.Fs, http.Client } {
+    let executed: u64 = 0u64
+    loop {
+        if executed >= max_count || rt.pending_auto_briefs.is_empty() {
+            break ()
+        }
+        let .Some(job) = aio_prepare_next_auto_brief(mut rt, now_ms) else {
+            break ()
+        }
+        let outcome = aio_execute_prompt_job(job.clone())
+        aio_commit_auto_brief(mut rt, job, outcome, now_ms)
+        executed = executed + 1u64
+    }
+    executed
 }
 
 pub fn Runtime.record_source_callback(

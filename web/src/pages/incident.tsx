@@ -6,6 +6,8 @@ import { Link } from "wouter";
 import { ACTOR_TOKEN, ActorMention, interpolateActor } from "@/components/actor";
 import { Countdown, EscalationLadder, escalationState, useStepSummary } from "@/components/escalation";
 import { ActivityIndicator, SeverityLabel, StatusBadge, TestBadge, TimeAgo } from "@/components/incident-badges";
+import { IncidentAiBrief } from "@/components/incident-ai-brief";
+import { IncidentAiCopilot } from "@/components/incident-ai-copilot";
 import { IncidentCameraMedia } from "@/components/incident-camera-media";
 import { IncidentClickHouseCard } from "@/components/incident-clickhouse-card";
 import { IncidentPromqlCard } from "@/components/incident-promql-card";
@@ -524,6 +526,7 @@ function IncidentView({ detail }: { detail: IncidentDetail }) {
         )}
       </header>
       <ResponsePanel detail={detail} />
+      <IncidentAiBrief incident={incident} />
       <div className="grid items-start gap-x-10 gap-y-8 lg:grid-cols-[minmax(0,1fr)_21rem]">
         <div className="flex min-w-0 flex-col gap-8">
           {showCamera && <IncidentCameraMedia incident={incident} />}
@@ -532,6 +535,7 @@ function IncidentView({ detail }: { detail: IncidentDetail }) {
           <Loaded query={timeline}>
             {(events) => <Timeline events={events} attempts={detail.delivery_attempts} composer={<NoteComposer incidentId={incident.id} />} />}
           </Loaded>
+          <IncidentAiCopilot incident={incident} />
         </div>
         <aside className="flex flex-col gap-4">
           <SideSection

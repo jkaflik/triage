@@ -1,0 +1,1381 @@
+namespace triage.server
+
+// Native OpenCode V2 HTTP + SSE client over Blood's `http.Client` and `http.HttpStream`.
+// Connects directly without a sidecar per the repository's explicit BYO OpenCode TLS exception.
+// Never logs or includes auth tokens, Basic credentials, or response bodies in error messages.
+
+@derive(Eq, Show)
+pub struct OpenCodeRequestAuth {
+    pub bearer_token: str = "",
+    pub basic_username: str = "",
+    pub basic_password: str = "",
+    pub extra_headers: Map<str, str> = Map.new(),
+}
+
+@derive(Eq, Show)
+pub struct OpenCodeClientConfig {
+    pub base_url: str,
+    pub auth: OpenCodeRequestAuth = OpenCodeRequestAuth {},
+    pub timeout_ms: u64 = 30_000u64,
+    pub location_directory: str = "",
+}
+
+@derive(Eq, Show)
+pub enum OpenCodeError {
+    InvalidConfig(str),
+    Network(str),
+    Unauthorized(str),
+    Forbidden(str),
+    NotFound(str),
+    Timeout(str),
+    HttpError(u16, str),
+    InvalidResponse(str),
+}
+
+pub fn OpenCodeError.describe(e: OpenCodeError) -> str {
+    match e {
+        .InvalidConfig(msg) => "invalid config: ${msg}",
+        .Network(msg) => "network error: ${msg}",
+        .Unauthorized(msg) => "unauthorized: ${msg}",
+        .Forbidden(msg) => "forbidden: ${msg}",
+        .NotFound(msg) => "not found: ${msg}",
+        .Timeout(msg) => "timeout: ${msg}",
+        .HttpError(status, msg) => "HTTP ${status}: ${msg}",
+        .InvalidResponse(msg) => "invalid response: ${msg}",
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct OpenCodeServerInfo {
+    pub version: str = "",
+    pub instance_id: str = "",
+    pub ready: bool = true,
+    pub raw_json: str = "",
+}
+
+@derive(Eq, Show, std.Json)
+pub struct OpenCodePairingResult {
+    pub token: str = "",
+    pub token_type: str = "Bearer",
+    pub raw_json: str = "",
+}
+
+@derive(Eq, Show, std.Json)
+pub struct OpenCodeAgentInfo {
+    pub id: str = "",
+    pub name: str = "",
+    pub description: str = "",
+    pub mode: str = "",
+}
+
+@derive(Eq, Show, std.Json)
+pub struct OpenCodeSessionInfo {
+    pub id: str = "",
+    pub title: str = "",
+    pub status: str = "",
+    pub directory: str = "",
+}
+
+@derive(Eq, Show, std.Json)
+pub struct OpenCodePermissionRule {
+    pub action: str,
+    pub resource: str = "*",
+    pub effect: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct OpenCodeModelRef {
+    pub providerID: str,
+    pub id: str,
+    pub variant: str = "",
+}
+
+/// Parses an OpenCode V2 model reference `"provider/model"` or `"provider/model#variant"`.
+/// Returns `.None` when the value does not include a `provider/model` pair.
+pub fn opencode_parse_model_ref(raw: str) -> Option<OpenCodeModelRef> {
+    let clean = raw.trim()
+    let slash = try { clean.find("/")? } catch {
+        NotFound => return .None,
+    }
+    if slash == 0u64 || slash + 1u64 >= clean.len() {
+        return .None
+    }
+    let provider = clean[0..slash].trim().clone()
+    let rest = clean[slash + 1u64..clean.len()].clone()
+    if provider.is_empty() {
+        return .None
+    }
+    let model_id = rest.clone()
+    let variant = ""
+    let hash: Option<u64> = try { .Some(rest.find("#")?) } catch {
+        NotFound => .None,
+    }
+    match hash {
+        .Some(idx) => {
+            model_id = rest[0..idx].trim().clone()
+            variant = rest[idx + 1u64..rest.len()].trim().clone()
+        },
+        .None => {},
+    }
+    if model_id.is_empty() {
+        return .None
+    }
+    .Some(OpenCodeModelRef {
+        providerID: provider,
+        id: model_id,
+        variant,
+    })
+}
+
+@derive(Eq, Show, std.Json)
+pub struct OpenCodeAttachment {
+    pub mime_type: str,
+    pub filename: str = "",
+    pub data_base64: str = "",
+    pub url: str = "",
+}
+
+@derive(Eq, Show, std.Json)
+pub struct OpenCodePromptRequest {
+    pub text: str,
+    pub agent: str = "",
+    pub model: str = "",
+    pub attachments: Vec<OpenCodeAttachment> = [],
+}
+
+@derive(Eq, Show, std.Json)
+pub struct OpenCodePromptAck {
+    pub accepted: bool = true,
+    pub message_id: str = "",
+    pub text: str = "",
+    pub raw_json: str = "",
+}
+
+@derive(Eq, Show, std.Json)
+pub struct OpenCodeMessage {
+    pub id: str = "",
+    pub role: str = "",
+    pub text: str = "",
+    pub created_at_ms: i64 = 0,
+    pub raw_json: str = "",
+}
+
+@derive(Eq, Show, std.Json)
+pub struct OpenCodePendingPermission {
+    pub id: str = "",
+    pub session_id: str = "",
+    pub permission: str = "",
+    pub title: str = "",
+    pub detail_json: str = "{}",
+}
+
+@derive(Eq, Show, std.Json)
+pub struct OpenCodePendingForm {
+    pub id: str = "",
+    pub session_id: str = "",
+    pub title: str = "",
+    pub detail_json: str = "{}",
+}
+
+@derive(Eq, Show, std.Json)
+pub struct OpenCodeStreamEvent {
+    pub event_type: str = "",
+    pub session_id: str = "",
+    pub delta_text: str = "",
+    pub status: str = "",
+    pub request_id: str = "",
+    pub title: str = "",
+    pub detail_json: str = "{}",
+    pub raw_data: str = "",
+}
+
+/// Encodes UTF-8 text as standard RFC 4648 Base64 (with `=` padding) for HTTP Basic auth.
+pub fn base64_encode_std(input: str) -> str {
+    base64_standard_encode(std.bytes.of_str(input))
+}
+
+priv fn oc_trim_trailing_slash(s: str) -> str {
+    let t = s.trim()
+    loop (end: u64 = t.len()) {
+        if end > 1u64 && t.byte(end - 1u64) == 47u8 {
+            continue(end - 1u64)
+        }
+        break t[0..end].clone()
+    }
+}
+
+priv fn oc_has_ws_or_ctrl(s: str) -> bool {
+    for ch in s.chars() {
+        if ch <= 32u32 || ch == 127u32 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn oc_validate_base_url(base_url: str) -> str fails { OpenCodeError } {
+    let clean = oc_trim_trailing_slash(base_url)
+    if clean.is_empty() {
+        fail .InvalidConfig("base_url must not be empty")
+    }
+    if oc_has_ws_or_ctrl(clean) {
+        fail .InvalidConfig("base_url contains whitespace or control characters")
+    }
+    let lower = ascii_lower(clean)
+    let rest = if lower.starts_with("https://") {
+        clean[8..clean.len()].clone()
+    } else if lower.starts_with("http://") {
+        clean[7..clean.len()].clone()
+    } else {
+        fail .InvalidConfig("base_url must use http:// or https://")
+    }
+    if rest.is_empty() || rest.starts_with("/") || rest.starts_with(".") || rest.starts_with("?") || rest.starts_with("#") {
+        fail .InvalidConfig("base_url must include a valid host")
+    }
+    clean
+}
+
+priv fn oc_encode_id(label: str, raw: str) -> str fails { OpenCodeError } {
+    let clean = raw.trim()
+    if clean.is_empty() {
+        fail .InvalidConfig("${label} must not be empty")
+    }
+    if has_control_chars(clean) {
+        fail .InvalidConfig("${label} contains control characters")
+    }
+    url_encode_param(clean)
+}
+
+priv fn oc_build_timeout(timeout_ms: u64) -> http.ClientTimeout {
+    let total = if timeout_ms == 0u64 { 30_000u64 } else { timeout_ms }
+    let connect = if total < 10_000u64 { total } else { 10_000u64 }
+    http.ClientTimeout {
+        connect_ms: connect,
+        headers_ms: total,
+        idle_ms: total,
+        total_ms: total,
+    }
+}
+
+priv fn oc_with_header(
+    move req: http.ClientRequest,
+    name: str,
+    value: str,
+    label: str,
+) -> http.ClientRequest fails { OpenCodeError } {
+    try {
+        http.ClientRequest.with_header(move req, name, value)?
+    } catch {
+        http.InvalidHeader.EmptyName
+            | http.InvalidHeader.BadNameByte { .. }
+            | http.InvalidHeader.BadValueByte { .. }
+            | http.InvalidHeader.EmptyBearerToken => fail .InvalidConfig("invalid ${label}"),
+    }
+}
+
+priv fn oc_with_bearer(
+    move req: http.ClientRequest,
+    token: str,
+) -> http.ClientRequest fails { OpenCodeError } {
+    try {
+        http.ClientRequest.with_bearer(move req, token)?
+    } catch {
+        http.InvalidHeader.EmptyName
+            | http.InvalidHeader.BadNameByte { .. }
+            | http.InvalidHeader.BadValueByte { .. }
+            | http.InvalidHeader.EmptyBearerToken => fail .InvalidConfig("invalid Authorization bearer token"),
+    }
+}
+
+priv fn oc_apply_extra_headers(
+    move req: http.ClientRequest,
+    extra_headers: Map<str, str>,
+) -> http.ClientRequest fails { OpenCodeError } {
+    let cur = move req
+    for entry in extra_headers.entries() {
+        if has_control_chars(entry.0) || has_control_chars(entry.1) {
+            fail .InvalidConfig("extra header contains control characters")
+        }
+        let name = entry.0.trim()
+        if name.is_empty() {
+            fail .InvalidConfig("extra header name must not be empty")
+        }
+        cur = oc_with_header(move cur, name, entry.1, "extra header")?
+    }
+    cur
+}
+
+priv fn oc_apply_headers(
+    move req: http.ClientRequest,
+    auth: OpenCodeRequestAuth,
+) -> http.ClientRequest fails { OpenCodeError } {
+    let cur = oc_apply_extra_headers(move req, auth.extra_headers)?
+    let bearer = auth.bearer_token.trim()
+    if !bearer.is_empty() {
+        if has_control_chars(bearer) {
+            fail .InvalidConfig("bearer token contains control characters")
+        }
+        return oc_with_bearer(move cur, bearer)?
+    }
+    if !auth.basic_username.is_empty() || !auth.basic_password.is_empty() {
+        if has_control_chars(auth.basic_username) || has_control_chars(auth.basic_password) {
+            fail .InvalidConfig("basic auth credentials contain control characters")
+        }
+        if auth.basic_username.contains(":") {
+            fail .InvalidConfig("basic auth username must not contain ':'")
+        }
+        let creds = "${auth.basic_username}:${auth.basic_password}"
+        let value = "Basic ${base64_encode_std(creds)}"
+        return oc_with_header(move cur, "Authorization", value, "Authorization basic header")?
+    }
+    cur
+}
+
+priv fn oc_map_status_error(status: u16, context: str) -> OpenCodeError {
+    let msg = if context.is_empty() {
+        "HTTP ${status}"
+    } else {
+        "${context} returned HTTP ${status}"
+    }
+    match status {
+        401u16 => .Unauthorized(msg),
+        403u16 => .Forbidden(msg),
+        404u16 => .NotFound(msg),
+        _ => .HttpError(status, msg),
+    }
+}
+
+priv fn oc_map_client_error(err: http.ClientError) -> OpenCodeError {
+    match err {
+        .Request { kind, .. } => match kind {
+            .InvalidUrl { detail } => .InvalidConfig("invalid URL: ${detail}"),
+            .InvalidHeader { .. } => .InvalidConfig("invalid HTTP header"),
+            .Timeout { phase } => {
+                let p = match phase {
+                    .Connect => "connect",
+                    .Header => "headers",
+                    .Idle => "idle",
+                    .Total => "total",
+                }
+                .Timeout("request timed out (${p})")
+            },
+            .Cancelled => .Network("request cancelled"),
+            .Insecure => .InvalidConfig("insecure http:// URL rejected by transport policy"),
+            .PrivateAddress { .. } => .Network("private address rejected by transport policy"),
+            .Downgrade { .. } => .Network("redirect protocol downgrade rejected"),
+            .BadRedirect { detail } => .Network("bad redirect: ${detail}"),
+            .TooManyRedirects { .. } => .Network("too many redirects"),
+            .Connect { detail } => .Network("connect failed: ${detail}"),
+            .Dns { detail, .. } => .Network("DNS lookup failed: ${detail}"),
+            .Tls { detail, .. } => .Network("TLS error: ${detail}"),
+            .Transport { detail } => .Network("transport error: ${detail}"),
+            .BodyRead { detail } => .Network("response body read failed: ${detail}"),
+        },
+        .Response { status, kind, .. } => match kind {
+            .Status => oc_map_status_error(status, ""),
+            .BodyTooLarge { seen, max } => .InvalidResponse("response body too large (${seen} > ${max})"),
+            .Decode { detail } => .InvalidResponse("response decode error: ${detail}"),
+            .Malformed { detail } => .InvalidResponse("malformed HTTP response: ${detail}"),
+        },
+    }
+}
+
+priv fn oc_exec_request(req: http.ClientRequest, context: str) -> http.ClientResponse needs { http.Client } fails { OpenCodeError } {
+    let resp = try {
+        http.Client.execute(req)?
+    } catch {
+        err => fail oc_map_client_error(err),
+    }
+    if !resp.is_ok() {
+        fail oc_map_status_error(resp.status, context)
+    }
+    resp
+}
+
+priv fn oc_parse_json_root(body_text: str) -> std.json.Value fails { OpenCodeError } {
+    if body_text.trim().is_empty() {
+        fail .InvalidResponse("empty JSON response")
+    }
+    try {
+        std.json.Value.parse(body_text)?
+    } catch {
+        std.json.Bad { .. } => fail .InvalidResponse("malformed JSON response"),
+    }
+}
+
+priv fn oc_unwrap_data(root: std.json.Value) -> std.json.Value {
+    if root.is_object() {
+        match root.get_view("data") {
+            .Some(d) => return d.to_owned(),
+            .None => return root.clone(),
+        }
+    }
+    root.clone()
+}
+
+priv fn oc_json_str(v: std.json.Value, key: str) -> str {
+    match v.get_view(key) {
+        .Some(f) => match f.as_str() {
+            .Some(s) => s,
+            .None => "",
+        },
+        .None => "",
+    }
+}
+
+priv fn oc_json_str_first2(v: std.json.Value, k1: str, k2: str) -> str {
+    let s1 = oc_json_str(v, k1)
+    if !s1.is_empty() {
+        return s1
+    }
+    oc_json_str(v, k2)
+}
+
+priv fn oc_json_str_first3(v: std.json.Value, k1: str, k2: str, k3: str) -> str {
+    let s1 = oc_json_str(v, k1)
+    if !s1.is_empty() {
+        return s1
+    }
+    let s2 = oc_json_str(v, k2)
+    if !s2.is_empty() {
+        return s2
+    }
+    oc_json_str(v, k3)
+}
+
+priv fn oc_json_bool_or(v: std.json.Value, key: str, fallback: bool) -> bool {
+    match v.get_view(key) {
+        .Some(f) => f.as_bool() ?? fallback,
+        .None => fallback,
+    }
+}
+
+priv fn oc_json_i64_or(v: std.json.Value, key: str, fallback: i64) -> i64 {
+    match v.get_view(key) {
+        .Some(f) => f.as_i64() ?? fallback,
+        .None => fallback,
+    }
+}
+
+priv fn oc_json_nested_str(v: std.json.Value, obj_key: str, field_key: str) -> str {
+    match v.get_view(obj_key) {
+        .Some(nested) => {
+            if nested.is_object() {
+                oc_json_str(nested, field_key)
+            } else {
+                ""
+            }
+        },
+        .None => "",
+    }
+}
+
+priv fn oc_json_nested_i64_or(v: std.json.Value, obj_key: str, field_key: str, fallback: i64) -> i64 {
+    match v.get_view(obj_key) {
+        .Some(nested) => {
+            if nested.is_object() {
+                oc_json_i64_or(nested, field_key, fallback)
+            } else {
+                fallback
+            }
+        },
+        .None => fallback,
+    }
+}
+
+priv fn oc_parse_status_value(v: std.json.Value, key: str) -> str {
+    match v.get_view(key) {
+        .Some(s) => match s.as_str() {
+            .Some(text) => text,
+            .None => {
+                if s.is_object() {
+                    oc_json_str_first2(s, "type", "status")
+                } else {
+                    ""
+                }
+            },
+        },
+        .None => "",
+    }
+}
+
+priv fn oc_extract_list(v: std.json.Value, k1: str, k2: str, k3: str) -> std.json.Value fails { OpenCodeError } {
+    if v.is_array() {
+        return v.clone()
+    }
+    if v.is_object() {
+        if !k1.is_empty() {
+            match v.get_view(k1) {
+                .Some(arr) => {
+                    if arr.is_array() {
+                        return arr.to_owned()
+                    }
+                },
+                .None => {},
+            }
+        }
+        if !k2.is_empty() {
+            match v.get_view(k2) {
+                .Some(arr) => {
+                    if arr.is_array() {
+                        return arr.to_owned()
+                    }
+                },
+                .None => {},
+            }
+        }
+        if !k3.is_empty() {
+            match v.get_view(k3) {
+                .Some(arr) => {
+                    if arr.is_array() {
+                        return arr.to_owned()
+                    }
+                },
+                .None => {},
+            }
+        }
+    }
+    fail .InvalidResponse("expected JSON array in response")
+}
+
+priv fn oc_append_text_block(mut out: str, text: str) {
+    if text.is_empty() {
+        return
+    }
+    if !out.is_empty() {
+        out.push("\n")
+    }
+    out.push(text)
+}
+
+priv fn oc_extract_array_text(v: std.json.Value, array_key: str, require_explicit_text_type: bool) -> Option<str> {
+    let .Some(arr) = v.get_view(array_key) else {
+        return .None
+    }
+    if !arr.is_array() {
+        return .None
+    }
+    let out = ""
+    let n = arr.len()
+    for i in 0..n {
+        match arr.at_view(i) {
+            .Some(part) => {
+                if part.is_object() {
+                    let part_type = oc_json_str(part, "type")
+                    let accepted = if require_explicit_text_type {
+                        part_type == "text"
+                    } else {
+                        part_type.is_empty() || part_type == "text"
+                    }
+                    if accepted {
+                        let t = oc_json_str(part, "text")
+                        oc_append_text_block(mut out, t)
+                    }
+                }
+            },
+            .None => {},
+        }
+    }
+    .Some(out)
+}
+
+priv fn oc_extract_message_text(v: std.json.Value) -> str {
+    let direct = oc_json_str(v, "text")
+    if !direct.is_empty() {
+        return direct
+    }
+    let from_info = oc_json_nested_str(v, "info", "text")
+    if !from_info.is_empty() {
+        return from_info
+    }
+    // Published OpenCode V2 schema: assistant content array with text-only items.
+    // Ignore reasoning/tool payloads and only concatenate explicit text blocks.
+    if oc_extract_array_text(v, "content", true) is .Some(content_text) {
+        if !content_text.is_empty() {
+            return content_text
+        }
+    }
+    if oc_extract_array_text(v, "parts", false) is .Some(parts_text) {
+        if !parts_text.is_empty() {
+            return parts_text
+        }
+    }
+    ""
+}
+
+priv fn oc_message_role(v: std.json.Value) -> str {
+    let role = oc_json_str(v, "role")
+    if !role.is_empty() {
+        return role
+    }
+    let v2_type = oc_json_str(v, "type")
+    if v2_type == "assistant" || v2_type == "user" || v2_type == "system" {
+        return v2_type
+    }
+    let nested = oc_json_nested_str(v, "info", "role")
+    if !nested.is_empty() {
+        return nested
+    }
+    oc_json_nested_str(v, "info", "type")
+}
+
+/// Extracts text ONLY from an object explicitly marked as an assistant message.
+/// Queued user prompt echoes never qualify.
+priv fn oc_extract_assistant_message_text(v: std.json.Value) -> str {
+    if !v.is_object() {
+        return ""
+    }
+    if oc_message_role(v) != "assistant" {
+        return ""
+    }
+    oc_extract_message_text(v)
+}
+
+priv fn oc_parse_session_info(root: std.json.Value, inner: std.json.Value) -> OpenCodeSessionInfo fails { OpenCodeError } {
+    if !inner.is_object() {
+        fail .InvalidResponse("expected JSON object for session")
+    }
+    let id = oc_json_str_first3(inner, "id", "sessionID", "session_id")
+    let title = oc_json_str(inner, "title")
+    let status = oc_parse_status_value(inner, "status")
+    let dir = oc_json_str(inner, "directory")
+    let dir = if dir.is_empty() { oc_json_nested_str(inner, "location", "directory") } else { dir }
+    let dir = if dir.is_empty() { oc_json_nested_str(root, "location", "directory") } else { dir }
+    OpenCodeSessionInfo {
+        id,
+        title,
+        status,
+        directory: dir,
+    }
+}
+
+priv fn oc_parse_messages(root: std.json.Value) -> Vec<OpenCodeMessage> fails { OpenCodeError } {
+    let payload = oc_unwrap_data(root)
+    let arr = oc_extract_list(payload, "messages", "items", "")?
+    let out: Vec<OpenCodeMessage> = []
+    let n = arr.len()
+    for i in 0..n {
+        match arr.at_view(i) {
+            .Some(item) => {
+                if item.is_object() {
+                    let id = oc_json_str_first2(item, "id", "messageID")
+                    let id = if id.is_empty() { oc_json_nested_str(item, "info", "id") } else { id }
+                    let role = oc_message_role(item)
+                    let text = oc_extract_message_text(item)
+                    let created_at_ms = oc_json_i64_or(item, "created_at_ms", oc_json_i64_or(item, "createdAtMs", oc_json_i64_or(item, "created_at", 0)))
+                    let created_at_ms = if created_at_ms == 0 { oc_json_nested_i64_or(item, "time", "created", 0) } else { created_at_ms }
+                    let created_at_ms = if created_at_ms == 0 {
+                        match item.get_view("info") {
+                            .Some(info) => {
+                                if info.is_object() {
+                                    oc_json_nested_i64_or(info, "time", "created", 0)
+                                } else {
+                                    0
+                                }
+                            },
+                            .None => 0,
+                        }
+                    } else {
+                        created_at_ms
+                    }
+                    out.push(OpenCodeMessage {
+                        id,
+                        role,
+                        text,
+                        created_at_ms,
+                        raw_json: "",
+                    })
+                }
+            },
+            .None => {},
+        }
+    }
+    out
+}
+
+priv fn oc_build_get_req(cfg: OpenCodeClientConfig, path: str) -> http.ClientRequest fails { OpenCodeError } {
+    let base = oc_validate_base_url(cfg.base_url)?
+    let req = http.ClientRequest.get("${base}${path}")
+        .with_timeout(oc_build_timeout(cfg.timeout_ms))
+    let req = oc_with_header(move req, "Accept", "application/json", "Accept header")?
+    oc_apply_headers(move req, cfg.auth)?
+}
+
+priv fn oc_build_delete_req(cfg: OpenCodeClientConfig, path: str) -> http.ClientRequest fails { OpenCodeError } {
+    let base = oc_validate_base_url(cfg.base_url)?
+    let req = http.ClientRequest.delete("${base}${path}")
+        .with_timeout(oc_build_timeout(cfg.timeout_ms))
+    let req = oc_with_header(move req, "Accept", "application/json", "Accept header")?
+    oc_apply_headers(move req, cfg.auth)?
+}
+
+priv fn oc_build_post_json_req(cfg: OpenCodeClientConfig, path: str, body_json: str) -> http.ClientRequest fails { OpenCodeError } {
+    let base = oc_validate_base_url(cfg.base_url)?
+    let req = http.ClientRequest.post("${base}${path}")
+        .with_json_body(body_json)
+        .with_timeout(oc_build_timeout(cfg.timeout_ms))
+    let req = oc_with_header(move req, "Accept", "application/json", "Accept header")?
+    oc_apply_headers(move req, cfg.auth)?
+}
+
+priv fn oc_build_post_empty_req(cfg: OpenCodeClientConfig, path: str) -> http.ClientRequest fails { OpenCodeError } {
+    let base = oc_validate_base_url(cfg.base_url)?
+    let req = http.ClientRequest.post("${base}${path}")
+        .with_timeout(oc_build_timeout(cfg.timeout_ms))
+    let req = oc_with_header(move req, "Accept", "application/json", "Accept header")?
+    oc_apply_headers(move req, cfg.auth)?
+}
+
+/// Fetches server info (`GET {base}/api/info`).
+pub fn opencode_get_info(cfg: OpenCodeClientConfig) -> OpenCodeServerInfo needs { http.Client } fails { OpenCodeError } {
+    let req = oc_build_get_req(cfg, "/api/info")?
+    let resp = oc_exec_request(req, "GET /api/info")?
+    let raw = std.text.from_utf8_lossy(resp.body)
+    let root = oc_parse_json_root(raw)?
+    let data = oc_unwrap_data(root)
+    if !data.is_object() {
+        fail .InvalidResponse("expected JSON object for server info")
+    }
+    OpenCodeServerInfo {
+        version: oc_json_str(data, "version"),
+        instance_id: oc_json_str_first3(data, "instance_id", "instanceId", "id"),
+        ready: oc_json_bool_or(data, "ready", oc_json_bool_or(data, "ok", true)),
+        raw_json: "",
+    }
+}
+
+/// Exchanges a one-time pairing code (`GET {base}/auth/connect/{code}`) for a bearer/session token.
+pub fn opencode_redeem_pairing_code(
+    base_url: str,
+    code: str,
+    extra_headers: Map<str, str>,
+    timeout_ms: u64,
+) -> OpenCodePairingResult needs { http.Client } fails { OpenCodeError } {
+    let base = oc_validate_base_url(base_url)?
+    let enc_code = oc_encode_id("pairing code", code)?
+    let req = http.ClientRequest.get("${base}/auth/connect/${enc_code}")
+        .with_timeout(oc_build_timeout(timeout_ms))
+    let req = oc_with_header(move req, "Accept", "application/json", "Accept header")?
+    let req = oc_apply_extra_headers(move req, extra_headers)?
+    let resp = oc_exec_request(req, "GET /auth/connect")?
+    let raw = std.text.from_utf8_lossy(resp.body)
+    let root = oc_parse_json_root(raw)?
+    let data = oc_unwrap_data(root)
+    if !data.is_object() {
+        fail .InvalidResponse("expected JSON object for pairing result")
+    }
+    let token = oc_json_str_first3(data, "token", "access_token", "session_token")
+    if token.is_empty() {
+        fail .InvalidResponse("pairing response missing token")
+    }
+    let token_type = oc_json_str_first2(data, "token_type", "tokenType")
+    let token_type = if token_type.is_empty() { "Bearer" } else { token_type }
+    OpenCodePairingResult {
+        token,
+        token_type,
+        raw_json: raw,
+    }
+}
+
+/// Lists available agents (`GET {base}/api/agent`).
+pub fn opencode_list_agents(cfg: OpenCodeClientConfig) -> Vec<OpenCodeAgentInfo> needs { http.Client } fails { OpenCodeError } {
+    let req = oc_build_get_req(cfg, "/api/agent")?
+    let resp = oc_exec_request(req, "GET /api/agent")?
+    let raw = std.text.from_utf8_lossy(resp.body)
+    let root = oc_parse_json_root(raw)?
+    let payload = oc_unwrap_data(root)
+    let arr = oc_extract_list(payload, "agents", "items", "")?
+    let out: Vec<OpenCodeAgentInfo> = []
+    let n = arr.len()
+    for i in 0..n {
+        match arr.at_view(i) {
+            .Some(item) => {
+                if item.is_object() {
+                    let id = oc_json_str_first2(item, "id", "name")
+                    let name = oc_json_str_first2(item, "name", "id")
+                    out.push(OpenCodeAgentInfo {
+                        id,
+                        name,
+                        description: oc_json_str(item, "description"),
+                        mode: oc_json_str(item, "mode"),
+                    })
+                }
+            },
+            .None => {},
+        }
+    }
+    out
+}
+
+/// Creates a new OpenCode session (`POST {base}/api/session`) using the published V2 schema.
+pub fn opencode_create_session(
+    cfg: OpenCodeClientConfig,
+    title: str,
+    directory: str = "",
+    agent: str = "",
+    model: Option<OpenCodeModelRef> = .None,
+    permissions: Vec<OpenCodePermissionRule> = [],
+) -> OpenCodeSessionInfo needs { http.Client } fails { OpenCodeError } {
+    let dir = if !directory.trim().is_empty() {
+        directory.trim()
+    } else {
+        cfg.location_directory.trim()
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("title", title)
+    let clean_agent = agent.trim()
+    if !clean_agent.is_empty() {
+        w.field_str("agent", clean_agent)
+    }
+    if model is .Some(m) {
+        w.key("model")
+        w.begin_object()
+        w.field_str("providerID", m.providerID)
+        w.field_str("id", m.id)
+        if !m.variant.trim().is_empty() {
+            w.field_str("variant", m.variant.trim())
+        }
+        w.end_object()
+    }
+    if !dir.is_empty() {
+        w.key("location")
+        w.begin_object()
+        w.field_str("directory", dir)
+        w.end_object()
+    }
+    w.key("permissions")
+    w.begin_array()
+    for rule in permissions {
+        w.begin_object()
+        w.field_str("action", rule.action)
+        let resource = if rule.resource.trim().is_empty() { "*" } else { rule.resource.trim() }
+        w.field_str("resource", resource)
+        w.field_str("effect", rule.effect)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    let body = std.json.Writer.finish(move w)
+    let req = oc_build_post_json_req(cfg, "/api/session", body)?
+    let resp = oc_exec_request(req, "POST /api/session")?
+    let raw = std.text.from_utf8_lossy(resp.body)
+    let root = oc_parse_json_root(raw)?
+    let data = oc_unwrap_data(root)
+    oc_parse_session_info(root, data)?
+}
+
+/// Fetches a single session (`GET {base}/api/session/{sessionID}`).
+pub fn opencode_get_session(
+    cfg: OpenCodeClientConfig,
+    session_id: str,
+) -> OpenCodeSessionInfo needs { http.Client } fails { OpenCodeError } {
+    let enc_id = oc_encode_id("session_id", session_id)?
+    let req = oc_build_get_req(cfg, "/api/session/${enc_id}")?
+    let resp = oc_exec_request(req, "GET /api/session/{id}")?
+    let raw = std.text.from_utf8_lossy(resp.body)
+    let root = oc_parse_json_root(raw)?
+    let data = oc_unwrap_data(root)
+    oc_parse_session_info(root, data)?
+}
+
+/// Checks whether a session's agent is currently active/running via the published V2 endpoint
+/// `GET {base}/api/session/active` (`{"data": {"ses_...": {"type": "running"}}}`).
+/// Sessions absent from the returned map are authoritatively idle.
+pub fn opencode_is_session_active(
+    cfg: OpenCodeClientConfig,
+    session_id: str,
+) -> bool needs { http.Client } fails { OpenCodeError } {
+    let clean_sid = session_id.trim()
+    if clean_sid.is_empty() {
+        fail .InvalidConfig("session_id must not be empty")
+    }
+    let req = oc_build_get_req(cfg, "/api/session/active")?
+    let resp = oc_exec_request(req, "GET /api/session/active")?
+    let raw = std.text.from_utf8_lossy(resp.body)
+    let root = oc_parse_json_root(raw)?
+    let data = oc_unwrap_data(root)
+    if !data.is_object() {
+        fail .InvalidResponse("expected JSON object for /api/session/active")
+    }
+    data.get_view(clean_sid) is .Some(_)
+}
+
+/// Waits for a session to finish its queued prompt (`POST {base}/api/experimental/session/{sessionID}/wait`).
+/// Returns `204 No Content` on completion; callers should fall back to bounded polling on 404/405/501.
+pub fn opencode_wait_session(
+    cfg: OpenCodeClientConfig,
+    session_id: str,
+) -> OpenCodeSessionInfo needs { http.Client } fails { OpenCodeError } {
+    let enc_id = oc_encode_id("session_id", session_id)?
+    let req = oc_build_post_empty_req(cfg, "/api/experimental/session/${enc_id}/wait")?
+    let resp = oc_exec_request(req, "POST /api/experimental/session/{id}/wait")?
+    let raw = std.text.from_utf8_lossy(resp.body)
+    if raw.trim().is_empty() {
+        return OpenCodeSessionInfo {
+            id: session_id.trim().clone(),
+            status: "idle",
+            ..OpenCodeSessionInfo {}
+        }
+    }
+    let root = oc_parse_json_root(raw)?
+    let data = oc_unwrap_data(root)
+    if data.is_object() {
+        return oc_parse_session_info(root, data)?
+    }
+    OpenCodeSessionInfo {
+        id: session_id.trim().clone(),
+        status: "idle",
+        ..OpenCodeSessionInfo {}
+    }
+}
+
+/// Deletes a session (`DELETE {base}/api/session/{sessionID}`).
+pub fn opencode_delete_session(
+    cfg: OpenCodeClientConfig,
+    session_id: str,
+) needs { http.Client } fails { OpenCodeError } {
+    let enc_id = oc_encode_id("session_id", session_id)?
+    let req = oc_build_delete_req(cfg, "/api/session/${enc_id}")?
+    let _ = oc_exec_request(req, "DELETE /api/session/{id}")?
+}
+
+/// Sends a prompt to a session (`POST {base}/api/session/{sessionID}/prompt`) using the published
+/// V2 schema: `text` plus optional `files: [{ uri, name }]` (never unsupported `attachments` or
+/// raw agent/model fields — agent and model are attached at session creation).
+pub fn opencode_send_prompt(
+    cfg: OpenCodeClientConfig,
+    session_id: str,
+    prompt: OpenCodePromptRequest,
+) -> OpenCodePromptAck needs { http.Client } fails { OpenCodeError } {
+    let enc_id = oc_encode_id("session_id", session_id)?
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("text", prompt.text)
+    let wrote_files = false
+    for att in prompt.attachments {
+        let uri = oc_attachment_uri(att.clone())
+        if uri.is_empty() {
+            continue
+        }
+        if !wrote_files {
+            w.key("files")
+            w.begin_array()
+            wrote_files = true
+        }
+        let name = if att.filename.trim().is_empty() {
+            "attachment"
+        } else {
+            att.filename.trim()
+        }
+        w.begin_object()
+        w.field_str("uri", uri)
+        w.field_str("name", name)
+        w.end_object()
+    }
+    if wrote_files {
+        w.end_array()
+    }
+    w.end_object()
+    let body = std.json.Writer.finish(move w)
+    let req = oc_build_post_json_req(cfg, "/api/session/${enc_id}/prompt", body)?
+    let resp = oc_exec_request(req, "POST /api/session/{id}/prompt")?
+    let raw = std.text.from_utf8_lossy(resp.body)
+    if raw.trim().is_empty() {
+        return OpenCodePromptAck {
+            accepted: true,
+            message_id: "",
+            text: "",
+            raw_json: "",
+        }
+    }
+    let root = oc_parse_json_root(raw)?
+    let data = oc_unwrap_data(root)
+    if !data.is_object() {
+        return OpenCodePromptAck {
+            accepted: true,
+            message_id: "",
+            text: "",
+            raw_json: "",
+        }
+    }
+    let assistant_text = oc_extract_assistant_message_text(data)
+    let ack_id = oc_json_str_first3(data, "message_id", "messageID", "id")
+    if !assistant_text.is_empty() && ack_id.is_empty() {
+        ack_id = oc_json_nested_str(data, "assistant", "id")
+    }
+    OpenCodePromptAck {
+        accepted: oc_json_bool_or(data, "accepted", true),
+        message_id: ack_id,
+        text: assistant_text,
+        raw_json: "",
+    }
+}
+
+priv fn oc_attachment_uri(att: OpenCodeAttachment) -> str {
+    let url = att.url.trim()
+    if url.starts_with("data:") || url.starts_with("file:") || url.starts_with("media:") {
+        return url.clone()
+    }
+    let b64 = att.data_base64.trim()
+    if !b64.is_empty() {
+        let mime = if att.mime_type.trim().is_empty() {
+            "application/octet-stream"
+        } else {
+            att.mime_type.trim()
+        }
+        return "data:${mime};base64,${b64}"
+    }
+    ""
+}
+
+/// Fetches the conversation context messages (`GET {base}/api/session/{sessionID}/context`).
+pub fn opencode_get_context(
+    cfg: OpenCodeClientConfig,
+    session_id: str,
+) -> Vec<OpenCodeMessage> needs { http.Client } fails { OpenCodeError } {
+    let enc_id = oc_encode_id("session_id", session_id)?
+    let req = oc_build_get_req(cfg, "/api/session/${enc_id}/context")?
+    let resp = oc_exec_request(req, "GET /api/session/{id}/context")?
+    let raw = std.text.from_utf8_lossy(resp.body)
+    let root = oc_parse_json_root(raw)?
+    oc_parse_messages(root)?
+}
+
+/// Lists messages in a session (`GET {base}/api/session/{sessionID}/message`).
+pub fn opencode_list_messages(
+    cfg: OpenCodeClientConfig,
+    session_id: str,
+) -> Vec<OpenCodeMessage> needs { http.Client } fails { OpenCodeError } {
+    let enc_id = oc_encode_id("session_id", session_id)?
+    let req = oc_build_get_req(cfg, "/api/session/${enc_id}/message")?
+    let resp = oc_exec_request(req, "GET /api/session/{id}/message")?
+    let raw = std.text.from_utf8_lossy(resp.body)
+    let root = oc_parse_json_root(raw)?
+    oc_parse_messages(root)?
+}
+
+/// Interrupts an in-progress run for a session (`POST {base}/api/session/{sessionID}/interrupt`).
+/// Decodes V2 `SessionInterruptResponse` (`{"interrupted": bool}`) and returns whether an active
+/// execution was actually interrupted.
+pub fn opencode_interrupt_session(
+    cfg: OpenCodeClientConfig,
+    session_id: str,
+) -> bool needs { http.Client } fails { OpenCodeError } {
+    let enc_id = oc_encode_id("session_id", session_id)?
+    let req = oc_build_post_empty_req(cfg, "/api/session/${enc_id}/interrupt")?
+    let resp = oc_exec_request(req, "POST /api/session/{id}/interrupt")?
+    let raw = std.text.from_utf8_lossy(resp.body)
+    if raw.trim().is_empty() {
+        return true
+    }
+    let root = oc_parse_json_root(raw)?
+    let data = oc_unwrap_data(root)
+    if data.is_object() {
+        if data.get_view("interrupted") is .Some(v) {
+            if v.as_bool() is .Some(b) {
+                return b
+            }
+        }
+    }
+    if root.is_object() {
+        if root.get_view("interrupted") is .Some(v) {
+            if v.as_bool() is .Some(b) {
+                return b
+            }
+        }
+    }
+    true
+}
+
+/// Lists pending permission requests for a session (`GET {base}/api/session/{sessionID}/permission`).
+pub fn opencode_list_session_permissions(
+    cfg: OpenCodeClientConfig,
+    session_id: str,
+) -> Vec<OpenCodePendingPermission> needs { http.Client } fails { OpenCodeError } {
+    let enc_id = oc_encode_id("session_id", session_id)?
+    let req = oc_build_get_req(cfg, "/api/session/${enc_id}/permission")?
+    let resp = oc_exec_request(req, "GET /api/session/{id}/permission")?
+    let raw = std.text.from_utf8_lossy(resp.body)
+    let root = oc_parse_json_root(raw)?
+    let payload = oc_unwrap_data(root)
+    let arr = oc_extract_list(payload, "permissions", "items", "")?
+    let out: Vec<OpenCodePendingPermission> = []
+    let n = arr.len()
+    for i in 0..n {
+        match arr.at_view(i) {
+            .Some(item) => {
+                if item.is_object() {
+                    let id = oc_json_str_first3(item, "id", "requestID", "request_id")
+                    let sid = oc_json_str_first2(item, "session_id", "sessionID")
+                    let sid = if sid.is_empty() { session_id.trim() } else { sid }
+                    out.push(OpenCodePendingPermission {
+                        id,
+                        session_id: sid,
+                        permission: oc_json_str_first3(item, "action", "permission", "type"),
+                        title: oc_json_str_first2(item, "title", "message"),
+                        detail_json: item.encode(),
+                    })
+                }
+            },
+            .None => {},
+        }
+    }
+    out
+}
+
+/// Replies to a pending permission request (`POST {base}/api/session/{sessionID}/permission/{requestID}/reply`).
+/// Sends `decision` (`"once"`, `"always"`, or `"reject"`) matching OpenCode V2.1+ schema.
+pub fn opencode_reply_permission(
+    cfg: OpenCodeClientConfig,
+    session_id: str,
+    request_id: str,
+    decision: str,
+    message: str = "",
+) needs { http.Client } fails { OpenCodeError } {
+    let enc_sid = oc_encode_id("session_id", session_id)?
+    let enc_rid = oc_encode_id("request_id", request_id)?
+    let clean_decision = decision.trim()
+    if clean_decision.is_empty() {
+        fail .InvalidConfig("permission decision must not be empty")
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("decision", clean_decision)
+    if !message.trim().is_empty() {
+        w.field_str("message", message)
+    }
+    w.end_object()
+    let body = std.json.Writer.finish(move w)
+    let req = oc_build_post_json_req(cfg, "/api/session/${enc_sid}/permission/${enc_rid}/reply", body)?
+    let _ = oc_exec_request(req, "POST /api/session/{id}/permission/{requestID}/reply")?
+}
+
+/// Lists pending form/question prompts for a session (`GET {base}/api/session/{sessionID}/form`).
+pub fn opencode_list_session_forms(
+    cfg: OpenCodeClientConfig,
+    session_id: str,
+) -> Vec<OpenCodePendingForm> needs { http.Client } fails { OpenCodeError } {
+    let enc_id = oc_encode_id("session_id", session_id)?
+    let req = oc_build_get_req(cfg, "/api/session/${enc_id}/form")?
+    let resp = oc_exec_request(req, "GET /api/session/{id}/form")?
+    let raw = std.text.from_utf8_lossy(resp.body)
+    let root = oc_parse_json_root(raw)?
+    let payload = oc_unwrap_data(root)
+    let arr = oc_extract_list(payload, "forms", "questions", "items")?
+    let out: Vec<OpenCodePendingForm> = []
+    let n = arr.len()
+    for i in 0..n {
+        match arr.at_view(i) {
+            .Some(item) => {
+                if item.is_object() {
+                    let id = oc_json_str_first3(item, "id", "formID", "form_id")
+                    let id = if id.is_empty() { oc_json_str(item, "requestID") } else { id }
+                    let sid = oc_json_str_first2(item, "session_id", "sessionID")
+                    let sid = if sid.is_empty() { session_id.trim() } else { sid }
+                    out.push(OpenCodePendingForm {
+                        id,
+                        session_id: sid,
+                        title: oc_json_str_first3(item, "title", "question", "prompt"),
+                        detail_json: item.encode(),
+                    })
+                }
+            },
+            .None => {},
+        }
+    }
+    out
+}
+
+/// Submits JSON answers for a pending form (`POST {base}/api/session/{sessionID}/form/{formID}/reply`)
+/// using the published V2 `Form.Reply` shape `{"answer": <json>}`.
+pub fn opencode_reply_form(
+    cfg: OpenCodeClientConfig,
+    session_id: str,
+    form_id: str,
+    answers_json: str,
+) needs { http.Client } fails { OpenCodeError } {
+    let enc_sid = oc_encode_id("session_id", session_id)?
+    let enc_fid = oc_encode_id("form_id", form_id)?
+    let trimmed = answers_json.trim()
+    if trimmed.is_empty() {
+        fail .InvalidConfig("answers_json must not be empty")
+    }
+    let parsed = try {
+        std.json.Value.parse(trimmed)?
+    } catch {
+        std.json.Bad { .. } => fail .InvalidConfig("answers_json must be valid JSON"),
+    }
+    let body = if parsed.is_object() && parsed.get_view("answer") is .Some(_) {
+        trimmed.clone()
+    } else {
+        "{\"answer\":${trimmed}}"
+    }
+    let req = oc_build_post_json_req(cfg, "/api/session/${enc_sid}/form/${enc_fid}/reply", body)?
+    let _ = oc_exec_request(req, "POST /api/session/{id}/form/{formID}/reply")?
+}
+
+/// Cancels a pending form (`DELETE {base}/api/session/{sessionID}/form/{formID}`).
+pub fn opencode_cancel_form(
+    cfg: OpenCodeClientConfig,
+    session_id: str,
+    form_id: str,
+) needs { http.Client } fails { OpenCodeError } {
+    let enc_sid = oc_encode_id("session_id", session_id)?
+    let enc_fid = oc_encode_id("form_id", form_id)?
+    let req = oc_build_delete_req(cfg, "/api/session/${enc_sid}/form/${enc_fid}")?
+    let _ = oc_exec_request(req, "DELETE /api/session/{id}/form/{formID}")?
+}
+
+/// Builds the long-lived SSE request for `GET {base}/api/event`.
+pub fn opencode_build_event_stream_request(
+    cfg: OpenCodeClientConfig,
+) -> http.ClientRequest fails { OpenCodeError } {
+    let base = oc_validate_base_url(cfg.base_url)?
+    let req = http.ClientRequest.get("${base}/api/event")
+        .with_timeout(http.ClientTimeout.streaming())
+    let req = oc_with_header(move req, "Accept", "text/event-stream", "Accept header")?
+    let req = oc_with_header(move req, "Cache-Control", "no-cache", "Cache-Control header")?
+    oc_apply_headers(move req, cfg.auth)?
+}
+
+priv fn oc_sse_unwrap_inner(root: std.json.Value) -> std.json.Value {
+    if root.is_object() {
+        match root.get_view("payload") {
+            .Some(p) => {
+                if p.is_object() {
+                    return p.to_owned()
+                }
+            },
+            .None => {},
+        }
+        match root.get_view("data") {
+            .Some(d) => {
+                if d.is_object() {
+                    return d.to_owned()
+                }
+            },
+            .None => {},
+        }
+    }
+    root.clone()
+}
+
+priv fn oc_sse_extract_props(inner: std.json.Value) -> std.json.Value {
+    if inner.is_object() {
+        match inner.get_view("properties") {
+            .Some(p) => {
+                if p.is_object() {
+                    return p.to_owned()
+                }
+            },
+            .None => {},
+        }
+        match inner.get_view("data") {
+            .Some(d) => {
+                if d.is_object() {
+                    return d.to_owned()
+                }
+            },
+            .None => {},
+        }
+    }
+    inner.clone()
+}
+
+/// Parses one raw SSE frame from OpenCode V2 `GET /api/event` into a normalized `OpenCodeStreamEvent`.
+pub fn opencode_parse_sse_event(ev: http.SseEvent) -> OpenCodeStreamEvent {
+    let ev_name = ev.event.trim()
+    let fallback_type = if ev_name.is_empty() || ev_name == "message" {
+        "unknown"
+    } else {
+        ev_name
+    }
+    let root = try {
+        std.json.Value.parse(ev.data)?
+    } catch {
+        std.json.Bad { .. } => {
+            return OpenCodeStreamEvent {
+                event_type: fallback_type,
+                detail_json: "{}",
+                raw_data: ev.data.clone(),
+                ..OpenCodeStreamEvent {}
+            }
+        },
+    }
+    let inner = oc_sse_unwrap_inner(root)
+    let props = oc_sse_extract_props(inner)
+
+    let event_type = oc_json_str_first2(inner, "type", "event")
+    let event_type = if event_type.is_empty() { oc_json_str_first2(root, "type", "event") } else { event_type }
+    let event_type = if event_type.is_empty() { fallback_type } else { event_type }
+
+    let session_id = oc_json_str_first2(props, "session_id", "sessionID")
+    let session_id = if session_id.is_empty() { oc_json_str_first2(inner, "session_id", "sessionID") } else { session_id }
+    let session_id = if session_id.is_empty() { oc_json_str_first2(root, "session_id", "sessionID") } else { session_id }
+
+    let delta_text = oc_json_str_first2(props, "delta", "delta_text")
+    let delta_text = if delta_text.is_empty() { oc_json_nested_str(props, "delta", "text") } else { delta_text }
+    let delta_text = if delta_text.is_empty() { oc_json_str(props, "text") } else { delta_text }
+    let delta_text = if delta_text.is_empty() { oc_json_nested_str(props, "part", "text") } else { delta_text }
+
+    let status = oc_parse_status_value(props, "status")
+    let status = if status.is_empty() { oc_json_str(props, "state") } else { status }
+    let status = if status.is_empty() { oc_parse_status_value(inner, "status") } else { status }
+    let status = if status.is_empty() && event_type == "session.idle" { "idle" } else { status }
+
+    let request_id = oc_json_str_first3(props, "request_id", "requestID", "form_id")
+    let request_id = if request_id.is_empty() { oc_json_str(props, "formID") } else { request_id }
+    let request_id = if request_id.is_empty() { oc_json_str_first2(props, "assistantMessageID", "assistant_message_id") } else { request_id }
+    let request_id = if request_id.is_empty() { oc_json_str_first3(props, "messageID", "message_id", "id") } else { request_id }
+
+    let title = oc_json_str_first3(props, "title", "permission", "question")
+    let title = if title.is_empty() { oc_json_str(props, "message") } else { title }
+
+    let detail_json = if props.is_object() || props.is_array() {
+        props.encode()
+    } else {
+        "{}"
+    }
+
+    OpenCodeStreamEvent {
+        event_type,
+        session_id,
+        delta_text,
+        status,
+        request_id,
+        title,
+        detail_json,
+        raw_data: ev.data.clone(),
+    }
+}
+
+/// Opens `GET {base}/api/event` over `http.HttpStream` and forwards parsed events until EOF,
+/// cancellation, error, or `on_event` returns `false`.
+pub fn opencode_stream_events_with_cancel(
+    cfg: OpenCodeClientConfig,
+    stream_cfg: http.StreamConfig,
+    cancel: std.tasks.CancelToken,
+    on_event: |OpenCodeStreamEvent| -> bool,
+) needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { OpenCodeError } {
+    let req = opencode_build_event_stream_request(cfg)?
+    let stream = try {
+        http.HttpStream.open_with_cancel(req, stream_cfg, cancel)?
+    } catch {
+        err => fail oc_map_client_error(err),
+    }
+    defer {
+        http.HttpStream.close(move stream)
+    }
+    let status = stream.status()
+    if !(status >= 200u16 && status < 300u16) {
+        fail oc_map_status_error(status, "GET /api/event")
+    }
+    try {
+        stream.for_each_sse_with_cancel(cancel, { ev =>
+            on_event(opencode_parse_sse_event(ev))
+        })?
+    } catch {
+        err => fail oc_map_client_error(err),
+    }
+}

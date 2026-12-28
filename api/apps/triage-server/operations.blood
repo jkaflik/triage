@@ -20,6 +20,24 @@ pub struct OperationResult {
     pub replayed: bool = false,
 }
 
+/// HTTP-facing operation outcome including optional Retry-After hint for offloaded workers.
+@derive(Eq, Show)
+pub struct AiOperationOutcome {
+    pub status: u16,
+    pub body_json: str,
+    pub replayed: bool = false,
+    pub retry_after_secs: Option<u64> = .None,
+}
+
+pub fn AiOperationOutcome.from_result(r: OperationResult) -> AiOperationOutcome {
+    AiOperationOutcome {
+        status: r.status,
+        body_json: r.body_json.clone(),
+        replayed: r.replayed,
+        retry_after_secs: .None,
+    }
+}
+
 @derive(Eq, Show, std.Json)
 pub struct ErrorBody {
     pub error: str,
@@ -94,6 +112,80 @@ pub struct DeviceTestPushInput {
 @derive(Eq, Show, std.Json)
 pub struct DeleteByIdInput {
     pub id: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AiProfilePairInput {
+    pub id: str,
+    pub code: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AiProfileOAuthStartInput {
+    pub id: str,
+    pub return_to: str = "",
+}
+
+@derive(Eq, Show, std.Json)
+pub struct IncidentAiPromptOpInput {
+    pub incident_id: str,
+    pub prompt: str,
+    pub profile_id: Option<str> = .None,
+    pub ai_profile_id: Option<str> = .None,
+    pub agent: Option<str> = .None,
+    pub model: Option<str> = .None,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct IncidentAiApprovalRespondOpInput {
+    pub incident_id: str,
+    pub approval_id: str,
+    pub decision: str,
+    pub note: str = "",
+    pub reply: str = "",
+    pub answers_json: str = "",
+    pub answers: Option<Vec<Vec<str>>> = .None,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AiConfigDraftOpInput {
+    pub kind: str,
+    pub intent: str = "",
+    pub prompt: str = "",
+    pub profile_id: Option<str> = .None,
+    pub ai_profile_id: Option<str> = .None,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AiSimulatorScenarioOpInput {
+    pub intent: str = "",
+    pub prompt: str = "",
+    pub profile_id: Option<str> = .None,
+    pub ai_profile_id: Option<str> = .None,
+}
+
+pub fn ai_err_to_op(err: AiOrchestratorError) -> OperationResult {
+    let msg = err.describe()
+    let low = ascii_lower(msg)
+    if low.contains("not found") {
+        err_result(404u16, "not_found", msg)
+    } else if low.contains("forbids") || low.contains("disabled by policy") || low.contains("double opt-in") {
+        err_result(403u16, "policy_denied", msg)
+    } else if low.contains("required")
+        || low.contains("invalid")
+        || low.contains("must")
+        || low.contains("empty")
+        || low.contains("unsupported")
+        || low.contains("no longer pending")
+        || low.contains("does not belong")
+        || low.contains("only be generated")
+        || low.contains("not enabled")
+        || low.contains("no enabled ai profile")
+    {
+        err_result(400u16, "invalid_request", msg)
+    } else {
+        err_result(502u16, "ai_backend_error", msg)
+    }
 }
 
 @derive(Eq, Show, std.Json)
@@ -771,6 +863,215 @@ pub fn list_operations() -> Vec<OperationSpec> {
             is_command: true,
             input_schema_json: "{\"type\":\"object\",\"properties\":{\"advance_ms\":{\"type\":\"integer\"},\"at_ms\":{\"type\":\"integer\"}}}",
         },
+        // BYO OpenCode AI Profiles & OAuth (T6.3, T6.5)
+        OperationSpec {
+            operation_id: "ai_profiles_list",
+            description: "List configured BYO OpenCode AI profiles (secrets redacted).",
+            http_method: "GET",
+            http_path: "/api/ai/profiles",
+            required_scope: .ConfigRead,
+            is_command: false,
+            input_schema_json: "{\"type\":\"object\"}",
+        },
+        OperationSpec {
+            operation_id: "ai_profiles_get",
+            description: "Get one BYO OpenCode AI profile by ID (secrets redacted).",
+            http_method: "GET",
+            http_path: "/api/ai/profiles/:id",
+            required_scope: .ConfigRead,
+            is_command: false,
+            input_schema_json: "{\"type\":\"object\",\"required\":[\"id\"],\"properties\":{\"id\":{\"type\":\"string\"}}}",
+        },
+        OperationSpec {
+            operation_id: "ai_profiles_create",
+            description: "Create a BYO OpenCode AI profile.",
+            http_method: "POST",
+            http_path: "/api/ai/profiles",
+            required_scope: .ConfigWrite,
+            is_command: true,
+            input_schema_json: "{\"type\":\"object\",\"required\":[\"name\",\"base_url\"],\"properties\":{\"id\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"},\"base_url\":{\"type\":\"string\"},\"auth_mode\":{\"type\":\"string\"}}}",
+        },
+        OperationSpec {
+            operation_id: "ai_profiles_update",
+            description: "Update a BYO OpenCode AI profile (omitted secrets are preserved).",
+            http_method: "PUT",
+            http_path: "/api/ai/profiles/:id",
+            required_scope: .ConfigWrite,
+            is_command: true,
+            input_schema_json: "{\"type\":\"object\",\"required\":[\"id\",\"name\",\"base_url\"],\"properties\":{\"id\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"},\"base_url\":{\"type\":\"string\"}}}",
+        },
+        OperationSpec {
+            operation_id: "ai_profiles_delete",
+            description: "Delete a BYO OpenCode AI profile and any associated OAuth tokens.",
+            http_method: "DELETE",
+            http_path: "/api/ai/profiles/:id",
+            required_scope: .ConfigWrite,
+            is_command: true,
+            input_schema_json: "{\"type\":\"object\",\"required\":[\"id\"],\"properties\":{\"id\":{\"type\":\"string\"}}}",
+        },
+        OperationSpec {
+            operation_id: "ai_profiles_pair",
+            description: "Redeem a one-time OpenCode V2 pairing code and store the bearer token on the profile.",
+            http_method: "POST",
+            http_path: "/api/ai/profiles/:id/pair",
+            required_scope: .ConfigWrite,
+            is_command: true,
+            input_schema_json: "{\"type\":\"object\",\"required\":[\"id\",\"code\"],\"properties\":{\"id\":{\"type\":\"string\"},\"code\":{\"type\":\"string\"}}}",
+        },
+        OperationSpec {
+            operation_id: "ai_profiles_oauth_start",
+            description: "Start an OAuth2 Authorization Code + PKCE S256 flow for an AI profile.",
+            http_method: "POST",
+            http_path: "/api/ai/profiles/:id/oauth/start",
+            required_scope: .ConfigWrite,
+            is_command: true,
+            input_schema_json: "{\"type\":\"object\",\"required\":[\"id\"],\"properties\":{\"id\":{\"type\":\"string\"},\"return_to\":{\"type\":\"string\"}}}",
+        },
+        OperationSpec {
+            operation_id: "ai_profiles_oauth_disconnect",
+            description: "Disconnect and delete stored OAuth tokens for an AI profile.",
+            http_method: "POST",
+            http_path: "/api/ai/profiles/:id/oauth/disconnect",
+            required_scope: .ConfigWrite,
+            is_command: true,
+            input_schema_json: "{\"type\":\"object\",\"required\":[\"id\"],\"properties\":{\"id\":{\"type\":\"string\"}}}",
+        },
+        OperationSpec {
+            operation_id: "ai_profiles_test",
+            description: "Test connectivity, readiness, version, and authentication status for an OpenCode AI profile.",
+            http_method: "POST",
+            http_path: "/api/ai/profiles/:id/test",
+            required_scope: .ConfigRead,
+            is_command: false,
+            input_schema_json: "{\"type\":\"object\",\"required\":[\"id\"],\"properties\":{\"id\":{\"type\":\"string\"}}}",
+        },
+        OperationSpec {
+            operation_id: "ai_profiles_agents_list",
+            description: "List available agents exposed by the target OpenCode instance.",
+            http_method: "GET",
+            http_path: "/api/ai/profiles/:id/agents",
+            required_scope: .ConfigRead,
+            is_command: false,
+            input_schema_json: "{\"type\":\"object\",\"required\":[\"id\"],\"properties\":{\"id\":{\"type\":\"string\"}}}",
+        },
+        // Incident AI Workflows (T7.1 - T7.6)
+        OperationSpec {
+            operation_id: "incidents_ai_brief_get",
+            description: "Get the AI First-Responder Brief, snapshot analysis, and postmortem artifacts for an incident.",
+            http_method: "GET",
+            http_path: "/api/incidents/:id/ai/brief",
+            required_scope: .IncidentsRead,
+            is_command: false,
+            input_schema_json: "{\"type\":\"object\",\"required\":[\"incident_id\"],\"properties\":{\"incident_id\":{\"type\":\"string\"}}}",
+        },
+        OperationSpec {
+            operation_id: "incidents_ai_brief_refresh",
+            description: "Generate or refresh the AI First-Responder Brief for an incident.",
+            http_method: "POST",
+            http_path: "/api/incidents/:id/ai/brief/refresh",
+            required_scope: .IncidentsWrite,
+            is_command: true,
+            input_schema_json: "{\"type\":\"object\",\"required\":[\"incident_id\"],\"properties\":{\"incident_id\":{\"type\":\"string\"}}}",
+        },
+        OperationSpec {
+            operation_id: "incidents_ai_snapshot_analyze",
+            description: "Run opt-in AI visual analysis on an incident's local snapshot evidence (requires double opt-in).",
+            http_method: "POST",
+            http_path: "/api/incidents/:id/ai/analyze-evidence",
+            required_scope: .IncidentsWrite,
+            is_command: true,
+            input_schema_json: "{\"type\":\"object\",\"required\":[\"incident_id\"],\"properties\":{\"incident_id\":{\"type\":\"string\"}}}",
+        },
+        OperationSpec {
+            operation_id: "incidents_ai_session_get",
+            description: "Get the Incident Copilot session, message history, pending approvals, and AI artifacts.",
+            http_method: "GET",
+            http_path: "/api/incidents/:id/ai/session",
+            required_scope: .IncidentsRead,
+            is_command: false,
+            input_schema_json: "{\"type\":\"object\",\"required\":[\"incident_id\"],\"properties\":{\"incident_id\":{\"type\":\"string\"}}}",
+        },
+        OperationSpec {
+            operation_id: "incidents_ai_prompt",
+            description: "Send an interactive prompt to the Incident Copilot OpenCode session.",
+            http_method: "POST",
+            http_path: "/api/incidents/:id/ai/prompt",
+            required_scope: .IncidentsWrite,
+            is_command: true,
+            input_schema_json: "{\"type\":\"object\",\"required\":[\"incident_id\",\"prompt\"],\"properties\":{\"incident_id\":{\"type\":\"string\"},\"prompt\":{\"type\":\"string\"},\"profile_id\":{\"type\":\"string\"},\"agent\":{\"type\":\"string\"}}}",
+        },
+        OperationSpec {
+            operation_id: "incidents_ai_abort",
+            description: "Interrupt an in-progress Incident Copilot run.",
+            http_method: "POST",
+            http_path: "/api/incidents/:id/ai/abort",
+            required_scope: .IncidentsWrite,
+            is_command: true,
+            input_schema_json: "{\"type\":\"object\",\"required\":[\"incident_id\"],\"properties\":{\"incident_id\":{\"type\":\"string\"}}}",
+        },
+        OperationSpec {
+            operation_id: "incidents_ai_reset",
+            description: "Close and reset the Incident Copilot session and expire pending approvals.",
+            http_method: "POST",
+            http_path: "/api/incidents/:id/ai/reset",
+            required_scope: .IncidentsWrite,
+            is_command: true,
+            input_schema_json: "{\"type\":\"object\",\"required\":[\"incident_id\"],\"properties\":{\"incident_id\":{\"type\":\"string\"}}}",
+        },
+        OperationSpec {
+            operation_id: "incidents_ai_approvals_list",
+            description: "List pending and historical OpenCode permission/question approvals for an incident.",
+            http_method: "GET",
+            http_path: "/api/incidents/:id/ai/approvals",
+            required_scope: .IncidentsRead,
+            is_command: false,
+            input_schema_json: "{\"type\":\"object\",\"required\":[\"incident_id\"],\"properties\":{\"incident_id\":{\"type\":\"string\"}}}",
+        },
+        OperationSpec {
+            operation_id: "incidents_ai_approval_respond",
+            description: "Approve, reject, or answer a pending OpenCode permission or question request.",
+            http_method: "POST",
+            http_path: "/api/incidents/:id/ai/approvals/:approval_id/respond",
+            required_scope: .IncidentsWrite,
+            is_command: true,
+            input_schema_json: "{\"type\":\"object\",\"required\":[\"incident_id\",\"approval_id\",\"decision\"],\"properties\":{\"incident_id\":{\"type\":\"string\"},\"approval_id\":{\"type\":\"string\"},\"decision\":{\"type\":\"string\"},\"note\":{\"type\":\"string\"},\"answers_json\":{\"type\":\"string\"}}}",
+        },
+        OperationSpec {
+            operation_id: "incidents_ai_postmortem_generate",
+            description: "Generate a structured Postmortem with MTTA/MTTR and tuning suggestions for a closed incident.",
+            http_method: "POST",
+            http_path: "/api/incidents/:id/ai/postmortem",
+            required_scope: .IncidentsWrite,
+            is_command: true,
+            input_schema_json: "{\"type\":\"object\",\"required\":[\"incident_id\"],\"properties\":{\"incident_id\":{\"type\":\"string\"}}}",
+        },
+        OperationSpec {
+            operation_id: "incidents_ai_correlate",
+            description: "Analyze open incidents for shared root causes and advisory alert-tuning suggestions.",
+            http_method: "POST",
+            http_path: "/api/incidents/ai/correlate",
+            required_scope: .IncidentsRead,
+            is_command: false,
+            input_schema_json: "{\"type\":\"object\"}",
+        },
+        OperationSpec {
+            operation_id: "ai_config_draft",
+            description: "Draft and validate a Triage routing_rule, escalation_path, or message_template JSON using OpenCode.",
+            http_method: "POST",
+            http_path: "/api/ai/config/draft",
+            required_scope: .ConfigRead,
+            is_command: false,
+            input_schema_json: "{\"type\":\"object\",\"required\":[\"kind\"],\"properties\":{\"kind\":{\"type\":\"string\"},\"intent\":{\"type\":\"string\"},\"prompt\":{\"type\":\"string\"},\"profile_id\":{\"type\":\"string\"}}}",
+        },
+        OperationSpec {
+            operation_id: "simulator_ai_scenario_generate",
+            description: "Generate a safe test-only Game Day scenario for the incident simulator (always is_test=true, dry_run=true).",
+            http_method: "POST",
+            http_path: "/api/simulator/ai/scenario",
+            required_scope: .SimulatorWrite,
+            is_command: true,
+            input_schema_json: "{\"type\":\"object\",\"properties\":{\"intent\":{\"type\":\"string\"},\"prompt\":{\"type\":\"string\"},\"profile_id\":{\"type\":\"string\"}}}",
+        },
     ]
 }
 
@@ -798,7 +1099,7 @@ priv fn request_fingerprint(operation_id: str, params_json: str) -> str {
     "fnv1a:${h}"
 }
 
-priv fn err_result(status: u16, code: str, message: str) -> OperationResult {
+pub fn err_result(status: u16, code: str, message: str) -> OperationResult {
     OperationResult {
         status,
         body_json: std.json.encode(ErrorBody { error: code.clone(), message: message.clone() }),
@@ -821,7 +1122,7 @@ priv fn redact_device(d: triage.store.DeviceRecord) -> triage.store.DeviceRecord
     }
 }
 
-priv fn ok_json<T: std.Json>(status: u16, value: T) -> OperationResult {
+pub fn ok_json<T: std.Json>(status: u16, value: T) -> OperationResult {
     OperationResult {
         status,
         body_json: std.json.encode(value),
@@ -1085,21 +1386,55 @@ priv fn validate_source_config(
     ""
 }
 
-/// Unified executor used by BOTH HTTP `/api/*` and MCP `/mcp`.
-/// Guarantees identical validation, scope authorization, idempotency, and audit logging.
-pub fn execute_operation(
+/// Operation precheck context passed from `begin_operation` to `finish_operation`.
+@derive(Eq, Show)
+pub struct OperationContext {
+    pub operation_id: str,
+    pub required_scope: Scope,
+    pub is_command: bool,
+    pub principal: Principal,
+    pub params_json: str,
+    pub idem_key: Option<str>,
+    pub idem_owner: str,
+    pub req_hash: str,
+    pub idem_lease: str = "",
+}
+
+pub enum OperationStart {
+    Context(OperationContext),
+    Reply(OperationResult),
+}
+
+priv fn idem_lease_slot_key(owner: str, operation_id: str, key: str) -> str {
+    "${owner}\n${operation_id}\n${key}"
+}
+
+priv fn release_active_idem_lease(mut rt: Runtime, ctx: OperationContext) {
+    if ctx.is_command {
+        if ctx.idem_key is .Some(ikey) {
+            let slot_key = idem_lease_slot_key(ctx.idem_owner, ctx.operation_id, ikey)
+            let cur: Option<str> = try { .Some(rt.active_idem_leases.get(slot_key.clone())?) } catch { NotFound => .None }
+            if cur is .Some(owner_lease) && (ctx.idem_lease.is_empty() || owner_lease == ctx.idem_lease) {
+                let _ = rt.active_idem_leases.remove(slot_key)
+            }
+        }
+    }
+}
+
+/// Shared operation precheck: lookup, scope authorization (with forbidden audit), command
+/// idempotency validation/replay, and executed counter.
+pub fn begin_operation(
     mut rt: Runtime,
     principal: Principal,
     operation_id: str,
     params_json: str,
     idempotency_key: Option<str>,
     now_ms: i64,
-) -> OperationResult needs { std.sys.Fs, http.Client } {
+) -> OperationStart needs { std.sys.Fs } {
     let .Some(spec) = find_operation(operation_id) else {
-        return err_result(404u16, "unknown_operation", "Unknown operation_id: ${operation_id}")
+        return .Reply(err_result(404u16, "unknown_operation", "Unknown operation_id: ${operation_id}"))
     }
 
-    // 1. Scope authorization
     if !principal.has_scope(spec.required_scope) {
         let _ = try {
             rt.store.append_audit(triage.store.AuditEntry {
@@ -1117,76 +1452,129 @@ pub fn execute_operation(
         } catch {
             triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => false,
         }
-        return err_result(403u16, "forbidden", "Missing required scope: ${spec.required_scope.as_str()}")
+        return .Reply(err_result(403u16, "forbidden", "Missing required scope: ${spec.required_scope.as_str()}"))
     }
 
     let clean_params = if params_json.trim().is_empty() { "{}" } else { params_json.clone() }
     let req_hash = request_fingerprint(operation_id, clean_params)
-
-    // 2. Idempotency check for commands
     let clean_idem: Option<str> = match idempotency_key {
         .Some(k) if !k.trim().is_empty() => .Some(k.trim()),
         _ => .None,
     }
     let idem_owner = principal.owner_key()
+    let idem_lease = ""
     if spec.is_command {
         let .Some(ikey) = clean_idem else {
-            return err_result(400u16, "idempotency_key_required", "Command '${operation_id}' requires an Idempotency-Key")
+            return .Reply(err_result(400u16, "idempotency_key_required", "Command '${operation_id}' requires an Idempotency-Key"))
         }
-        let existing_idem = try { rt.store.get_idempotency(idem_owner, operation_id, ikey)? } catch {
-            e => return err_result(500u16, "store_error", "Idempotency lookup failed: $e"),
+        let slot_key = idem_lease_slot_key(idem_owner.clone(), operation_id.clone(), ikey.clone())
+        let active_owner: Option<str> = try { .Some(rt.active_idem_leases.get(slot_key.clone())?) } catch { NotFound => .None }
+        if active_owner is .Some(_) {
+            return .Reply(err_result(409u16, "idempotency_in_progress", "Command with idempotency key '${ikey}' is currently in progress; retry shortly"))
         }
-        if existing_idem is .Some(rec) {
-            if rec.request_hash != req_hash {
-                return err_result(409u16, "idempotency_conflict", "Idempotency key '${ikey}' already used with a different payload")
-            }
-            rt.metrics.operations_idempotent_replays.inc()
-            return OperationResult {
-                status: rec.status_code.to_u16(),
-                body_json: rec.response_json,
-                replayed: true,
-            }
+        let lease_id = rt.next_id("idem", now_ms)
+        let reservation = try {
+            rt.store.try_reserve_idempotency(idem_owner.clone(), operation_id.clone(), ikey.clone(), req_hash.clone(), now_ms, lease_id.clone())?
+        } catch {
+            e => return .Reply(err_result(500u16, "store_error", "Idempotency lookup failed: $e")),
+        }
+        match reservation {
+            .Reserved => {
+                rt.active_idem_leases.insert(slot_key, lease_id.clone())
+                idem_lease = lease_id
+            },
+            .Conflict => {
+                return .Reply(err_result(409u16, "idempotency_conflict", "Idempotency key '${ikey}' already used with a different payload"))
+            },
+            .InFlight => {
+                return .Reply(err_result(409u16, "idempotency_in_progress", "Command with idempotency key '${ikey}' is currently in progress; retry shortly"))
+            },
+            .Replayed { record } => {
+                rt.metrics.operations_idempotent_replays.inc()
+                return .Reply(OperationResult {
+                    status: record.status_code.to_u16(),
+                    body_json: record.response_json,
+                    replayed: true,
+                })
+            },
         }
     }
 
-    // 3. Dispatch operation
     rt.metrics.operations_executed.inc()
-    let (res, target_id) = try {
-        dispatch_op_inner(mut rt, principal, operation_id, clean_params, now_ms)?
-    } catch {
-        e => (err_result(500u16, "store_error", "Operation failed: $e"), ""),
-    }
+    .Context(OperationContext {
+        operation_id: operation_id.clone(),
+        required_scope: spec.required_scope,
+        is_command: spec.is_command,
+        principal: principal.clone(),
+        params_json: clean_params,
+        idem_key: clean_idem,
+        idem_owner,
+        req_hash,
+        idem_lease,
+    })
+}
 
-    // 4. Persist idempotency key (for successful or client-error deterministic commands) and audit entry
-    if spec.is_command && res.status < 500u16 {
-        if clean_idem is .Some(ikey) {
+/// Releases an in-flight idempotency reservation when a prepared worker operation is aborted
+/// or cancelled before commit.
+pub fn abort_operation_reservation(mut rt: Runtime, ctx: OperationContext) needs { std.sys.Fs } {
+    release_active_idem_lease(mut rt, ctx.clone())
+    if ctx.is_command {
+        if ctx.idem_key is .Some(ikey) {
             let _ = try {
-                rt.store.save_idempotency(triage.store.IdempotencyRecord {
-                    key: ikey.clone(),
-                    operation_id: operation_id.clone(),
-                    actor: idem_owner.clone(),
-                    request_hash: req_hash,
-                    response_json: res.body_json.clone(),
-                    status_code: res.status.to_i64(),
-                    created_at_ms: now_ms,
-                })?
-                true
+                rt.store.release_idempotency_reservation(ctx.idem_owner, ctx.operation_id, ikey, ctx.req_hash, ctx.idem_lease)?
             } catch {
                 triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => false,
             }
         }
     }
+}
 
-    if spec.is_command {
+/// Shared operation finalization: idempotency persistence for commands and audit logging.
+pub fn finish_operation(
+    mut rt: Runtime,
+    ctx: OperationContext,
+    res: OperationResult,
+    target_id: str,
+    now_ms: i64,
+) -> OperationResult needs { std.sys.Fs } {
+    release_active_idem_lease(mut rt, ctx.clone())
+    if ctx.is_command {
+        if ctx.idem_key is .Some(ikey) {
+            if res.status < 500u16 {
+                let _ = try {
+                    let _ = rt.store.finalize_idempotency_reservation(triage.store.IdempotencyRecord {
+                        key: ikey.clone(),
+                        operation_id: ctx.operation_id.clone(),
+                        actor: ctx.idem_owner.clone(),
+                        request_hash: ctx.req_hash.clone(),
+                        response_json: res.body_json.clone(),
+                        status_code: res.status.to_i64(),
+                        created_at_ms: now_ms,
+                    }, ctx.idem_lease.clone())?
+                    true
+                } catch {
+                    triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => false,
+                }
+            } else {
+                let _ = try {
+                    rt.store.release_idempotency_reservation(ctx.idem_owner.clone(), ctx.operation_id.clone(), ikey.clone(), ctx.req_hash.clone(), ctx.idem_lease.clone())?
+                } catch {
+                    triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => false,
+                }
+            }
+        }
+    }
+
+    if ctx.is_command {
         let outcome_str = if res.status < 400u16 { "ok" } else { "error_${res.status}" }
         let _ = try {
             rt.store.append_audit(triage.store.AuditEntry {
                 id: rt.next_id("aud", now_ms),
-                operation_id: operation_id.clone(),
-                actor: principal.actor.clone(),
-                scope: spec.required_scope.as_str(),
-                target_id,
-                idempotency_key: clean_idem,
+                operation_id: ctx.operation_id.clone(),
+                actor: ctx.principal.actor.clone(),
+                scope: ctx.required_scope.as_str(),
+                target_id: target_id.clone(),
+                idempotency_key: ctx.idem_key.clone(),
                 outcome: outcome_str,
                 detail_json: "{}",
                 created_at_ms: now_ms,
@@ -1196,8 +1584,30 @@ pub fn execute_operation(
             triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => false,
         }
     }
+    res.clone()
+}
 
-    res
+/// Unified executor used by BOTH HTTP `/api/*` and MCP `/mcp`.
+/// Guarantees identical validation, scope authorization, idempotency, and audit logging.
+pub fn execute_operation(
+    mut rt: Runtime,
+    principal: Principal,
+    operation_id: str,
+    params_json: str,
+    idempotency_key: Option<str>,
+    now_ms: i64,
+) -> OperationResult needs { std.sys.Fs, http.Client, std.sys.Clock, std.sys.Random } {
+    let start = begin_operation(mut rt, principal.clone(), operation_id.clone(), params_json.clone(), idempotency_key, now_ms)
+    let ctx = match start {
+        .Context(c) => c,
+        .Reply(r) => return r,
+    }
+    let (res, target_id) = try {
+        dispatch_op_inner(mut rt, principal, ctx.operation_id.clone(), ctx.params_json.clone(), now_ms)?
+    } catch {
+        e => (err_result(500u16, "store_error", "Operation failed: $e"), ""),
+    }
+    finish_operation(mut rt, ctx, res, target_id, now_ms)
 }
 
 priv fn dispatch_op_inner(
@@ -1206,7 +1616,7 @@ priv fn dispatch_op_inner(
     operation_id: str,
     params_json: str,
     now_ms: i64,
-) -> (OperationResult, str) needs { std.sys.Fs, http.Client } fails { triage.store.Error } {
+) -> (OperationResult, str) needs { std.sys.Fs, http.Client, std.sys.Clock, std.sys.Random } fails { triage.store.Error } {
     match operation_id {
         "incidents_list" => {
             let input = try { std.json.decode<IncidentsListInput>(params_json)? } catch {
@@ -1694,6 +2104,16 @@ priv fn dispatch_op_inner(
         "escalation_paths_create" | "escalation_paths_update" => {
             let input = try { std.json.decode<triage.core.EscalationPath>(params_json)? } catch {
                 std.json.Bad { .. } => return (err_result(400u16, "invalid_input", "Invalid JSON for escalation_path"), ""),
+            }
+            if input.ai_config is .Some(ai_cfg) {
+                if ai_cfg.ai_profile_id is .Some(pid) {
+                    let clean_pid = pid.trim()
+                    if !clean_pid.is_empty() {
+                        if rt.store.get_ai_profile(clean_pid)? is .None {
+                            return (err_result(400u16, "invalid_ai_profile", "Referenced ai_profile_id '${clean_pid}' does not exist"), input.id)
+                        }
+                    }
+                }
             }
             rt.store.upsert_escalation_path(input, now_ms)?
             (ok_json(200u16, input), input.id)
@@ -2430,6 +2850,288 @@ priv fn dispatch_op_inner(
                 }
             }
             (ok_json(200u16, TickOutput { now_ms: tick_now, steps_executed: steps, dispatches: new_dispatches }), "")
+        },
+        // BYO OpenCode AI Profiles & OAuth (T6.3, T6.5)
+        "ai_profiles_list" => {
+            let profiles = rt.store.list_ai_profiles()?
+            let views: Vec<AiProfileView> = []
+            for p in profiles {
+                let has_tok = rt.store.get_ai_profile_oauth_token(p.id.clone())? is .Some(_)
+                views.push(sanitize_ai_profile(p, has_tok))
+            }
+            (ok_json(200u16, views), "")
+        },
+        "ai_profiles_get" => {
+            let input = try { std.json.decode<DeleteByIdInput>(params_json)? } catch {
+                std.json.Bad { .. } => return (err_result(400u16, "invalid_input", "Invalid JSON for ai_profiles_get"), ""),
+            }
+            let .Some(p) = rt.store.get_ai_profile(input.id.clone())? else {
+                return (err_result(404u16, "not_found", "AI profile not found"), input.id)
+            }
+            let has_tok = rt.store.get_ai_profile_oauth_token(p.id.clone())? is .Some(_)
+            (ok_json(200u16, sanitize_ai_profile(p, has_tok)), input.id)
+        },
+        "ai_profiles_create" => {
+            let input = try { std.json.decode<AiProfileUpsertInput>(params_json)? } catch {
+                std.json.Bad { .. } => return (err_result(400u16, "invalid_input", "Invalid JSON for ai_profiles_create"), ""),
+            }
+            let with_id = if input.id.trim().is_empty() {
+                AiProfileUpsertInput { id: rt.next_id("aip", now_ms), ..input.clone() }
+            } else {
+                input.clone()
+            }
+            if rt.store.get_ai_profile(with_id.id.trim().clone())? is .Some(_) {
+                return (err_result(409u16, "conflict", "AI profile ID already exists"), with_id.id)
+            }
+            let built = try { build_ai_profile_from_upsert(.None, with_id, now_ms)? } catch {
+                err => return (ai_err_to_op(err), ""),
+            }
+            let host_err = validate_ai_profile_allowed_hosts(built.clone(), rt.config.ai_allowed_hosts.clone())
+            if !host_err.is_empty() {
+                return (err_result(400u16, "invalid_input", host_err), built.id)
+            }
+            rt.store.upsert_ai_profile(built.clone())?
+            (ok_json(201u16, sanitize_ai_profile(built.clone(), false)), built.id)
+        },
+        "ai_profiles_update" => {
+            let input = try { std.json.decode<AiProfileUpsertInput>(params_json)? } catch {
+                std.json.Bad { .. } => return (err_result(400u16, "invalid_input", "Invalid JSON for ai_profiles_update"), ""),
+            }
+            let pid = input.id.trim()
+            if pid.is_empty() {
+                return (err_result(400u16, "invalid_input", "id is required for ai_profiles_update"), "")
+            }
+            let existing = rt.store.get_ai_profile(pid.clone())?
+            let built = try { build_ai_profile_from_upsert(existing.clone(), input, now_ms)? } catch {
+                err => return (ai_err_to_op(err), pid),
+            }
+            let host_err = validate_ai_profile_allowed_hosts(built.clone(), rt.config.ai_allowed_hosts.clone())
+            if !host_err.is_empty() {
+                return (err_result(400u16, "invalid_input", host_err), built.id)
+            }
+            let oauth_reset = match existing.clone() {
+                .Some(ex) => ai_profile_needs_oauth_reset(ex, built.clone()),
+                .None => false,
+            }
+            if existing is .Some(_) {
+                let _ = rt.store.update_ai_profile_atomic(built.clone(), oauth_reset)?
+            } else {
+                rt.store.upsert_ai_profile(built.clone())?
+            }
+            let saved = rt.store.get_ai_profile(built.id.clone())? ?? built.clone()
+            let has_tok = rt.store.get_ai_profile_oauth_token(saved.id.clone())? is .Some(_)
+            (ok_json(200u16, sanitize_ai_profile(saved, has_tok)), built.id)
+        },
+        "ai_profiles_delete" => {
+            let input = try { std.json.decode<DeleteByIdInput>(params_json)? } catch {
+                std.json.Bad { .. } => return (err_result(400u16, "invalid_input", "Invalid JSON for ai_profiles_delete"), ""),
+            }
+            let deleted = rt.store.delete_ai_profile(input.id.clone())?
+            (ok_json(200u16, OkDeletedOutput { deleted, id: input.id.clone() }), input.id)
+        },
+        "ai_profiles_pair" => {
+            let input = try { std.json.decode<AiProfilePairInput>(params_json)? } catch {
+                std.json.Bad { .. } => return (err_result(400u16, "invalid_input", "Invalid JSON for ai_profiles_pair"), ""),
+            }
+            let res = try { ai_pair_profile(mut rt, input.id.clone(), input.code, now_ms)? } catch {
+                err => return (ai_err_to_op(err), input.id),
+            }
+            (ok_json(200u16, res), input.id)
+        },
+        "ai_profiles_oauth_start" => {
+            let input = try { std.json.decode<AiProfileOAuthStartInput>(params_json)? } catch {
+                std.json.Bad { .. } => return (err_result(400u16, "invalid_input", "Invalid JSON for ai_profiles_oauth_start"), ""),
+            }
+            let res = try { ai_start_profile_oauth(mut rt, input.id.clone(), principal.actor.clone(), now_ms)? } catch {
+                err => return (ai_err_to_op(err), input.id),
+            }
+            (ok_json(200u16, res), input.id)
+        },
+        "ai_profiles_oauth_disconnect" => {
+            let input = try { std.json.decode<DeleteByIdInput>(params_json)? } catch {
+                std.json.Bad { .. } => return (err_result(400u16, "invalid_input", "Invalid JSON for ai_profiles_oauth_disconnect"), ""),
+            }
+            let res = try { ai_disconnect_profile_oauth(mut rt, input.id.clone(), now_ms)? } catch {
+                err => return (ai_err_to_op(err), input.id),
+            }
+            (ok_json(200u16, res), input.id)
+        },
+        "ai_profiles_test" => {
+            let input = try { std.json.decode<DeleteByIdInput>(params_json)? } catch {
+                std.json.Bad { .. } => return (err_result(400u16, "invalid_input", "Invalid JSON for ai_profiles_test"), ""),
+            }
+            let res = ai_test_profile(mut rt, input.id.clone(), now_ms)
+            (ok_json(200u16, res), input.id)
+        },
+        "ai_profiles_agents_list" => {
+            let input = try { std.json.decode<DeleteByIdInput>(params_json)? } catch {
+                std.json.Bad { .. } => return (err_result(400u16, "invalid_input", "Invalid JSON for ai_profiles_agents_list"), ""),
+            }
+            let res = try { ai_list_profile_agents(mut rt, input.id.clone(), now_ms)? } catch {
+                err => return (ai_err_to_op(err), input.id),
+            }
+            (ok_json(200u16, res), input.id)
+        },
+        // Incident AI Workflows (T7.1 - T7.6)
+        "incidents_ai_brief_get" => {
+            let input = try { std.json.decode<IncidentIdInput>(params_json)? } catch {
+                std.json.Bad { .. } => return (err_result(400u16, "invalid_input", "Invalid JSON for incidents_ai_brief_get"), ""),
+            }
+            let view = try { ai_get_incident_brief_view(mut rt, input.incident_id.clone())? } catch {
+                err => return (ai_err_to_op(err), input.incident_id),
+            }
+            (ok_json(200u16, view), input.incident_id)
+        },
+        "incidents_ai_brief_refresh" => {
+            let input = try { std.json.decode<IncidentIdInput>(params_json)? } catch {
+                std.json.Bad { .. } => return (err_result(400u16, "invalid_input", "Invalid JSON for incidents_ai_brief_refresh"), ""),
+            }
+            let art = try { ai_generate_incident_brief(mut rt, input.incident_id.clone(), principal.actor.clone(), false, now_ms)? } catch {
+                err => return (ai_err_to_op(err), input.incident_id),
+            }
+            (ok_json(200u16, art), input.incident_id)
+        },
+        "incidents_ai_snapshot_analyze" => {
+            let input = try { std.json.decode<IncidentIdInput>(params_json)? } catch {
+                std.json.Bad { .. } => return (err_result(400u16, "invalid_input", "Invalid JSON for incidents_ai_snapshot_analyze"), ""),
+            }
+            let art = try { ai_analyze_incident_snapshot(mut rt, input.incident_id.clone(), principal.actor.clone(), now_ms)? } catch {
+                err => return (ai_err_to_op(err), input.incident_id),
+            }
+            (ok_json(200u16, art), input.incident_id)
+        },
+        "incidents_ai_session_get" => {
+            let input = try { std.json.decode<IncidentIdInput>(params_json)? } catch {
+                std.json.Bad { .. } => return (err_result(400u16, "invalid_input", "Invalid JSON for incidents_ai_session_get"), ""),
+            }
+            let view = try { ai_get_incident_session_view(mut rt, input.incident_id.clone(), now_ms)? } catch {
+                err => return (ai_err_to_op(err), input.incident_id),
+            }
+            (ok_json(200u16, view), input.incident_id)
+        },
+        "incidents_ai_prompt" => {
+            let input = try { std.json.decode<IncidentAiPromptOpInput>(params_json)? } catch {
+                std.json.Bad { .. } => return (err_result(400u16, "invalid_input", "Invalid JSON for incidents_ai_prompt"), ""),
+            }
+            let prof_override: Option<str> = match input.profile_id {
+                .Some(p) if !p.trim().is_empty() => .Some(p),
+                _ => input.ai_profile_id,
+            }
+            let res = try {
+                ai_send_incident_prompt(
+                    mut rt,
+                    input.incident_id.clone(),
+                    input.prompt,
+                    prof_override,
+                    input.agent,
+                    principal.actor.clone(),
+                    now_ms,
+                )?
+            } catch {
+                err => return (ai_err_to_op(err), input.incident_id),
+            }
+            (ok_json(200u16, res), input.incident_id)
+        },
+        "incidents_ai_abort" => {
+            let input = try { std.json.decode<IncidentIdInput>(params_json)? } catch {
+                std.json.Bad { .. } => return (err_result(400u16, "invalid_input", "Invalid JSON for incidents_ai_abort"), ""),
+            }
+            let res = try { ai_abort_incident_session(mut rt, input.incident_id.clone(), principal.actor.clone(), now_ms)? } catch {
+                err => return (ai_err_to_op(err), input.incident_id),
+            }
+            (ok_json(200u16, res), input.incident_id)
+        },
+        "incidents_ai_reset" => {
+            let input = try { std.json.decode<IncidentIdInput>(params_json)? } catch {
+                std.json.Bad { .. } => return (err_result(400u16, "invalid_input", "Invalid JSON for incidents_ai_reset"), ""),
+            }
+            let res = try { ai_reset_incident_session(mut rt, input.incident_id.clone(), principal.actor.clone(), now_ms)? } catch {
+                err => return (ai_err_to_op(err), input.incident_id),
+            }
+            (ok_json(200u16, res), input.incident_id)
+        },
+        "incidents_ai_approvals_list" => {
+            let input = try { std.json.decode<IncidentIdInput>(params_json)? } catch {
+                std.json.Bad { .. } => return (err_result(400u16, "invalid_input", "Invalid JSON for incidents_ai_approvals_list"), ""),
+            }
+            if rt.store.get_incident(input.incident_id.clone())? is .None {
+                return (err_result(404u16, "not_found", "Incident not found"), input.incident_id)
+            }
+            let _ = ai_sync_incident_approvals(mut rt, input.incident_id.clone(), now_ms)
+            let items = rt.store.list_ai_pending_approvals(input.incident_id.clone(), .None)?
+            (ok_json(200u16, items), input.incident_id)
+        },
+        "incidents_ai_approval_respond" => {
+            let input = try { std.json.decode<IncidentAiApprovalRespondOpInput>(params_json)? } catch {
+                std.json.Bad { .. } => return (err_result(400u16, "invalid_input", "Invalid JSON for incidents_ai_approval_respond"), ""),
+            }
+            let effective_answers = if !input.answers_json.trim().is_empty() {
+                input.answers_json.clone()
+            } else if input.answers is .Some(ans) {
+                "{\"answers\":${std.json.encode(ans)}}"
+            } else if !input.reply.trim().is_empty() {
+                "{\"answers\":[[${std.json.encode(input.reply.trim())}]]}"
+            } else {
+                "{}"
+            }
+            let res = try {
+                ai_respond_incident_approval(
+                    mut rt,
+                    input.incident_id.clone(),
+                    input.approval_id.clone(),
+                    input.decision,
+                    input.note,
+                    effective_answers,
+                    principal.actor.clone(),
+                    now_ms,
+                )?
+            } catch {
+                err => return (ai_err_to_op(err), input.incident_id),
+            }
+            (ok_json(200u16, res), input.incident_id)
+        },
+        "incidents_ai_postmortem_generate" => {
+            let input = try { std.json.decode<IncidentIdInput>(params_json)? } catch {
+                std.json.Bad { .. } => return (err_result(400u16, "invalid_input", "Invalid JSON for incidents_ai_postmortem_generate"), ""),
+            }
+            let art = try { ai_generate_incident_postmortem(mut rt, input.incident_id.clone(), principal.actor.clone(), now_ms)? } catch {
+                err => return (ai_err_to_op(err), input.incident_id),
+            }
+            (ok_json(200u16, art), input.incident_id)
+        },
+        "incidents_ai_correlate" => {
+            let res = try { ai_correlate_active_incidents(mut rt, now_ms)? } catch {
+                err => return (ai_err_to_op(err), ""),
+            }
+            (ok_json(200u16, res), "")
+        },
+        "ai_config_draft" => {
+            let input = try { std.json.decode<AiConfigDraftOpInput>(params_json)? } catch {
+                std.json.Bad { .. } => return (err_result(400u16, "invalid_input", "Invalid JSON for ai_config_draft"), ""),
+            }
+            let effective_intent = if !input.intent.trim().is_empty() { input.intent } else { input.prompt }
+            let prof_override: Option<str> = match input.profile_id {
+                .Some(p) if !p.trim().is_empty() => .Some(p),
+                _ => input.ai_profile_id,
+            }
+            let res = try { ai_generate_config_draft(mut rt, input.kind, effective_intent, prof_override, now_ms)? } catch {
+                err => return (ai_err_to_op(err), ""),
+            }
+            (ok_json(200u16, res), "")
+        },
+        "simulator_ai_scenario_generate" => {
+            let input = try { std.json.decode<AiSimulatorScenarioOpInput>(params_json)? } catch {
+                std.json.Bad { .. } => return (err_result(400u16, "invalid_input", "Invalid JSON for simulator_ai_scenario_generate"), ""),
+            }
+            let effective_intent = if !input.intent.trim().is_empty() { input.intent } else { input.prompt }
+            let prof_override: Option<str> = match input.profile_id {
+                .Some(p) if !p.trim().is_empty() => .Some(p),
+                _ => input.ai_profile_id,
+            }
+            let res = try { ai_generate_simulator_scenario(mut rt, effective_intent, prof_override, now_ms)? } catch {
+                err => return (ai_err_to_op(err), ""),
+            }
+            (ok_json(200u16, res), "")
         },
         _ => (err_result(404u16, "unknown_operation", "Unknown operation: ${operation_id}"), ""),
     }

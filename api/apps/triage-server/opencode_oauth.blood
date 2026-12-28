@@ -1,0 +1,612 @@
+namespace triage.server
+
+// Outbound OAuth2 / OIDC client primitives for BYO OpenCode proxy authentication:
+// - OIDC Discovery (`/.well-known/openid-configuration`)
+// - Authorization Code + PKCE S256, refresh_token, and client_credentials grants
+// - token selection (access_token vs id_token), expiry skew, and protected extra_headers validation
+// Error messages never include client_secret, authorization code, code_verifier, or refresh_token.
+
+@derive(Eq, Show, std.Json)
+pub struct OidcDiscoveryDocument {
+    pub issuer: str = "",
+    pub authorization_endpoint: str = "",
+    pub token_endpoint: str = "",
+}
+
+@derive(Eq, Show, std.Json)
+pub struct OpenCodeOAuthTokenResponse {
+    pub access_token: str = "",
+    pub id_token: str = "",
+    pub refresh_token: str = "",
+    pub token_type: str = "Bearer",
+    pub expires_in: i64 = 0,
+    pub scope: str = "",
+}
+
+@derive(Eq, Show)
+pub enum OAuthClientError {
+    InvalidConfig(str),
+    DiscoveryFailed(str),
+    TokenRequestFailed(u16, str),
+    InvalidGrant(str),
+    Network(str),
+    InvalidResponse(str),
+}
+
+pub fn OAuthClientError.describe(e: OAuthClientError) -> str {
+    match e {
+        OAuthClientError.InvalidConfig(msg) => "OAuth configuration error: ${msg}",
+        OAuthClientError.DiscoveryFailed(msg) => "OIDC discovery failed: ${msg}",
+        OAuthClientError.TokenRequestFailed(status, detail) => "OAuth token request failed (HTTP ${status}): ${detail}",
+        OAuthClientError.InvalidGrant(detail) => "OAuth grant rejected: ${detail}",
+        OAuthClientError.Network(detail) => "OAuth network error: ${detail}",
+        OAuthClientError.InvalidResponse(detail) => "OAuth invalid response: ${detail}",
+    }
+}
+
+priv fn oao_trim_trailing_slashes(s: str) -> str {
+    let t = s.trim()
+    let end = t.len()
+    while end > 8u64 && t.byte(end - 1u64) == 47u8 {
+        end -= 1u64
+    }
+    t[0..end].clone()
+}
+
+/// OAuth/OIDC endpoints must use https://, except explicit loopback addresses
+/// (`http://127.0.0.1[:port]`, `http://localhost[:port]`, `http://[::1][:port]`)
+/// for local development.
+pub fn is_allowed_oauth_endpoint_url(raw: str) -> bool {
+    let t = raw.trim()
+    if !is_valid_http_url(t, true) {
+        return false
+    }
+    if t.starts_with("https://") {
+        return true
+    }
+    if !t.starts_with("http://") {
+        return false
+    }
+    let .Some(host) = extract_frigate_url_host(t) else {
+        return false
+    }
+    let lower = ascii_lower(host.trim())
+    lower == "127.0.0.1" || lower == "localhost" || lower == "::1"
+}
+
+priv fn oao_is_valid_http_endpoint(raw: str) -> bool {
+    let t = raw.trim()
+    !t.is_empty() && is_allowed_oauth_endpoint_url(t)
+}
+
+priv fn oao_timeout(timeout_ms: u64) -> http.ClientTimeout {
+    let total = if timeout_ms == 0u64 { 15_000u64 } else { timeout_ms }
+    let connect = if total < 5_000u64 { total } else { 5_000u64 }
+    http.ClientTimeout {
+        connect_ms: connect,
+        headers_ms: total,
+        total_ms: total,
+        idle_ms: total,
+    }
+}
+
+priv fn oao_get_json_request(url: str, timeout_ms: u64) -> http.ClientRequest fails { OAuthClientError } {
+    let base = http.ClientRequest.get(url).with_timeout(oao_timeout(timeout_ms))
+    let req = try { base.with_header("Accept", "application/json")? } catch {
+        http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => fail OAuthClientError.InvalidConfig("failed to construct OIDC discovery request"),
+    }
+    req
+}
+
+priv fn oao_form_request(url: str, form_body: str, timeout_ms: u64) -> http.ClientRequest fails { OAuthClientError } {
+    let base = http.ClientRequest.post(url)
+        .with_text_body(form_body)
+        .with_timeout(oao_timeout(timeout_ms))
+    let with_ct = try { base.with_header("Content-Type", "application/x-www-form-urlencoded")? } catch {
+        http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => fail OAuthClientError.InvalidConfig("failed to construct OAuth token request"),
+    }
+    let req = try { with_ct.with_header("Accept", "application/json")? } catch {
+        http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => fail OAuthClientError.InvalidConfig("failed to construct OAuth token request"),
+    }
+    req
+}
+
+/// Fetches the OIDC Discovery document (`GET {issuer}/.well-known/openid-configuration`).
+pub fn discover_oidc_endpoints(
+    issuer_url: str,
+    timeout_ms: u64,
+) -> OidcDiscoveryDocument needs { http.Client } fails { OAuthClientError } {
+    let base = oao_trim_trailing_slashes(issuer_url)
+    if !oao_is_valid_http_endpoint(base) {
+        fail OAuthClientError.InvalidConfig("issuer_url must use https:// (http:// is only allowed for loopback addresses)")
+    }
+    let url = "${base}/.well-known/openid-configuration"
+    let req = oao_get_json_request(url, timeout_ms)?
+    let resp = try { http.Client.execute(req)? } catch {
+        err => fail OAuthClientError.Network(err.describe()),
+    }
+    if !resp.is_ok() {
+        fail OAuthClientError.DiscoveryFailed("OIDC discovery returned HTTP ${resp.status}")
+    }
+    let body_text = std.text.from_utf8_lossy(resp.body)
+    let doc = try { std.json.decode<OidcDiscoveryDocument>(body_text)? } catch {
+        std.json.Bad { .. } => fail OAuthClientError.InvalidResponse("OIDC discovery returned invalid JSON"),
+    }
+    let found_issuer = oao_trim_trailing_slashes(doc.issuer.trim())
+    if found_issuer.is_empty() {
+        fail OAuthClientError.DiscoveryFailed("OIDC discovery issuer missing")
+    }
+    if found_issuer != base {
+        fail OAuthClientError.DiscoveryFailed("OIDC discovery issuer mismatch")
+    }
+    if doc.token_endpoint.trim().is_empty() {
+        fail OAuthClientError.DiscoveryFailed("OIDC discovery response missing token_endpoint")
+    }
+    doc
+}
+
+/// Generates a high-entropy RFC 7636 PKCE verifier and its S256 challenge (`(verifier, challenge)`).
+pub fn generate_pkce_pair() -> (str, str) needs { std.sys.Random } fails { OAuthClientError } {
+    let verifier = try { random_token_hex("", 32u64)? } catch {
+        std.os.Errno { .. } => fail OAuthClientError.Network("OS entropy unavailable"),
+    }
+    let challenge = sha256_base64url(verifier)
+    (verifier, challenge)
+}
+
+/// Builds an OIDC Authorization Code + PKCE S256 authorize URL.
+pub fn build_oauth_authorize_url(
+    auth_endpoint: str,
+    client_id: str,
+    redirect_uri: str,
+    scopes: str,
+    state: str,
+    code_challenge: str,
+    audience: str = "",
+) -> str fails { OAuthClientError } {
+    let endpoint = auth_endpoint.trim()
+    if !oao_is_valid_http_endpoint(endpoint) {
+        fail OAuthClientError.InvalidConfig("authorization_endpoint must use https:// (http:// is only allowed for loopback addresses)")
+    }
+    let cid = client_id.trim()
+    if cid.is_empty() {
+        fail OAuthClientError.InvalidConfig("client_id is required")
+    }
+    let redir = redirect_uri.trim()
+    if redir.is_empty() {
+        fail OAuthClientError.InvalidConfig("redirect_uri is required")
+    }
+    let st = state.trim()
+    if st.is_empty() {
+        fail OAuthClientError.InvalidConfig("state is required")
+    }
+    let challenge = code_challenge.trim()
+    if challenge.is_empty() {
+        fail OAuthClientError.InvalidConfig("code_challenge is required")
+    }
+    let sep = if endpoint.contains("?") { "&" } else { "?" }
+    let url = "${endpoint}${sep}response_type=code&client_id=${url_encode_param(cid)}&redirect_uri=${url_encode_param(redir)}&scope=${url_encode_param(scopes.trim())}&state=${url_encode_param(st)}&code_challenge=${url_encode_param(challenge)}&code_challenge_method=S256"
+    let aud = audience.trim()
+    if !aud.is_empty() {
+        url.push("&audience=")
+        url.push(url_encode_param(aud))
+    }
+    url
+}
+
+priv fn oao_require_token_endpoint(token_endpoint: str) -> str fails { OAuthClientError } {
+    let endpoint = token_endpoint.trim()
+    if !oao_is_valid_http_endpoint(endpoint) {
+        fail OAuthClientError.InvalidConfig("token_endpoint must use https:// (http:// is only allowed for loopback addresses)")
+    }
+    endpoint.clone()
+}
+
+priv fn oao_sanitize_ascii(raw: str, max_len: u64) -> str {
+    let out = ""
+    for i in 0..raw.len() {
+        if out.len() >= max_len {
+            break ()
+        }
+        let b = raw.byte(i)
+        if b >= 32u8 && b <= 126u8 {
+            std.text.push_scalar(mut out, b.to_u32())
+        }
+    }
+    out
+}
+
+priv fn oao_redact_sensitive(text: str, sensitive_values: [str]) -> str {
+    let out = text.clone()
+    for s in sensitive_values {
+        if !s.is_empty() {
+            out = out.replace(s, "[redacted]")
+            let encoded = url_encode_param(s)
+            if encoded != s {
+                out = out.replace(encoded, "[redacted]")
+            }
+        }
+    }
+    out
+}
+
+priv fn oao_json_string_field(body_text: str, key: str) -> Option<str> {
+    let root: std.json.Value = try { std.json.decode<std.json.Value>(body_text)? } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    if root is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            if keys[i] == key {
+                if values[i] is .Str { value } {
+                    return .Some(value.clone())
+                }
+                return .None
+            }
+        }
+    }
+    .None
+}
+
+priv fn oao_str_in_list(items: [str], wanted: str) -> bool {
+    for item in items {
+        if item == wanted {
+            return true
+        }
+    }
+    false
+}
+
+priv fn oao_safe_error_code(raw_code: str, sensitive_values: [str]) -> str {
+    // Redact secrets BEFORE any truncation/sanitization so partial secret prefixes cannot leak.
+    let redacted = oao_redact_sensitive(raw_code.trim(), sensitive_values)
+    let clean = oao_sanitize_ascii(redacted, 64u64)
+    let lower = ascii_lower(clean.trim())
+    if lower == "invalid_grant"
+        || lower == "invalid_client"
+        || lower == "access_denied"
+        || lower == "invalid_token"
+        || lower == "unauthorized_client"
+        || lower == "invalid_request"
+        || lower == "unsupported_grant_type"
+    {
+        lower
+    } else {
+        "token_request_failed"
+    }
+}
+
+priv fn oao_token_error_detail(
+    body_text: str,
+    status: u16,
+    sensitive_values: [str],
+) -> (str, str) {
+    let raw_code = oao_json_string_field(body_text, "error") ?? ""
+    // Never echo raw provider error_description; only an allowlisted safe code is returned.
+    let safe_code = oao_safe_error_code(raw_code.trim(), sensitive_values)
+    let _ = status
+    (safe_code.clone(), safe_code)
+}
+
+priv fn oao_execute_token_request(
+    token_endpoint: str,
+    form_body: str,
+    timeout_ms: u64,
+    reauth_error_codes: [str],
+    sensitive_values: [str],
+) -> OpenCodeOAuthTokenResponse needs { http.Client } fails { OAuthClientError } {
+    let endpoint = oao_require_token_endpoint(token_endpoint)?
+    let req = oao_form_request(endpoint, form_body, timeout_ms)?
+    let resp = try { http.Client.execute(req)? } catch {
+        err => fail OAuthClientError.Network(err.describe()),
+    }
+    let body_text = std.text.from_utf8_lossy(resp.body)
+    if !resp.is_ok() {
+        let (err_code, detail) = oao_token_error_detail(body_text, resp.status, sensitive_values)
+        if resp.status == 400u16 || resp.status == 401u16 {
+            if oao_str_in_list(reauth_error_codes, err_code) {
+                fail OAuthClientError.InvalidGrant(detail)
+            }
+        }
+        fail OAuthClientError.TokenRequestFailed(resp.status, detail)
+    }
+    let parsed = try { std.json.decode<OpenCodeOAuthTokenResponse>(body_text)? } catch {
+        std.json.Bad { .. } => fail OAuthClientError.InvalidResponse("OAuth token endpoint returned invalid JSON"),
+    }
+    if parsed.access_token.trim().is_empty() && parsed.id_token.trim().is_empty() {
+        fail OAuthClientError.InvalidResponse("OAuth token response missing access_token or id_token")
+    }
+    parsed
+}
+
+/// Exchanges an Authorization Code (+ PKCE S256 verifier) for tokens at `token_endpoint`.
+pub fn exchange_oauth_auth_code(
+    token_endpoint: str,
+    client_id: str,
+    client_secret: str,
+    code: str,
+    redirect_uri: str,
+    code_verifier: str,
+    timeout_ms: u64,
+) -> OpenCodeOAuthTokenResponse needs { http.Client } fails { OAuthClientError } {
+    let endpoint = oao_require_token_endpoint(token_endpoint)?
+    if client_id.trim().is_empty() {
+        fail OAuthClientError.InvalidConfig("client_id is required")
+    }
+    if code.trim().is_empty() {
+        fail OAuthClientError.InvalidConfig("authorization code is required")
+    }
+    if redirect_uri.trim().is_empty() {
+        fail OAuthClientError.InvalidConfig("redirect_uri is required")
+    }
+    if code_verifier.trim().is_empty() {
+        fail OAuthClientError.InvalidConfig("code_verifier is required")
+    }
+    let parts: Vec<str> = []
+    parts.push("grant_type=authorization_code")
+    parts.push("code=${url_encode_param(code)}")
+    parts.push("redirect_uri=${url_encode_param(redirect_uri)}")
+    parts.push("client_id=${url_encode_param(client_id)}")
+    parts.push("code_verifier=${url_encode_param(code_verifier)}")
+    if !client_secret.is_empty() {
+        parts.push("client_secret=${url_encode_param(client_secret)}")
+    }
+    let form_body = std.text.join(parts, "&")
+    oao_execute_token_request(
+        endpoint,
+        form_body,
+        timeout_ms,
+        ["invalid_grant"],
+        [client_secret.clone(), code.clone(), code_verifier.clone()],
+    )?
+}
+
+/// Refreshes tokens using a `refresh_token` grant. Providers may rotate `refresh_token`.
+pub fn refresh_oauth_access_token(
+    token_endpoint: str,
+    client_id: str,
+    client_secret: str,
+    refresh_token: str,
+    scopes: str = "",
+    timeout_ms: u64 = 15_000u64,
+) -> OpenCodeOAuthTokenResponse needs { http.Client } fails { OAuthClientError } {
+    let endpoint = oao_require_token_endpoint(token_endpoint)?
+    if client_id.trim().is_empty() {
+        fail OAuthClientError.InvalidConfig("client_id is required")
+    }
+    if refresh_token.trim().is_empty() {
+        fail OAuthClientError.InvalidConfig("refresh_token is required")
+    }
+    let parts: Vec<str> = []
+    parts.push("grant_type=refresh_token")
+    parts.push("refresh_token=${url_encode_param(refresh_token)}")
+    parts.push("client_id=${url_encode_param(client_id)}")
+    if !client_secret.is_empty() {
+        parts.push("client_secret=${url_encode_param(client_secret)}")
+    }
+    if !scopes.is_empty() {
+        parts.push("scope=${url_encode_param(scopes)}")
+    }
+    let form_body = std.text.join(parts, "&")
+    oao_execute_token_request(
+        endpoint,
+        form_body,
+        timeout_ms,
+        ["invalid_grant", "invalid_token", "unauthorized_client"],
+        [client_secret.clone(), refresh_token.clone()],
+    )?
+}
+
+/// Fetches a machine-to-machine access token using the `client_credentials` grant.
+pub fn fetch_oauth_client_credentials(
+    token_endpoint: str,
+    client_id: str,
+    client_secret: str,
+    scopes: str = "",
+    audience: str = "",
+    timeout_ms: u64 = 15_000u64,
+) -> OpenCodeOAuthTokenResponse needs { http.Client } fails { OAuthClientError } {
+    let endpoint = oao_require_token_endpoint(token_endpoint)?
+    if client_id.trim().is_empty() {
+        fail OAuthClientError.InvalidConfig("client_id is required")
+    }
+    if client_secret.trim().is_empty() {
+        fail OAuthClientError.InvalidConfig("client_secret is required")
+    }
+    let parts: Vec<str> = []
+    parts.push("grant_type=client_credentials")
+    parts.push("client_id=${url_encode_param(client_id)}")
+    parts.push("client_secret=${url_encode_param(client_secret)}")
+    if !scopes.is_empty() {
+        parts.push("scope=${url_encode_param(scopes)}")
+    }
+    if !audience.is_empty() {
+        parts.push("audience=${url_encode_param(audience)}")
+    }
+    let form_body = std.text.join(parts, "&")
+    oao_execute_token_request(
+        endpoint,
+        form_body,
+        timeout_ms,
+        ["invalid_grant"],
+        [client_secret.clone()],
+    )?
+}
+
+/// Returns true when `expires_at_ms` is unset or falls within `skew_ms` of `now_ms`.
+pub fn is_oauth_token_expiring(expires_at_ms: i64, now_ms: i64, skew_ms: i64 = 60_000) -> bool {
+    expires_at_ms <= 0 || now_ms + skew_ms >= expires_at_ms
+}
+
+/// Selects the bearer token to send upstream. When `prefer_id_token` is true and `id_token`
+/// is empty, returns `.None` instead of silently falling back to `access_token`.
+pub fn select_oauth_bearer_token(
+    access_token: str,
+    id_token: str,
+    prefer_id_token: bool,
+) -> Option<str> {
+    if prefer_id_token {
+        let token = id_token.trim()
+        if token.is_empty() {
+            .None
+        } else {
+            .Some(token.clone())
+        }
+    } else {
+        let token = access_token.trim()
+        if token.is_empty() {
+            .None
+        } else {
+            .Some(token.clone())
+        }
+    }
+}
+
+priv fn oao_is_http_token_char(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8)
+        || (b >= 97u8 && b <= 122u8)
+        || (b >= 48u8 && b <= 57u8)
+        || b == 33u8
+        || (b >= 35u8 && b <= 39u8)
+        || b == 42u8
+        || b == 43u8
+        || b == 45u8
+        || b == 46u8
+        || b == 94u8
+        || b == 95u8
+        || b == 96u8
+        || b == 124u8
+        || b == 126u8
+}
+
+/// Validates a single extra proxy header against CRLF/control injection, length limits,
+/// HTTP token-name syntax, and forbidden hop-by-hop/framing header names.
+pub fn validate_extra_header(name: str, value: str) -> bool {
+    if name.is_empty() || name.len() > 128u64 || value.len() > 8192u64 {
+        return false
+    }
+    for i in 0..name.len() {
+        if !oao_is_http_token_char(name.byte(i)) {
+            return false
+        }
+    }
+    for ch in value.chars() {
+        if ch <= 31u32 || ch == 127u32 {
+            return false
+        }
+    }
+    let lower = ascii_lower(name)
+    let forbidden = lower == "host"
+        || lower == "content-length"
+        || lower == "transfer-encoding"
+        || lower == "connection"
+        || lower == "keep-alive"
+        || lower == "upgrade"
+        || lower == "te"
+        || lower == "trailer"
+        || lower == "proxy-connection"
+        || lower == "authorization"
+        || lower == "proxy-authorization"
+        || lower == "x-forwarded-for"
+        || lower == "x-forwarded-host"
+        || lower == "x-forwarded-proto"
+        || lower == "forwarded"
+    !forbidden
+}
+
+/// Validates a map of extra proxy headers (max 32 entries). On failure returns a reason
+/// containing the header name only — never the header value.
+pub fn validate_extra_headers_map(headers: Map<str, str>) -> Option<str> {
+    if headers.len() > 32u64 {
+        return .Some("Too many extra headers (maximum 32)")
+    }
+    for entry in headers.entries() {
+        let name = entry.0
+        let value = entry.1
+        if !validate_extra_header(name, value) {
+            let safe_name = oao_sanitize_ascii(name, 128u64)
+            return .Some("Invalid extra header: ${safe_name}")
+        }
+    }
+    .None
+}
+
+priv fn oao_sort_strings_lex(mut items: Vec<str>) {
+    let n = items.len()
+    if n < 2u64 {
+        return
+    }
+    for i in 1u64..n {
+        let key = items[i].clone()
+        let j = i
+        while j > 0u64 && items[j - 1u64] > key {
+            items[j] = items[j - 1u64].clone()
+            j -= 1u64
+        }
+        items[j] = key
+    }
+}
+
+/// Returns sorted extra header names only (never values), safe for API responses and audit logs.
+pub fn extra_header_names_sorted(headers: Map<str, str>) -> Vec<str> {
+    let names = headers.keys()
+    oao_sort_strings_lex(mut names)
+    names
+}
+
+priv fn oao_name_in_list(name: str, names: [str]) -> bool {
+    let lower = ascii_lower(name)
+    for item in names {
+        if ascii_lower(item) == lower {
+            return true
+        }
+    }
+    false
+}
+
+priv fn oao_map_has_name_ci(headers: Map<str, str>, name: str) -> bool {
+    let lower = ascii_lower(name)
+    for entry in headers.entries() {
+        if ascii_lower(entry.0) == lower {
+            return true
+        }
+    }
+    false
+}
+
+/// Merges extra header updates while preserving existing secret values when an update
+/// omits them or supplies an empty placeholder, and removes entries listed in `remove_names`.
+pub fn merge_extra_headers(
+    existing: Map<str, str>,
+    updates: Map<str, str>,
+    remove_names: [str],
+) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for entry in existing.entries() {
+        let name = entry.0.clone()
+        let old_value = entry.1.clone()
+        if oao_name_in_list(name, remove_names) {
+            continue
+        }
+        let merged = old_value
+        for up in updates.entries() {
+            if ascii_lower(up.0) == ascii_lower(name) {
+                if !up.1.is_empty() {
+                    merged = up.1.clone()
+                }
+                break ()
+            }
+        }
+        out.insert(name, merged)
+    }
+    for up in updates.entries() {
+        let name = up.0.clone()
+        let value = up.1
+        if value.is_empty() || oao_name_in_list(name, remove_names) {
+            continue
+        }
+        if !oao_map_has_name_ci(out, name) {
+            out.insert(name, value.clone())
+        }
+    }
+    out
+}

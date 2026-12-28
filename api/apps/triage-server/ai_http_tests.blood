@@ -1,0 +1,1727 @@
+namespace triage.server
+
+// ---------------------------------------------------------------------------
+// End-to-end HTTP + MCP integration tests for BYO OpenCode AI integration
+// ---------------------------------------------------------------------------
+
+priv fn ai_http_test_config(db_path: str) -> RuntimeConfig {
+    RuntimeConfig {
+        db_path: db_path.clone(),
+        public_base_url: "https://triage.example.com",
+        auth: AuthConfig {
+            tokens: [
+                TokenSpec { token: "tok-admin", actor: "owner", scopes: [.Admin] },
+                TokenSpec { token: "tok-config-write", actor: "config-bot", scopes: [.ConfigRead, .ConfigWrite] },
+                TokenSpec { token: "tok-responder", actor: "responder", scopes: [.IncidentsRead, .IncidentsWrite, .DevicesWrite] },
+                TokenSpec { token: "tok-viewer", actor: "viewer", scopes: [.IncidentsRead] },
+            ],
+            webhook_token: "wh-ai-secret",
+            cors_allowed_origin: "https://console.example.com",
+            trust_proxy_headers: false,
+            allow_anonymous_dev: false,
+        },
+        sms_guardrail: triage.core.SmsGuardrailConfig {
+            test_redirect_phone: "+15550199",
+            test_prefix: "[TEST] ",
+        },
+        frigate_allowed_hosts: ["frigate.example.com"],
+    }
+}
+
+priv fn ai_http_body(res: http.TestRes) -> str {
+    std.text.from_utf8_lossy(res.body)
+}
+
+priv fn ai_http_header(res: http.TestRes, name: str) -> Option<str> {
+    for h in res.headers {
+        if h.0 == name {
+            return .Some(h.1.clone())
+        }
+    }
+    .None
+}
+
+priv fn ai_http_json_reply(status: u16, json: str) -> http.StubReply {
+    .Ok {
+        status,
+        headers: http.ClientHeaders.new(),
+        body: std.bytes.of_str(json),
+    }
+}
+
+priv fn ai_http_req_body(req: http.ClientRequest) -> str {
+    match req.body {
+        .Json { data } | .Text { data } => data.clone(),
+        .Bytes { data } => std.text.from_utf8_lossy(data),
+        .Empty => "",
+    }
+}
+
+priv fn ai_http_trigger_signal(title: str, correlation_key: str, severity: triage.core.Severity, now_ms: i64) -> triage.core.Signal {
+    let attrs: Map<str, str> = Map.new()
+    attrs.insert("service", "demo-api")
+    triage.core.Signal {
+        source_type: "alertmanager",
+        source_id: "default",
+        kind: .Trigger,
+        correlation_key: correlation_key.clone(),
+        title: title.clone(),
+        summary: "Synthetic test alert for AI HTTP E2E",
+        severity,
+        attributes: attrs,
+        evidence_refs: [],
+        occurred_at_ms: now_ms,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Profiles CRUD, secret redaction, audit redaction, and scope enforcement
+// ---------------------------------------------------------------------------
+
+test "AI HTTP E2E profiles CRUD, secret redaction, audit hygiene, and scope enforcement" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-ai-http-crud-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+        let rt = Runtime.open(ai_http_test_config(db_path))?
+        let shared = std.sync.Mutex.new(move rt)
+        defer {
+            let inner = std.sync.Mutex.into_inner(move shared)
+            Runtime.close(move inner)
+        }
+
+        let stub_cfg = http.ClientStubConfig {
+            routes: [],
+            chunk_size: 0u64,
+            default_reply: .None,
+        }
+
+        provide {
+            http.Client.Stub(move stub_cfg),
+            http.SseHub.None,
+            std.tasks.PoolTasks,
+            PrometheusQueryState.Empty,
+            TriageExchange(shared),
+        } {
+            let srv = http.TestServer.new()?
+            let auth_secret = "tok-ai-ultra-secret-value"
+            let client_secret = "oauth-client-ultra-secret"
+            let proxy_secret = "super-secret-value"
+
+            // Create profile with config:write token + Idempotency-Key
+            let create_json = """
+            {
+                "id": "prof-e2e",
+                "name": "Primary OpenCode",
+                "is_default": true,
+                "enabled": true,
+                "base_url": "https://opencode.example.com",
+                "auth_mode": "Bearer",
+                "auth_secret": "tok-ai-ultra-secret-value",
+                "oauth_config": {
+                    "issuer_url": "https://idp.example.com",
+                    "client_id": "triage-ai-client",
+                    "client_secret": "oauth-client-ultra-secret",
+                    "scopes": "openid profile offline_access"
+                },
+                "extra_headers": {
+                    "X-Proxy-Secret": "super-secret-value"
+                },
+                "default_agent": "investigator",
+                "permission_policy": "ApprovalRequired"
+            }
+            """
+            let r_create = srv.call(
+                http.TestReq.post("/api/ai/profiles")
+                    .bearer("tok-config-write")
+                    .header("Idempotency-Key", "idem-ai-prof-create-1")
+                    .body_json(create_json)
+            )
+            assert r_create.status == 201u16
+            let create_body = ai_http_body(r_create)
+            assert !create_body.contains(auth_secret)
+            assert !create_body.contains(client_secret)
+            assert !create_body.contains(proxy_secret)
+            let created = std.json.decode<AiProfileView>(create_body)?
+            assert created.id == "prof-e2e"
+            assert created.auth_configured
+            assert created.oauth_config.client_secret_configured
+            assert created.extra_header_names.len() == 1u64
+            assert created.extra_header_names[0u64] == "X-Proxy-Secret"
+
+            // List & Get return 200 with zero secret leakage
+            let r_list = srv.call(
+                http.TestReq.get("/api/ai/profiles")
+                    .bearer("tok-config-write")
+            )
+            assert r_list.status == 200u16
+            let list_body = ai_http_body(r_list)
+            assert list_body.contains("\"id\":\"prof-e2e\"")
+            assert !list_body.contains(auth_secret)
+            assert !list_body.contains(client_secret)
+            assert !list_body.contains(proxy_secret)
+
+            let r_get = srv.call(
+                http.TestReq.get("/api/ai/profiles/prof-e2e")
+                    .bearer("tok-config-write")
+            )
+            assert r_get.status == 200u16
+            let get_body = ai_http_body(r_get)
+            assert !get_body.contains(auth_secret)
+            assert !get_body.contains(client_secret)
+            assert !get_body.contains(proxy_secret)
+            let got = std.json.decode<AiProfileView>(get_body)?
+            assert got.auth_configured
+            assert got.extra_header_names == ["X-Proxy-Secret"]
+
+            // Audit log records ai_profiles_create and contains zero secret strings
+            let r_audit = srv.call(
+                http.TestReq.get("/api/audit")
+                    .bearer("tok-admin")
+            )
+            assert r_audit.status == 200u16
+            let audit_body = ai_http_body(r_audit)
+            assert audit_body.contains("ai_profiles_create")
+            assert !audit_body.contains(auth_secret)
+            assert !audit_body.contains(client_secret)
+            assert !audit_body.contains(proxy_secret)
+
+            // Viewer token (incidents:read only) is forbidden from creating profiles
+            let r_viewer_forbid = srv.call(
+                http.TestReq.post("/api/ai/profiles")
+                    .bearer("tok-viewer")
+                    .header("Idempotency-Key", "idem-ai-prof-viewer")
+                    .body_json("{\"id\":\"prof-forbidden\",\"name\":\"Denied\",\"base_url\":\"https://opencode.example.com\"}")
+            )
+            assert r_viewer_forbid.status == 403u16
+
+            // Update without auth_secret preserves stored secret and proxy header
+            let r_update = srv.call(
+                http.TestReq.put("/api/ai/profiles/prof-e2e")
+                    .bearer("tok-config-write")
+                    .header("Idempotency-Key", "idem-ai-prof-update-1")
+                    .body_json("{\"id\":\"prof-e2e\",\"name\":\"Primary OpenCode Updated\",\"base_url\":\"https://opencode.example.com\",\"auth_mode\":\"Bearer\",\"default_agent\":\"triage\"}")
+            )
+            assert r_update.status == 200u16
+            let update_body = ai_http_body(r_update)
+            assert !update_body.contains(auth_secret)
+            assert !update_body.contains(client_secret)
+            assert !update_body.contains(proxy_secret)
+            let updated = std.json.decode<AiProfileView>(update_body)?
+            assert updated.name == "Primary OpenCode Updated"
+            assert updated.auth_configured
+            assert updated.oauth_config.client_secret_configured
+
+            let stored_secret = shared.with { mut rt =>
+                let p = try { rt.store.get_ai_profile("prof-e2e")? } catch {
+                    triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => .None,
+                }
+                match p {
+                    .Some(rec) => rec.auth_secret,
+                    .None => "",
+                }
+            }
+            assert stored_secret == auth_secret
+
+            // Delete profile
+            let r_del = srv.call(
+                http.TestReq.delete("/api/ai/profiles/prof-e2e")
+                    .bearer("tok-config-write")
+                    .header("Idempotency-Key", "idem-ai-prof-del-1")
+            )
+            assert r_del.status == 200u16
+            let del_res = std.json.decode<OkDeletedOutput>(ai_http_body(r_del))?
+            assert del_res.deleted
+            assert del_res.id == "prof-e2e"
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Pairing, connection test, agents list, and OAuth2 callback redirect
+// ---------------------------------------------------------------------------
+
+test "AI HTTP E2E pairing, connection test, agents list, and OAuth2 callback redirect" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-ai-http-oauth-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+        let rt = Runtime.open(ai_http_test_config(db_path))?
+        let shared = std.sync.Mutex.new(move rt)
+        defer {
+            let inner = std.sync.Mutex.into_inner(move shared)
+            Runtime.close(move inner)
+        }
+
+        let stub_cfg = http.ClientStubConfig {
+            routes: [
+                http.StubRoute {
+                    method: .Some(.Get),
+                    matcher: .Exact { path: "/auth/connect/pair-code-123" },
+                    reply: ai_http_json_reply(200u16, "{\"token\":\"paired-bearer-secret\",\"token_type\":\"Bearer\"}"),
+                },
+                http.StubRoute {
+                    method: .Some(.Get),
+                    matcher: .Exact { path: "/api/info" },
+                    reply: ai_http_json_reply(200u16, "{\"version\":\"2.4.1\",\"instance_id\":\"inst-demo-1\",\"ready\":true}"),
+                },
+                http.StubRoute {
+                    method: .Some(.Get),
+                    matcher: .Exact { path: "/api/agent" },
+                    reply: ai_http_json_reply(200u16, "{\"data\":[{\"id\":\"investigator\",\"name\":\"Investigator\",\"description\":\"Read-only incident triage\",\"mode\":\"primary\"}]}"),
+                },
+                http.StubRoute {
+                    method: .Some(.Post),
+                    matcher: .Exact { path: "/oauth/token" },
+                    reply: ai_http_json_reply(200u16, "{\"access_token\":\"oauth-access-e2e\",\"refresh_token\":\"oauth-refresh-e2e\",\"expires_in\":3600,\"token_type\":\"Bearer\"}"),
+                },
+            ],
+            chunk_size: 0u64,
+            default_reply: .None,
+        }
+
+        provide {
+            http.Client.Stub(move stub_cfg),
+            http.SseHub.None,
+            std.tasks.PoolTasks,
+            PrometheusQueryState.Empty,
+            TriageExchange(shared),
+        } {
+            let srv = http.TestServer.new()?
+
+            // Seed profile without auth for pairing flow
+            let r_pair_prof = srv.call(
+                http.TestReq.post("/api/ai/profiles")
+                    .bearer("tok-config-write")
+                    .header("Idempotency-Key", "idem-pair-prof")
+                    .body_json("{\"id\":\"prof-pair\",\"name\":\"Pairing Profile\",\"base_url\":\"https://opencode.example.com\",\"auth_mode\":\"None\"}")
+            )
+            assert r_pair_prof.status == 201u16
+
+            // Pair -> updates profile to Bearer / Ready without leaking token
+            let r_pair = srv.call(
+                http.TestReq.post("/api/ai/profiles/prof-pair/pair")
+                    .bearer("tok-config-write")
+                    .header("Idempotency-Key", "idem-pair-1")
+                    .body_json("{\"code\":\"pair-code-123\"}")
+            )
+            assert r_pair.status == 200u16
+            let pair_body = ai_http_body(r_pair)
+            assert !pair_body.contains("paired-bearer-secret")
+            let pair_res = std.json.decode<AiProfilePairResult>(pair_body)?
+            assert pair_res.paired
+            assert pair_res.profile.auth_mode == .Bearer
+            assert pair_res.profile.auth_status == .Ready
+            assert pair_res.profile.auth_configured
+
+            // Test connection -> ok, version, latency
+            let r_test = srv.call(
+                http.TestReq.post("/api/ai/profiles/prof-pair/test")
+                    .bearer("tok-config-write")
+                    .header("Idempotency-Key", "idem-test-1")
+                    .body_json("{}")
+            )
+            assert r_test.status == 200u16
+            let test_res = std.json.decode<AiProfileTestResult>(ai_http_body(r_test))?
+            assert test_res.ok
+            assert test_res.version == "2.4.1"
+            assert test_res.instance_id == "inst-demo-1"
+            assert test_res.ready
+            assert test_res.latency_ms >= 0
+
+            // List agents
+            let r_agents = srv.call(
+                http.TestReq.get("/api/ai/profiles/prof-pair/agents")
+                    .bearer("tok-config-write")
+            )
+            assert r_agents.status == 200u16
+            let agents_res = std.json.decode<AiProfileAgentsOutput>(ai_http_body(r_agents))?
+            assert agents_res.agents.len() == 1u64
+            assert agents_res.agents[0u64].id == "investigator"
+
+            // OAuth2 Authorization Code + PKCE flow via HTTP callback redirect
+            let oauth_prof_json = """
+            {
+                "id": "prof-oauth",
+                "name": "OAuth OpenCode",
+                "base_url": "https://opencode.example.com",
+                "auth_mode": "OAuth2AuthCode",
+                "oauth_config": {
+                    "issuer_url": "https://idp.example.com",
+                    "authorization_endpoint": "https://idp.example.com/oauth/authorize",
+                    "token_endpoint": "https://idp.example.com/oauth/token",
+                    "client_id": "triage-client",
+                    "client_secret": "oauth-secret-e2e",
+                    "scopes": "openid profile offline_access"
+                }
+            }
+            """
+            let r_op = srv.call(
+                http.TestReq.post("/api/ai/profiles")
+                    .bearer("tok-config-write")
+                    .header("Idempotency-Key", "idem-oauth-prof")
+                    .body_json(oauth_prof_json)
+            )
+            assert r_op.status == 201u16
+
+            let r_start = srv.call(
+                http.TestReq.post("/api/ai/profiles/prof-oauth/oauth/start")
+                    .bearer("tok-config-write")
+                    .header("Idempotency-Key", "idem-oauth-start-1")
+                    .body_json("{}")
+            )
+            assert r_start.status == 200u16
+            let started = std.json.decode<AiOAuthStartResult>(ai_http_body(r_start))?
+            assert started.authorize_url.starts_with("https://idp.example.com/oauth/authorize")
+            assert !started.state.is_empty()
+
+            let r_cb = srv.call(
+                http.TestReq.get("/api/ai/profiles/prof-oauth/oauth/callback?code=abc&state=${started.state}")
+            )
+            assert r_cb.status == 302u16
+            let loc = ai_http_header(r_cb, "Location") ?? ""
+            assert loc == "https://triage.example.com/#/settings?ai_oauth=connected&profile_id=prof-oauth"
+            assert ai_http_header(r_cb, "Cache-Control") == .Some("no-store")
+
+            let r_oauth_after_cb = srv.call(
+                http.TestReq.get("/api/ai/profiles/prof-oauth")
+                    .bearer("tok-config-write")
+            )
+            assert r_oauth_after_cb.status == 200u16
+            let cb_body = ai_http_body(r_oauth_after_cb)
+            assert !cb_body.contains("oauth-access-e2e")
+            assert !cb_body.contains("oauth-refresh-e2e")
+            let cb_view = std.json.decode<AiProfileView>(cb_body)?
+            assert cb_view.oauth_connected
+            assert cb_view.auth_status == .Ready
+
+            let r_disc = srv.call(
+                http.TestReq.post("/api/ai/profiles/prof-oauth/oauth/disconnect")
+                    .bearer("tok-config-write")
+                    .header("Idempotency-Key", "idem-oauth-disc-1")
+                    .body_json("{}")
+            )
+            assert r_disc.status == 200u16
+            let disc_view = std.json.decode<AiProfileView>(ai_http_body(r_disc))?
+            assert !disc_view.oauth_connected
+            assert disc_view.auth_status == .PendingOAuth
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. EscalationPath ai_config validation + async auto-brief (T7.1)
+// ---------------------------------------------------------------------------
+
+test "AI HTTP E2E EscalationPath ai_config validation and async auto-brief queue" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-ai-http-brief-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+        let rt = Runtime.open(ai_http_test_config(db_path))?
+        let shared = std.sync.Mutex.new(move rt)
+        defer {
+            let inner = std.sync.Mutex.into_inner(move shared)
+            Runtime.close(move inner)
+        }
+
+        let stub_cfg = http.ClientStubConfig {
+            routes: [
+                http.StubRoute {
+                    method: .Some(.Post),
+                    matcher: .Exact { path: "/api/session" },
+                    reply: ai_http_json_reply(200u16, "{\"id\":\"oc-auto-1\",\"title\":\"Brief\",\"status\":\"idle\"}"),
+                },
+                http.StubRoute {
+                    method: .Some(.Post),
+                    matcher: .Exact { path: "/api/session/oc-auto-1/prompt" },
+                    reply: ai_http_json_reply(200u16, "{\"accepted\":true,\"message_id\":\"msg-auto-1\"}"),
+                },
+                http.StubRoute {
+                    method: .Some(.Get),
+                    matcher: .Exact { path: "/api/session/oc-auto-1/message" },
+                    reply: ai_http_json_reply(200u16, "{\"data\":[{\"id\":\"msg-auto-1\",\"type\":\"assistant\",\"time\":{\"created\":1767200000000},\"content\":[{\"type\":\"text\",\"text\":\"## Summary\\nAuto-brief generated.\"}]}]}"),
+                },
+            ],
+            chunk_size: 0u64,
+            default_reply: .None,
+        }
+
+        provide {
+            http.Client.Stub(move stub_cfg),
+            http.SseHub.None,
+            std.tasks.PoolTasks,
+            PrometheusQueryState.Empty,
+            TriageExchange(shared),
+        } {
+            let srv = http.TestServer.new()?
+
+            // Create valid AI profile
+            let r_prof = srv.call(
+                http.TestReq.post("/api/ai/profiles")
+                    .bearer("tok-config-write")
+                    .header("Idempotency-Key", "idem-brief-prof")
+                    .body_json("{\"id\":\"prof-auto\",\"name\":\"Auto Brief Profile\",\"is_default\":true,\"base_url\":\"https://opencode.example.com\",\"auth_mode\":\"Bearer\",\"auth_secret\":\"tok-auto\"}")
+            )
+            assert r_prof.status == 201u16
+
+            // Non-existent ai_profile_id is rejected with 400 invalid_ai_profile
+            let r_bad_path = srv.call(
+                http.TestReq.post("/api/escalation-paths")
+                    .bearer("tok-config-write")
+                    .header("Idempotency-Key", "idem-path-bad")
+                    .body_json("{\"id\":\"path-bad\",\"name\":\"Bad AI Path\",\"steps\":[],\"ai_config\":{\"enabled\":true,\"auto_investigate\":true,\"ai_profile_id\":\"does-not-exist\"}}")
+            )
+            assert r_bad_path.status == 400u16
+            assert ai_http_body(r_bad_path).contains("invalid_ai_profile")
+
+            // Valid EscalationPath with auto_investigate = true succeeds
+            let r_auto_path = srv.call(
+                http.TestReq.post("/api/escalation-paths")
+                    .bearer("tok-config-write")
+                    .header("Idempotency-Key", "idem-path-auto")
+                    .body_json("{\"id\":\"path-auto\",\"name\":\"Auto AI Path\",\"steps\":[],\"ai_config\":{\"enabled\":true,\"auto_investigate\":true,\"ai_profile_id\":\"prof-auto\"}}")
+            )
+            assert r_auto_path.status == 200u16
+
+            // Valid EscalationPath with auto_investigate = false succeeds
+            let r_manual_path = srv.call(
+                http.TestReq.post("/api/escalation-paths")
+                    .bearer("tok-config-write")
+                    .header("Idempotency-Key", "idem-path-manual")
+                    .body_json("{\"id\":\"path-manual\",\"name\":\"Manual AI Path\",\"steps\":[],\"ai_config\":{\"enabled\":true,\"auto_investigate\":false,\"ai_profile_id\":\"prof-auto\"}}")
+            )
+            assert r_manual_path.status == 200u16
+
+            // Routing rules linking each path
+            let r_rule_auto = srv.call(
+                http.TestReq.post("/api/routing-rules")
+                    .bearer("tok-config-write")
+                    .header("Idempotency-Key", "idem-rule-auto")
+                    .body_json("{\"id\":\"rule-auto\",\"name\":\"Auto Rule\",\"priority\":1,\"enabled\":true,\"source_type\":\"alertmanager\",\"conditions\":[{\"key\":\"service\",\"op\":\"Equals\",\"value\":\"demo-api\",\"values\":[]}],\"escalation_path_id\":\"path-auto\",\"requires_ack\":true}")
+            )
+            assert r_rule_auto.status == 200u16
+
+            let now_ms: i64 = 1_767_200_000_000
+
+            // Ingest incident on auto_investigate=true path -> enqueues pending_auto_briefs without calling OpenCode during ingest
+            let (inc_auto_id, queue_len_after_auto) = shared.with { mut rt =>
+                let res = try {
+                    rt.ingest_signal(ai_http_trigger_signal("API latency spike", "ck-auto-1", .High, now_ms), now_ms, false, 1u32)?
+                } catch {
+                    triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => .IgnoredUnmatchedClear,
+                }
+                let id = match res {
+                    .Created(inc) => inc.id,
+                    _ => "",
+                }
+                (id, rt.pending_auto_briefs.len())
+            }
+            assert !inc_auto_id.is_empty()
+            assert queue_len_after_auto == 1u64
+            assert http.ClientStubCtrl.requests().is_empty()
+
+            // Run pending auto-briefs -> creates Ready Brief artifact + SSE ai.brief.updated + timeline event
+            let (ran, saw_sse, saw_timeline, brief_status) = shared.with { mut rt =>
+                let _ = rt.drain_sse()
+                let n = rt.run_pending_auto_briefs(1u64, now_ms + 500)
+                let sse = rt.drain_sse()
+                let got_sse = false
+                for ev in sse {
+                    if ev.event == "ai.brief.updated" && ev.data.contains(inc_auto_id) {
+                        got_sse = true
+                    }
+                }
+                let events = try { rt.store.list_incident_events(inc_auto_id)? } catch {
+                    triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => [],
+                }
+                let got_tl = false
+                for ev in events {
+                    if ev.event_type == "ai_brief_ready" {
+                        got_tl = true
+                    }
+                }
+                let art_opt = try { rt.store.get_latest_ai_artifact(inc_auto_id, .Brief)? } catch {
+                    triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => .None,
+                }
+                let st = match art_opt {
+                    .Some(a) => a.status.as_str(),
+                    .None => "",
+                }
+                (n, got_sse, got_tl, st)
+            }
+            assert ran == 1u64
+            assert saw_sse
+            assert saw_timeline
+            assert brief_status == "ready"
+
+            // Switch rule to manual path (auto_investigate = false) -> pending_auto_briefs stays empty
+            let r_rule_manual = srv.call(
+                http.TestReq.put("/api/routing-rules/rule-auto")
+                    .bearer("tok-config-write")
+                    .header("Idempotency-Key", "idem-rule-manual")
+                    .body_json("{\"id\":\"rule-auto\",\"name\":\"Auto Rule\",\"priority\":1,\"enabled\":true,\"source_type\":\"alertmanager\",\"conditions\":[{\"key\":\"service\",\"op\":\"Equals\",\"value\":\"demo-api\",\"values\":[]}],\"escalation_path_id\":\"path-manual\",\"requires_ack\":true}")
+            )
+            assert r_rule_manual.status == 200u16
+
+            let queue_len_after_manual = shared.with { mut rt =>
+                let _ = try {
+                    rt.ingest_signal(ai_http_trigger_signal("Manual alert", "ck-manual-1", .High, now_ms + 1000), now_ms + 1000, false, 1u32)?
+                } catch {
+                    triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => .IgnoredUnmatchedClear,
+                }
+                rt.pending_auto_briefs.len()
+            }
+            assert queue_len_after_manual == 0u64
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Incident Copilot, approvals, postmortem, config draft, simulator, MCP
+// ---------------------------------------------------------------------------
+
+test "AI HTTP E2E copilot, approvals, postmortem, drafts, simulator scenario, and MCP parity" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-ai-http-mcp-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+        let rt = Runtime.open(ai_http_test_config(db_path))?
+        let shared = std.sync.Mutex.new(move rt)
+        defer {
+            let inner = std.sync.Mutex.into_inner(move shared)
+            Runtime.close(move inner)
+        }
+
+        let draft_rule_json = "{\"id\":\"rule-draft-1\",\"name\":\"Draft Rule\",\"priority\":50,\"enabled\":true,\"source_type\":\"frigate\",\"min_severity\":\"High\",\"conditions\":[{\"key\":\"label\",\"op\":\"Equals\",\"value\":\"person\",\"values\":[]}],\"time_window\":null,\"escalation_path_id\":\"path-1\",\"grace_window_sec\":0,\"requires_ack\":true,\"auto_resolve_on_clear\":false}"
+        let prompt_reply = "{\"accepted\":true,\"message_id\":\"msg-e2e-1\",\"text\":${std.json.encode(draft_rule_json)}}"
+        let stub_cfg = http.ClientStubConfig {
+            routes: [
+                http.StubRoute {
+                    method: .Some(.Post),
+                    matcher: .Exact { path: "/api/session" },
+                    reply: ai_http_json_reply(200u16, "{\"id\":\"oc-e2e-1\",\"title\":\"Copilot\",\"status\":\"running\"}"),
+                },
+                http.StubRoute {
+                    method: .Some(.Get),
+                    matcher: .Exact { path: "/api/session/oc-e2e-1" },
+                    reply: ai_http_json_reply(200u16, "{\"id\":\"oc-e2e-1\",\"title\":\"Copilot\",\"status\":\"idle\"}"),
+                },
+                http.StubRoute {
+                    method: .Some(.Delete),
+                    matcher: .Exact { path: "/api/session/oc-e2e-1" },
+                    reply: ai_http_json_reply(200u16, "{}"),
+                },
+                http.StubRoute {
+                    method: .Some(.Post),
+                    matcher: .Exact { path: "/api/session/oc-e2e-1/prompt" },
+                    reply: ai_http_json_reply(200u16, prompt_reply),
+                },
+                http.StubRoute {
+                    method: .Some(.Get),
+                    matcher: .Exact { path: "/api/session/oc-e2e-1/message" },
+                    reply: ai_http_json_reply(200u16, "{\"data\":[{\"id\":\"msg-e2e-1\",\"type\":\"assistant\",\"time\":{\"created\":1767200010000},\"content\":[{\"type\":\"text\",\"text\":\"Investigating demo-api latency.\"}]}]}"),
+                },
+                http.StubRoute {
+                    method: .Some(.Get),
+                    matcher: .Exact { path: "/api/session/oc-e2e-1/context" },
+                    reply: ai_http_json_reply(200u16, "{\"data\":[]}"),
+                },
+                http.StubRoute {
+                    method: .Some(.Get),
+                    matcher: .Exact { path: "/api/session/oc-e2e-1/permission" },
+                    reply: ai_http_json_reply(200u16, "{\"data\":{\"permissions\":[]}}"),
+                },
+                http.StubRoute {
+                    method: .Some(.Get),
+                    matcher: .Exact { path: "/api/session/oc-e2e-1/form" },
+                    reply: ai_http_json_reply(200u16, "{\"data\":{\"forms\":[]}}"),
+                },
+                http.StubRoute {
+                    method: .Some(.Post),
+                    matcher: .Exact { path: "/api/session/oc-e2e-1/permission/perm-e2e-1/reply" },
+                    reply: ai_http_json_reply(200u16, "{}"),
+                },
+                http.StubRoute {
+                    method: .Some(.Delete),
+                    matcher: .Exact { path: "/api/session/oc-e2e-1/form/form-e2e-1" },
+                    reply: ai_http_json_reply(200u16, "{}"),
+                },
+            ],
+            chunk_size: 0u64,
+            default_reply: .None,
+        }
+
+        provide {
+            http.Client.Stub(move stub_cfg),
+            http.SseHub.None,
+            std.tasks.PoolTasks,
+            PrometheusQueryState.Empty,
+            TriageExchange(shared),
+        } {
+            let srv = http.TestServer.new()?
+
+            // Seed default ApprovalRequired profile + incident
+            let r_prof = srv.call(
+                http.TestReq.post("/api/ai/profiles")
+                    .bearer("tok-config-write")
+                    .header("Idempotency-Key", "idem-copilot-prof")
+                    .body_json("{\"id\":\"prof-copilot\",\"name\":\"Copilot Profile\",\"is_default\":true,\"base_url\":\"https://opencode.example.com\",\"auth_mode\":\"Bearer\",\"auth_secret\":\"tok-copilot\",\"permission_policy\":\"ApprovalRequired\"}")
+            )
+            assert r_prof.status == 201u16
+
+            let now_ms: i64 = 1_767_200_010_000
+            let inc_id = shared.with { mut rt =>
+                let res = try {
+                    rt.ingest_signal(ai_http_trigger_signal("Demo API 5xx", "ck-cop-1", .Critical, now_ms), now_ms, false, 1u32)?
+                } catch {
+                    triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => .IgnoredUnmatchedClear,
+                }
+                match res {
+                    .Created(inc) => inc.id,
+                    _ => "",
+                }
+            }
+            assert !inc_id.is_empty()
+
+            // Brief refresh + brief get
+            let r_brief_ref = srv.call(
+                http.TestReq.post("/api/incidents/${inc_id}/ai/brief/refresh")
+                    .bearer("tok-responder")
+                    .header("Idempotency-Key", "idem-brief-ref-1")
+                    .body_json("{}")
+            )
+            assert r_brief_ref.status == 200u16
+            let brief_art = std.json.decode<triage.core.AiArtifact>(ai_http_body(r_brief_ref))?
+            assert brief_art.kind == .Brief
+            assert brief_art.status == .Ready
+
+            let r_brief_get = srv.call(
+                http.TestReq.get("/api/incidents/${inc_id}/ai/brief")
+                    .bearer("tok-viewer")
+            )
+            assert r_brief_get.status == 200u16
+            let brief_http_body = ai_http_body(r_brief_get)
+            let brief_view = std.json.decode<IncidentAiBriefView>(brief_http_body)?
+            assert brief_view.enabled
+            assert brief_view.profile_id == "prof-copilot"
+            assert brief_view.brief is .Some(_)
+
+            // Send copilot prompt + verify idempotency replay does not trigger a second OpenCode prompt
+            let r_prompt_1 = srv.call(
+                http.TestReq.post("/api/incidents/${inc_id}/ai/prompt")
+                    .bearer("tok-responder")
+                    .header("Idempotency-Key", "idem-prompt-1")
+                    .body_json("{\"prompt\":\"Summarize recent errors\"}")
+            )
+            assert r_prompt_1.status == 200u16
+            let prompt_res_1 = std.json.decode<IncidentAiPromptResult>(ai_http_body(r_prompt_1))?
+            assert prompt_res_1.session.opencode_session_id == "oc-e2e-1"
+
+            let reqs_before_replay = http.ClientStubCtrl.requests().len()
+            let r_prompt_2 = srv.call(
+                http.TestReq.post("/api/incidents/${inc_id}/ai/prompt")
+                    .bearer("tok-responder")
+                    .header("Idempotency-Key", "idem-prompt-1")
+                    .body_json("{\"prompt\":\"Summarize recent errors\"}")
+            )
+            assert r_prompt_2.status == 200u16
+            assert ai_http_header(r_prompt_2, "X-Idempotency-Replayed") == .Some("true")
+            assert http.ClientStubCtrl.requests().len() == reqs_before_replay
+
+            // Get session -> syncs remote opencode_get_session status ("idle") onto returned view
+            let r_sess = srv.call(
+                http.TestReq.get("/api/incidents/${inc_id}/ai/session")
+                    .bearer("tok-responder")
+            )
+            assert r_sess.status == 200u16
+            let sess_view = std.json.decode<IncidentAiSessionView>(ai_http_body(r_sess))?
+            assert sess_view.enabled
+            assert sess_view.messages.len() == 1u64
+            let .Some(synced_session) = sess_view.session else {
+                assert false
+                return
+            }
+            assert synced_session.status == .Idle
+
+            // Bridge helper emits message delta and updates session status
+            let (delta_sse, bridged_status) = shared.with { mut rt =>
+                let _ = rt.drain_sse()
+                let updated = ai_apply_opencode_stream_event(
+                    mut rt,
+                    inc_id,
+                    OpenCodeStreamEvent {
+                        event_type: "message.delta",
+                        session_id: "oc-e2e-1",
+                        delta_text: "chunk-1",
+                        status: "running",
+                        request_id: "msg-stream-1",
+                        ..OpenCodeStreamEvent {}
+                    },
+                    now_ms + 2000,
+                )
+                let sse = rt.drain_sse()
+                let saw_delta = false
+                for ev in sse {
+                    if ev.event == "ai.message.delta" && ev.data.contains("chunk-1") {
+                        saw_delta = true
+                        assert ev.data.contains("\"done\":false")
+                    }
+                }
+                let st = match updated {
+                    .Some(s) => s.status.as_str(),
+                    .None => "",
+                }
+                (saw_delta, st)
+            }
+            assert delta_sse
+            assert bridged_status == "running"
+
+            // Seed pending approval & respond via HTTP
+            let seeded_appr = shared.with { mut rt =>
+                try {
+                    rt.store.upsert_ai_pending_approval(triage.core.AiPendingApproval {
+                        id: "appr-e2e-1",
+                        incident_id: inc_id.clone(),
+                        opencode_session_id: "oc-e2e-1",
+                        opencode_request_id: "perm-e2e-1",
+                        kind: .Permission,
+                        title: "Read cluster status",
+                        detail_json: "{}",
+                        status: .Pending,
+                        resolved_by: "",
+                        resolution_json: "{}",
+                        created_at_ms: now_ms,
+                        updated_at_ms: now_ms,
+                    })?
+                    true
+                } catch {
+                    triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => false,
+                }
+            }
+            assert seeded_appr
+
+            let r_appr = srv.call(
+                http.TestReq.post("/api/incidents/${inc_id}/ai/approvals/appr-e2e-1/respond")
+                    .bearer("tok-responder")
+                    .header("Idempotency-Key", "idem-appr-resp-1")
+                    .body_json("{\"decision\":\"approve_once\",\"note\":\"Safe read-only check\"}")
+            )
+            assert r_appr.status == 200u16
+            let appr_res = std.json.decode<triage.core.AiPendingApproval>(ai_http_body(r_appr))?
+            assert appr_res.status == .Approved
+            assert appr_res.resolved_by == "responder"
+
+            // Question rejection cancels the form via DELETE and records .Rejected (not .Answered).
+            let seeded_q = shared.with { mut rt =>
+                try {
+                    rt.store.upsert_ai_pending_approval(triage.core.AiPendingApproval {
+                        id: "appr-q-e2e-1",
+                        incident_id: inc_id.clone(),
+                        opencode_session_id: "oc-e2e-1",
+                        opencode_request_id: "form-e2e-1",
+                        kind: .Question,
+                        title: "Proceed with drill?",
+                        detail_json: "{\"secret\":\"do-not-broadcast\"}",
+                        status: .Pending,
+                        resolved_by: "",
+                        resolution_json: "{}",
+                        created_at_ms: now_ms,
+                        updated_at_ms: now_ms,
+                    })?
+                    true
+                } catch {
+                    triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => false,
+                }
+            }
+            assert seeded_q
+            let r_q_reject = srv.call(
+                http.TestReq.post("/api/incidents/${inc_id}/ai/approvals/appr-q-e2e-1/respond")
+                    .bearer("tok-responder")
+                    .header("Idempotency-Key", "idem-q-reject-1")
+                    .body_json("{\"decision\":\"reject\",\"note\":\"not now\"}")
+            )
+            assert r_q_reject.status == 200u16
+            let q_rejected = std.json.decode<triage.core.AiPendingApproval>(ai_http_body(r_q_reject))?
+            assert q_rejected.status == .Rejected
+            assert q_rejected.resolved_by == "responder"
+            let saw_form_cancel = false
+            let seen_reqs = http.ClientStubCtrl.requests()
+            for req_item in seen_reqs {
+                if req_item.url.ends_with("/api/session/oc-e2e-1/form/form-e2e-1") {
+                    saw_form_cancel = true
+                }
+            }
+            assert saw_form_cancel
+
+            // Resolve incident before generating postmortem
+            let r_resolve = srv.call(
+                http.TestReq.post("/api/incidents/${inc_id}/resolve")
+                    .bearer("tok-responder")
+                    .header("Idempotency-Key", "idem-resolve-1")
+                    .body_json("{\"note\":\"Mitigated demo-api latency\"}")
+            )
+            assert r_resolve.status == 200u16
+
+            // Reset the copilot session so postmortem starts a fresh OpenCode session.
+            let r_reset = srv.call(
+                http.TestReq.post("/api/incidents/${inc_id}/ai/reset")
+                    .bearer("tok-responder")
+                    .header("Idempotency-Key", "idem-reset-before-pm")
+                    .body_json("{}")
+            )
+            assert r_reset.status == 200u16
+            let reset_res = std.json.decode<IncidentAiResetResult>(ai_http_body(r_reset))?
+            assert reset_res.reset
+            assert reset_res.remote_confirmed
+
+            // Postmortem generation
+            let r_pm = srv.call(
+                http.TestReq.post("/api/incidents/${inc_id}/ai/postmortem")
+                    .bearer("tok-responder")
+                    .header("Idempotency-Key", "idem-pm-1")
+                    .body_json("{}")
+            )
+            assert r_pm.status == 200u16
+            let pm_art = std.json.decode<triage.core.AiArtifact>(ai_http_body(r_pm))?
+            assert pm_art.kind == .Postmortem
+            assert pm_art.status == .Ready
+
+            // Config draft endpoint
+            let r_draft = srv.call(
+                http.TestReq.post("/api/ai/config/draft")
+                    .bearer("tok-config-write")
+                    .header("Idempotency-Key", "idem-draft-1")
+                    .body_json("{\"kind\":\"routing_rule\",\"intent\":\"Route frigate person alerts to path-1\"}")
+            )
+            assert r_draft.status == 200u16
+            let draft_body = ai_http_body(r_draft)
+            assert draft_body.contains("\"kind\":\"routing_rule\"")
+
+            // MCP tools/list includes AI operations
+            let r_mcp_list = srv.call(
+                http.TestReq.post("/mcp")
+                    .bearer("tok-admin")
+                    .body_json("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}")
+            )
+            assert r_mcp_list.status == 200u16
+            let mcp_list_body = ai_http_body(r_mcp_list)
+            assert mcp_list_body.contains("ai_profiles_list")
+            assert mcp_list_body.contains("incidents_ai_brief_get")
+            assert mcp_list_body.contains("incidents_ai_prompt")
+
+            // MCP tools/call parity with HTTP GET /api/ai/profiles and GET /api/incidents/{id}/ai/brief
+            let r_http_profiles = srv.call(
+                http.TestReq.get("/api/ai/profiles")
+                    .bearer("tok-admin")
+            )
+            assert r_http_profiles.status == 200u16
+            let http_profiles_json = ai_http_body(r_http_profiles)
+
+            let r_mcp_profiles = srv.call(
+                http.TestReq.post("/mcp")
+                    .bearer("tok-admin")
+                    .body_json("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"ai_profiles_list\",\"arguments\":{}}}")
+            )
+            assert r_mcp_profiles.status == 200u16
+            let mcp_profiles_root = std.json.Value.parse(ai_http_body(r_mcp_profiles))?
+            let mcp_profiles_text = match mcp_profiles_root.get_view("result") {
+                .Some(res_obj) => match res_obj.get_view("content") {
+                    .Some(arr) => match arr.at_view(0u64) {
+                        .Some(item) => match item.get_view("text") {
+                            .Some(t) => t.as_str() ?? "",
+                            .None => "",
+                        },
+                        .None => "",
+                    },
+                    .None => "",
+                },
+                .None => "",
+            }
+            assert mcp_profiles_text == http_profiles_json
+
+            let r_mcp_brief = srv.call(
+                http.TestReq.post("/mcp")
+                    .bearer("tok-admin")
+                    .body_json("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"incidents_ai_brief_get\",\"arguments\":{\"incident_id\":\"${inc_id}\"}}}")
+            )
+            assert r_mcp_brief.status == 200u16
+            let mcp_brief_root = std.json.Value.parse(ai_http_body(r_mcp_brief))?
+            let mcp_brief_text = match mcp_brief_root.get_view("result") {
+                .Some(res_obj) => match res_obj.get_view("content") {
+                    .Some(arr) => match arr.at_view(0u64) {
+                        .Some(item) => match item.get_view("text") {
+                            .Some(t) => t.as_str() ?? "",
+                            .None => "",
+                        },
+                        .None => "",
+                    },
+                    .None => "",
+                },
+                .None => "",
+            }
+            let r_http_brief_final = srv.call(
+                http.TestReq.get("/api/incidents/${inc_id}/ai/brief")
+                    .bearer("tok-admin")
+            )
+            assert r_http_brief_final.status == 200u16
+            let http_brief_final_json = ai_http_body(r_http_brief_final)
+            assert mcp_brief_text == http_brief_final_json
+        }
+    }
+}
+
+test "AI HTTP E2E simulator scenario endpoint forces test and dry_run flags" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-ai-http-sim-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+        let rt = Runtime.open(ai_http_test_config(db_path))?
+        let shared = std.sync.Mutex.new(move rt)
+        defer {
+            let inner = std.sync.Mutex.into_inner(move shared)
+            Runtime.close(move inner)
+        }
+
+        let scenario_json = "{\"title\":\"Game Day Drill\",\"description\":\"Synthetic outage drill\",\"source_type\":\"alertmanager\",\"severity\":\"High\",\"correlation_key\":\"gameday-e2e-1\",\"is_test\":false,\"dry_run\":false,\"time_scale\":60,\"signals\":[{\"kind\":\"Trigger\",\"delay_sec\":5,\"severity\":\"High\",\"summary\":\"Simulated 502 spike\",\"attributes\":{\"service\":\"demo-api\"}}]}"
+        let prompt_reply = "{\"accepted\":true,\"message_id\":\"msg-sim-1\",\"text\":${std.json.encode(scenario_json)}}"
+        let stub_cfg = http.ClientStubConfig {
+            routes: [
+                http.StubRoute {
+                    method: .Some(.Post),
+                    matcher: .Exact { path: "/api/session" },
+                    reply: ai_http_json_reply(200u16, "{\"id\":\"oc-sim-1\",\"title\":\"Scenario\",\"status\":\"idle\"}"),
+                },
+                http.StubRoute {
+                    method: .Some(.Post),
+                    matcher: .Exact { path: "/api/session/oc-sim-1/prompt" },
+                    reply: ai_http_json_reply(200u16, prompt_reply),
+                },
+                http.StubRoute {
+                    method: .Some(.Get),
+                    matcher: .Exact { path: "/api/session/oc-sim-1/message" },
+                    reply: ai_http_json_reply(200u16, "{\"data\":[{\"id\":\"msg-sim-1\",\"type\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(scenario_json)}}]}]}"),
+                },
+                http.StubRoute {
+                    method: .Some(.Delete),
+                    matcher: .Exact { path: "/api/session/oc-sim-1" },
+                    reply: ai_http_json_reply(200u16, "{}"),
+                },
+            ],
+            chunk_size: 0u64,
+            default_reply: .None,
+        }
+
+        provide {
+            http.Client.Stub(move stub_cfg),
+            http.SseHub.None,
+            std.tasks.PoolTasks,
+            PrometheusQueryState.Empty,
+            TriageExchange(shared),
+        } {
+            let srv = http.TestServer.new()?
+            let r_prof = srv.call(
+                http.TestReq.post("/api/ai/profiles")
+                    .bearer("tok-config-write")
+                    .header("Idempotency-Key", "idem-sim-prof")
+                    .body_json("{\"id\":\"prof-sim\",\"name\":\"Simulator Profile\",\"is_default\":true,\"base_url\":\"https://opencode.example.com\",\"auth_mode\":\"Bearer\",\"auth_secret\":\"tok-sim\"}")
+            )
+            assert r_prof.status == 201u16
+
+            let r_sim = srv.call(
+                http.TestReq.post("/api/simulator/ai/scenario")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "idem-sim-gen-1")
+                    .body_json("{\"intent\":\"Create a short demo-api 502 drill\"}")
+            )
+            assert r_sim.status == 200u16
+            let scen = std.json.decode<AiSimulatorScenarioResult>(ai_http_body(r_sim))?
+            assert scen.title == "Game Day Drill"
+            assert scen.is_test
+            assert scen.dry_run
+            assert scen.signals.len() == 1u64
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. ENV bootstrap (TRIAGE_AI_*)
+// ---------------------------------------------------------------------------
+
+test "AI ENV bootstrap creates env-default profile when store is empty" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-ai-bootstrap-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+        let cfg = ai_http_test_config(db_path)
+        cfg.ai_bootstrap = AiBootstrapConfig {
+            enabled: true,
+            profile_name: "Env Default OpenCode",
+            base_url: "https://opencode.example.com",
+            auth_mode: "bearer",
+            auth_secret: "env-bootstrap-secret",
+            default_agent: "investigator",
+            permission_policy: "read_only",
+            timeout_ms: 15_000u64,
+        }
+        let rt = Runtime.open(cfg)?
+        defer { Runtime.close(move rt) }
+
+        let profiles = rt.store.list_ai_profiles()?
+        assert profiles.len() == 1u64
+        assert profiles[0u64].id == "env-default"
+        assert profiles[0u64].name == "Env Default OpenCode"
+        assert profiles[0u64].is_default
+        assert profiles[0u64].base_url == "https://opencode.example.com"
+        assert profiles[0u64].auth_mode == .Bearer
+        assert profiles[0u64].auth_secret == "env-bootstrap-secret"
+        assert profiles[0u64].permission_policy == .ReadOnly
+        assert profiles[0u64].timeout_ms == 15_000u64
+    }
+}
+
+test "AI HTTP E2E duplicate profile conflict, credential clearing, and allowlist" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-ai-http-cred-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+        let cfg = ai_http_test_config(db_path)
+        cfg.ai_allowed_hosts = [
+            "opencode.example.com",
+            "opencode2.example.com",
+            "idp.example.com",
+            "idp2.example.com",
+        ]
+        let rt = Runtime.open(cfg)?
+        let shared = std.sync.Mutex.new(move rt)
+        defer {
+            let inner = std.sync.Mutex.into_inner(move shared)
+            Runtime.close(move inner)
+        }
+        let stub_cfg = http.ClientStubConfig {
+            routes: [],
+            chunk_size: 0u64,
+            default_reply: .None,
+        }
+        provide {
+            http.Client.Stub(move stub_cfg),
+            http.SseHub.None,
+            std.tasks.PoolTasks,
+            PrometheusQueryState.Empty,
+            TriageExchange(shared),
+        } {
+            let srv = http.TestServer.new()?
+            let create_json = """
+            {
+                "id": "prof-cred",
+                "name": "Credential Profile",
+                "base_url": "https://opencode.example.com",
+                "auth_mode": "OAuth2AuthCode",
+                "auth_secret": "old-auth-secret",
+                "oauth_config": {
+                    "issuer_url": "https://idp.example.com",
+                    "token_endpoint": "https://idp.example.com/oauth/token",
+                    "client_id": "cid-1",
+                    "client_secret": "old-client-secret",
+                    "scopes": "openid profile offline_access",
+                    "token_source": "IdToken"
+                },
+                "extra_headers": {
+                    "X-Old-Secret": "old-header-secret"
+                }
+            }
+            """
+            let r_create = srv.call(
+                http.TestReq.post("/api/ai/profiles")
+                    .bearer("tok-config-write")
+                    .header("Idempotency-Key", "idem-cred-create")
+                    .body_json(create_json)
+            )
+            assert r_create.status == 201u16
+
+            // Duplicate create with a different idempotency key is rejected 409 conflict.
+            let r_dup = srv.call(
+                http.TestReq.post("/api/ai/profiles")
+                    .bearer("tok-config-write")
+                    .header("Idempotency-Key", "idem-cred-create-dup")
+                    .body_json("{\"id\":\"prof-cred\",\"name\":\"Duplicate\",\"base_url\":\"https://opencode.example.com\"}")
+            )
+            assert r_dup.status == 409u16
+            let dup_body = std.json.decode<ErrorBody>(ai_http_body(r_dup))?
+            assert dup_body.error == "conflict"
+            assert dup_body.message.contains("already exists")
+
+            // Seed token + pending state and mark profile Ready, then move destination.
+            let seeded = shared.with { mut rt =>
+                try {
+                    rt.store.upsert_ai_profile_oauth_token(triage.core.AiProfileOAuthToken {
+                        profile_id: "prof-cred",
+                        access_token: "at-cred",
+                        id_token: "id-cred",
+                        refresh_token: "rt-cred",
+                        token_type: "Bearer",
+                        expires_at_ms: 9_000_000,
+                        updated_at_ms: 1_000,
+                    })?
+                    rt.store.save_ai_profile_oauth_state(triage.core.AiProfileOAuthState {
+                        state: "state-cred-1",
+                        profile_id: "prof-cred",
+                        code_verifier: "verifier-cred-1",
+                        redirect_uri: "https://triage.example.com/api/ai/profiles/prof-cred/oauth/callback",
+                        created_by: "owner",
+                        expires_at_ms: 9_000_000,
+                    })?
+                    rt.store.set_ai_profile_auth_status("prof-cred", .Ready, 1_500)?
+                    true
+                } catch {
+                    triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => false,
+                }
+            }
+            assert seeded
+
+            let move_json = """
+            {
+                "id": "prof-cred",
+                "name": "Moved Profile",
+                "base_url": "https://opencode2.example.com",
+                "auth_mode": "OAuth2AuthCode",
+                "extra_headers": {
+                    "X-New": "new-header-secret"
+                }
+            }
+            """
+            let r_move = srv.call(
+                http.TestReq.put("/api/ai/profiles/prof-cred")
+                    .bearer("tok-config-write")
+                    .header("Idempotency-Key", "idem-cred-move")
+                    .body_json(move_json)
+            )
+            assert r_move.status == 200u16
+            let moved_body = ai_http_body(r_move)
+            assert !moved_body.contains("old-auth-secret")
+            assert !moved_body.contains("old-header-secret")
+            assert !moved_body.contains("new-header-secret")
+            let moved_view = std.json.decode<AiProfileView>(moved_body)?
+            assert moved_view.auth_status == .PendingOAuth
+            assert !moved_view.auth_configured
+            assert moved_view.extra_header_names.len() == 1u64
+            assert moved_view.extra_header_names[0u64] == "X-New"
+            let (stored_secret, stored_token_none, stored_state_none, stored_status) = shared.with { mut rt =>
+                let p = try { rt.store.get_ai_profile("prof-cred")? } catch {
+                    triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => .None,
+                }
+                let sec = match p.clone() {
+                    .Some(rec) => rec.auth_secret,
+                    .None => "",
+                }
+                let st = match p {
+                    .Some(rec) => rec.auth_status.as_str(),
+                    .None => "",
+                }
+                let tok_none = (try { rt.store.get_ai_profile_oauth_token("prof-cred")? } catch {
+                    triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => .None,
+                }) is .None
+                let state_none = (try { rt.store.consume_ai_profile_oauth_state("state-cred-1", 2_000)? } catch {
+                    triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => .None,
+                }) is .None
+                (sec, tok_none, state_none, st)
+            }
+            assert stored_secret == ""
+            assert stored_token_none
+            assert stored_state_none
+            assert stored_status == "pending_oauth"
+
+            // Changing OAuth identity (issuer) clears an omitted client_secret.
+            let change_issuer_json = """
+            {
+                "id": "prof-cred",
+                "name": "Moved Profile",
+                "base_url": "https://opencode2.example.com",
+                "auth_mode": "OAuth2AuthCode",
+                "oauth_config": {
+                    "issuer_url": "https://idp2.example.com"
+                }
+            }
+            """
+            let r_issuer = srv.call(
+                http.TestReq.put("/api/ai/profiles/prof-cred")
+                    .bearer("tok-config-write")
+                    .header("Idempotency-Key", "idem-cred-issuer")
+                    .body_json(change_issuer_json)
+            )
+            assert r_issuer.status == 200u16
+            let issuer_view = std.json.decode<AiProfileView>(ai_http_body(r_issuer))?
+            assert !issuer_view.oauth_config.client_secret_configured
+            assert issuer_view.auth_status == .PendingOAuth
+
+            // Destination allowlist rejects disallowed profile base_url and OAuth endpoints.
+            let r_bad_base = srv.call(
+                http.TestReq.post("/api/ai/profiles")
+                    .bearer("tok-config-write")
+                    .header("Idempotency-Key", "idem-bad-base")
+                    .body_json("{\"id\":\"prof-evil\",\"name\":\"Evil\",\"base_url\":\"https://evil.example.com\"}")
+            )
+            assert r_bad_base.status == 400u16
+            assert ai_http_body(r_bad_base).contains("TRIAGE_AI_ALLOWED_HOSTS")
+            let r_bad_oauth = srv.call(
+                http.TestReq.post("/api/ai/profiles")
+                    .bearer("tok-config-write")
+                    .header("Idempotency-Key", "idem-bad-oauth")
+                    .body_json("{\"id\":\"prof-evil-oauth\",\"name\":\"Evil OAuth\",\"base_url\":\"https://opencode.example.com\",\"auth_mode\":\"OAuth2ClientCredentials\",\"oauth_config\":{\"issuer_url\":\"https://evil.example.com\",\"client_id\":\"cid\",\"client_secret\":\"csec\"}}")
+            )
+            assert r_bad_oauth.status == 400u16
+            assert ai_http_body(r_bad_oauth).contains("TRIAGE_AI_ALLOWED_HOSTS")
+        }
+    }
+}
+
+test "AI HTTP E2E OAuth callback decoding, state-first errors, safe reasons, and missing token source" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-ai-http-cb-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+        let rt = Runtime.open(ai_http_test_config(db_path))?
+        let shared = std.sync.Mutex.new(move rt)
+        defer {
+            let inner = std.sync.Mutex.into_inner(move shared)
+            Runtime.close(move inner)
+        }
+        let stub_cfg = http.ClientStubConfig {
+            routes: [
+                http.StubRoute {
+                    method: .Some(.Post),
+                    matcher: .Exact { path: "/oauth/token/ok" },
+                    reply: ai_http_json_reply(200u16, "{\"access_token\":\"at-cb-ok\",\"id_token\":\"id-cb-ok\",\"refresh_token\":\"rt-cb-ok\",\"token_type\":\"Bearer\",\"expires_in\":3600}"),
+                },
+                http.StubRoute {
+                    method: .Some(.Post),
+                    matcher: .Exact { path: "/oauth/token/missing-id" },
+                    reply: ai_http_json_reply(200u16, "{\"access_token\":\"at-cb-missing\",\"token_type\":\"Bearer\",\"expires_in\":3600}"),
+                },
+            ],
+            chunk_size: 0u64,
+            default_reply: .None,
+        }
+        provide {
+            http.Client.Stub(move stub_cfg),
+            http.SseHub.None,
+            std.tasks.PoolTasks,
+            PrometheusQueryState.Empty,
+            TriageExchange(shared),
+        } {
+            let srv = http.TestServer.new()?
+            let r_ok_prof = srv.call(
+                http.TestReq.post("/api/ai/profiles")
+                    .bearer("tok-config-write")
+                    .header("Idempotency-Key", "idem-cb-ok-prof")
+                    .body_json("{\"id\":\"prof-cb-ok\",\"name\":\"OAuth OK\",\"base_url\":\"https://opencode.example.com\",\"auth_mode\":\"OAuth2AuthCode\",\"oauth_config\":{\"issuer_url\":\"https://idp.example.com\",\"authorization_endpoint\":\"https://idp.example.com/auth\",\"token_endpoint\":\"https://idp.example.com/oauth/token/ok\",\"client_id\":\"cid-cb\",\"client_secret\":\"csec-cb\",\"scopes\":\"openid profile offline_access\",\"token_source\":\"IdToken\"}}")
+            )
+            assert r_ok_prof.status == 201u16
+            let r_missing_prof = srv.call(
+                http.TestReq.post("/api/ai/profiles")
+                    .bearer("tok-config-write")
+                    .header("Idempotency-Key", "idem-cb-missing-prof")
+                    .body_json("{\"id\":\"prof-cb-missing\",\"name\":\"OAuth Missing\",\"base_url\":\"https://opencode.example.com\",\"auth_mode\":\"OAuth2AuthCode\",\"oauth_config\":{\"issuer_url\":\"https://idp.example.com\",\"authorization_endpoint\":\"https://idp.example.com/auth\",\"token_endpoint\":\"https://idp.example.com/oauth/token/missing-id\",\"client_id\":\"cid-cb\",\"client_secret\":\"csec-cb\",\"scopes\":\"openid profile offline_access\",\"token_source\":\"IdToken\"}}")
+            )
+            assert r_missing_prof.status == 201u16
+
+            // Success with percent-encoded code and state must decode once (not double-encode).
+            let r_start = srv.call(
+                http.TestReq.post("/api/ai/profiles/prof-cb-ok/oauth/start")
+                    .bearer("tok-config-write")
+                    .header("Idempotency-Key", "idem-cb-start-1")
+                    .body_json("{}")
+            )
+            assert r_start.status == 200u16
+            let started = std.json.decode<AiOAuthStartResult>(ai_http_body(r_start))?
+            let encoded_state = started.state.replace("_", "%5F")
+            let r_cb = srv.call(
+                http.TestReq.get("/api/ai/profiles/prof-cb-ok/oauth/callback?code=code%2Fpart-1&state=${encoded_state}")
+            )
+            assert r_cb.status == 302u16
+            assert ai_http_header(r_cb, "Location") == .Some("https://triage.example.com/#/settings?ai_oauth=connected&profile_id=prof-cb-ok")
+            let saw_ok_body = false
+            for req_item in http.ClientStubCtrl.requests() {
+                if req_item.url.ends_with("/oauth/token/ok") {
+                    let body = ai_http_req_body(req_item)
+                    assert body.contains("code=code%2Fpart-1")
+                    assert !body.contains("code=code%252F")
+                    saw_ok_body = true
+                }
+            }
+            assert saw_ok_body
+            let r_ok_after = srv.call(
+                http.TestReq.get("/api/ai/profiles/prof-cb-ok")
+                    .bearer("tok-config-write")
+            )
+            let ok_after = std.json.decode<AiProfileView>(ai_http_body(r_ok_after))?
+            assert ok_after.auth_status == .Ready
+            assert ok_after.oauth_connected
+
+            // Provider error with bogus state reflects invalid_state (state checked before error).
+            let r_start2 = srv.call(
+                http.TestReq.post("/api/ai/profiles/prof-cb-ok/oauth/start")
+                    .bearer("tok-config-write")
+                    .header("Idempotency-Key", "idem-cb-start-2")
+                    .body_json("{}")
+            )
+            assert r_start2.status == 200u16
+            let started2 = std.json.decode<AiOAuthStartResult>(ai_http_body(r_start2))?
+            let r_err_bad_state = srv.call(
+                http.TestReq.get("/api/ai/profiles/prof-cb-ok/oauth/callback?error=access_denied&error_description=raw-provider-secret-detail&state=not-a-real-state")
+            )
+            assert r_err_bad_state.status == 302u16
+            let bad_state_loc = ai_http_header(r_err_bad_state, "Location") ?? ""
+            assert bad_state_loc == "https://triage.example.com/#/settings?ai_oauth=error&profile_id=prof-cb-ok&reason=invalid_state"
+            assert !bad_state_loc.contains("raw-provider-secret-detail")
+
+            // Valid state + provider error consumes state and reflects allowlisted oauth_denied only.
+            let r_err_valid_state = srv.call(
+                http.TestReq.get("/api/ai/profiles/prof-cb-ok/oauth/callback?error=access_denied&error_description=raw-provider-secret-detail&state=${started2.state}")
+            )
+            assert r_err_valid_state.status == 302u16
+            let denied_loc = ai_http_header(r_err_valid_state, "Location") ?? ""
+            assert denied_loc == "https://triage.example.com/#/settings?ai_oauth=error&profile_id=prof-cb-ok&reason=oauth_denied"
+            assert !denied_loc.contains("raw-provider-secret-detail")
+            let r_replay_state = srv.call(
+                http.TestReq.get("/api/ai/profiles/prof-cb-ok/oauth/callback?code=code-1&state=${started2.state}")
+            )
+            let replay_loc = ai_http_header(r_replay_state, "Location") ?? ""
+            assert replay_loc.contains("reason=invalid_state")
+
+            // Missing configured token_source fails before saving token or marking Ready.
+            let r_start_missing = srv.call(
+                http.TestReq.post("/api/ai/profiles/prof-cb-missing/oauth/start")
+                    .bearer("tok-config-write")
+                    .header("Idempotency-Key", "idem-cb-start-missing")
+                    .body_json("{}")
+            )
+            assert r_start_missing.status == 200u16
+            let started_missing = std.json.decode<AiOAuthStartResult>(ai_http_body(r_start_missing))?
+            let r_missing_cb = srv.call(
+                http.TestReq.get("/api/ai/profiles/prof-cb-missing/oauth/callback?code=abc&state=${started_missing.state}")
+            )
+            assert r_missing_cb.status == 302u16
+            let missing_loc = ai_http_header(r_missing_cb, "Location") ?? ""
+            assert missing_loc == "https://triage.example.com/#/settings?ai_oauth=error&profile_id=prof-cb-missing&reason=missing_token_source"
+            let r_missing_after = srv.call(
+                http.TestReq.get("/api/ai/profiles/prof-cb-missing")
+                    .bearer("tok-config-write")
+            )
+            let missing_after = std.json.decode<AiProfileView>(ai_http_body(r_missing_after))?
+            assert missing_after.auth_status == .PendingOAuth
+            assert !missing_after.oauth_connected
+        }
+    }
+}
+
+test "AI ENV config loads TRIAGE_AI_ALLOWED_HOSTS allowlist" {
+    let env_map = std.sys.EnvMap.from([
+        ("TRIAGE_AI_ALLOWED_HOSTS", "opencode.example.com, idp.example.com"),
+        ("TRIAGE_PORT", "9091"),
+    ])?
+    provide { std.sys.Env.Fixed(env_map) } {
+        let (port, cfg) = load_config_from_env()
+        assert port == 9091u16
+        assert cfg.ai_allowed_hosts.len() == 2u64
+        assert cfg.ai_allowed_hosts[0u64] == "opencode.example.com"
+        assert cfg.ai_allowed_hosts[1u64] == "idp.example.com"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. Slow upstream concurrency isolation (off-reactor worker, off-mutex HTTP)
+// ---------------------------------------------------------------------------
+
+priv fn ai_http_raw_exchange(port: u16, raw_req: str) -> str needs { std.sys.Net } {
+    let conn = try { std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)? } catch {
+        std.sys.IoError { .. } => return "",
+    }
+    defer { std.sys.Net.close_quiet(move conn) }
+    let _ = try { std.sys.Net.send(conn, std.bytes.of_str(raw_req))?; true } catch { std.sys.IoError { .. } => false }
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    loop {
+        let before = out.len()
+        let n = try { std.sys.Net.recv_upto(conn, mut out, 4096u64)? } catch { std.sys.IoError { .. } => 0u64 }
+        if n == 0u64 || out.len() == before {
+            break ()
+        }
+        if out.len() > 65_536u64 {
+            break ()
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv layer AiTestStopTicker(stop_flag: view std.sync.Mutex<bool>): http.Ticker {
+    fn on_tick(_mono_ms: u64) -> http.TickAction {
+        let should_stop = stop_flag.with { mut b => b }
+        if should_stop { .Stop } else { .Continue }
+    }
+}
+
+test "AI HTTP E2E slow upstream never blocks reactor or runtime mutex" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("triage-ai-http-slow-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+
+        let up_listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer { std.sys.Net.close_quiet(move up_listener) }
+        let up_port = std.sys.Net.local_port(up_listener)?
+
+        let srv_listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer { std.sys.Net.close_quiet(move srv_listener) }
+        let srv_port = std.sys.Net.local_port(srv_listener)?
+
+        let cfg = ai_http_test_config(db_path)
+        cfg.ai_allowed_hosts = ["127.0.0.1"]
+        let rt0 = Runtime.open(cfg)?
+        let runtime = std.sync.Mutex.new(move rt0)
+        defer {
+            let inner = std.sync.Mutex.into_inner(move runtime)
+            Runtime.close(move inner)
+        }
+        let now_ms = current_wall_ms()
+        let seeded_ok = runtime.with { mut rt =>
+            try {
+                rt.store.upsert_ai_profile(triage.core.AiProfile {
+                    id: "prof-slow",
+                    name: "Slow Mock OpenCode",
+                    is_default: true,
+                    enabled: true,
+                    base_url: "http://127.0.0.1:${up_port}",
+                    auth_mode: .Bearer,
+                    auth_secret: "tok-slow",
+                    auth_status: .Ready,
+                    permission_policy: .ReadOnly,
+                    timeout_ms: 15_000u64,
+                    created_at_ms: now_ms,
+                    updated_at_ms: now_ms,
+                })?
+                true
+            } catch {
+                triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => false,
+            }
+        }
+        assert seeded_ok
+        let sig = ai_http_trigger_signal("Slow AI incident", "ck-slow-1", .High, now_ms)
+        let inc_id = runtime.with { mut rt =>
+            let res = try {
+                rt.ingest_signal(sig, now_ms, false, 1u32)?
+            } catch {
+                triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => .IgnoredUnmatchedClear,
+            }
+            match res {
+                .Created(inc) => inc.id.clone(),
+                .Updated(inc) => inc.id.clone(),
+                .IgnoredUnmatchedClear => "",
+            }
+        }
+        assert !inc_id.is_empty()
+        let mqtt_cfg_box = std.sync.Mutex.new(MqttClientConfig {})
+        defer { let _ = std.sync.Mutex.into_inner(move mqtt_cfg_box) }
+        let mqtt_ch = std.sync.Channel.new<MqttWorkerMsg>(8u64)
+        defer { std.sync.Channel.release(move mqtt_ch) }
+        let mqtt_ack_ch = std.sync.Channel.new<MqttAck>(8u64)
+        defer { std.sync.Channel.release(move mqtt_ack_ch) }
+        let ai_job_ch = std.sync.Channel.new<AutoBriefJob>(8u64)
+        defer { std.sync.Channel.release(move ai_job_ch) }
+        let ai_done_ch = std.sync.Channel.new<AutoBriefCompleted>(8u64)
+        defer { std.sync.Channel.release(move ai_done_ch) }
+        let ai_bridge_ch = std.sync.Channel.new<AiBridgeRequest>(32u64)
+        defer {
+            std.sync.Channel.close_drain<AiBridgeRequest>(move ai_bridge_ch, |move item: AiBridgeRequest| -> () {
+                let AiBridgeRequest { reply, cmd: _ } = item
+                std.sync.Sink.release<AiBridgeResponse>(move reply)
+            })
+        }
+
+        let stop_flag = std.sync.Mutex.new(false)
+        defer { let _ = std.sync.Mutex.into_inner(move stop_flag) }
+        let slow_started = std.sync.WaitFlag.new()
+        let release_slow = std.sync.WaitFlag.new()
+        let slow_done = std.sync.WaitFlag.new()
+        let slow_call_ok = std.sync.Mutex.new(false)
+        defer { let _ = std.sync.Mutex.into_inner(move slow_call_ok) }
+        let fast_calls_ok = std.sync.Mutex.new(false)
+        defer { let _ = std.sync.Mutex.into_inner(move fast_calls_ok) }
+
+        let client_cfg = http.ClientFetchConfig {
+            allow_http: true,
+            allow_private_ips: true,
+        }
+        let pipe_cfg = http.PipeConfig {
+            client: http.ClientReactorConfig {
+                allow_http: true,
+                allow_private_ips: true,
+                max_stream_body_bytes: .None,
+            },
+            max_in_flight: 4u64,
+        }
+
+        provide {
+            http.DnsLookup,
+            http.ClientFetch(client_cfg),
+            http.SseHub.Memory(http.SseHubConfig {}),
+            FrigateMediaState.Empty,
+            PrometheusQueryState.Memory,
+            http.PipeLane.Live(pipe_cfg),
+        } {
+            let worker_bridge_sink = std.sync.Channel.sink(ai_bridge_ch)
+            provide {
+                TriageRuntimeWorker(db_path.clone(), "https://console.example.com", [], [], [], move worker_bridge_sink),
+                TriageExchange(runtime),
+                AiTestStopTicker(stop_flag),
+            } {
+                let worker_pool = http.WorkerPool.new(http.WorkerConfig {
+                    offload: http.OffloadOptions {
+                        max_in_flight: 16u64,
+                        retry_after_secs: .Some(1u64),
+                    },
+                    workers: 4u64,
+                })?
+                defer { http.WorkerPool.release(move worker_pool) }
+
+                provide {
+                    http.WorkerLane.FromPool(worker_pool),
+                } {
+                    scope {
+                        let mock_task = fork {
+                            for _ in 0u64..4u64 {
+                                let conn = try { std.sys.Net.accept(up_listener)? } catch { std.sys.IoError { .. } => break () }
+                                defer { std.sys.Net.close_quiet(move conn) }
+                                let req_buf = std.bytes.Bytes.with_capacity(4096u64)
+                                let _ = try { std.sys.Net.recv_upto(conn, mut req_buf, 4096u64)? } catch { std.sys.IoError { .. } => 0u64 }
+                                let req_txt = std.text.from_utf8_lossy(req_buf.view_of())
+                                let reply = if req_txt.contains("/wait") {
+                                    slow_started.notify_all()
+                                    let _ = release_slow.wait_timeout(5_000_000_000u64)
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"id\":\"oc-slow\",\"status\":\"idle\"}"
+                                } else if req_txt.contains("/prompt") {
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"accepted\":true,\"message_id\":\"msg-slow-1\"}"
+                                } else if req_txt.contains("/message") {
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"data\":[{\"id\":\"msg-slow-1\",\"type\":\"assistant\",\"time\":{\"created\":1767200000000},\"content\":[{\"type\":\"text\",\"text\":\"## Summary\\nSlow brief completed.\"}]}]}"
+                                } else {
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"id\":\"oc-slow\",\"title\":\"Brief\",\"status\":\"idle\"}"
+                                }
+                                let _ = try { std.sys.Net.send(conn, std.bytes.of_str(reply))?; true } catch { std.sys.IoError { .. } => false }
+                            }
+                        }
+
+                        let bridge_task = fork {
+                            scope {
+                                let tok = std.tasks.scope_token()
+                                run_ai_bridge_loop(runtime, ai_bridge_ch, tok)
+                            }
+                        }
+                        let ai_brief_task = fork {
+                            scope {
+                                let tok = std.tasks.scope_token()
+                                let brief_bridge_sink = std.sync.Channel.sink(ai_bridge_ch)
+                                run_auto_brief_worker_loop_with_bridge(ai_job_ch, ai_done_ch, move brief_bridge_sink, tok)
+                            }
+                        }
+                        let worker_task = fork {
+                            let pool_ref = http.WorkerPool.share(worker_pool)
+                            defer { http.WorkerPool.release(move pool_ref) }
+                            http.WorkerPool.run(pool_ref)
+                        }
+
+                        let slow_call_task = fork {
+                            let resp = ai_http_raw_exchange(
+                                srv_port,
+                                "POST /api/incidents/${inc_id}/ai/brief/refresh HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer tok-responder\r\nIdempotency-Key: idem-slow-brief\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                            )
+                            let ok = resp.starts_with("HTTP/1.1 200")
+                                && resp.contains("\"status\":\"Ready\"")
+                                && resp.contains("Slow brief completed")
+                            slow_done.notify_all()
+                            let _ = slow_call_ok.with { mut b => b = ok; true }
+                        }
+
+                        let client_task = fork {
+                            let started = slow_started.wait_timeout(5_000_000_000u64)
+                            if started {
+                                let t0 = std.sys.Clock.now()
+                                let r_inc = ai_http_raw_exchange(
+                                    srv_port,
+                                    "GET /api/incidents HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer tok-viewer\r\nConnection: close\r\n\r\n",
+                                )
+                                let r_health = ai_http_raw_exchange(
+                                    srv_port,
+                                    "GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                                )
+                                let r_mcp_unauth = ai_http_raw_exchange(
+                                    srv_port,
+                                    "POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                                )
+                                let t1 = std.sys.Clock.now()
+                                let elapsed_ms = if t1 >= t0 {
+                                    ((t1 - t0) / 1_000_000u64).to_i64()
+                                } else {
+                                    0i64
+                                }
+                                let slow_still_running = !slow_done.is_set()
+                                let ok = r_inc.starts_with("HTTP/1.1 200")
+                                    && r_inc.contains("\"id\"")
+                                    && r_health.starts_with("HTTP/1.1 200")
+                                    && r_health.contains("\"status\":\"ok\"")
+                                    && r_mcp_unauth.starts_with("HTTP/1.1 401")
+                                    && r_mcp_unauth.contains("WWW-Authenticate: Bearer resource_metadata=")
+                                    && elapsed_ms < 500i64
+                                    && slow_still_running
+                                let _ = fast_calls_ok.with { mut b => b = ok; true }
+                            }
+                            release_slow.notify_all()
+                            let _ = slow_done.wait_timeout(5_000_000_000u64)
+                            let _ = stop_flag.with { mut b => b = true; true }
+                        }
+
+                        let opts = http.ServeOptions {
+                            addr: http.LOOPBACK,
+                            tick_ms: .Some(25u64),
+                            drain_ms: 200u64,
+                        }
+                        let serve_ok = try {
+                            http.serve_exchange_on(srv_listener, opts)?
+                            true
+                        } catch {
+                            std.sys.IoError { .. } => false,
+                            e => {
+                                let _ = e
+                                false
+                            },
+                        }
+                        http.WorkerPool.close(worker_pool)
+                        std.tasks.Task.join_ok(move client_task)
+                        std.tasks.Task.join_ok(move slow_call_task)
+                        std.tasks.Task.join_ok(move mock_task)
+                        std.tasks.Task.cancel(move worker_task)
+                        std.tasks.Task.cancel(move ai_brief_task)
+                        std.tasks.Task.cancel(move bridge_task)
+                        assert serve_ok
+                        assert fast_calls_ok.with { mut b => b }
+                        assert slow_call_ok.with { mut b => b }
+                    }
+                }
+            }
+        }
+
+        std.sync.WaitFlag.close(move slow_started)
+        std.sync.WaitFlag.close(move release_slow)
+        std.sync.WaitFlag.close(move slow_done)
+        let persisted_ok = runtime.with { mut rt =>
+            let art_opt = try {
+                rt.store.get_latest_ai_artifact(inc_id.clone(), .Brief)?
+            } catch {
+                triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => .None,
+            }
+            match art_opt {
+                .Some(a) => a.status == .Ready && a.content_markdown.contains("Slow brief completed"),
+                .None => false,
+            }
+        }
+        assert persisted_ok
+    }
+}

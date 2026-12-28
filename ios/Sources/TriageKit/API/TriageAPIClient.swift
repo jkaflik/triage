@@ -252,6 +252,59 @@ public struct TriageAPIClient: Sendable {
         }
     }
 
+    // MARK: Incident AI
+
+    public func fetchIncidentAiBrief(incidentID: String) async throws -> IncidentAiBriefView {
+        try await get(["api", "incidents", incidentID, "ai", "brief"])
+    }
+
+    @discardableResult
+    public func refreshIncidentAiBrief(
+        incidentID: String, idempotencyKey: IdempotencyKey? = nil
+    ) async throws -> AiArtifact {
+        try await command(
+            "POST", ["api", "incidents", incidentID, "ai", "brief", "refresh"], body: NoBody?.none, key: idempotencyKey
+        )
+    }
+
+    public func fetchIncidentAiSession(incidentID: String) async throws -> IncidentAiSessionView {
+        try await get(["api", "incidents", incidentID, "ai", "session"])
+    }
+
+    @discardableResult
+    public func sendIncidentAiPrompt(
+        incidentID: String, prompt: String, idempotencyKey: IdempotencyKey? = nil
+    ) async throws -> IncidentAiPromptResult {
+        let body = AiPromptBody(incidentID: incidentID, prompt: prompt)
+        return try await command("POST", ["api", "incidents", incidentID, "ai", "prompt"], body: body, key: idempotencyKey)
+    }
+
+    @discardableResult
+    public func abortIncidentAiSession(incidentID: String) async throws -> IncidentAiAbortResult {
+        try await command("POST", ["api", "incidents", incidentID, "ai", "abort"], body: NoBody?.none, key: nil)
+    }
+
+    @discardableResult
+    public func resetIncidentAiSession(incidentID: String) async throws -> IncidentAiResetResult {
+        try await command("POST", ["api", "incidents", incidentID, "ai", "reset"], body: NoBody?.none, key: nil)
+    }
+
+    public func fetchIncidentAiApprovals(incidentID: String) async throws -> [AiPendingApproval] {
+        try await get(["api", "incidents", incidentID, "ai", "approvals"])
+    }
+
+    @discardableResult
+    public func respondIncidentAiApproval(
+        incidentID: String, approvalID: String, decision: String, note: String = "",
+        answersJSON: String = "{}", idempotencyKey: IdempotencyKey? = nil
+    ) async throws -> AiPendingApproval {
+        let body = AiApprovalResponseBody(decision: decision, note: note, answersJSON: answersJSON)
+        return try await command(
+            "POST", ["api", "incidents", incidentID, "ai", "approvals", approvalID, "respond"],
+            body: body, key: idempotencyKey
+        )
+    }
+
     // MARK: Devices
 
     public func fetchDevices(contactID: String? = nil) async throws -> [DeviceRecord] {
@@ -333,6 +386,23 @@ public struct TriageAPIClient: Sendable {
             try c.encodeIfPresent(displayName, forKey: .displayName)
             try c.encodeIfPresent(avatarDataURL, forKey: .avatarDataURL)
             if clearAvatar == true { try c.encode(true, forKey: .clearAvatar) }
+        }
+    }
+    private struct AiPromptBody: Encodable, Sendable {
+        let incidentID: String
+        let prompt: String
+        enum CodingKeys: String, CodingKey {
+            case incidentID = "incident_id"
+            case prompt
+        }
+    }
+    private struct AiApprovalResponseBody: Encodable, Sendable {
+        let decision: String
+        let note: String
+        let answersJSON: String
+        enum CodingKeys: String, CodingKey {
+            case decision, note
+            case answersJSON = "answers_json"
         }
     }
     private struct SilenceResult: Decodable, Sendable { let dispatched: Bool }

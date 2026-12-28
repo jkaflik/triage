@@ -107,6 +107,32 @@ priv const R_SOURCE_MONITORS_PREVIEW: u32 = 134u32
 priv const R_INCIDENTS_CLICKHOUSE: u32 = 135u32
 priv const R_CLICKHOUSE_SCHEMA: u32 = 136u32
 
+priv const R_AI_PROFILES_LIST: u32 = 200u32
+priv const R_AI_PROFILES_GET: u32 = 201u32
+priv const R_AI_PROFILES_CREATE: u32 = 202u32
+priv const R_AI_PROFILES_UPDATE: u32 = 203u32
+priv const R_AI_PROFILES_DELETE: u32 = 204u32
+priv const R_AI_PROFILES_PAIR: u32 = 205u32
+priv const R_AI_PROFILES_OAUTH_START: u32 = 206u32
+priv const R_AI_PROFILES_OAUTH_CALLBACK: u32 = 207u32
+priv const R_AI_PROFILES_OAUTH_DISCONNECT: u32 = 208u32
+priv const R_AI_PROFILES_TEST: u32 = 209u32
+priv const R_AI_PROFILES_AGENTS: u32 = 210u32
+priv const R_AI_CONFIG_DRAFT: u32 = 211u32
+priv const R_AI_SIM_SCENARIO: u32 = 212u32
+priv const R_INCIDENTS_AI_CORRELATE: u32 = 213u32
+priv const R_INCIDENTS_AI_BRIEF_GET: u32 = 214u32
+priv const R_INCIDENTS_AI_BRIEF_REFRESH: u32 = 215u32
+priv const R_INCIDENTS_AI_ANALYZE_EVIDENCE: u32 = 216u32
+priv const R_INCIDENTS_AI_SNAPSHOT_ANALYZE: u32 = 217u32
+priv const R_INCIDENTS_AI_SESSION_GET: u32 = 218u32
+priv const R_INCIDENTS_AI_PROMPT: u32 = 219u32
+priv const R_INCIDENTS_AI_ABORT: u32 = 220u32
+priv const R_INCIDENTS_AI_RESET: u32 = 221u32
+priv const R_INCIDENTS_AI_APPROVALS_LIST: u32 = 222u32
+priv const R_INCIDENTS_AI_APPROVAL_RESPOND: u32 = 223u32
+priv const R_INCIDENTS_AI_POSTMORTEM: u32 = 224u32
+
 priv fn json_response(status: u16, body: str, cors_origin: str = "") -> http.Response {
     let r = http.Response.text(status, body.clone())
         .with_content_type("application/json; charset=utf-8")
@@ -212,60 +238,80 @@ priv fn first_header(req: http.Request, names: [str]) -> Option<str> {
     .None
 }
 
-/// Authenticates a request via static Bearer token, hashed OAuth 2.1 access token in SQLite,
-/// native OIDC JWT (verified via audited Go sidecar `/v1/oidc/verify`), OIDC proxy headers, or anonymous dev mode.
-priv fn auth_request_with_runtime(
-    runtime: view std.sync.Mutex<Runtime>,
-    req: http.Request,
-    now_ms: i64,
-) -> Principal needs { std.sys.Fs, http.Client } fails { AuthError } {
-    let bearer = req.bearer()
-    let proxy_user = first_header(req, ["X-Auth-Request-User", "X-Forwarded-User"])
-    let proxy_email = first_header(req, ["X-Auth-Request-Email", "X-Forwarded-Email"])
-    let proxy_groups = first_header(req, ["X-Auth-Request-Groups", "X-Forwarded-Groups"])
-
-    let (auth_cfg, relay_auth, oauth_principal) = runtime.with { mut rt =>
-        let cfg = rt.config.auth.clone()
-        let r_tok = rt.config.apns_relay_auth_token.clone()
-        let op: Option<Principal> = match bearer {
-            .Some(tok) if tok.trim().starts_with("triage_at_") => {
-                let tok_hash = sha256_base64url(tok.trim())
-                let rec_opt = try { rt.store.get_oauth_access_token(tok_hash)? } catch {
-                    triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => .None,
-                }
-                match rec_opt {
-                    .Some(rec) if !rec.revoked && now_ms < rec.expires_at_ms => {
-                        let scopes: Vec<Scope> = []
-                        for s in rec.scopes {
-                            if scope_from_str(s) is .Some(sc) {
-                                scopes.push(sc)
-                            }
-                        }
-                        if rec.subject.trim().is_empty() {
-                            .None
-                        } else {
-                            let role = derive_role(scopes)
-                            .Some(Principal {
-                                actor: rec.actor.clone(),
-                                subject: rec.subject.clone(),
-                                email: rec.email,
-                                groups: rec.groups,
-                                scopes,
-                                role,
-                                auth_method: "oauth_bearer",
-                            })
-                        }
-                    },
-                    _ => .None,
-                }
-            },
-            _ => .None,
+/// Builds the browser redirect for the BYO OpenCode OAuth callback using the SPA hash-router
+/// settings route and a fixed allowlisted error reason token (never raw provider text).
+priv fn oauth_settings_redirect(
+    clean_base: str,
+    profile_id: str,
+    connected: bool,
+    reason: str,
+) -> http.Response {
+    let loc = if connected {
+        "${clean_base}/#/settings?ai_oauth=connected&profile_id=${url_encode_param(profile_id)}"
+    } else {
+        let safe_reason = match reason {
+            "oauth_denied" | "invalid_state" | "token_exchange_failed" | "missing_token_source" => reason,
+            _ => "token_exchange_failed",
         }
-        (cfg, r_tok, op)
+        "${clean_base}/#/settings?ai_oauth=error&profile_id=${url_encode_param(profile_id)}&reason=${safe_reason}"
     }
+    http.Response.text(302u16, "")
+        .with_header("Location", loc)
+        .with_header("Cache-Control", "no-store")
+}
 
+priv fn auth_lookup_oauth_principal(
+    mut rt: Runtime,
+    bearer: Option<str>,
+    now_ms: i64,
+) -> Option<Principal> needs { std.sys.Fs } {
+    match bearer {
+        .Some(tok) if tok.trim().starts_with("triage_at_") => {
+            let tok_hash = sha256_base64url(tok.trim())
+            let rec_opt = try { rt.store.get_oauth_access_token(tok_hash)? } catch {
+                triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => .None,
+            }
+            match rec_opt {
+                .Some(rec) if !rec.revoked && now_ms < rec.expires_at_ms => {
+                    let scopes: Vec<Scope> = []
+                    for s in rec.scopes {
+                        if scope_from_str(s) is .Some(sc) {
+                            scopes.push(sc)
+                        }
+                    }
+                    if rec.subject.trim().is_empty() {
+                        .None
+                    } else {
+                        let role = derive_role(scopes)
+                        .Some(Principal {
+                            actor: rec.actor.clone(),
+                            subject: rec.subject.clone(),
+                            email: rec.email,
+                            groups: rec.groups,
+                            scopes,
+                            role,
+                            auth_method: "oauth_bearer",
+                        })
+                    }
+                },
+                _ => .None,
+            }
+        },
+        _ => .None,
+    }
+}
+
+priv fn auth_request_from_values(
+    auth_cfg: AuthConfig,
+    relay_auth: str,
+    oauth_principal: Option<Principal>,
+    bearer: Option<str>,
+    proxy_user: Option<str>,
+    proxy_email: Option<str>,
+    proxy_groups: Option<str>,
+) -> Principal needs { http.Client } fails { AuthError } {
     if oauth_principal is .Some(p) {
-        return p
+        return p.clone()
     }
 
     // Try static tokens & OIDC proxy first; if Bearer is a native OIDC JWT and verify_relay_url is configured, verify via Go relay
@@ -276,7 +322,7 @@ priv fn auth_request_with_runtime(
         AuthError.Unauthenticated => .None,
     }
     if static_res is .Some(p) {
-        return p
+        return p.clone()
     }
 
     if bearer is .Some(jwt) {
@@ -312,12 +358,51 @@ priv fn auth_request_with_runtime(
     fail .Unauthenticated
 }
 
+priv fn auth_request_from_snapshot(
+    req: http.Request,
+    auth_cfg: AuthConfig,
+    relay_auth: str,
+    oauth_principal: Option<Principal>,
+) -> Principal needs { http.Client } fails { AuthError } {
+    auth_request_from_values(
+        auth_cfg,
+        relay_auth,
+        oauth_principal,
+        req.bearer(),
+        first_header(req, ["X-Auth-Request-User", "X-Forwarded-User"]),
+        first_header(req, ["X-Auth-Request-Email", "X-Forwarded-Email"]),
+        first_header(req, ["X-Auth-Request-Groups", "X-Forwarded-Groups"]),
+    )?
+}
+
+/// Authenticates a request via static Bearer token, hashed OAuth 2.1 access token in SQLite,
+/// native OIDC JWT (verified via audited Go sidecar `/v1/oidc/verify`), OIDC proxy headers, or anonymous dev mode.
+priv fn auth_request_with_runtime(
+    runtime: view std.sync.Mutex<Runtime>,
+    req: http.Request,
+    now_ms: i64,
+) -> Principal needs { std.sys.Fs, http.Client } fails { AuthError } {
+    let bearer = req.bearer()
+    let (auth_cfg, relay_auth, oauth_principal) = runtime.with { mut rt =>
+        let cfg = rt.config.auth.clone()
+        let r_tok = rt.config.apns_relay_auth_token.clone()
+        let op = auth_lookup_oauth_principal(mut rt, bearer.clone(), now_ms)
+        (cfg, r_tok, op)
+    }
+    auth_request_from_snapshot(req, auth_cfg, relay_auth, oauth_principal)?
+}
+
 /// Registers all HTTP routes for `TriageExchange` using Blood's `{param}` path syntax.
 pub fn register_triage_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     b.add(.Get, "/healthz", R_HEALTHZ)?
     b.add(.Get, "/metrics", R_METRICS)?
     b.add(.Get, "/events", R_EVENTS)?
-    b.add(.Post, "/mcp", R_MCP)?
+    b.add_with_plan(
+        .Post,
+        "/mcp",
+        R_MCP,
+        http.BodyPlan.Worker { max_bytes: .Some(524288u64) },
+    )?
     b.add(.Get, "/api/operations", R_OPERATIONS)?
     b.add(.Get, "/api/audit", R_AUDIT)?
     b.add(.Get, "/api/auth/config", R_AUTH_CONFIG)?
@@ -348,12 +433,23 @@ pub fn register_triage_routes(mut b: http.RouterBuilder) fails { http.RouteConfl
         R_OPS_CLICKHOUSE_TEST,
         http.BodyPlan.Worker { max_bytes: .Some(8192u64) },
     )?
-    b.add(.Post, "/api/ops/{operation_id}", R_GENERIC_OP)?
+    b.add_with_plan(
+        .Post,
+        "/api/ops/{operation_id}",
+        R_GENERIC_OP,
+        http.BodyPlan.Worker { max_bytes: .Some(524288u64) },
+    )?
     b.add(.Get, "/api/profile", R_PROFILE_GET)?
     b.add(.Put, "/api/profile", R_PROFILE_UPDATE)?
     b.add(.Get, "/api/profiles", R_PROFILES_LIST)?
 
     b.add(.Get, "/api/incidents", R_INCIDENTS_LIST)?
+    b.add_with_plan(
+        .Post,
+        "/api/incidents/ai/correlate",
+        R_INCIDENTS_AI_CORRELATE,
+        http.BodyPlan.Worker { max_bytes: .Some(65536u64) },
+    )?
     b.add(.Get, "/api/incidents/{id}", R_INCIDENTS_GET)?
     b.add(.Get, "/api/incidents/{id}/timeline", R_INCIDENTS_TIMELINE)?
     b.add_with_plan(
@@ -367,6 +463,116 @@ pub fn register_triage_routes(mut b: http.RouterBuilder) fails { http.RouteConfl
     b.add(.Post, "/api/incidents/{id}/escalate", R_INCIDENTS_ESCALATE)?
     b.add(.Post, "/api/incidents/{id}/resolve", R_INCIDENTS_RESOLVE)?
     b.add(.Post, "/api/incidents/{id}/notes", R_INCIDENTS_NOTES)?
+    b.add(.Get, "/api/incidents/{id}/ai/brief", R_INCIDENTS_AI_BRIEF_GET)?
+    b.add_with_plan(
+        .Post,
+        "/api/incidents/{id}/ai/brief/refresh",
+        R_INCIDENTS_AI_BRIEF_REFRESH,
+        http.BodyPlan.Worker { max_bytes: .Some(65536u64) },
+    )?
+    b.add_with_plan(
+        .Post,
+        "/api/incidents/{id}/ai/analyze-evidence",
+        R_INCIDENTS_AI_ANALYZE_EVIDENCE,
+        http.BodyPlan.Worker { max_bytes: .Some(65536u64) },
+    )?
+    b.add_with_plan(
+        .Post,
+        "/api/incidents/{id}/ai/snapshot-analyze",
+        R_INCIDENTS_AI_SNAPSHOT_ANALYZE,
+        http.BodyPlan.Worker { max_bytes: .Some(65536u64) },
+    )?
+    b.add_with_plan(
+        .Get,
+        "/api/incidents/{id}/ai/session",
+        R_INCIDENTS_AI_SESSION_GET,
+        http.BodyPlan.Worker { max_bytes: .Some(0u64) },
+    )?
+    b.add_with_plan(
+        .Post,
+        "/api/incidents/{id}/ai/prompt",
+        R_INCIDENTS_AI_PROMPT,
+        http.BodyPlan.Worker { max_bytes: .Some(65536u64) },
+    )?
+    b.add_with_plan(
+        .Post,
+        "/api/incidents/{id}/ai/abort",
+        R_INCIDENTS_AI_ABORT,
+        http.BodyPlan.Worker { max_bytes: .Some(65536u64) },
+    )?
+    b.add_with_plan(
+        .Post,
+        "/api/incidents/{id}/ai/reset",
+        R_INCIDENTS_AI_RESET,
+        http.BodyPlan.Worker { max_bytes: .Some(65536u64) },
+    )?
+    b.add_with_plan(
+        .Get,
+        "/api/incidents/{id}/ai/approvals",
+        R_INCIDENTS_AI_APPROVALS_LIST,
+        http.BodyPlan.Worker { max_bytes: .Some(0u64) },
+    )?
+    b.add_with_plan(
+        .Post,
+        "/api/incidents/{id}/ai/approvals/{approval_id}/respond",
+        R_INCIDENTS_AI_APPROVAL_RESPOND,
+        http.BodyPlan.Worker { max_bytes: .Some(65536u64) },
+    )?
+    b.add_with_plan(
+        .Post,
+        "/api/incidents/{id}/ai/postmortem",
+        R_INCIDENTS_AI_POSTMORTEM,
+        http.BodyPlan.Worker { max_bytes: .Some(65536u64) },
+    )?
+
+    b.add(.Get, "/api/ai/profiles", R_AI_PROFILES_LIST)?
+    b.add(.Post, "/api/ai/profiles", R_AI_PROFILES_CREATE)?
+    b.add(.Get, "/api/ai/profiles/{id}", R_AI_PROFILES_GET)?
+    b.add(.Put, "/api/ai/profiles/{id}", R_AI_PROFILES_UPDATE)?
+    b.add(.Delete, "/api/ai/profiles/{id}", R_AI_PROFILES_DELETE)?
+    b.add_with_plan(
+        .Post,
+        "/api/ai/profiles/{id}/pair",
+        R_AI_PROFILES_PAIR,
+        http.BodyPlan.Worker { max_bytes: .Some(65536u64) },
+    )?
+    b.add_with_plan(
+        .Post,
+        "/api/ai/profiles/{id}/oauth/start",
+        R_AI_PROFILES_OAUTH_START,
+        http.BodyPlan.Worker { max_bytes: .Some(65536u64) },
+    )?
+    b.add_with_plan(
+        .Get,
+        "/api/ai/profiles/{id}/oauth/callback",
+        R_AI_PROFILES_OAUTH_CALLBACK,
+        http.BodyPlan.Worker { max_bytes: .Some(0u64) },
+    )?
+    b.add(.Post, "/api/ai/profiles/{id}/oauth/disconnect", R_AI_PROFILES_OAUTH_DISCONNECT)?
+    b.add_with_plan(
+        .Post,
+        "/api/ai/profiles/{id}/test",
+        R_AI_PROFILES_TEST,
+        http.BodyPlan.Worker { max_bytes: .Some(65536u64) },
+    )?
+    b.add_with_plan(
+        .Get,
+        "/api/ai/profiles/{id}/agents",
+        R_AI_PROFILES_AGENTS,
+        http.BodyPlan.Worker { max_bytes: .Some(0u64) },
+    )?
+    b.add_with_plan(
+        .Post,
+        "/api/ai/config/draft",
+        R_AI_CONFIG_DRAFT,
+        http.BodyPlan.Worker { max_bytes: .Some(65536u64) },
+    )?
+    b.add_with_plan(
+        .Post,
+        "/api/simulator/ai/scenario",
+        R_AI_SIM_SCENARIO,
+        http.BodyPlan.Worker { max_bytes: .Some(65536u64) },
+    )?
 
     b.add(.Get, "/api/devices", R_DEVICES_LIST)?
     b.add(.Post, "/api/devices", R_DEVICES_REGISTER)?
@@ -1500,84 +1706,1095 @@ priv fn build_promql_pending_job(
     }
 }
 
+/// Maps an offloaded AI HTTP route to its canonical OperationRegistry operation id.
+/// `R_AI_PROFILES_OAUTH_CALLBACK` is intentionally excluded (unauthenticated browser redirect).
+priv fn ai_worker_route_operation_id(route_id: u32) -> Option<str> {
+    match route_id {
+        R_AI_PROFILES_PAIR => .Some("ai_profiles_pair"),
+        R_AI_PROFILES_OAUTH_START => .Some("ai_profiles_oauth_start"),
+        R_AI_PROFILES_TEST => .Some("ai_profiles_test"),
+        R_AI_PROFILES_AGENTS => .Some("ai_profiles_agents_list"),
+        R_AI_CONFIG_DRAFT => .Some("ai_config_draft"),
+        R_AI_SIM_SCENARIO => .Some("simulator_ai_scenario_generate"),
+        R_INCIDENTS_AI_CORRELATE => .Some("incidents_ai_correlate"),
+        R_INCIDENTS_AI_BRIEF_REFRESH => .Some("incidents_ai_brief_refresh"),
+        R_INCIDENTS_AI_ANALYZE_EVIDENCE | R_INCIDENTS_AI_SNAPSHOT_ANALYZE => .Some("incidents_ai_snapshot_analyze"),
+        R_INCIDENTS_AI_SESSION_GET => .Some("incidents_ai_session_get"),
+        R_INCIDENTS_AI_PROMPT => .Some("incidents_ai_prompt"),
+        R_INCIDENTS_AI_ABORT => .Some("incidents_ai_abort"),
+        R_INCIDENTS_AI_RESET => .Some("incidents_ai_reset"),
+        R_INCIDENTS_AI_APPROVALS_LIST => .Some("incidents_ai_approvals_list"),
+        R_INCIDENTS_AI_APPROVAL_RESPOND => .Some("incidents_ai_approval_respond"),
+        R_INCIDENTS_AI_POSTMORTEM => .Some("incidents_ai_postmortem_generate"),
+        _ => .None,
+    }
+}
+
+priv fn ai_worker_route_payload(route_id: u32, p0: str, p1: str, body: str) -> str {
+    match route_id {
+        R_AI_PROFILES_PAIR | R_AI_PROFILES_OAUTH_START => inject_field_json(body, "id", p0),
+        R_AI_PROFILES_TEST | R_AI_PROFILES_AGENTS => "{\"id\":${std.json.encode(p0)}}",
+        R_AI_CONFIG_DRAFT | R_AI_SIM_SCENARIO | R_INCIDENTS_AI_CORRELATE => body.clone(),
+        R_INCIDENTS_AI_BRIEF_REFRESH
+        | R_INCIDENTS_AI_ANALYZE_EVIDENCE
+        | R_INCIDENTS_AI_SNAPSHOT_ANALYZE
+        | R_INCIDENTS_AI_PROMPT
+        | R_INCIDENTS_AI_ABORT
+        | R_INCIDENTS_AI_RESET
+        | R_INCIDENTS_AI_POSTMORTEM => inject_field_json(body, "incident_id", p0),
+        R_INCIDENTS_AI_SESSION_GET | R_INCIDENTS_AI_APPROVALS_LIST => "{\"incident_id\":${std.json.encode(p0)}}",
+        R_INCIDENTS_AI_APPROVAL_RESPOND => {
+            let with_inc = inject_field_json(body, "incident_id", p0)
+            inject_field_json(with_inc, "approval_id", p1)
+        },
+        _ => "{}",
+    }
+}
+
+priv fn ai_operation_response(outcome: AiOperationOutcome, cors: str) -> http.Response {
+    let resp = json_response(outcome.status, outcome.body_json, cors)
+    if outcome.retry_after_secs is .Some(secs) {
+        resp = resp.with_header("Retry-After", "${secs}")
+    }
+    if outcome.replayed {
+        resp = resp.with_header("X-Idempotency-Replayed", "true")
+    }
+    resp
+}
+
+/// External IdP browser redirect callback for BYO OpenCode OAuth2 Authorization Code + PKCE.
+/// Authenticity is bound atomically via single-use cryptographic `state` stored in SQLite.
+/// Step 1 (consume state + snapshot profile) runs under the runtime lock; outbound OIDC
+/// discovery / token exchange runs OUTSIDE the runtime lock; step 3 reacquires briefly.
+pub fn handle_ai_oauth_callback_request(
+    runtime: view std.sync.Mutex<Runtime>,
+    req: http.Request,
+    now_ms: i64,
+) -> http.Response needs { std.sys.Fs, http.Client } {
+    let pid = req.param(0u64) ?? ""
+    let code = url_decode_basic(query_param_str(req, "code") ?? "")
+    let state = url_decode_basic(query_param_str(req, "state") ?? "")
+    let oauth_err = url_decode_basic(query_param_str(req, "error") ?? "")
+    let base = runtime.with { mut rt => rt.config.public_base_url.clone() }
+    let clean_base = if base.trim().ends_with("/") && base.trim().len() > 1u64 {
+        let b = base.trim()
+        b[0..b.len() - 1u64].clone()
+    } else {
+        base.trim()
+    }
+    let prep_res: Result<AiOAuthCallbackPrep, AiOrchestratorError> = runtime.with { mut rt =>
+        try { ai_prepare_profile_oauth_callback(mut rt, pid.clone(), state.clone(), now_ms)? }
+    }
+    let prep = match prep_res {
+        .Ok(p) => p,
+        .Err(err) => {
+            let reason = ai_oauth_callback_reason(err.describe())
+            return oauth_settings_redirect(clean_base, pid, false, reason)
+        },
+    }
+    // State was consumed and validated first; now provider errors can be reflected safely.
+    if !oauth_err.trim().is_empty() {
+        return oauth_settings_redirect(clean_base, pid, false, "oauth_denied")
+    }
+    let exec_res: Result<AiOAuthCallbackExecution, AiOrchestratorError> = try {
+        ai_execute_profile_oauth_callback(prep.clone(), code.clone(), now_ms)?
+    }
+    let execution = match exec_res {
+        .Ok(exec) => exec,
+        .Err(err) => {
+            let reason = ai_oauth_callback_reason(err.describe())
+            return oauth_settings_redirect(clean_base, pid, false, reason)
+        },
+    }
+    let commit_res: Result<AiProfileView, AiOrchestratorError> = runtime.with { mut rt =>
+        try { ai_commit_profile_oauth_callback(mut rt, prep.clone(), execution, now_ms)? }
+    }
+    match commit_res {
+        .Ok(_) => oauth_settings_redirect(clean_base, pid, true, ""),
+        .Err(err) => {
+            let reason = ai_oauth_callback_reason(err.describe())
+            oauth_settings_redirect(clean_base, pid, false, reason)
+        },
+    }
+}
+
+priv fn handle_ai_route_with_runtime(
+    runtime: view std.sync.Mutex<Runtime>,
+    route_id: u32,
+    req: http.Request,
+    principal: Principal,
+    cors: str,
+    now_ms: i64,
+) -> http.Outcome needs { http.SseHub, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let op_id = ai_worker_route_operation_id(route_id) ?? ""
+    let payload = ai_worker_route_payload(
+        route_id,
+        req.param(0u64) ?? "",
+        req.param(1u64) ?? "default",
+        req_body_str(req),
+    )
+    let (outcome, events) = execute_ai_operation_off_mutex(
+        runtime,
+        principal,
+        op_id,
+        payload,
+        req.header("Idempotency-Key"),
+        now_ms,
+    )
+    flush_sse_events(events)
+    .Reply(ai_operation_response(outcome, cors))
+}
+
+pub enum AiBridgeCmd {
+    /// Fast DB-only auth snapshot (zero network I/O on the bridge!).
+    AuthSnapshot {
+        bearer: Option<str>,
+        now_ms: i64,
+    },
+    Prepare {
+        principal: Principal,
+        operation_id: str,
+        params_json: str,
+        idempotency_key: Option<str>,
+        now_ms: i64,
+    },
+    RegisterSession {
+        incident_id: str,
+        session: triage.core.IncidentAiSession,
+        profile_snapshot: triage.core.AiProfile,
+        expected_generation: i64,
+        now_ms: i64,
+    },
+    CheckSessionCurrent {
+        incident_id: str,
+        opencode_session_id: str,
+        expected_generation: i64,
+    },
+    OAuthRefreshBegin {
+        profile_snapshot: triage.core.AiProfile,
+        now_ms: i64,
+    },
+    OAuthRefreshCommit {
+        profile_snapshot: triage.core.AiProfile,
+        lease_id: str,
+        res: AiAuthResolution,
+        now_ms: i64,
+    },
+    Commit {
+        work_id: str,
+        ctx: OperationContext,
+        target_id: str,
+        work: AiWork,
+        execution: AiWorkExecution,
+        now_ms: i64,
+    },
+    CancelPrepared {
+        work_id: str,
+        ctx: OperationContext,
+        target_id: str,
+        work: AiWork,
+        reason: str,
+        now_ms: i64,
+    },
+    ExecuteNonAiOp {
+        principal: Principal,
+        operation_id: str,
+        params_json: str,
+        idempotency_key: Option<str>,
+        now_ms: i64,
+    },
+    OAuthBaseUrl,
+    OAuthPrepare {
+        profile_id: str,
+        state: str,
+        now_ms: i64,
+    },
+    OAuthCommit {
+        prep: AiOAuthCallbackPrep,
+        execution: AiOAuthCallbackExecution,
+        now_ms: i64,
+    },
+}
+
+pub enum AiBridgeResponse {
+    AuthSnapshot {
+        auth_cfg: AuthConfig,
+        relay_auth: str,
+        oauth_principal: Option<Principal>,
+        public_base_url: str,
+    },
+    Prepared { plan: Option<(AiPreparedOp, Vec<LiveEvent>)> },
+    SessionRegistered { ok: bool, events: Vec<LiveEvent> },
+    SessionCurrent { current: bool },
+    OAuthRefreshBegun { result: AiOAuthRefreshBeginResult },
+    OAuthRefreshCommitted { token: Option<triage.core.AiProfileOAuthToken> },
+    Committed { outcome: Option<(AiOperationOutcome, Vec<LiveEvent>)> },
+    Cancelled { events: Vec<LiveEvent> },
+    NonAiOpExecuted { result: OperationResult, events: Vec<LiveEvent> },
+    OAuthBaseUrl { base_url: str },
+    OAuthPrepared { result: OAuthCallbackPrepared },
+    OAuthCommitted { result: OAuthCallbackCommitted },
+}
+
+pub struct AiBridgeRequest {
+    pub reply: std.sync.Sink<AiBridgeResponse>,
+    pub cmd: AiBridgeCmd,
+}
+
+priv fn ai_bridge_sink_release(move s: std.sync.Sink<AiBridgeRequest>) {
+    std.sync.Sink.release<AiBridgeRequest>(move s)
+}
+
+priv fn ai_bridge_call(
+    sink: std.sync.Sink<AiBridgeRequest>,
+    cmd: AiBridgeCmd,
+) -> Option<AiBridgeResponse> {
+    let resp_ch: std.sync.Channel<AiBridgeResponse> = std.sync.Channel.new<AiBridgeResponse>(4u64)
+    let resp_sink: std.sync.Sink<AiBridgeResponse> = std.sync.Channel.sink<AiBridgeResponse>(resp_ch)
+    let req = AiBridgeRequest { reply: resp_sink, cmd: cmd.clone() }
+    match sink.try_send(req) {
+        .Ok(_) => {},
+        .Err(.Full { item }) => {
+            let AiBridgeRequest { reply, cmd: _ } = item
+            std.sync.Sink.release<AiBridgeResponse>(move reply)
+            std.sync.Channel.release(move resp_ch)
+            return .None
+        },
+        .Err(.Closed { item }) => {
+            let AiBridgeRequest { reply, cmd: _ } = item
+            std.sync.Sink.release<AiBridgeResponse>(move reply)
+            std.sync.Channel.release(move resp_ch)
+            return .None
+        },
+    }
+    let res: Option<AiBridgeResponse> = match std.sync.Channel.recv_timeout(resp_ch, 15_000_000_000u64) {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+    std.sync.Channel.release(move resp_ch)
+    res
+}
+
+priv fn handle_ai_bridge_cmd(
+    runtime: view std.sync.Mutex<Runtime>,
+    move cmd: AiBridgeCmd,
+) -> AiBridgeResponse needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    match cmd {
+        .AuthSnapshot { bearer, now_ms } => {
+            let (auth_cfg, relay_auth, oauth_principal, public_base_url) = runtime.with { mut rt =>
+                let cfg = rt.config.auth.clone()
+                let r_tok = rt.config.apns_relay_auth_token.clone()
+                let op = auth_lookup_oauth_principal(mut rt, bearer.clone(), now_ms)
+                let base = rt.config.public_base_url.clone()
+                (cfg, r_tok, op, base)
+            }
+            AiBridgeResponse.AuthSnapshot { auth_cfg, relay_auth, oauth_principal, public_base_url }
+        },
+        .Prepare { principal, operation_id, params_json, idempotency_key, now_ms } => {
+            let pair = runtime.with { mut rt =>
+                let plan = ai_prepare_operation(
+                    mut rt,
+                    principal,
+                    operation_id,
+                    params_json,
+                    idempotency_key,
+                    now_ms,
+                )
+                let events = rt.drain_sse()
+                (plan, events)
+            }
+            AiBridgeResponse.Prepared { plan: .Some(pair) }
+        },
+        .RegisterSession { incident_id, session, profile_snapshot, expected_generation, now_ms } => {
+            let (ok, events) = runtime.with { mut rt =>
+                let reg = ai_register_prompt_session(mut rt, incident_id, session, profile_snapshot, expected_generation, now_ms)
+                let evs = rt.drain_sse()
+                (reg, evs)
+            }
+            AiBridgeResponse.SessionRegistered { ok, events }
+        },
+        .CheckSessionCurrent { incident_id, opencode_session_id, expected_generation } => {
+            let current = runtime.with { mut rt =>
+                ai_is_incident_session_current(mut rt, incident_id, opencode_session_id, expected_generation)
+            }
+            AiBridgeResponse.SessionCurrent { current }
+        },
+        .OAuthRefreshBegin { profile_snapshot, now_ms } => {
+            let result = runtime.with { mut rt =>
+                ai_oauth_refresh_begin(mut rt, profile_snapshot, now_ms)
+            }
+            AiBridgeResponse.OAuthRefreshBegun { result }
+        },
+        .OAuthRefreshCommit { profile_snapshot, lease_id, res, now_ms } => {
+            let token = runtime.with { mut rt =>
+                ai_oauth_refresh_commit(mut rt, profile_snapshot, lease_id, res, now_ms)
+            }
+            AiBridgeResponse.OAuthRefreshCommitted { token }
+        },
+        .Commit { work_id, ctx, target_id, work, execution, now_ms } => {
+            let pair = runtime.with { mut rt =>
+                let outcome = ai_commit_operation(mut rt, work_id, ctx, target_id, work, execution, now_ms)
+                let events = rt.drain_sse()
+                (outcome, events)
+            }
+            AiBridgeResponse.Committed { outcome: .Some(pair) }
+        },
+        .CancelPrepared { work_id, ctx, target_id, work, reason, now_ms } => {
+            let events = runtime.with { mut rt =>
+                ai_abort_prepared_work(mut rt, work_id, ctx, target_id, work, reason, now_ms)
+                rt.drain_sse()
+            }
+            AiBridgeResponse.Cancelled { events }
+        },
+        .ExecuteNonAiOp { principal, operation_id, params_json, idempotency_key, now_ms } => {
+            let (result, events) = runtime.with { mut rt =>
+                let r = execute_operation(mut rt, principal, operation_id, params_json, idempotency_key, now_ms)
+                let evs = rt.drain_sse()
+                (r, evs)
+            }
+            AiBridgeResponse.NonAiOpExecuted { result, events }
+        },
+        .OAuthBaseUrl => {
+            let base = runtime.with { mut rt => rt.config.public_base_url.clone() }
+            AiBridgeResponse.OAuthBaseUrl { base_url: base }
+        },
+        .OAuthPrepare { profile_id, state, now_ms } => {
+            let result = runtime.with { mut rt =>
+                let base = rt.config.public_base_url.clone()
+                let prep_res: Result<AiOAuthCallbackPrep, AiOrchestratorError> = try {
+                    ai_prepare_profile_oauth_callback(mut rt, profile_id.clone(), state.clone(), now_ms)?
+                }
+                match prep_res {
+                    .Ok(p) => OAuthCallbackPrepared { base_url: base, prep: .Some(p), error: "" },
+                    .Err(err) => OAuthCallbackPrepared { base_url: base, prep: .None, error: err.describe() },
+                }
+            }
+            AiBridgeResponse.OAuthPrepared { result }
+        },
+        .OAuthCommit { prep, execution, now_ms } => {
+            let result = runtime.with { mut rt =>
+                let commit_res: Result<AiProfileView, AiOrchestratorError> = try {
+                    ai_commit_profile_oauth_callback(mut rt, prep.clone(), execution.clone(), now_ms)?
+                }
+                match commit_res {
+                    .Ok(_) => OAuthCallbackCommitted { ok: true, error: "" },
+                    .Err(err) => OAuthCallbackCommitted { ok: false, error: err.describe() },
+                }
+            }
+            AiBridgeResponse.OAuthCommitted { result }
+        },
+    }
+}
+
+pub fn run_ai_bridge_loop(
+    runtime: view std.sync.Mutex<Runtime>,
+    bridge_ch: std.sync.Channel<AiBridgeRequest>,
+    tok: std.tasks.CancelToken,
+) needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    loop {
+        if std.tasks.CancelToken.is_cancelled(tok) {
+            break ()
+        }
+        match std.sync.Channel.recv_timeout(bridge_ch, 100_000_000u64) {
+            .Ok(req) => {
+                let AiBridgeRequest { reply, cmd } = req
+                let resp = handle_ai_bridge_cmd(runtime, move cmd)
+                match reply.try_send(resp) {
+                    .Ok(_) => {},
+                    .Err(.Full { item }) | .Err(.Closed { item }) => {
+                        // Roll back any prepared worker slot / incident lock / idempotency
+                        // reservation / Running artifact if the caller timed out before
+                        // receiving its response.
+                        if item is AiBridgeResponse.OAuthRefreshBegun { result: .Acquired { lease_id, profile, .. } } {
+                            let _ = runtime.with { mut rt =>
+                                let cur_lease: Option<(str, i64)> = try { .Some(rt.oauth_refresh_in_flight.get(profile.id.clone())?) } catch { NotFound => .None }
+                                if cur_lease is .Some((owner_lease, _)) && owner_lease == lease_id {
+                                    let _ = rt.oauth_refresh_in_flight.remove(profile.id.clone())
+                                }
+                                true
+                            }
+                        }
+                        if item is AiBridgeResponse.Prepared { plan: .Some((AiPreparedOp.Work { work_id, ctx, target_id, work }, _)) } {
+                            let now_abort = current_wall_ms()
+                            let _ = runtime.with { mut rt =>
+                                ai_abort_prepared_work(
+                                    mut rt,
+                                    work_id,
+                                    ctx,
+                                    target_id,
+                                    work,
+                                    "AI worker timed out before receiving prepared job",
+                                    now_abort,
+                                )
+                                true
+                            }
+                        }
+                    },
+                }
+                std.sync.Sink.release<AiBridgeResponse>(move reply)
+            },
+            .Err(.Timeout) => {},
+            .Err(.Closed) => break (),
+        }
+    }
+}
+
+priv fn handle_ai_oauth_callback_via_bridge(
+    sink: std.sync.Sink<AiBridgeRequest>,
+    req: http.Request,
+    now_ms: i64,
+) -> http.Response needs { http.Client } {
+    let pid = req.param(0u64) ?? ""
+    let code = url_decode_basic(query_param_str(req, "code") ?? "")
+    let state = url_decode_basic(query_param_str(req, "state") ?? "")
+    let oauth_err = url_decode_basic(query_param_str(req, "error") ?? "")
+    let prep_resp = ai_bridge_call(sink, AiBridgeCmd.OAuthPrepare {
+        profile_id: pid.clone(),
+        state: state.clone(),
+        now_ms,
+    })
+    let prepared = match prep_resp {
+        .Some(AiBridgeResponse.OAuthPrepared { result }) => result,
+        _ => return json_response(503u16, "{\"error\":\"unavailable\",\"message\":\"AI runtime bridge unavailable\"}", ""),
+    }
+    let base = prepared.base_url.trim()
+    let clean_base = if base.ends_with("/") && base.len() > 1u64 {
+        base[0..base.len() - 1u64].clone()
+    } else {
+        base.clone()
+    }
+    if !prepared.error.trim().is_empty() {
+        let reason = ai_oauth_callback_reason(prepared.error.clone())
+        return oauth_settings_redirect(clean_base, pid, false, reason)
+    }
+    let .Some(prep) = prepared.prep.clone() else {
+        return oauth_settings_redirect(clean_base, pid, false, "invalid_state")
+    }
+    if !oauth_err.trim().is_empty() {
+        return oauth_settings_redirect(clean_base, pid, false, "oauth_denied")
+    }
+    let exec_res: Result<AiOAuthCallbackExecution, AiOrchestratorError> = try {
+        ai_execute_profile_oauth_callback(prep.clone(), code.clone(), now_ms)?
+    }
+    let execution = match exec_res {
+        .Ok(exec) => exec,
+        .Err(err) => {
+            let reason = ai_oauth_callback_reason(err.describe())
+            return oauth_settings_redirect(clean_base, pid, false, reason)
+        },
+    }
+    let commit_resp = ai_bridge_call(sink, AiBridgeCmd.OAuthCommit {
+        prep,
+        execution,
+        now_ms,
+    })
+    match commit_resp {
+        .Some(AiBridgeResponse.OAuthCommitted { result }) => {
+            if result.ok {
+                oauth_settings_redirect(clean_base, pid, true, "")
+            } else {
+                let reason = ai_oauth_callback_reason(result.error.clone())
+                oauth_settings_redirect(clean_base, pid, false, reason)
+            }
+        },
+        _ => oauth_settings_redirect(clean_base, pid, false, "token_exchange_failed"),
+    }
+}
+
+priv fn auth_worker_via_bridge(
+    sink: std.sync.Sink<AiBridgeRequest>,
+    req: http.Request,
+    now_ms: i64,
+) -> AuthServiceResult needs { http.Client } {
+    let bearer = req.bearer()
+    let snap_resp = ai_bridge_call(sink, AiBridgeCmd.AuthSnapshot {
+        bearer: bearer.clone(),
+        now_ms,
+    })
+    let (auth_cfg, relay_auth, oauth_principal, public_base_url) = match snap_resp {
+        .Some(AiBridgeResponse.AuthSnapshot { auth_cfg, relay_auth, oauth_principal, public_base_url }) => (auth_cfg, relay_auth, oauth_principal, public_base_url),
+        _ => return AuthServiceResult {
+            principal: .None,
+            status: 503u16,
+            error_code: "unavailable",
+            message: "AI runtime bridge unavailable",
+            public_base_url: "",
+        },
+    }
+    // Execute OIDC relay verification directly on the worker thread (off-reactor and off-bridge).
+    let res: Result<Principal, AuthError> = try {
+        auth_request_from_values(
+            auth_cfg,
+            relay_auth,
+            oauth_principal,
+            bearer,
+            first_header(req, ["X-Auth-Request-User", "X-Forwarded-User"]),
+            first_header(req, ["X-Auth-Request-Email", "X-Forwarded-Email"]),
+            first_header(req, ["X-Auth-Request-Groups", "X-Forwarded-Groups"]),
+        )?
+    }
+    match res {
+        .Ok(p) => AuthServiceResult {
+            principal: .Some(p.clone()),
+            status: 200u16,
+            error_code: "",
+            message: "",
+            public_base_url,
+        },
+        .Err(AuthError.Unauthenticated) => AuthServiceResult {
+            principal: .None,
+            status: 401u16,
+            error_code: "unauthenticated",
+            message: "Valid Bearer token or OIDC authentication required",
+            public_base_url,
+        },
+        .Err(AuthError.Forbidden) => AuthServiceResult {
+            principal: .None,
+            status: 403u16,
+            error_code: "forbidden",
+            message: "Authenticated identity has no permitted Triage scopes",
+            public_base_url,
+        },
+    }
+}
+
+priv fn wait_briefly_ms(ms: u64) {
+    let ch: std.sync.Channel<u8> = std.sync.Channel.new<u8>(1u64)
+    let _ = std.sync.Channel.recv_timeout(ch, ms * 1_000_000u64)
+    std.sync.Channel.release(move ch)
+}
+
+/// Coordinates per-profile OAuth refreshes across worker threads and background auto-briefs via
+/// the runtime bridge so concurrent callers never race on rotating refresh tokens, validates the
+/// original `profile_snapshot` before applying any credentials, and fails closed on profile change
+/// or refresh contention timeout rather than bypassing single-flight coordination.
+priv fn ensure_fresh_oauth_profile_via_bridge(
+    sink: std.sync.Sink<AiBridgeRequest>,
+    profile_snapshot: triage.core.AiProfile,
+    cached_token: Option<triage.core.AiProfileOAuthToken>,
+    now_ms: i64,
+) -> (Option<triage.core.AiProfileOAuthToken>, u16, str, str) needs { http.Client, std.sys.Clock } {
+    if !ai_profile_needs_oauth_refresh(profile_snapshot.clone(), cached_token.clone(), now_ms) {
+        return (cached_token.clone(), 200u16, "", "")
+    }
+    let attempt: u64 = 0u64
+    while attempt < 150u64 {
+        attempt += 1u64
+        let begin_resp = ai_bridge_call(sink, AiBridgeCmd.OAuthRefreshBegin {
+            profile_snapshot: profile_snapshot.clone(),
+            now_ms: current_wall_ms(),
+        })
+        match begin_resp {
+            .Some(AiBridgeResponse.OAuthRefreshBegun { result }) => match result {
+                .Fresh { token } => return (.Some(token), 200u16, "", ""),
+                .ProfileChanged => return (.None, 409u16, "profile_changed", "AI profile changed or was deleted before OAuth token refresh"),
+                .InProgress => {
+                    wait_briefly_ms(100u64)
+                },
+                .Acquired { lease_id, profile, cached_token: latest_cached, allowed_ai_hosts } => {
+                    let ref_now = current_wall_ms()
+                    let auth_res = ai_oauth_refresh_execute(
+                        profile.clone(),
+                        latest_cached.clone(),
+                        allowed_ai_hosts,
+                        ref_now,
+                    )
+                    let commit_resp = ai_bridge_call(sink, AiBridgeCmd.OAuthRefreshCommit {
+                        profile_snapshot: profile.clone(),
+                        lease_id,
+                        res: auth_res.clone(),
+                        now_ms: current_wall_ms(),
+                    })
+                    let committed_tok: Option<triage.core.AiProfileOAuthToken> = match commit_resp {
+                        .Some(AiBridgeResponse.OAuthRefreshCommitted { token }) => token,
+                        _ => .None,
+                    }
+                    let commit_check_ms = current_wall_ms()
+                    if auth_res.token_update is .Some(_) {
+                        match committed_tok {
+                            .Some(tok) => {
+                                if !is_oauth_token_expiring(tok.expires_at_ms, commit_check_ms, 60_000) {
+                                    return (.Some(tok), 200u16, "", "")
+                                }
+                                return (.None, 502u16, "oauth_refresh_failed", "failed to persist refreshed OAuth token")
+                            },
+                            .None => {
+                                return (.None, 409u16, "profile_changed", "AI profile changed or was deleted during OAuth token refresh")
+                            },
+                        }
+                    }
+                    if committed_tok is .Some(latest) {
+                        if !is_oauth_token_expiring(latest.expires_at_ms, commit_check_ms, 60_000) {
+                            return (.Some(latest), 200u16, "", "")
+                        }
+                    }
+                    let err_msg = if auth_res.oauth_invalid_grant {
+                        "OAuth session expired; re-authentication required"
+                    } else if !auth_res.error.trim().is_empty() {
+                        auth_res.error.clone()
+                    } else {
+                        "OAuth token refresh failed"
+                    }
+                    return (.None, 502u16, "oauth_refresh_failed", err_msg)
+                },
+                .Skip => return (.None, 502u16, "oauth_refresh_failed", "OAuth token refresh unavailable for this profile"),
+            },
+            _ => return (.None, 503u16, "unavailable", "AI runtime bridge unavailable during OAuth refresh"),
+        }
+    }
+    (.None, 503u16, "oauth_refresh_busy", "OAuth token refresh already in progress for this profile; retry shortly")
+}
+
+/// Background worker loop for async auto-brief jobs using the runtime bridge for
+/// single-flight OAuth refresh coordination and profile snapshot validation.
+pub fn run_auto_brief_worker_loop_with_bridge(
+    job_rx: view std.sync.Channel<AutoBriefJob>,
+    done_tx: view std.sync.Channel<AutoBriefCompleted>,
+    move bridge_sink: std.sync.Sink<AiBridgeRequest>,
+    tok: std.tasks.CancelToken,
+) needs { http.Client, std.sys.Clock, std.tasks.Tasks } {
+    defer ai_bridge_sink_release(move bridge_sink)
+    loop {
+        if std.tasks.CancelToken.is_cancelled(tok) {
+            break ()
+        }
+        match std.sync.Channel.recv_timeout(job_rx, 250_000_000u64) {
+            .Ok(job_view) => {
+                let job = job_view.clone()
+                if std.tasks.CancelToken.is_cancelled(tok) {
+                    break ()
+                }
+                let (next_tok, oauth_status, _, oauth_err) = ensure_fresh_oauth_profile_via_bridge(
+                    bridge_sink,
+                    job.effective_ai_config.profile.clone(),
+                    job.cached_oauth_token.clone(),
+                    current_wall_ms(),
+                )
+                let outcome = if oauth_status != 200u16 {
+                    AiPromptExecution {
+                        error: oauth_err,
+                        ..AiPromptExecution {}
+                    }
+                } else {
+                    let refreshed_job = AutoBriefJob {
+                        cached_oauth_token: next_tok,
+                        ..job.clone()
+                    }
+                    aio_execute_prompt_job(refreshed_job)
+                }
+                let done = AutoBriefCompleted {
+                    job: job.clone(),
+                    outcome,
+                    finished_at_ms: current_wall_ms(),
+                }
+                let pending: Option<AutoBriefCompleted> = .Some(done)
+                loop {
+                    if std.tasks.CancelToken.is_cancelled(tok) {
+                        break ()
+                    }
+                    let .Some(item) = pending.clone() else {
+                        break ()
+                    }
+                    match std.sync.Channel.try_send(done_tx, item) {
+                        .Ok(_) => {
+                            pending = .None
+                            break ()
+                        },
+                        .Err(.Full { item: back }) => {
+                            pending = .Some(back)
+                            let _ = try { std.tasks.sleep(std.time.Duration { ns: 5_000_000 })?; true } catch {
+                                std.tasks.Cancelled => false,
+                            }
+                        },
+                        .Err(.Closed { item: _ }) => {
+                            pending = .None
+                            break ()
+                        },
+                    }
+                }
+            },
+            .Err(.Timeout) => {},
+            .Err(.Closed) => break (),
+        }
+    }
+}
+
+priv fn execute_ai_op_outcome_via_bridge(
+    sink: std.sync.Sink<AiBridgeRequest>,
+    op_id: str,
+    payload: str,
+    idem_key: Option<str>,
+    principal: Principal,
+    now_ms: i64,
+) -> Option<AiOperationOutcome> needs { http.SseHub, http.Client, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+    let prep_resp = ai_bridge_call(sink, AiBridgeCmd.Prepare {
+        principal: principal.clone(),
+        operation_id: op_id.clone(),
+        params_json: payload.clone(),
+        idempotency_key: idem_key.clone(),
+        now_ms,
+    })
+    let plan: Option<(AiPreparedOp, Vec<LiveEvent>)> = match prep_resp {
+        .Some(AiBridgeResponse.Prepared { plan }) => plan,
+        _ => .None,
+    }
+    let .Some((prepared, prep_events)) = plan else {
+        return .None
+    }
+    flush_sse_events(prep_events)
+    match prepared {
+        .Immediate { outcome } => .Some(outcome),
+        .Work { work_id, ctx, target_id, work } => {
+            let refreshed_work = work.clone()
+            if ai_work_oauth_refresh_target(work.clone(), now_ms) is .Some((prof_snap, cached_tok)) {
+                let (next_tok, oauth_status, oauth_code, oauth_err) = ensure_fresh_oauth_profile_via_bridge(
+                    sink,
+                    prof_snap,
+                    cached_tok,
+                    now_ms,
+                )
+                if oauth_status != 200u16 {
+                    let cancel_resp = ai_bridge_call(sink, AiBridgeCmd.CancelPrepared {
+                        work_id,
+                        ctx,
+                        target_id,
+                        work,
+                        reason: oauth_err.clone(),
+                        now_ms: current_wall_ms(),
+                    })
+                    if cancel_resp is .Some(AiBridgeResponse.Cancelled { events }) {
+                        flush_sse_events(events)
+                    }
+                    let outcome = AiOperationOutcome.from_result(err_result(oauth_status, oauth_code, oauth_err))
+                    if oauth_status == 503u16 {
+                        outcome.retry_after_secs = .Some(2u64)
+                    }
+                    return .Some(outcome)
+                }
+                refreshed_work = ai_work_with_oauth_token(work.clone(), next_tok)
+            }
+            let execution = match refreshed_work.clone() {
+                AiWork.Prompt { job, policy, existing_approvals, .. } => {
+                    ai_execute_prompt_live(
+                        job.clone(),
+                        policy,
+                        existing_approvals,
+                        |fresh_session: triage.core.IncidentAiSession| -> bool {
+                            let reg_resp = ai_bridge_call(sink, AiBridgeCmd.RegisterSession {
+                                incident_id: job.incident.id.clone(),
+                                session: fresh_session.clone(),
+                                profile_snapshot: job.effective_ai_config.profile.clone(),
+                                expected_generation: job.session_generation,
+                                now_ms: current_wall_ms(),
+                            })
+                            match reg_resp {
+                                .Some(AiBridgeResponse.SessionRegistered { ok, events }) => {
+                                    flush_sse_events(events)
+                                    ok
+                                },
+                                _ => false,
+                            }
+                        },
+                        |inc_id: str, sid: str, expected_gen: i64| -> bool {
+                            let chk_resp = ai_bridge_call(sink, AiBridgeCmd.CheckSessionCurrent {
+                                incident_id: inc_id.clone(),
+                                opencode_session_id: sid.clone(),
+                                expected_generation: expected_gen,
+                            })
+                            match chk_resp {
+                                .Some(AiBridgeResponse.SessionCurrent { current }) => current,
+                                _ => false,
+                            }
+                        },
+                    )
+                },
+                other => ai_execute_operation(other),
+            }
+            let commit_now = current_wall_ms()
+            let commit_resp = ai_bridge_call(sink, AiBridgeCmd.Commit {
+                work_id: work_id.clone(),
+                ctx: ctx.clone(),
+                target_id: target_id.clone(),
+                work: work.clone(),
+                execution,
+                now_ms: commit_now,
+            })
+            let outcome_opt: Option<(AiOperationOutcome, Vec<LiveEvent>)> = match commit_resp {
+                .Some(AiBridgeResponse.Committed { outcome }) => outcome,
+                _ => .None,
+            }
+            let .Some((outcome, commit_events)) = outcome_opt else {
+                // Best-effort idempotent cleanup via work_id: if Commit already ran, CancelPrepared is a no-op.
+                let cancel_resp = ai_bridge_call(sink, AiBridgeCmd.CancelPrepared {
+                    work_id,
+                    ctx,
+                    target_id,
+                    work,
+                    reason: "AI runtime bridge commit unavailable",
+                    now_ms: current_wall_ms(),
+                })
+                if cancel_resp is .Some(AiBridgeResponse.Cancelled { events }) {
+                    flush_sse_events(events)
+                }
+                return .None
+            }
+            flush_sse_events(commit_events)
+            .Some(outcome)
+        },
+    }
+}
+
+priv fn handle_ai_route_via_bridge(
+    sink: std.sync.Sink<AiBridgeRequest>,
+    route_id: u32,
+    req: http.Request,
+    principal: Principal,
+    cors: str,
+    now_ms: i64,
+) -> http.Outcome needs { http.SseHub, http.Client, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+    let op_id = ai_worker_route_operation_id(route_id) ?? ""
+    let payload = ai_worker_route_payload(
+        route_id,
+        req.param(0u64) ?? "",
+        req.param(1u64) ?? "default",
+        req_body_str(req),
+    )
+    let .Some(outcome) = execute_ai_op_outcome_via_bridge(
+        sink,
+        op_id,
+        payload,
+        req.header("Idempotency-Key"),
+        principal,
+        now_ms,
+    ) else {
+        return .Reply(json_response(503u16, "{\"error\":\"unavailable\",\"message\":\"AI runtime bridge unavailable\"}", cors))
+    }
+    .Reply(ai_operation_response(outcome, cors))
+}
+
+priv fn handle_generic_op_via_bridge(
+    sink: std.sync.Sink<AiBridgeRequest>,
+    req: http.Request,
+    principal: Principal,
+    cors: str,
+    now_ms: i64,
+) -> http.Outcome needs { http.SseHub, http.Client, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+    let op_id = req.param(0u64) ?? ""
+    let payload = req_body_str(req)
+    let idem_key = req.header("Idempotency-Key")
+    if aio_operation_uses_worker_slot(op_id) {
+        let .Some(outcome) = execute_ai_op_outcome_via_bridge(sink, op_id, payload, idem_key, principal, now_ms) else {
+            return .Reply(json_response(503u16, "{\"error\":\"unavailable\",\"message\":\"AI runtime bridge unavailable\"}", cors))
+        }
+        return .Reply(ai_operation_response(outcome, cors))
+    }
+    let resp = ai_bridge_call(sink, AiBridgeCmd.ExecuteNonAiOp {
+        principal: principal.clone(),
+        operation_id: op_id,
+        params_json: payload,
+        idempotency_key: idem_key,
+        now_ms,
+    })
+    match resp {
+        .Some(AiBridgeResponse.NonAiOpExecuted { result, events }) => {
+            flush_sse_events(events)
+            let http_resp = json_response(result.status, result.body_json, cors)
+            if result.replayed {
+                .Reply(http_resp.with_header("X-Idempotency-Replayed", "true"))
+            } else {
+                .Reply(http_resp)
+            }
+        },
+        _ => .Reply(json_response(503u16, "{\"error\":\"unavailable\",\"message\":\"Runtime bridge unavailable\"}", cors)),
+    }
+}
+
+priv fn handle_mcp_via_bridge(
+    sink: std.sync.Sink<AiBridgeRequest>,
+    req: http.Request,
+    principal: Principal,
+    cors: str,
+    now_ms: i64,
+) -> http.Outcome needs { http.SseHub, http.Client, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+    let parsed = parse_mcp_request(principal.clone(), req_body_str(req), req.header("Idempotency-Key"))
+    match parsed {
+        .Immediate { status, body } => .Reply(json_response(status, body, cors)),
+        .ToolCall { id_raw, name, args_json, idempotency_key } => {
+            if aio_operation_uses_worker_slot(name) {
+                let .Some(outcome) = execute_ai_op_outcome_via_bridge(sink, name, args_json, idempotency_key, principal, now_ms) else {
+                    let (st, rb) = encode_mcp_tool_result(id_raw, err_result(503u16, "unavailable", "AI runtime bridge unavailable"))
+                    return .Reply(json_response(st, rb, cors))
+                }
+                let (st, rb) = encode_mcp_tool_result(
+                    id_raw,
+                    OperationResult { status: outcome.status, body_json: outcome.body_json, replayed: outcome.replayed },
+                )
+                return .Reply(json_response(st, rb, cors))
+            }
+            let resp = ai_bridge_call(sink, AiBridgeCmd.ExecuteNonAiOp {
+                principal: principal.clone(),
+                operation_id: name,
+                params_json: args_json,
+                idempotency_key,
+                now_ms,
+            })
+            match resp {
+                .Some(AiBridgeResponse.NonAiOpExecuted { result, events }) => {
+                    flush_sse_events(events)
+                    let (st, rb) = encode_mcp_tool_result(id_raw, result)
+                    .Reply(json_response(st, rb, cors))
+                },
+                _ => {
+                    let (st, rb) = encode_mcp_tool_result(id_raw, err_result(503u16, "unavailable", "Runtime bridge unavailable"))
+                    .Reply(json_response(st, rb, cors))
+                },
+            }
+        },
+    }
+}
+
 /// Bounded off-reactor worker handler for blocking network probe and snapshot routes (`BodyPlan.Worker`).
 /// Authentication and RBAC scope authorization are enforced up front in `TriageExchange.check_head`.
+priv fn handle_discovery_worker_common(
+    db_path: str,
+    meta: http.RequestMeta,
+    req: http.Request,
+    cors: str,
+    mqtt_allowed_hosts: [str],
+    frigate_allowed_hosts: [str],
+    prometheus_allowed_hosts: [str],
+) -> Option<http.Outcome> needs { http.Client, FrigateMediaState, PrometheusQueryState, std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    if meta.route_id == R_FRIGATE_MQTT_DISCOVER {
+        return .Some(execute_frigate_mqtt_discover_body(req_body_str(req), cors, mqtt_allowed_hosts))
+    }
+    if meta.route_id == R_OPS_CLICKHOUSE_TEST
+        || meta.route_id == R_CLICKHOUSE_SCHEMA
+        || meta.route_id == R_SOURCE_MONITORS_PREVIEW
+        || meta.route_id == R_INCIDENTS_CLICKHOUSE
+    {
+        let store_res = try triage.store.Store.open(db_path.clone())
+        let store = match store_res {
+            .Ok(opened) => opened,
+            .Err(_) => return .Some(.Reply(
+                json_response(500u16, "{\"error\":\"store_error\",\"message\":\"Failed to open store for worker operation\"}", cors)
+                    .with_header("Cache-Control", "no-store")
+            )),
+        }
+        defer { triage.store.Store.close(move store) }
+        if meta.route_id == R_OPS_CLICKHOUSE_TEST {
+            return .Some(execute_clickhouse_test_body_store(mut store, req_body_str(req), cors))
+        }
+        if meta.route_id == R_CLICKHOUSE_SCHEMA {
+            let source_id = req.param(0u64) ?? ""
+            let database_raw = query_param_str(req, "database") ?? ""
+            let database_override = percent_decode_form(database_raw)
+            return .Some(execute_clickhouse_schema_store(mut store, source_id, database_override, cors))
+        }
+        if meta.route_id == R_SOURCE_MONITORS_PREVIEW {
+            let source_type = req.param(0u64) ?? ""
+            let source_id = req.param(1u64) ?? ""
+            return .Some(execute_monitor_preview_body_store(
+                mut store,
+                source_type,
+                source_id,
+                req_body_str(req),
+                cors,
+            ))
+        }
+        let inc_id = req.param(0u64) ?? ""
+        let refresh_raw = query_param_str(req, "refresh") ?? ""
+        return .Some(execute_clickhouse_incident_context_store(mut store, inc_id, refresh_raw, cors))
+    }
+    if meta.route_id == R_FRIGATE_DISCOVER || meta.route_id == R_OPS_FRIGATE_DISCOVER {
+        return .Some(execute_frigate_discover_body(req_body_str(req), cors, frigate_allowed_hosts))
+    }
+    if meta.route_id == R_ALERTMANAGER_PROM_TEST || meta.route_id == R_OPS_ALERTMANAGER_PROM_TEST {
+        return .Some(execute_prometheus_test_body_concurrent(req_body_str(req), cors, prometheus_allowed_hosts))
+    }
+    if meta.route_id == R_ALERTMANAGER_PROMQL {
+        let .Some(job) = PrometheusQueryState.take_job(meta.request_id) else {
+            return .Some(.Reply(
+                json_response(404u16, "{\"error\":\"not_found\",\"message\":\"Incident query context expired\"}", cors)
+                    .with_header("Cache-Control", "no-store")
+            ))
+        }
+        let result = execute_promql_incident_job_concurrent(job, prometheus_allowed_hosts, current_wall_ms())
+        return .Some(.Reply(
+            json_response(200u16, std.json.encode(result), cors)
+                .with_header("Cache-Control", "no-store")
+        ))
+    }
+    if meta.route_id == R_FRIGATE_CAMERAS || meta.route_id == R_OPS_FRIGATE_CAMERAS {
+        return .Some(execute_frigate_cameras_worker(cors))
+    }
+    if meta.route_id == R_FRIGATE_CAM_SNAPSHOT || meta.route_id == R_FRIGATE_EVENT_SNAPSHOT {
+        let p0 = req.param(0u64) ?? ""
+        return .Some(execute_frigate_snapshot_worker(meta.route_id, p0, cors))
+    }
+    .None
+}
+
 pub layer TriageDiscoveryWorker(
     db_path: str,
     cors: str,
     mqtt_allowed_hosts: Vec<str>,
     frigate_allowed_hosts: Vec<str>,
     prometheus_allowed_hosts: Vec<str>,
-): http.WorkerHandler needs { http.Client, FrigateMediaState, PrometheusQueryState, std.tasks.Tasks, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs } {
+): http.WorkerHandler needs { http.Client, FrigateMediaState, PrometheusQueryState, std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
-        if meta.route_id == R_FRIGATE_MQTT_DISCOVER {
-            return execute_frigate_mqtt_discover_body(req_body_str(req), cors, mqtt_allowed_hosts)
+        match handle_discovery_worker_common(db_path, meta, req, cors, mqtt_allowed_hosts, frigate_allowed_hosts, prometheus_allowed_hosts) {
+            .Some(o) => o,
+            .None => .Reply(json_response(404u16, "{\"error\":\"not_found\",\"message\":\"Route not found\"}", cors)),
         }
-        if meta.route_id == R_OPS_CLICKHOUSE_TEST
-            || meta.route_id == R_CLICKHOUSE_SCHEMA
-            || meta.route_id == R_SOURCE_MONITORS_PREVIEW
-            || meta.route_id == R_INCIDENTS_CLICKHOUSE
-        {
-            let store_res = try triage.store.Store.open(db_path.clone())
-            let store = match store_res {
-                .Ok(opened) => opened,
-                .Err(_) => return .Reply(
-                    json_response(500u16, "{\"error\":\"store_error\",\"message\":\"Failed to open store for worker operation\"}", cors)
-                        .with_header("Cache-Control", "no-store")
-                ),
-            }
-            defer { triage.store.Store.close(move store) }
-            if meta.route_id == R_OPS_CLICKHOUSE_TEST {
-                return execute_clickhouse_test_body_store(mut store, req_body_str(req), cors)
-            }
-            if meta.route_id == R_CLICKHOUSE_SCHEMA {
-                let source_id = req.param(0u64) ?? ""
-                let database_raw = query_param_str(req, "database") ?? ""
-                let database_override = percent_decode_form(database_raw)
-                return execute_clickhouse_schema_store(mut store, source_id, database_override, cors)
-            }
-            if meta.route_id == R_SOURCE_MONITORS_PREVIEW {
-                let source_type = req.param(0u64) ?? ""
-                let source_id = req.param(1u64) ?? ""
-                return execute_monitor_preview_body_store(
-                    mut store,
-                    source_type,
-                    source_id,
-                    req_body_str(req),
-                    cors,
-                )
-            }
-            let inc_id = req.param(0u64) ?? ""
-            let refresh_raw = query_param_str(req, "refresh") ?? ""
-            return execute_clickhouse_incident_context_store(mut store, inc_id, refresh_raw, cors)
+    }
+}
+
+/// Production off-reactor worker handler: non-AI discovery/network/ClickHouse routes plus AI
+/// routes that execute outbound OpenCode/IdP HTTP off the reactor while delegating runtime-lock
+/// DB phases through the runtime bridge task.
+pub layer TriageRuntimeWorker(
+    db_path: str,
+    cors: str,
+    mqtt_allowed_hosts: Vec<str>,
+    frigate_allowed_hosts: Vec<str>,
+    prometheus_allowed_hosts: Vec<str>,
+    move bridge_sink: std.sync.Sink<AiBridgeRequest>,
+): http.WorkerHandler needs { http.Client, http.SseHub, FrigateMediaState, PrometheusQueryState, std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    defer ai_bridge_sink_release(move bridge_sink)
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if meta.route_id == R_AI_PROFILES_OAUTH_CALLBACK {
+            return .Reply(handle_ai_oauth_callback_via_bridge(bridge_sink, req, current_wall_ms()))
         }
-        if meta.route_id == R_FRIGATE_DISCOVER || meta.route_id == R_OPS_FRIGATE_DISCOVER {
-            return execute_frigate_discover_body(req_body_str(req), cors, frigate_allowed_hosts)
-        }
-        if meta.route_id == R_ALERTMANAGER_PROM_TEST || meta.route_id == R_OPS_ALERTMANAGER_PROM_TEST {
-            return execute_prometheus_test_body_concurrent(req_body_str(req), cors, prometheus_allowed_hosts)
-        }
-        if meta.route_id == R_ALERTMANAGER_PROMQL {
-            let .Some(job) = PrometheusQueryState.take_job(meta.request_id) else {
-                return .Reply(
-                    json_response(404u16, "{\"error\":\"not_found\",\"message\":\"Incident query context expired\"}", cors)
-                        .with_header("Cache-Control", "no-store")
-                )
-            }
-            let result = execute_promql_incident_job_concurrent(job, prometheus_allowed_hosts, current_wall_ms())
-            return .Reply(
-                json_response(200u16, std.json.encode(result), cors)
+        let is_ai_or_ops = ai_worker_route_operation_id(meta.route_id) is .Some(_)
+            || meta.route_id == R_GENERIC_OP
+            || meta.route_id == R_MCP
+        if is_ai_or_ops {
+            let now_ms = current_wall_ms()
+            let auth_result = auth_worker_via_bridge(bridge_sink, req, now_ms)
+            let .Some(principal) = auth_result.principal.clone() else {
+                let body = std.json.encode(ErrorBody {
+                    error: auth_result.error_code.clone(),
+                    message: auth_result.message.clone(),
+                })
+                let resp = json_response(auth_result.status, body, cors)
                     .with_header("Cache-Control", "no-store")
-            )
+                if meta.route_id == R_MCP && auth_result.status == 401u16 {
+                    return .Reply(resp.with_header("WWW-Authenticate", mcp_www_authenticate_header(auth_result.public_base_url)))
+                }
+                return .Reply(resp)
+            }
+            if meta.route_id == R_MCP {
+                return handle_mcp_via_bridge(bridge_sink, req, principal, cors, now_ms)
+            }
+            if meta.route_id == R_GENERIC_OP {
+                return handle_generic_op_via_bridge(bridge_sink, req, principal, cors, now_ms)
+            }
+            return handle_ai_route_via_bridge(bridge_sink, meta.route_id, req, principal, cors, now_ms)
         }
-        if meta.route_id == R_FRIGATE_CAMERAS || meta.route_id == R_OPS_FRIGATE_CAMERAS {
-            return execute_frigate_cameras_worker(cors)
+        match handle_discovery_worker_common(db_path, meta, req, cors, mqtt_allowed_hosts, frigate_allowed_hosts, prometheus_allowed_hosts) {
+            .Some(o) => o,
+            .None => .Reply(json_response(404u16, "{\"error\":\"not_found\",\"message\":\"Route not found\"}", cors)),
         }
-        if meta.route_id == R_FRIGATE_CAM_SNAPSHOT || meta.route_id == R_FRIGATE_EVENT_SNAPSHOT {
-            let p0 = req.param(0u64) ?? ""
-            return execute_frigate_snapshot_worker(meta.route_id, p0, cors)
-        }
-        .Reply(json_response(404u16, "{\"error\":\"not_found\",\"message\":\"Route not found\"}", cors))
     }
 }
 
@@ -1601,6 +2818,8 @@ pub layer TriageExchange(runtime: view std.sync.Mutex<Runtime>): http.Exchange n
             || meta.route_id == R_FRIGATE_EVENT_SNAPSHOT
             || meta.route_id == R_ALERTMANAGER_PROMQL
             || meta.route_id == R_INCIDENTS_CLICKHOUSE
+        // Note: AI, /mcp, and /api/ops/* worker routes authenticate ONCE on worker threads
+        // (off-reactor and off-bridge) so synchronous OIDC relay verification never stalls the reactor.
         if is_worker_config || is_worker_config_read || is_worker_media {
             let now_ms = current_wall_ms()
             let cors = runtime.with { mut rt => rt.config.auth.cors_allowed_origin.clone() }
@@ -1842,6 +3061,11 @@ pub layer TriageExchange(runtime: view std.sync.Mutex<Runtime>): http.Exchange n
             )
         }
 
+        // External IdP browser redirect callback for BYO OpenCode OAuth2 Authorization Code + PKCE.
+        if meta.route_id == R_AI_PROFILES_OAUTH_CALLBACK {
+            return .Reply(handle_ai_oauth_callback_request(runtime, req, now_ms))
+        }
+
         // Source webhooks (Alertmanager, Frigate, local 2-way SMS, MQTT bridge):
         // STRICTLY authenticated via dedicated webhook Bearer secret (fail-closed 401).
         if meta.route_id == R_WH_ALERTMANAGER
@@ -1996,6 +3220,12 @@ pub layer TriageExchange(runtime: view std.sync.Mutex<Runtime>): http.Exchange n
                 return .Reply(resp)
             },
             AuthError.Forbidden => return .Reply(json_response(403u16, "{\"error\":\"forbidden\",\"message\":\"Authenticated identity has no permitted Triage scopes\"}", cors)),
+        }
+
+        // Off-reactor AI network routes intercepted here for in-memory TestServer fallback;
+        // production WorkerPool requests are handled by TriageDiscoveryWorker.
+        if ai_worker_route_operation_id(meta.route_id) is .Some(_) {
+            return handle_ai_route_with_runtime(runtime, meta.route_id, req, principal.clone(), cors, now_ms)
         }
 
         if meta.route_id == R_OAUTH_AUTHORIZE {
@@ -2335,13 +3565,35 @@ pub layer TriageExchange(runtime: view std.sync.Mutex<Runtime>): http.Exchange n
 
         if meta.route_id == R_MCP {
             let body_text = req_body_str(req)
-            let (status, resp_body, events) = runtime.with { mut rt =>
-                let (st, rb) = handle_mcp_request(mut rt, principal, body_text, idem_key, now_ms)
-                let evs = rt.drain_sse()
-                (st, rb, evs)
+            match parse_mcp_request(principal.clone(), body_text.clone(), idem_key.clone()) {
+                .Immediate { status, body } => return .Reply(json_response(status, body, cors)),
+                .ToolCall { id_raw, name, args_json, idempotency_key } => {
+                    if aio_operation_uses_worker_slot(name) {
+                        let (outcome, events) = execute_ai_operation_off_mutex(
+                            runtime,
+                            principal,
+                            name,
+                            args_json,
+                            idempotency_key,
+                            now_ms,
+                        )
+                        flush_sse_events(events)
+                        let (status, resp_body) = encode_mcp_tool_result(
+                            id_raw,
+                            OperationResult { status: outcome.status, body_json: outcome.body_json, replayed: outcome.replayed },
+                        )
+                        return .Reply(json_response(status, resp_body, cors))
+                    }
+                    let (op_res, events) = runtime.with { mut rt =>
+                        let r = execute_operation(mut rt, principal, name, args_json, idempotency_key, now_ms)
+                        let evs = rt.drain_sse()
+                        (r, evs)
+                    }
+                    flush_sse_events(events)
+                    let (status, resp_body) = encode_mcp_tool_result(id_raw, op_res)
+                    return .Reply(json_response(status, resp_body, cors))
+                },
             }
-            flush_sse_events(events)
-            return .Reply(json_response(status, resp_body, cors))
         }
 
         // Map REST route to canonical OperationRegistry operation_id + JSON payload
@@ -2443,7 +3695,47 @@ pub layer TriageExchange(runtime: view std.sync.Mutex<Runtime>): http.Exchange n
             R_SIM_INJECT => ("test_incidents_inject_signal", inject_field_json(req_body_str(req), "incident_id", p0)),
             R_SIM_TICK => ("test_incidents_tick", req_body_str(req)),
 
+            R_AI_PROFILES_LIST => ("ai_profiles_list", "{}"),
+            R_AI_PROFILES_GET => ("ai_profiles_get", "{\"id\":${std.json.encode(p0)}}"),
+            R_AI_PROFILES_CREATE => ("ai_profiles_create", req_body_str(req)),
+            R_AI_PROFILES_UPDATE => ("ai_profiles_update", inject_field_json(req_body_str(req), "id", p0)),
+            R_AI_PROFILES_DELETE => ("ai_profiles_delete", "{\"id\":${std.json.encode(p0)}}"),
+            R_AI_PROFILES_PAIR => ("ai_profiles_pair", inject_field_json(req_body_str(req), "id", p0)),
+            R_AI_PROFILES_OAUTH_START => ("ai_profiles_oauth_start", inject_field_json(req_body_str(req), "id", p0)),
+            R_AI_PROFILES_OAUTH_DISCONNECT => ("ai_profiles_oauth_disconnect", "{\"id\":${std.json.encode(p0)}}"),
+            R_AI_PROFILES_TEST => ("ai_profiles_test", "{\"id\":${std.json.encode(p0)}}"),
+            R_AI_PROFILES_AGENTS => ("ai_profiles_agents_list", "{\"id\":${std.json.encode(p0)}}"),
+            R_AI_CONFIG_DRAFT => ("ai_config_draft", req_body_str(req)),
+            R_AI_SIM_SCENARIO => ("simulator_ai_scenario_generate", req_body_str(req)),
+            R_INCIDENTS_AI_CORRELATE => ("incidents_ai_correlate", req_body_str(req)),
+            R_INCIDENTS_AI_BRIEF_GET => ("incidents_ai_brief_get", "{\"incident_id\":${std.json.encode(p0)}}"),
+            R_INCIDENTS_AI_BRIEF_REFRESH => ("incidents_ai_brief_refresh", inject_field_json(req_body_str(req), "incident_id", p0)),
+            R_INCIDENTS_AI_ANALYZE_EVIDENCE | R_INCIDENTS_AI_SNAPSHOT_ANALYZE => ("incidents_ai_snapshot_analyze", inject_field_json(req_body_str(req), "incident_id", p0)),
+            R_INCIDENTS_AI_SESSION_GET => ("incidents_ai_session_get", "{\"incident_id\":${std.json.encode(p0)}}"),
+            R_INCIDENTS_AI_PROMPT => ("incidents_ai_prompt", inject_field_json(req_body_str(req), "incident_id", p0)),
+            R_INCIDENTS_AI_ABORT => ("incidents_ai_abort", inject_field_json(req_body_str(req), "incident_id", p0)),
+            R_INCIDENTS_AI_RESET => ("incidents_ai_reset", inject_field_json(req_body_str(req), "incident_id", p0)),
+            R_INCIDENTS_AI_APPROVALS_LIST => ("incidents_ai_approvals_list", "{\"incident_id\":${std.json.encode(p0)}}"),
+            R_INCIDENTS_AI_APPROVAL_RESPOND => {
+                let with_inc = inject_field_json(req_body_str(req), "incident_id", p0)
+                ("incidents_ai_approval_respond", inject_field_json(with_inc, "approval_id", p1))
+            },
+            R_INCIDENTS_AI_POSTMORTEM => ("incidents_ai_postmortem_generate", inject_field_json(req_body_str(req), "incident_id", p0)),
+
             _ => return .Reply(json_response(404u16, "{\"error\":\"not_found\",\"message\":\"Route not found\"}")),
+        }
+
+        if aio_operation_uses_worker_slot(op_id) {
+            let (outcome, events) = execute_ai_operation_off_mutex(
+                runtime,
+                principal,
+                op_id,
+                payload,
+                idem_key,
+                now_ms,
+            )
+            flush_sse_events(events)
+            return .Reply(ai_operation_response(outcome, cors))
         }
 
         let (op_res, events) = runtime.with { mut rt =>
@@ -2547,6 +3839,8 @@ pub layer TriageTicker(
     mqtt_cfg_box: view std.sync.Mutex<MqttClientConfig>,
     mon_rx: view std.sync.Channel<MonitorPollResult>,
     mon_cfg_box: view std.sync.Mutex<MonitorPollerSnapshot>,
+    ai_job_tx: view std.sync.Channel<AutoBriefJob>,
+    ai_done_rx: view std.sync.Channel<AutoBriefCompleted>,
 ): http.Ticker needs { http.SseHub, http.Client, FrigateMediaState, std.sys.Fs, std.sys.Clock } {
     fn on_tick(_mono_ms: u64) -> http.TickAction {
         let now_ms = current_wall_ms()
@@ -2554,7 +3848,9 @@ pub layer TriageTicker(
         let _ = std.sync.Channel.drain(mqtt_rx, mut inbound_mqtt)
         let inbound_mon: Vec<MonitorPollResult> = []
         let _ = std.sync.Channel.drain(mon_rx, mut inbound_mon)
-        let (events, send_keepalive, hb_info, acks_to_send, mqtt_update, media_update, mon_update) = runtime.with { mut rt =>
+        let completed_briefs: Vec<AutoBriefCompleted> = []
+        let _ = std.sync.Channel.drain(ai_done_rx, mut completed_briefs)
+        let (events, send_keepalive, hb_info, acks_to_send, mqtt_update, media_update, mon_update, auto_brief_job) = runtime.with { mut rt =>
             // Process pending config reloads FIRST so any broker/prefix change bumps `mqtt_config_gen`
             // and invalidates the previous session BEFORE queued frames are evaluated!
             let (mqtt_update, media_update): (Option<MqttClientConfig>, Option<(bool, FrigateAdapterConfig)>) = if rt.mqtt_config_dirty {
@@ -2597,6 +3893,25 @@ pub layer TriageTicker(
             let _ = try { rt.reconcile_pending_cancels(now_ms)? } catch {
                 triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => 0u64,
             }
+            // Commit completed background auto-brief jobs under the lock, then enqueue up to
+            // two in-flight jobs. Outbound OpenCode HTTP NEVER runs on the ticker/reactor thread.
+            // A zero-budget call keeps the synchronous-test helper wired without executing any HTTP.
+            let _ = rt.run_pending_auto_briefs(0u64, now_ms)
+            for done in completed_briefs {
+                aio_commit_auto_brief(mut rt, done.job, done.outcome, done.finished_at_ms)
+                if rt.ai_briefs_in_flight > 0u64 {
+                    rt.ai_briefs_in_flight = rt.ai_briefs_in_flight - 1u64
+                }
+            }
+            let auto_brief_job: Option<AutoBriefJob> = if rt.ai_briefs_in_flight < 2u64 {
+                let next = aio_prepare_next_auto_brief(mut rt, now_ms)
+                if next is .Some(_) {
+                    rt.ai_briefs_in_flight = rt.ai_briefs_in_flight + 1u64
+                }
+                next
+            } else {
+                .None
+            }
             let should_keepalive = (now_ms - rt.last_sse_keepalive_ms) >= 15_000
             if should_keepalive {
                 rt.last_sse_keepalive_ms = now_ms
@@ -2618,7 +3933,7 @@ pub layer TriageTicker(
             } else {
                 .None
             }
-            (rt.drain_sse(), should_keepalive, hb, acks_out, mqtt_update, media_update, mon_update)
+            (rt.drain_sse(), should_keepalive, hb, acks_out, mqtt_update, media_update, mon_update, auto_brief_job)
         }
         if media_update is .Some((f_en, f_cfg)) {
             FrigateMediaState.update(f_en, f_cfg)
@@ -2665,6 +3980,55 @@ pub layer TriageTicker(
             }
         }
         flush_sse_events(events)
+        if auto_brief_job is .Some(job) {
+            match std.sync.Channel.try_send(ai_job_tx, job.clone()) {
+                .Ok(_) => {},
+                .Err(.Full { item: rejected }) => {
+                    let failed_events = runtime.with { mut rt =>
+                        if rt.ai_briefs_in_flight > 0u64 {
+                            rt.ai_briefs_in_flight = rt.ai_briefs_in_flight - 1u64
+                        }
+                        aio_commit_auto_brief(
+                            mut rt,
+                            rejected.clone(),
+                            AiPromptExecution {
+                                error: "AI auto-brief worker queue is full",
+                                ..AiPromptExecution {}
+                            },
+                            now_ms,
+                        )
+                        let target_incident = rejected.incident.id.clone()
+                        if !rt.pending_auto_briefs.contains(target_incident.clone()) && rt.pending_auto_briefs.len() < 64u64 {
+                            let requeued: Vec<str> = [target_incident.clone()]
+                            for old in rt.pending_auto_briefs {
+                                requeued.push(old.clone())
+                            }
+                            rt.pending_auto_briefs = requeued
+                        }
+                        rt.drain_sse()
+                    }
+                    flush_sse_events(failed_events)
+                },
+                .Err(.Closed { item: rejected }) => {
+                    let failed_events = runtime.with { mut rt =>
+                        if rt.ai_briefs_in_flight > 0u64 {
+                            rt.ai_briefs_in_flight = rt.ai_briefs_in_flight - 1u64
+                        }
+                        aio_commit_auto_brief(
+                            mut rt,
+                            rejected.clone(),
+                            AiPromptExecution {
+                                error: "AI auto-brief worker unavailable during shutdown",
+                                ..AiPromptExecution {}
+                            },
+                            now_ms,
+                        )
+                        rt.drain_sse()
+                    }
+                    flush_sse_events(failed_events)
+                },
+            }
+        }
         if send_keepalive && http.SseHub.subscriber_count("events") > 0u64 {
             let _ = http.SseHub.publish("events", http.SseFrame {
                 event: "heartbeat",

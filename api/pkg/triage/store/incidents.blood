@@ -160,7 +160,7 @@ priv fn insert_audit_tx(mut tx: bsqlite.Database, entry: AuditEntry) needs { std
 
 priv fn insert_idempotency_tx(mut tx: bsqlite.Database, rec: IdempotencyRecord) needs { std.sys.Fs } fails { bsqlite.Error } {
     let _ = tx.exec_params(
-        "INSERT INTO idempotency_keys (actor, operation_id, key, request_hash, response_json, status_code, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO idempotency_keys (actor, operation_id, key, request_hash, response_json, status_code, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(actor, operation_id, key) DO UPDATE SET request_hash = excluded.request_hash, response_json = excluded.response_json, status_code = excluded.status_code, created_at_ms = excluded.created_at_ms",
         [
             val_text(rec.actor),
             val_text(rec.operation_id),
@@ -504,7 +504,7 @@ pub fn Store.list_delivery_attempts(mut store: Store, incident_id: str) -> Vec<t
 pub fn Store.get_idempotency(mut store: Store, actor: str, operation_id: str, key: str) -> Option<IdempotencyRecord> needs { std.sys.Fs } fails { Error } {
     let rows = query_sql(
         mut store.db,
-        "SELECT key, operation_id, actor, request_hash, response_json, status_code, created_at_ms FROM idempotency_keys WHERE actor = ? AND operation_id = ? AND key = ?",
+        "SELECT key, operation_id, actor, request_hash, response_json, status_code, created_at_ms FROM idempotency_keys WHERE actor = ? AND operation_id = ? AND key = ? AND status_code != 0",
         [val_text(actor), val_text(operation_id), val_text(key)],
     )?
     if rows.is_empty() {
@@ -529,6 +529,144 @@ pub fn Store.save_idempotency(mut store: Store, rec: IdempotencyRecord) needs { 
     } catch {
         e => fail Error.Db(bsqlite.error_text(e)),
     }
+}
+
+/// Atomically finalizes an in-flight idempotency reservation ONLY if the row still belongs
+/// to `lease_id` (`status_code = 0 AND response_json = lease_id`). Prevents a late stale
+/// worker from overwriting a newer reclaimed reservation or finalized response.
+pub fn Store.finalize_idempotency_reservation(
+    mut store: Store,
+    rec: IdempotencyRecord,
+    lease_id: str = "",
+) -> bool needs { std.sys.Fs } fails { Error } {
+    if lease_id.is_empty() {
+        store.save_idempotency(rec)?
+        return true
+    }
+    let updated: bool = try {
+        store.db.transaction_immediate { mut tx =>
+            let n = tx.exec_params(
+                "UPDATE idempotency_keys SET response_json = ?, status_code = ?, created_at_ms = ? WHERE actor = ? AND operation_id = ? AND key = ? AND request_hash = ? AND status_code = 0 AND response_json = ?",
+                [
+                    val_text(rec.response_json),
+                    val_i64(rec.status_code),
+                    val_i64(rec.created_at_ms),
+                    val_text(rec.actor),
+                    val_text(rec.operation_id),
+                    val_text(rec.key),
+                    val_text(rec.request_hash),
+                    val_text(lease_id),
+                ],
+            )?
+            n > 0
+        }?
+    } catch {
+        e => fail Error.Db(bsqlite.error_text(e)),
+    }
+    updated
+}
+
+/// Atomically reserves an idempotency key with `status_code = 0` (in-flight sentinel) and
+/// stores `lease_id` in `response_json` so concurrent duplicate commands cannot double-execute
+/// across worker threads and stale completions cannot overwrite newer reservations.
+/// Stale in-flight reservations older than 10 minutes can be reclaimed (when no longer active in-process).
+pub fn Store.try_reserve_idempotency(
+    mut store: Store,
+    actor: str,
+    operation_id: str,
+    key: str,
+    request_hash: str,
+    now_ms: i64,
+    lease_id: str = "",
+) -> IdempotencyReservation needs { std.sys.Fs } fails { Error } {
+    let stale_cutoff = now_ms - 600_000
+    let result: IdempotencyReservation = try {
+        store.db.transaction_immediate { mut tx =>
+            let rows = tx.query_params(
+                "SELECT key, operation_id, actor, request_hash, response_json, status_code, created_at_ms FROM idempotency_keys WHERE actor = ? AND operation_id = ? AND key = ?",
+                [val_text(actor), val_text(operation_id), val_text(key)],
+            )?
+            if rows.is_empty() {
+                let _ = tx.exec_params(
+                    "INSERT INTO idempotency_keys (actor, operation_id, key, request_hash, response_json, status_code, created_at_ms) VALUES (?, ?, ?, ?, ?, 0, ?)",
+                    [val_text(actor), val_text(operation_id), val_text(key), val_text(request_hash), val_text(lease_id), val_i64(now_ms)],
+                )?
+                IdempotencyReservation.Reserved
+            } else {
+                let existing_hash: str = match rows.cell(0u64, 3u64) {
+                    .Some(c) => c.as_str() ?? "",
+                    .None => "",
+                }
+                let existing_resp: str = match rows.cell(0u64, 4u64) {
+                    .Some(c) => c.as_str() ?? "",
+                    .None => "",
+                }
+                let existing_status: i64 = match rows.cell(0u64, 5u64) {
+                    .Some(c) => c.as_i64() ?? 0,
+                    .None => 0,
+                }
+                let existing_created: i64 = match rows.cell(0u64, 6u64) {
+                    .Some(c) => c.as_i64() ?? 0,
+                    .None => 0,
+                }
+                if existing_hash != request_hash {
+                    IdempotencyReservation.Conflict
+                } else if existing_status == 0 {
+                    if existing_created <= stale_cutoff {
+                        let _ = tx.exec_params(
+                            "UPDATE idempotency_keys SET response_json = ?, created_at_ms = ? WHERE actor = ? AND operation_id = ? AND key = ? AND status_code = 0",
+                            [val_text(lease_id), val_i64(now_ms), val_text(actor), val_text(operation_id), val_text(key)],
+                        )?
+                        IdempotencyReservation.Reserved
+                    } else {
+                        IdempotencyReservation.InFlight
+                    }
+                } else {
+                    IdempotencyReservation.Replayed {
+                        record: IdempotencyRecord {
+                            key: key.clone(),
+                            operation_id: operation_id.clone(),
+                            actor: actor.clone(),
+                            request_hash: existing_hash,
+                            response_json: existing_resp,
+                            status_code: existing_status,
+                            created_at_ms: existing_created,
+                        },
+                    }
+                }
+            }
+        }?
+    } catch {
+        e => fail Error.Db(bsqlite.error_text(e)),
+    }
+    result
+}
+
+/// Releases an in-flight idempotency reservation (`status_code = 0`) when a command
+/// fails before finalizing or is aborted/cancelled. When `lease_id` is non-empty,
+/// only releases the reservation owned by that exact lease.
+pub fn Store.release_idempotency_reservation(
+    mut store: Store,
+    actor: str,
+    operation_id: str,
+    key: str,
+    request_hash: str,
+    lease_id: str = "",
+) -> bool needs { std.sys.Fs } fails { Error } {
+    if lease_id.is_empty() {
+        let n = exec_params(
+            mut store.db,
+            "DELETE FROM idempotency_keys WHERE actor = ? AND operation_id = ? AND key = ? AND request_hash = ? AND status_code = 0",
+            [val_text(actor), val_text(operation_id), val_text(key), val_text(request_hash)],
+        )?
+        return n > 0
+    }
+    let n = exec_params(
+        mut store.db,
+        "DELETE FROM idempotency_keys WHERE actor = ? AND operation_id = ? AND key = ? AND request_hash = ? AND status_code = 0 AND response_json = ?",
+        [val_text(actor), val_text(operation_id), val_text(key), val_text(request_hash), val_text(lease_id)],
+    )?
+    n > 0
 }
 
 pub fn Store.append_audit(mut store: Store, entry: AuditEntry) needs { std.sys.Fs } fails { Error } {

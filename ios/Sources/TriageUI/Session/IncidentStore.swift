@@ -121,6 +121,8 @@ public final class IncidentStore {
     public private(set) var pending: [String: IncidentAction] = [:]
     /// Incremented after each successful command; drives haptics.
     public private(set) var completedActions = 0
+    /// Incremented whenever an `ai.*` event arrives from `GET /events`.
+    public private(set) var aiEventCount = 0
     public var actionError: String?
     /// Names and avatars for people on this server. Older servers without profiles answer 404, which leaves
     /// this empty without disturbing anything else.
@@ -150,6 +152,7 @@ public final class IncidentStore {
     @ObservationIgnored private var isInvalidated = false
     @ObservationIgnored private var resync: Task<Void, Never>?
     @ObservationIgnored private var needsResync = false
+    @ObservationIgnored private var aiEventContinuations: [UUID: (incidentID: String?, continuation: AsyncStream<TriageLiveEvent>.Continuation)] = [:]
 
     /// iOS shows only a handful of Live Activities, so more would be wasted requests.
     private static let maximumActivities = 8
@@ -168,6 +171,36 @@ public final class IncidentStore {
         onContact = {}
         onFailure = {}
         activitySink = nil
+        for listener in aiEventContinuations.values {
+            listener.continuation.finish()
+        }
+        aiEventContinuations.removeAll()
+    }
+
+    /// Streams live `ai.*` events without losing rapid streaming deltas.
+    public func aiEvents(for incidentID: String? = nil) -> AsyncStream<TriageLiveEvent> {
+        let token = UUID()
+        return AsyncStream { continuation in
+            guard !isInvalidated else {
+                continuation.finish()
+                return
+            }
+            aiEventContinuations[token] = (incidentID, continuation)
+            continuation.onTermination = { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.aiEventContinuations.removeValue(forKey: token)
+                }
+            }
+        }
+    }
+
+    private func emitAiEvent(_ event: TriageLiveEvent) {
+        aiEventCount += 1
+        let targetID = event.incidentID
+        for listener in aiEventContinuations.values {
+            if let filterID = listener.incidentID, filterID != targetID { continue }
+            listener.continuation.yield(event)
+        }
     }
 
     // MARK: Reading
@@ -458,6 +491,8 @@ public final class IncidentStore {
         switch event {
         case .unknown: await reload()
         case .incidentCreated(let incident) where activitySink != nil: await loadContext(incident.id)
+        case .aiBriefUpdated, .aiSessionStatus, .aiMessageDelta, .aiApprovalRequested, .aiApprovalResolved:
+            emitAiEvent(event)
         default:
             if let id = event.incidentID, contexts[id] != nil { await loadContext(id) }
         }

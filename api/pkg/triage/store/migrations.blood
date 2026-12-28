@@ -26,6 +26,9 @@ priv fn run_migrations(mut store: Store) needs { std.sys.Fs } fails { Error } {
     if current < 5 {
         apply_v5(mut store.db)?
     }
+    if current < 6 {
+        apply_v6(mut store.db)?
+    }
 }
 
 priv fn apply_v5(mut db: bsqlite.Database) needs { std.sys.Fs } fails { Error } {
@@ -52,6 +55,107 @@ priv fn apply_v5(mut db: bsqlite.Database) needs { std.sys.Fs } fails { Error } 
             let _ = tx.exec_params(
                 "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at_ms) VALUES (?, ?, ?)",
                 [val_i64(5), val_text("v5_source_monitors"), val_i64(0)],
+            )?
+        }?
+    } catch {
+        e => fail Error.Db(bsqlite.error_text(e)),
+    }
+}
+
+priv fn apply_v6(mut db: bsqlite.Database) needs { std.sys.Fs } fails { Error } {
+    let has_ai_config_col = table_has_column(mut db, "escalation_paths", "ai_config_json")?
+    try {
+        db.transaction_immediate { mut tx =>
+            if !has_ai_config_col {
+                let _ = tx.exec("ALTER TABLE escalation_paths ADD COLUMN ai_config_json TEXT")?
+            }
+            let _ = tx.exec("CREATE TABLE IF NOT EXISTS ai_profiles (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                is_default INTEGER NOT NULL DEFAULT 0,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                base_url TEXT NOT NULL,
+                auth_mode TEXT NOT NULL,
+                auth_secret TEXT NOT NULL DEFAULT '',
+                oauth_config_json TEXT NOT NULL DEFAULT '{}',
+                extra_headers_json TEXT NOT NULL DEFAULT '{}',
+                auth_status TEXT NOT NULL DEFAULT 'ready',
+                default_agent TEXT NOT NULL DEFAULT '',
+                default_model TEXT NOT NULL DEFAULT '',
+                location_directory TEXT NOT NULL DEFAULT '',
+                allow_media_evidence INTEGER NOT NULL DEFAULT 0,
+                permission_policy TEXT NOT NULL DEFAULT 'read_only',
+                timeout_ms INTEGER NOT NULL DEFAULT 30000,
+                credential_generation INTEGER NOT NULL DEFAULT 1,
+                created_at_ms INTEGER NOT NULL,
+                updated_at_ms INTEGER NOT NULL
+            )")?
+            let _ = tx.exec("CREATE TABLE IF NOT EXISTS ai_profile_oauth_tokens (
+                profile_id TEXT PRIMARY KEY REFERENCES ai_profiles(id) ON DELETE CASCADE,
+                access_token TEXT NOT NULL DEFAULT '',
+                id_token TEXT NOT NULL DEFAULT '',
+                refresh_token TEXT NOT NULL DEFAULT '',
+                token_type TEXT NOT NULL DEFAULT 'Bearer',
+                expires_at_ms INTEGER NOT NULL DEFAULT 0,
+                updated_at_ms INTEGER NOT NULL
+            )")?
+            let _ = tx.exec("CREATE TABLE IF NOT EXISTS ai_profile_oauth_states (
+                state TEXT PRIMARY KEY,
+                profile_id TEXT NOT NULL REFERENCES ai_profiles(id) ON DELETE CASCADE,
+                code_verifier TEXT NOT NULL,
+                redirect_uri TEXT NOT NULL,
+                created_by TEXT NOT NULL,
+                expires_at_ms INTEGER NOT NULL
+            )")?
+            let _ = tx.exec("CREATE INDEX IF NOT EXISTS idx_ai_profile_oauth_states_exp ON ai_profile_oauth_states(expires_at_ms)")?
+            let _ = tx.exec("CREATE TABLE IF NOT EXISTS incident_ai_sessions (
+                incident_id TEXT PRIMARY KEY REFERENCES incidents(id) ON DELETE CASCADE,
+                ai_profile_id TEXT NOT NULL,
+                opencode_session_id TEXT NOT NULL,
+                status TEXT NOT NULL,
+                last_error TEXT NOT NULL DEFAULT '',
+                session_generation INTEGER NOT NULL DEFAULT 1,
+                security_fingerprint TEXT NOT NULL DEFAULT '',
+                created_at_ms INTEGER NOT NULL,
+                updated_at_ms INTEGER NOT NULL
+            )")?
+            let _ = tx.exec("CREATE INDEX IF NOT EXISTS idx_incident_ai_sessions_oc ON incident_ai_sessions(opencode_session_id)")?
+            let _ = tx.exec("CREATE TABLE IF NOT EXISTS incident_ai_generations (
+                incident_id TEXT PRIMARY KEY REFERENCES incidents(id) ON DELETE CASCADE,
+                generation INTEGER NOT NULL DEFAULT 1,
+                updated_at_ms INTEGER NOT NULL
+            )")?
+            let _ = tx.exec("CREATE TABLE IF NOT EXISTS ai_artifacts (
+                id TEXT PRIMARY KEY,
+                incident_id TEXT NOT NULL REFERENCES incidents(id) ON DELETE CASCADE,
+                kind TEXT NOT NULL,
+                status TEXT NOT NULL,
+                content_markdown TEXT NOT NULL DEFAULT '',
+                structured_json TEXT NOT NULL DEFAULT '{}',
+                opencode_session_id TEXT NOT NULL DEFAULT '',
+                error TEXT NOT NULL DEFAULT '',
+                created_at_ms INTEGER NOT NULL,
+                updated_at_ms INTEGER NOT NULL
+            )")?
+            let _ = tx.exec("CREATE INDEX IF NOT EXISTS idx_ai_artifacts_inc_kind ON ai_artifacts(incident_id, kind, updated_at_ms DESC)")?
+            let _ = tx.exec("CREATE TABLE IF NOT EXISTS ai_pending_approvals (
+                id TEXT PRIMARY KEY,
+                incident_id TEXT NOT NULL REFERENCES incidents(id) ON DELETE CASCADE,
+                opencode_session_id TEXT NOT NULL,
+                opencode_request_id TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                title TEXT NOT NULL,
+                detail_json TEXT NOT NULL DEFAULT '{}',
+                status TEXT NOT NULL,
+                resolved_by TEXT NOT NULL DEFAULT '',
+                resolution_json TEXT NOT NULL DEFAULT '{}',
+                created_at_ms INTEGER NOT NULL,
+                updated_at_ms INTEGER NOT NULL
+            )")?
+            let _ = tx.exec("CREATE INDEX IF NOT EXISTS idx_ai_pending_approvals_inc ON ai_pending_approvals(incident_id, status, created_at_ms DESC)")?
+            let _ = tx.exec_params(
+                "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at_ms) VALUES (?, ?, ?)",
+                [val_i64(6), val_text("v6_byo_opencode_ai"), val_i64(0)],
             )?
         }?
     } catch {

@@ -71,19 +71,35 @@ priv fn extract_idempotency_key(args_opt: Option<std.json.Value>, header_key: Op
     .None
 }
 
-/// Handles a single Streamable HTTP JSON-RPC 2.0 MCP request body.
-pub fn handle_mcp_request(
-    mut rt: Runtime,
+@derive(Eq, Show)
+pub enum McpParsedRequest {
+    Immediate { status: u16, body: str },
+    ToolCall {
+        id_raw: str,
+        name: str,
+        args_json: str,
+        idempotency_key: Option<str>,
+    },
+}
+
+pub fn encode_mcp_tool_result(id_raw: str, op_res: OperationResult) -> (u16, str) {
+    let is_err = op_res.status >= 400u16
+    let tool_res = "{\"content\":[{\"type\":\"text\",\"text\":${json_escape_str(op_res.body_json)}}],\"isError\":${is_err},\"status\":${op_res.status}}"
+    (200u16, encode_rpc_ok(id_raw, tool_res))
+}
+
+/// Parses a Streamable HTTP JSON-RPC 2.0 MCP request without touching the runtime lock,
+/// allowing callers to dispatch network-bound AI tools through the off-mutex worker pipeline.
+pub fn parse_mcp_request(
     principal: Principal,
     body_text: str,
     header_idempotency_key: Option<str>,
-    now_ms: i64,
-) -> (u16, str) needs { std.sys.Fs, http.Client } {
+) -> McpParsedRequest {
     let val = try { std.json.decode<std.json.Value>(body_text)? } catch {
-        std.json.Bad { .. } => return (400u16, encode_rpc_err("null", -32700, "Parse error: invalid JSON")),
+        std.json.Bad { .. } => return .Immediate { status: 400u16, body: encode_rpc_err("null", -32700, "Parse error: invalid JSON") },
     }
     let .Object { keys, values } = val else {
-        return (400u16, encode_rpc_err("null", -32600, "Invalid Request: expected JSON object"))
+        return .Immediate { status: 400u16, body: encode_rpc_err("null", -32600, "Invalid Request: expected JSON object") }
     }
 
     let method: Option<str> = .None
@@ -108,37 +124,54 @@ pub fn handle_mcp_request(
     }
 
     let .Some(m) = method else {
-        return (400u16, encode_rpc_err(id_raw, -32600, "Invalid Request: missing method"))
+        return .Immediate { status: 400u16, body: encode_rpc_err(id_raw, -32600, "Invalid Request: missing method") }
     }
 
     match m {
-        "notifications/initialized" => (202u16, ""),
-        "ping" => (200u16, encode_rpc_ok(id_raw, "{}")),
+        "notifications/initialized" => .Immediate { status: 202u16, body: "" },
+        "ping" => .Immediate { status: 200u16, body: encode_rpc_ok(id_raw, "{}") },
         "initialize" => {
             let res = "{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{\"tools\":{\"listChanged\":false}},\"serverInfo\":{\"name\":\"triage\",\"version\":\"${triage.core.version()}\"}}"
-            (200u16, encode_rpc_ok(id_raw, res))
+            .Immediate { status: 200u16, body: encode_rpc_ok(id_raw, res) }
         },
-        "tools/list" => {
-            (200u16, encode_rpc_ok(id_raw, build_tools_list_json(principal)))
-        },
+        "tools/list" => .Immediate { status: 200u16, body: encode_rpc_ok(id_raw, build_tools_list_json(principal)) },
         "tools/call" => {
             let .Some(pv) = params_val else {
-                return (200u16, encode_rpc_err(id_raw, -32602, "Invalid params: missing params object"))
+                return .Immediate { status: 200u16, body: encode_rpc_err(id_raw, -32602, "Invalid params: missing params object") }
             }
             let p_str = std.json.encode(pv)
             let call = try { std.json.decode<McpCallParams>(p_str)? } catch {
-                std.json.Bad { .. } => return (200u16, encode_rpc_err(id_raw, -32602, "Invalid params: expected {name, arguments}")),
+                std.json.Bad { .. } => return .Immediate { status: 200u16, body: encode_rpc_err(id_raw, -32602, "Invalid params: expected {name, arguments}") },
             }
             let args_json = match call.arguments {
                 .Some(a) => std.json.encode(a),
                 .None => "{}",
             }
             let idem = extract_idempotency_key(call.arguments, header_idempotency_key)
-            let op_res = execute_operation(mut rt, principal, call.name, args_json, idem, now_ms)
-            let is_err = op_res.status >= 400u16
-            let tool_res = "{\"content\":[{\"type\":\"text\",\"text\":${json_escape_str(op_res.body_json)}}],\"isError\":${is_err},\"status\":${op_res.status}}"
-            (200u16, encode_rpc_ok(id_raw, tool_res))
+            .ToolCall {
+                id_raw,
+                name: call.name,
+                args_json,
+                idempotency_key: idem,
+            }
         },
-        _ => (200u16, encode_rpc_err(id_raw, -32601, "Method not found: ${m}")),
+        _ => .Immediate { status: 200u16, body: encode_rpc_err(id_raw, -32601, "Method not found: ${m}") },
+    }
+}
+
+/// Handles a single Streamable HTTP JSON-RPC 2.0 MCP request body.
+pub fn handle_mcp_request(
+    mut rt: Runtime,
+    principal: Principal,
+    body_text: str,
+    header_idempotency_key: Option<str>,
+    now_ms: i64,
+) -> (u16, str) needs { std.sys.Fs, http.Client, std.sys.Clock, std.sys.Random } {
+    match parse_mcp_request(principal.clone(), body_text, header_idempotency_key) {
+        .Immediate { status, body } => (status, body),
+        .ToolCall { id_raw, name, args_json, idempotency_key } => {
+            let op_res = execute_operation(mut rt, principal, name, args_json, idempotency_key, now_ms)
+            encode_mcp_tool_result(id_raw, op_res)
+        },
     }
 }

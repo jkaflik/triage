@@ -1,0 +1,852 @@
+namespace triage.server
+
+priv fn oc_test_req_body(req: http.ClientRequest) -> str {
+    match req.body {
+        .Json { data } | .Text { data } => data.clone(),
+        .Bytes { data } => std.text.from_utf8_lossy(data),
+        .Empty => "",
+    }
+}
+
+priv fn oc_test_json_reply(status: u16, json: str) -> http.StubReply {
+    .Ok {
+        status,
+        headers: http.ClientHeaders.new(),
+        body: std.bytes.of_str(json),
+    }
+}
+
+priv fn oc_test_err_kind(e: OpenCodeError) -> str {
+    match e {
+        .InvalidConfig(_) => "invalid_config",
+        .Network(_) => "network",
+        .Unauthorized(_) => "unauthorized",
+        .Forbidden(_) => "forbidden",
+        .NotFound(_) => "not_found",
+        .Timeout(_) => "timeout",
+        .HttpError(code, _) => "http_${code}",
+        .InvalidResponse(_) => "invalid_response",
+    }
+}
+
+priv fn oc_test_cfg(base_url: str) -> OpenCodeClientConfig {
+    OpenCodeClientConfig {
+        base_url: base_url.clone(),
+        auth: OpenCodeRequestAuth {
+            bearer_token: "tok-test-bearer",
+            ..OpenCodeRequestAuth {}
+        },
+        timeout_ms: 5_000u64,
+        location_directory: "/workspace/demo",
+    }
+}
+
+test "opencode_get_info handles enveloped and flat JSON responses" {
+    let stub_cfg = http.ClientStubConfig {
+        routes: [
+            http.StubRoute {
+                method: .Some(.Get),
+                matcher: .Exact { path: "/api/info" },
+                reply: oc_test_json_reply(
+                    200u16,
+                    "{\"location\":{\"directory\":\"/workspace/demo\"},\"data\":{\"version\":\"2.1.0\",\"instance_id\":\"inst-1\",\"ready\":true}}",
+                ),
+            },
+        ],
+        chunk_size: 0u64,
+        default_reply: .None,
+    }
+    provide { http.Client.Stub(move stub_cfg) } {
+        let info = try {
+            opencode_get_info(oc_test_cfg("https://opencode.example.com/"))?
+        } catch {
+            err => {
+                let _ = err.describe()
+                assert false
+                return
+            },
+        }
+        assert info.version == "2.1.0"
+        assert info.instance_id == "inst-1"
+        assert info.ready
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1u64
+        assert reqs[0].url == "https://opencode.example.com/api/info"
+        assert reqs[0].headers.get("Accept") == .Some("application/json")
+        assert reqs[0].headers.get("Authorization") == .Some("Bearer tok-test-bearer")
+    }
+
+    let flat_stub = http.ClientStubConfig {
+        routes: [
+            http.StubRoute {
+                method: .Some(.Get),
+                matcher: .Exact { path: "/api/info" },
+                reply: oc_test_json_reply(200u16, "{\"version\":\"2.0.9\",\"instanceId\":\"inst-flat\"}"),
+            },
+        ],
+        chunk_size: 0u64,
+        default_reply: .None,
+    }
+    provide { http.Client.Stub(move flat_stub) } {
+        let info = try {
+            opencode_get_info(oc_test_cfg("http://127.0.0.1:4096"))?
+        } catch {
+            err => {
+                let _ = err.describe()
+                assert false
+                return
+            },
+        }
+        assert info.version == "2.0.9"
+        assert info.instance_id == "inst-flat"
+        assert info.ready
+    }
+}
+
+test "opencode_redeem_pairing_code exchanges code and maps 401/403" {
+    let extra: Map<str, str> = Map.new()
+    extra.insert("X-Client-Id", "triage-ci")
+
+    let ok_stub = http.ClientStubConfig {
+        routes: [
+            http.StubRoute {
+                method: .Some(.Get),
+                matcher: .Exact { path: "/auth/connect/pair%20code%2F1" },
+                reply: oc_test_json_reply(200u16, "{\"data\":{\"access_token\":\"session-tok-abc\",\"token_type\":\"Bearer\"}}"),
+            },
+        ],
+        chunk_size: 0u64,
+        default_reply: .None,
+    }
+    provide { http.Client.Stub(move ok_stub) } {
+        let res = try {
+            opencode_redeem_pairing_code("https://opencode.example.com", "pair code/1", extra, 5_000u64)?
+        } catch {
+            err => {
+                let _ = err.describe()
+                assert false
+                return
+            },
+        }
+        assert res.token == "session-tok-abc"
+        assert res.token_type == "Bearer"
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1u64
+        assert reqs[0].headers.get("Accept") == .Some("application/json")
+        assert reqs[0].headers.get("X-Client-Id") == .Some("triage-ci")
+        assert reqs[0].headers.get("Authorization") == .None
+    }
+
+    let unauth_stub = http.ClientStubConfig {
+        routes: [
+            http.StubRoute {
+                method: .Some(.Get),
+                matcher: .Exact { path: "/auth/connect/bad-code" },
+                reply: oc_test_json_reply(401u16, "{\"error\":\"expired\"}"),
+            },
+            http.StubRoute {
+                method: .Some(.Get),
+                matcher: .Exact { path: "/auth/connect/denied-code" },
+                reply: oc_test_json_reply(403u16, "{\"error\":\"forbidden\"}"),
+            },
+        ],
+        chunk_size: 0u64,
+        default_reply: .None,
+    }
+    provide { http.Client.Stub(move unauth_stub) } {
+        let err_401 = try {
+            let _ = opencode_redeem_pairing_code("https://opencode.example.com", "bad-code", Map.new(), 5_000u64)?
+            ""
+        } catch {
+            err => oc_test_err_kind(err),
+        }
+        assert err_401 == "unauthorized"
+
+        let err_403 = try {
+            let _ = opencode_redeem_pairing_code("https://opencode.example.com", "denied-code", Map.new(), 5_000u64)?
+            ""
+        } catch {
+            err => oc_test_err_kind(err),
+        }
+        assert err_403 == "forbidden"
+    }
+}
+
+test "opencode_list_agents and session CRUD lifecycle" {
+    let stub_cfg = http.ClientStubConfig {
+        routes: [
+            http.StubRoute {
+                method: .Some(.Get),
+                matcher: .Exact { path: "/api/agent" },
+                reply: oc_test_json_reply(
+                    200u16,
+                    "{\"data\":[{\"id\":\"build\",\"name\":\"Build\",\"description\":\"Coding agent\",\"mode\":\"primary\"}]}",
+                ),
+            },
+            http.StubRoute {
+                method: .Some(.Post),
+                matcher: .Exact { path: "/api/session" },
+                reply: oc_test_json_reply(
+                    200u16,
+                    "{\"location\":{\"directory\":\"/workspace/custom\"},\"data\":{\"id\":\"ses-1\",\"title\":\"Investigate\",\"status\":\"idle\"}}",
+                ),
+            },
+            http.StubRoute {
+                method: .Some(.Get),
+                matcher: .Exact { path: "/api/session/ses-1" },
+                reply: oc_test_json_reply(
+                    200u16,
+                    "{\"id\":\"ses-1\",\"title\":\"Investigate\",\"status\":{\"type\":\"busy\"},\"directory\":\"/workspace/custom\"}",
+                ),
+            },
+            http.StubRoute {
+                method: .Some(.Delete),
+                matcher: .Exact { path: "/api/session/ses-1" },
+                reply: oc_test_json_reply(204u16, ""),
+            },
+        ],
+        chunk_size: 0u64,
+        default_reply: .None,
+    }
+    provide { http.Client.Stub(move stub_cfg) } {
+        let cfg = oc_test_cfg("http://127.0.0.1:4096")
+        let agents = try {
+            opencode_list_agents(cfg)?
+        } catch {
+            err => {
+                let _ = err.describe()
+                assert false
+                return
+            },
+        }
+        assert agents.len() == 1u64
+        assert agents[0].id == "build"
+        assert agents[0].name == "Build"
+        assert agents[0].description == "Coding agent"
+        assert agents[0].mode == "primary"
+
+        let created = try {
+            opencode_create_session(cfg, "Investigate", "/workspace/custom")?
+        } catch {
+            err => {
+                let _ = err.describe()
+                assert false
+                return
+            },
+        }
+        assert created.id == "ses-1"
+        assert created.title == "Investigate"
+        assert created.status == "idle"
+        assert created.directory == "/workspace/custom"
+
+        let fetched = try {
+            opencode_get_session(cfg, "ses-1")?
+        } catch {
+            err => {
+                let _ = err.describe()
+                assert false
+                return
+            },
+        }
+        assert fetched.id == "ses-1"
+        assert fetched.status == "busy"
+        assert fetched.directory == "/workspace/custom"
+
+        let deleted_ok = try {
+            opencode_delete_session(cfg, "ses-1")?
+            true
+        } catch {
+            err => {
+                let _ = err.describe()
+                assert false
+                false
+            },
+        }
+        assert deleted_ok
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 4u64
+        let create_body = oc_test_req_body(reqs[1])
+        assert create_body.contains("\"title\":\"Investigate\"")
+        assert create_body.contains("\"directory\":\"/workspace/custom\"")
+        assert create_body.contains("\"permissions\":[]")
+    }
+}
+
+test "opencode prompt with attachments, context messages, and interrupt" {
+    let stub_cfg = http.ClientStubConfig {
+        routes: [
+            http.StubRoute {
+                method: .Some(.Post),
+                matcher: .Exact { path: "/api/session/ses-2/prompt" },
+                reply: oc_test_json_reply(
+                    200u16,
+                    "{\"data\":{\"id\":\"msg-1\",\"type\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Ack\"},{\"type\":\"reasoning\",\"text\":\"hidden\"}]}}",
+                ),
+            },
+            http.StubRoute {
+                method: .Some(.Get),
+                matcher: .Exact { path: "/api/session/ses-2/context" },
+                reply: oc_test_json_reply(
+                    200u16,
+                    "{\"messages\":[{\"id\":\"msg-0\",\"role\":\"user\",\"parts\":[{\"type\":\"text\",\"text\":\"Check logs\"}],\"created_at_ms\":1700000000000}]}",
+                ),
+            },
+            http.StubRoute {
+                method: .Some(.Post),
+                matcher: .Exact { path: "/api/session/ses-2/interrupt" },
+                reply: oc_test_json_reply(200u16, "{}"),
+            },
+        ],
+        chunk_size: 0u64,
+        default_reply: .None,
+    }
+    provide { http.Client.Stub(move stub_cfg) } {
+        let cfg = oc_test_cfg("https://opencode.example.com")
+        let ack = try {
+            opencode_send_prompt(
+                cfg,
+                "ses-2",
+                OpenCodePromptRequest {
+                    text: "Summarize error",
+                    agent: "build",
+                    model: "default-model",
+                    attachments: [
+                        OpenCodeAttachment {
+                            mime_type: "text/plain",
+                            filename: "trace.txt",
+                            data_base64: base64_encode_std("ok"),
+                            url: "",
+                        },
+                    ],
+                },
+            )?
+        } catch {
+            err => {
+                let _ = err.describe()
+                assert false
+                return
+            },
+        }
+        assert ack.accepted
+        assert ack.message_id == "msg-1"
+        assert ack.text == "Ack"
+
+        let msgs = try {
+            opencode_get_context(cfg, "ses-2")?
+        } catch {
+            err => {
+                let _ = err.describe()
+                assert false
+                return
+            },
+        }
+        assert msgs.len() == 1u64
+        assert msgs[0].id == "msg-0"
+        assert msgs[0].role == "user"
+        assert msgs[0].text == "Check logs"
+        assert msgs[0].created_at_ms == 1_700_000_000_000
+
+        let interrupted = try {
+            opencode_interrupt_session(cfg, "ses-2")?
+            true
+        } catch {
+            err => {
+                let _ = err.describe()
+                assert false
+                false
+            },
+        }
+        assert interrupted
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 3u64
+        let prompt_body = oc_test_req_body(reqs[0])
+        assert prompt_body.contains("\"text\":\"Summarize error\"")
+        assert prompt_body.contains("\"files\":[")
+        assert prompt_body.contains("\"uri\":\"data:text/plain;base64,b2s=\"")
+        assert prompt_body.contains("\"name\":\"trace.txt\"")
+        assert !prompt_body.contains("\"attachments\"")
+        assert !prompt_body.contains("\"model\"")
+        assert !prompt_body.contains("\"agent\"")
+    }
+}
+
+test "opencode permissions and forms list and reply" {
+    let stub_cfg = http.ClientStubConfig {
+        routes: [
+            http.StubRoute {
+                method: .Some(.Get),
+                matcher: .Exact { path: "/api/session/ses-3/permission" },
+                reply: oc_test_json_reply(
+                    200u16,
+                    "[{\"id\":\"perm-1\",\"sessionID\":\"ses-3\",\"permission\":\"bash\",\"title\":\"Run test suite\"}]",
+                ),
+            },
+            http.StubRoute {
+                method: .Some(.Post),
+                matcher: .Exact { path: "/api/session/ses-3/permission/perm-1/reply" },
+                reply: oc_test_json_reply(200u16, "{}"),
+            },
+            http.StubRoute {
+                method: .Some(.Get),
+                matcher: .Exact { path: "/api/session/ses-3/form" },
+                reply: oc_test_json_reply(
+                    200u16,
+                    "{\"forms\":[{\"id\":\"form-1\",\"sessionID\":\"ses-3\",\"title\":\"Select environment\"}]}",
+                ),
+            },
+            http.StubRoute {
+                method: .Some(.Post),
+                matcher: .Exact { path: "/api/session/ses-3/form/form-1/reply" },
+                reply: oc_test_json_reply(200u16, "{}"),
+            },
+        ],
+        chunk_size: 0u64,
+        default_reply: .None,
+    }
+    provide { http.Client.Stub(move stub_cfg) } {
+        let cfg = oc_test_cfg("http://127.0.0.1:4096")
+        let perms = try {
+            opencode_list_session_permissions(cfg, "ses-3")?
+        } catch {
+            err => {
+                let _ = err.describe()
+                assert false
+                return
+            },
+        }
+        assert perms.len() == 1u64
+        assert perms[0].id == "perm-1"
+        assert perms[0].permission == "bash"
+        assert perms[0].title == "Run test suite"
+
+        let perm_ok = try {
+            opencode_reply_permission(cfg, "ses-3", "perm-1", "once", "approved for drill")?
+            true
+        } catch {
+            err => {
+                let _ = err.describe()
+                assert false
+                false
+            },
+        }
+        assert perm_ok
+
+        let forms = try {
+            opencode_list_session_forms(cfg, "ses-3")?
+        } catch {
+            err => {
+                let _ = err.describe()
+                assert false
+                return
+            },
+        }
+        assert forms.len() == 1u64
+        assert forms[0].id == "form-1"
+        assert forms[0].title == "Select environment"
+
+        let form_ok = try {
+            opencode_reply_form(cfg, "ses-3", "form-1", "{\"answers\":{\"env\":\"staging\"}}")?
+            true
+        } catch {
+            err => {
+                let _ = err.describe()
+                assert false
+                false
+            },
+        }
+        assert form_ok
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 4u64
+        let perm_body = oc_test_req_body(reqs[1])
+        assert perm_body.contains("\"decision\":\"once\"")
+        assert perm_body.contains("\"message\":\"approved for drill\"")
+        let form_body = oc_test_req_body(reqs[3])
+        assert form_body.contains("\"answer\"")
+        assert form_body.contains("\"env\":\"staging\"")
+    }
+}
+
+test "opencode Basic auth and extra_headers propagation" {
+    let extra: Map<str, str> = Map.new()
+    extra.insert("X-Trace-Id", "trace-abc")
+    let cfg = OpenCodeClientConfig {
+        base_url: "https://opencode.example.com",
+        auth: OpenCodeRequestAuth {
+            basic_username: "opencode",
+            basic_password: "secret",
+            extra_headers: extra,
+            ..OpenCodeRequestAuth {}
+        },
+        timeout_ms: 5_000u64,
+        location_directory: "",
+    }
+    let expected_basic = "Basic ${base64_encode_std("opencode:secret")}"
+    assert base64_encode_std("opencode:secret") == "b3BlbmNvZGU6c2VjcmV0"
+
+    let stub_cfg = http.ClientStubConfig {
+        routes: [
+            http.StubRoute {
+                method: .Some(.Get),
+                matcher: .Exact { path: "/api/info" },
+                reply: oc_test_json_reply(200u16, "{\"version\":\"2.1.0\"}"),
+            },
+        ],
+        chunk_size: 0u64,
+        default_reply: .None,
+    }
+    provide { http.Client.Stub(move stub_cfg) } {
+        let _ = try {
+            opencode_get_info(cfg)?
+        } catch {
+            err => {
+                let _ = err.describe()
+                assert false
+                return
+            },
+        }
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1u64
+        assert reqs[0].headers.get("Authorization") == .Some(expected_basic)
+        assert reqs[0].headers.get("X-Trace-Id") == .Some("trace-abc")
+    }
+}
+
+test "opencode error mapping for status, malformed JSON, and transport errors" {
+    let stub_cfg = http.ClientStubConfig {
+        routes: [
+            http.StubRoute {
+                method: .Some(.Get),
+                matcher: .Exact { path: "/api/session/s401" },
+                reply: oc_test_json_reply(401u16, "{}"),
+            },
+            http.StubRoute {
+                method: .Some(.Get),
+                matcher: .Exact { path: "/api/session/s403" },
+                reply: oc_test_json_reply(403u16, "{}"),
+            },
+            http.StubRoute {
+                method: .Some(.Get),
+                matcher: .Exact { path: "/api/session/s404" },
+                reply: oc_test_json_reply(404u16, "{}"),
+            },
+            http.StubRoute {
+                method: .Some(.Get),
+                matcher: .Exact { path: "/api/session/s500" },
+                reply: oc_test_json_reply(500u16, "{\"error\":\"boom\"}"),
+            },
+            http.StubRoute {
+                method: .Some(.Get),
+                matcher: .Exact { path: "/api/session/sbad" },
+                reply: oc_test_json_reply(200u16, "{not valid json"),
+            },
+            http.StubRoute {
+                method: .Some(.Get),
+                matcher: .Exact { path: "/api/session/snet" },
+                reply: .Err { kind: .Transport { detail: "connection reset" } },
+            },
+        ],
+        chunk_size: 0u64,
+        default_reply: .None,
+    }
+    provide { http.Client.Stub(move stub_cfg) } {
+        let cfg = oc_test_cfg("http://127.0.0.1:4096")
+
+        let err_401 = try { let _ = opencode_get_session(cfg, "s401")?; "" } catch { err => oc_test_err_kind(err) }
+        let err_403 = try { let _ = opencode_get_session(cfg, "s403")?; "" } catch { err => oc_test_err_kind(err) }
+        let err_404 = try { let _ = opencode_get_session(cfg, "s404")?; "" } catch { err => oc_test_err_kind(err) }
+        let err_500 = try { let _ = opencode_get_session(cfg, "s500")?; "" } catch { err => oc_test_err_kind(err) }
+        let err_bad = try { let _ = opencode_get_session(cfg, "sbad")?; "" } catch { err => oc_test_err_kind(err) }
+        let err_net = try { let _ = opencode_get_session(cfg, "snet")?; "" } catch { err => oc_test_err_kind(err) }
+
+        assert err_401 == "unauthorized"
+        assert err_403 == "forbidden"
+        assert err_404 == "not_found"
+        assert err_500 == "http_500"
+        assert err_bad == "invalid_response"
+        assert err_net == "network"
+    }
+
+    let bad_extra: Map<str, str> = Map.new()
+    bad_extra.insert("X-Bad", "line1\r\nInjected: 1")
+    let bad_cfg = OpenCodeClientConfig {
+        base_url: "https://opencode.example.com",
+        auth: OpenCodeRequestAuth { extra_headers: bad_extra, ..OpenCodeRequestAuth {} },
+        timeout_ms: 5_000u64,
+        location_directory: "",
+    }
+    let err_ctrl = try {
+        let _ = opencode_build_event_stream_request(bad_cfg)?
+        ""
+    } catch {
+        err => oc_test_err_kind(err),
+    }
+    assert err_ctrl == "invalid_config"
+}
+
+test "opencode SSE stream request builder and event parser" {
+    let extra: Map<str, str> = Map.new()
+    extra.insert("X-Stream-Scope", "incident")
+    let cfg = OpenCodeClientConfig {
+        base_url: "https://opencode.example.com///",
+        auth: OpenCodeRequestAuth {
+            bearer_token: "stream-tok",
+            extra_headers: extra,
+            ..OpenCodeRequestAuth {}
+        },
+        timeout_ms: 5_000u64,
+        location_directory: "",
+    }
+    let req = try {
+        opencode_build_event_stream_request(cfg)?
+    } catch {
+        err => {
+            let _ = err.describe()
+            assert false
+            return
+        },
+    }
+    assert req.url == "https://opencode.example.com/api/event"
+    assert req.headers.get("Accept") == .Some("text/event-stream")
+    assert req.headers.get("Authorization") == .Some("Bearer stream-tok")
+    assert req.headers.get("X-Stream-Scope") == .Some("incident")
+    assert req.timeout.total_ms == 0u64
+
+    let ev_delta = opencode_parse_sse_event(http.SseEvent {
+        event: "message",
+        data: "{\"payload\":{\"type\":\"message.delta\",\"properties\":{\"sessionID\":\"ses-9\",\"delta\":\"hello \"}}}",
+        id: "1",
+        retry: .None,
+    })
+    assert ev_delta.event_type == "message.delta"
+    assert ev_delta.session_id == "ses-9"
+    assert ev_delta.delta_text == "hello "
+
+    let ev_v2_delta = opencode_parse_sse_event(http.SseEvent {
+        event: "session.text.delta",
+        data: "{\"type\":\"session.text.delta\",\"properties\":{\"sessionID\":\"ses-9\",\"assistantMessageID\":\"msg-a1\",\"delta\":\"world\"}}",
+        id: "1b",
+        retry: .None,
+    })
+    assert ev_v2_delta.event_type == "session.text.delta"
+    assert ev_v2_delta.session_id == "ses-9"
+    assert ev_v2_delta.delta_text == "world"
+    assert ev_v2_delta.request_id == "msg-a1"
+
+    let ev_status = opencode_parse_sse_event(http.SseEvent {
+        event: "session.status",
+        data: "{\"sessionID\":\"ses-9\",\"status\":{\"type\":\"busy\"}}",
+        id: "2",
+        retry: .None,
+    })
+    assert ev_status.event_type == "session.status"
+    assert ev_status.session_id == "ses-9"
+    assert ev_status.status == "busy"
+
+    let ev_idle = opencode_parse_sse_event(http.SseEvent {
+        event: "session.idle",
+        data: "{\"type\":\"session.idle\",\"properties\":{\"sessionID\":\"ses-9\"}}",
+        id: "2b",
+        retry: .None,
+    })
+    assert ev_idle.event_type == "session.idle"
+    assert ev_idle.session_id == "ses-9"
+    assert ev_idle.status == "idle"
+
+    let ev_perm = opencode_parse_sse_event(http.SseEvent {
+        event: "message",
+        data: "{\"type\":\"permission.asked\",\"properties\":{\"sessionID\":\"ses-9\",\"requestID\":\"perm-7\",\"title\":\"Edit file\"}}",
+        id: "3",
+        retry: .None,
+    })
+    assert ev_perm.event_type == "permission.asked"
+    assert ev_perm.request_id == "perm-7"
+    assert ev_perm.title == "Edit file"
+
+    let ev_form = opencode_parse_sse_event(http.SseEvent {
+        event: "message",
+        data: "{\"type\":\"question.asked\",\"properties\":{\"sessionID\":\"ses-9\",\"formID\":\"form-3\",\"question\":\"Continue?\"}}",
+        id: "4",
+        retry: .None,
+    })
+    assert ev_form.event_type == "question.asked"
+    assert ev_form.request_id == "form-3"
+    assert ev_form.title == "Continue?"
+
+    let ev_bad = opencode_parse_sse_event(http.SseEvent {
+        event: "message",
+        data: "not-json",
+        id: "5",
+        retry: .None,
+    })
+    assert ev_bad.event_type == "unknown"
+    assert ev_bad.raw_data == "not-json"
+    assert ev_bad.detail_json == "{}"
+}
+
+test "opencode V2 session permissions, model refs, wait, messages and raw_json stripping" {
+    assert opencode_parse_model_ref("anthropic/claude-4#high") == .Some(OpenCodeModelRef {
+        providerID: "anthropic",
+        id: "claude-4",
+        variant: "high",
+    })
+    assert opencode_parse_model_ref("openai/gpt-5") == .Some(OpenCodeModelRef {
+        providerID: "openai",
+        id: "gpt-5",
+        variant: "",
+    })
+    assert opencode_parse_model_ref("default-model") is .None
+    assert opencode_parse_model_ref("/bad") is .None
+    assert opencode_parse_model_ref("provider/") is .None
+
+    let stub_cfg = http.ClientStubConfig {
+        routes: [
+            http.StubRoute {
+                method: .Some(.Post),
+                matcher: .Exact { path: "/api/session" },
+                reply: oc_test_json_reply(200u16, "{\"data\":{\"id\":\"ses-v2\",\"title\":\"V2\",\"status\":\"idle\"}}"),
+            },
+            http.StubRoute {
+                method: .Some(.Post),
+                matcher: .Exact { path: "/api/session/ses-v2/prompt" },
+                reply: oc_test_json_reply(200u16, "{\"data\":{\"id\":\"m-user\",\"type\":\"user\",\"text\":\"Prompt body\"}}"),
+            },
+            http.StubRoute {
+                method: .Some(.Post),
+                matcher: .Exact { path: "/api/experimental/session/ses-v2/wait" },
+                reply: oc_test_json_reply(204u16, ""),
+            },
+            http.StubRoute {
+                method: .Some(.Get),
+                matcher: .Exact { path: "/api/session/ses-v2/message" },
+                reply: oc_test_json_reply(
+                    200u16,
+                    "{\"data\":[{\"id\":\"m-user\",\"type\":\"user\",\"text\":\"Prompt body\",\"time\":{\"created\":100}},{\"id\":\"m-asst\",\"type\":\"assistant\",\"time\":{\"created\":200},\"content\":[{\"type\":\"reasoning\",\"text\":\"secret reasoning\"},{\"type\":\"text\",\"text\":\"Part A\"},{\"type\":\"tool\",\"text\":\"tool payload\"},{\"type\":\"text\",\"text\":\"Part B\"}]}]}",
+                ),
+            },
+            http.StubRoute {
+                method: .Some(.Get),
+                matcher: .Exact { path: "/api/info" },
+                reply: oc_test_json_reply(200u16, "{\"version\":\"2.5.0\",\"instance_id\":\"inst-v2\",\"raw_extras\":{\"secret\":\"hidden\"}}"),
+            },
+        ],
+        chunk_size: 0u64,
+        default_reply: .None,
+    }
+    provide { http.Client.Stub(move stub_cfg) } {
+        let cfg = oc_test_cfg("https://opencode.example.com")
+        let permissions: Vec<OpenCodePermissionRule> = [
+            OpenCodePermissionRule { action: "*", resource: "*", effect: "deny" },
+            OpenCodePermissionRule { action: "read", resource: "*", effect: "allow" },
+        ]
+        let created = try {
+            opencode_create_session(
+                cfg,
+                "V2",
+                "",
+                "investigator",
+                .Some(OpenCodeModelRef { providerID: "anthropic", id: "claude-4", variant: "high" }),
+                permissions,
+            )?
+        } catch {
+            err => {
+                let _ = err.describe()
+                assert false
+                return
+            },
+        }
+        assert created.id == "ses-v2"
+
+        let ack = try {
+            opencode_send_prompt(
+                cfg,
+                "ses-v2",
+                OpenCodePromptRequest {
+                    text: "Prompt body",
+                    attachments: [
+                        OpenCodeAttachment {
+                            mime_type: "image/png",
+                            filename: "shot.png",
+                            data_base64: "",
+                            url: "data:image/png;base64,AAA",
+                        },
+                    ],
+                },
+            )?
+        } catch {
+            err => {
+                let _ = err.describe()
+                assert false
+                return
+            },
+        }
+        // A queued user prompt echo must never be surfaced as assistant text.
+        assert ack.text == ""
+        assert ack.raw_json == ""
+
+        let msgs = try {
+            opencode_list_messages(cfg, "ses-v2")?
+        } catch {
+            err => {
+                let _ = err.describe()
+                assert false
+                return
+            },
+        }
+        assert msgs.len() == 2u64
+        assert msgs[0u64].role == "user"
+        assert msgs[0u64].text == "Prompt body"
+        assert msgs[0u64].created_at_ms == 100
+        assert msgs[0u64].raw_json == ""
+        assert msgs[1u64].role == "assistant"
+        assert msgs[1u64].text == "Part A\nPart B"
+        assert !msgs[1u64].text.contains("secret reasoning")
+        assert !msgs[1u64].text.contains("tool payload")
+        assert msgs[1u64].created_at_ms == 200
+        assert msgs[1u64].raw_json == ""
+
+        let waited = try {
+            opencode_wait_session(cfg, "ses-v2")?
+        } catch {
+            err => {
+                let _ = err.describe()
+                assert false
+                return
+            },
+        }
+        assert waited.id == "ses-v2"
+        assert waited.status == "idle"
+
+        let info = try {
+            opencode_get_info(cfg)?
+        } catch {
+            err => {
+                let _ = err.describe()
+                assert false
+                return
+            },
+        }
+        assert info.version == "2.5.0"
+        assert info.raw_json == ""
+
+        let reqs = http.ClientStubCtrl.requests()
+        let create_body = oc_test_req_body(reqs[0].clone())
+        assert create_body.contains("\"agent\":\"investigator\"")
+        assert create_body.contains("\"model\":{\"providerID\":\"anthropic\",\"id\":\"claude-4\",\"variant\":\"high\"}")
+        assert create_body.contains("\"permissions\":[{\"action\":\"*\",\"resource\":\"*\",\"effect\":\"deny\"},{\"action\":\"read\",\"resource\":\"*\",\"effect\":\"allow\"}]")
+        assert create_body.contains("\"directory\":\"/workspace/demo\"")
+        let prompt_body = oc_test_req_body(reqs[1].clone())
+        assert prompt_body.contains("\"files\":[{\"uri\":\"data:image/png;base64,AAA\",\"name\":\"shot.png\"}]")
+        let saw_wait = false
+        for r in reqs {
+            if r.url.ends_with("/api/experimental/session/ses-v2/wait") {
+                saw_wait = true
+            }
+        }
+        assert saw_wait
+    }
+}

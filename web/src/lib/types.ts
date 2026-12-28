@@ -140,6 +140,7 @@ export interface EscalationPath {
   name: string;
   description: string;
   steps: EscalationStep[];
+  ai_config?: Maybe<EscalationAiConfig>;
 }
 
 export interface AttributeCondition {
@@ -574,4 +575,260 @@ export interface Principal {
   role?: PrincipalRole;
   auth_method: string;
   profile?: Maybe<UserProfile>;
+}
+
+/** BYO OpenCode AI types mirroring Blood `std.Json` PascalCase enum serialization. */
+export type AiAuthMode = "None" | "Basic" | "Bearer" | "OAuth2ClientCredentials" | "OAuth2AuthCode";
+export type AiOAuthTokenSource = "AccessToken" | "IdToken";
+export type AiAuthStatus = "Ready" | "PendingOAuth" | "ReauthRequired";
+export type AiPermissionPolicy = "ReadOnly" | "ApprovalRequired";
+export type AiSessionStatus = "Idle" | "Running" | "WaitingApproval" | "Error" | "Closed";
+export type AiArtifactKind = "Brief" | "Postmortem" | "Correlation" | "SnapshotAnalysis";
+export type AiArtifactStatus = "Pending" | "Running" | "Ready" | "Failed";
+export type AiApprovalKind = "Permission" | "Question";
+export type AiApprovalStatus = "Pending" | "Approved" | "Rejected" | "Answered" | "Expired";
+
+export interface EscalationAiConfig {
+  enabled: boolean;
+  auto_investigate: boolean;
+  ai_profile_id?: Maybe<string>;
+  agent_override: string;
+  model_override: string;
+  permission_policy_override?: Maybe<AiPermissionPolicy>;
+  allow_media_evidence_override?: Maybe<boolean>;
+  prompt_instructions: string;
+}
+
+export interface AiOAuthConfigInput {
+  issuer_url: string;
+  authorization_endpoint: string;
+  token_endpoint: string;
+  client_id: string;
+  client_secret?: string;
+  scopes: string;
+  audience: string;
+  token_source: AiOAuthTokenSource;
+}
+
+export interface AiOAuthConfigView {
+  issuer_url: string;
+  authorization_endpoint: string;
+  token_endpoint: string;
+  client_id: string;
+  client_secret_configured: boolean;
+  scopes: string;
+  audience: string;
+  token_source: AiOAuthTokenSource;
+}
+
+export interface AiProfileView {
+  id: string;
+  name: string;
+  is_default: boolean;
+  enabled: boolean;
+  base_url: string;
+  auth_mode: AiAuthMode;
+  auth_configured: boolean;
+  oauth_connected: boolean;
+  auth_status: AiAuthStatus;
+  oauth_config: AiOAuthConfigView;
+  extra_header_names: string[];
+  default_agent: string;
+  default_model: string;
+  location_directory: string;
+  allow_media_evidence: boolean;
+  permission_policy: AiPermissionPolicy;
+  timeout_ms: number;
+  created_at_ms: number;
+  updated_at_ms: number;
+}
+
+export interface AiProfileUpsertInput {
+  id?: string;
+  name: string;
+  is_default?: boolean;
+  enabled?: boolean;
+  base_url: string;
+  auth_mode: AiAuthMode;
+  auth_secret?: string;
+  clear_auth_secret?: boolean;
+  oauth_config?: Partial<AiOAuthConfigInput>;
+  clear_client_secret?: boolean;
+  extra_headers?: Record<string, string>;
+  remove_extra_headers?: string[];
+  default_agent?: string;
+  default_model?: string;
+  location_directory?: string;
+  allow_media_evidence?: boolean;
+  permission_policy?: AiPermissionPolicy;
+  timeout_ms?: number;
+}
+
+export interface AiProfileTestResult {
+  ok: boolean;
+  version: string;
+  instance_id: string;
+  ready: boolean;
+  latency_ms: number;
+  auth_status: AiAuthStatus;
+  error: string;
+}
+
+export interface OpenCodeAgentInfo {
+  id: string;
+  name: string;
+  description: string;
+  mode: string;
+}
+
+export interface AiProfileAgentsOutput {
+  agents: OpenCodeAgentInfo[];
+}
+
+export interface AiProfilePairResult {
+  profile: AiProfileView;
+  paired: boolean;
+}
+
+export interface AiOAuthStartResult {
+  authorize_url: string;
+  state: string;
+}
+
+export interface IncidentAiSession {
+  incident_id: string;
+  ai_profile_id: string;
+  opencode_session_id: string;
+  status: AiSessionStatus;
+  last_error: string;
+  session_generation?: number;
+  created_at_ms: number;
+  updated_at_ms: number;
+}
+
+export interface OpenCodeMessage {
+  id: string;
+  role: string;
+  text: string;
+  created_at_ms: number;
+  raw_json?: string;
+}
+
+export interface AiArtifact {
+  id: string;
+  incident_id: string;
+  kind: AiArtifactKind;
+  status: AiArtifactStatus;
+  content_markdown: string;
+  structured_json: string;
+  opencode_session_id: string;
+  error: string;
+  created_at_ms: number;
+  updated_at_ms: number;
+}
+
+export interface AiPendingApproval {
+  id: string;
+  incident_id: string;
+  opencode_session_id: string;
+  opencode_request_id: string;
+  kind: AiApprovalKind;
+  title: string;
+  detail_json: string;
+  status: AiApprovalStatus;
+  resolved_by: string;
+  resolution_json: string;
+  created_at_ms: number;
+  updated_at_ms: number;
+}
+
+export interface IncidentAiBriefView {
+  enabled: boolean;
+  auto_investigate: boolean;
+  profile_id: string;
+  brief?: Maybe<AiArtifact>;
+  snapshot_analysis?: Maybe<AiArtifact>;
+  postmortem?: Maybe<AiArtifact>;
+}
+
+export interface IncidentAiSessionView {
+  enabled: boolean;
+  profile_id: string;
+  permission_policy: AiPermissionPolicy;
+  session?: Maybe<IncidentAiSession>;
+  messages: OpenCodeMessage[];
+  pending_approvals: AiPendingApproval[];
+  brief?: Maybe<AiArtifact>;
+  postmortem?: Maybe<AiArtifact>;
+  snapshot_analysis?: Maybe<AiArtifact>;
+}
+
+export interface IncidentAiPromptResult {
+  session: IncidentAiSession;
+  ack: { accepted: boolean; message_id: string; text: string };
+  messages: OpenCodeMessage[];
+  pending_approvals: AiPendingApproval[];
+}
+
+export interface IncidentAiAbortResult {
+  aborted: boolean;
+  remote_confirmed?: boolean;
+  warning?: string;
+  session?: Maybe<IncidentAiSession>;
+}
+
+export interface IncidentAiResetResult {
+  reset: boolean;
+  remote_confirmed?: boolean;
+  warning?: string;
+  expired_approvals: number;
+}
+
+export interface AiCorrelateGroup {
+  root_cause: string;
+  incident_ids: string[];
+  confidence: string;
+  recommended_action: string;
+}
+
+export interface AiTuningSuggestion {
+  target_kind: string;
+  target_id: string;
+  summary: string;
+  rationale: string;
+}
+
+export interface AiCorrelateResult {
+  summary_markdown: string;
+  groups: AiCorrelateGroup[];
+  tuning_suggestions: AiTuningSuggestion[];
+  analyzed_incident_count: number;
+}
+
+export interface AiConfigDraftResult {
+  kind: string;
+  valid: boolean;
+  validation_errors: string[];
+  draft_json: string;
+  explanation: string;
+}
+
+export interface AiSimulatorSignalDraft {
+  kind: string;
+  delay_sec: number;
+  severity: string;
+  summary: string;
+  attributes: Record<string, string>;
+}
+
+export interface AiSimulatorScenarioResult {
+  title: string;
+  description: string;
+  source_type: string;
+  severity: string;
+  correlation_key: string;
+  is_test: boolean;
+  dry_run: boolean;
+  time_scale: number;
+  signals: AiSimulatorSignalDraft[];
 }

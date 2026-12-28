@@ -1,5 +1,9 @@
 namespace triage.server
 
+priv fn log_err(msg: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(msg)
+}
+
 pub fn banner() -> str {
     let ver = triage.core.version()
     let schema = triage.store.schema_version()
@@ -65,6 +69,26 @@ pub fn load_config_from_env() -> (u16, RuntimeConfig) needs { std.sys.Env } {
     let mqtt_allowed_hosts = parse_csv_list(env_or("TRIAGE_MQTT_ALLOWED_HOSTS", ""))
     let frigate_allowed_hosts = parse_csv_list(env_or("TRIAGE_FRIGATE_ALLOWED_HOSTS", ""))
     let prometheus_allowed_hosts = parse_csv_list(env_or("TRIAGE_PROMETHEUS_ALLOWED_HOSTS", ""))
+    let ai_allowed_hosts = parse_csv_list(env_or("TRIAGE_AI_ALLOWED_HOSTS", ""))
+    let ai_enabled = env_bool("TRIAGE_AI_ENABLED", false)
+    let ai_profile_name = env_or("TRIAGE_AI_PROFILE_NAME", "Default OpenCode")
+    let ai_base_url = env_or("TRIAGE_AI_BASE_URL", "")
+    let ai_auth_mode = env_or("TRIAGE_AI_AUTH_MODE", "none")
+    let ai_auth_secret = env_or("TRIAGE_AI_AUTH_SECRET", "")
+    let ai_oauth_issuer_url = env_or("TRIAGE_AI_OAUTH_ISSUER_URL", "")
+    let ai_oauth_auth_ep = env_or("TRIAGE_AI_OAUTH_AUTHORIZATION_ENDPOINT", "")
+    let ai_oauth_token_ep = env_or("TRIAGE_AI_OAUTH_TOKEN_ENDPOINT", "")
+    let ai_oauth_client_id = env_or("TRIAGE_AI_OAUTH_CLIENT_ID", "")
+    let ai_oauth_client_secret = env_or("TRIAGE_AI_OAUTH_CLIENT_SECRET", "")
+    let ai_oauth_scopes = env_or("TRIAGE_AI_OAUTH_SCOPES", "openid profile email offline_access")
+    let ai_oauth_audience = env_or("TRIAGE_AI_OAUTH_AUDIENCE", "")
+    let ai_oauth_token_source = env_or("TRIAGE_AI_OAUTH_TOKEN_SOURCE", "access_token")
+    let ai_default_agent = env_or("TRIAGE_AI_DEFAULT_AGENT", "")
+    let ai_default_model = env_or("TRIAGE_AI_DEFAULT_MODEL", "")
+    let ai_location_directory = env_or("TRIAGE_AI_LOCATION_DIRECTORY", "")
+    let ai_permission_policy = env_or("TRIAGE_AI_PERMISSION_POLICY", "read_only")
+    let ai_allow_media_evidence = env_bool("TRIAGE_AI_ALLOW_MEDIA_EVIDENCE", false)
+    let ai_timeout_ms = std.num.parse_u64(env_or("TRIAGE_AI_TIMEOUT_MS", "30000")) ?? 30_000u64
 
     let cfg = RuntimeConfig {
         db_path,
@@ -113,6 +137,28 @@ pub fn load_config_from_env() -> (u16, RuntimeConfig) needs { std.sys.Env } {
         mqtt_allowed_hosts,
         frigate_allowed_hosts,
         prometheus_allowed_hosts,
+        ai_allowed_hosts,
+        ai_bootstrap: AiBootstrapConfig {
+            enabled: ai_enabled,
+            profile_name: ai_profile_name,
+            base_url: ai_base_url,
+            auth_mode: ai_auth_mode,
+            auth_secret: ai_auth_secret,
+            oauth_issuer_url: ai_oauth_issuer_url,
+            oauth_authorization_endpoint: ai_oauth_auth_ep,
+            oauth_token_endpoint: ai_oauth_token_ep,
+            oauth_client_id: ai_oauth_client_id,
+            oauth_client_secret: ai_oauth_client_secret,
+            oauth_scopes: ai_oauth_scopes,
+            oauth_audience: ai_oauth_audience,
+            oauth_token_source: ai_oauth_token_source,
+            default_agent: ai_default_agent,
+            default_model: ai_default_model,
+            location_directory: ai_location_directory,
+            permission_policy: ai_permission_policy,
+            allow_media_evidence: ai_allow_media_evidence,
+            timeout_ms: ai_timeout_ms,
+        },
         enable_stream_pipe: true,
     }
     (port, cfg)
@@ -130,7 +176,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net,
     let (port, cfg) = load_config_from_env()
     let rt = try { Runtime.open(cfg)? } catch {
         e => {
-            std.sys.Stdio.eprintln("triage-server: failed to open store: $e")
+            log_err("triage-server: failed to open store: $e")
             return 1u8
         },
     }
@@ -192,9 +238,23 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net,
     defer {
         std.sync.Channel.release(move mon_ch)
     }
-
+    let ai_job_ch = std.sync.Channel.new<AutoBriefJob>(16u64)
+    defer {
+        std.sync.Channel.release(move ai_job_ch)
+    }
+    let ai_done_ch = std.sync.Channel.new<AutoBriefCompleted>(16u64)
+    defer {
+        std.sync.Channel.release(move ai_done_ch)
+    }
+    let ai_bridge_ch = std.sync.Channel.new<AiBridgeRequest>(64u64)
+    defer {
+        std.sync.Channel.close_drain<AiBridgeRequest>(move ai_bridge_ch, |move item: AiBridgeRequest| -> () {
+            let AiBridgeRequest { reply, cmd: _ } = item
+            std.sync.Sink.release<AiBridgeResponse>(move reply)
+        })
+    }
     let _ = try { std.sys.Stdio.write_out(banner())?; true } catch { std.sys.IoError { .. } => false }
-    std.sys.Stdio.eprintln("triage-server listening on 0.0.0.0:${port}")
+    log_err("triage-server listening on 0.0.0.0:${port}")
 
     let opts = http.ServeOptions {
         addr: http.ANY_ADDR,
@@ -223,89 +283,110 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net,
             FrigateMediaState.Memory(initial_media_snap),
             PrometheusQueryState.Memory,
             http.PipeLane.Live(pipe_cfg),
-            TriageDiscoveryWorker(ch_db_path, discover_cors, discover_allowed_hosts, discover_frigate_allowed_hosts, discover_prometheus_allowed_hosts),
-            TriageExchange(runtime),
-            TriageTicker(runtime, mqtt_ch, mqtt_ack_ch, mqtt_cfg_box, mon_ch, mon_cfg_box),
         } {
-            let discover_pool = try {
-                http.WorkerPool.new(http.WorkerConfig {
-                    offload: http.OffloadOptions {
-                        max_in_flight: 16u64,
-                        retry_after_secs: .Some(1u64),
-                    },
-                    workers: 4u64,
-                })?
-            } catch {
-                http.WorkerLimitExceeded { .. } => {
-                    std.sys.Stdio.eprintln("triage-server: failed to create discovery worker pool")
-                    return 1u8
-                },
-            }
-            defer {
-                http.WorkerPool.release(move discover_pool)
-            }
-
+            let worker_bridge_sink = std.sync.Channel.sink(ai_bridge_ch)
             provide {
-                http.WorkerLane.FromPool(discover_pool),
+                TriageRuntimeWorker(ch_db_path, discover_cors, discover_allowed_hosts, discover_frigate_allowed_hosts, discover_prometheus_allowed_hosts, move worker_bridge_sink),
+                TriageExchange(runtime),
+                TriageTicker(runtime, mqtt_ch, mqtt_ack_ch, mqtt_cfg_box, mon_ch, mon_cfg_box, ai_job_ch, ai_done_ch),
             } {
-                // Crash-recovery on startup: resume any pending FALSE_ALARM cancellations
-                let _ = runtime.with { mut r =>
-                    try { r.reconcile_pending_cancels(current_wall_ms())? } catch {
-                        triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => 0u64,
-                    }
-                }
-                // Always run the MQTT subscriber task and bounded discovery worker pool:
-                // discovery probes run completely off the HTTP reactor!
-                let exit_code: u8 = 0u8
-                scope {
-                    let discover_task = fork {
-                        let pool_ref = http.WorkerPool.share(discover_pool)
-                        defer { http.WorkerPool.release(move pool_ref) }
-                        http.WorkerPool.run(pool_ref)
-                    }
-                    let mqtt_task = fork {
-                        scope {
-                            let mqtt_tok = std.tasks.scope_token()
-                            let mqtt_sink = std.sync.Channel.sink(mqtt_ch)
-                            run_mqtt_subscriber_loop(mqtt_cfg_box, move mqtt_sink, mqtt_ack_ch, mqtt_tok)
-                        }
-                    }
-                    let mon_task = fork {
-                        scope {
-                            let mon_tok = std.tasks.scope_token()
-                            let mon_sink = std.sync.Channel.sink(mon_ch)
-                            run_monitor_poller_loop(mon_cfg_box, move mon_sink, mon_tok)
-                        }
-                    }
-                    exit_code = try {
-                        http.serve_exchange(port, opts)?
-                        0u8
-                    } catch {
-                        std.sys.IoError { .. } => {
-                            std.sys.Stdio.eprintln("triage-server exited with I/O error")
-                            1u8
+                let pool_opt: Option<http.WorkerPool> = try {
+                    .Some(http.WorkerPool.new(http.WorkerConfig {
+                        offload: http.OffloadOptions {
+                            max_in_flight: 24u64,
+                            retry_after_secs: .Some(1u64),
                         },
-                        e => {
-                            std.sys.Stdio.eprintln("triage-server exited with route conflict: $e")
-                            1u8
-                        },
-                    }
-                    http.WorkerPool.close(discover_pool)
-                    std.tasks.Task.cancel(move mon_task)
-                    std.tasks.Task.cancel(move mqtt_task)
-                    std.tasks.Task.cancel(move discover_task)
+                        workers: 8u64,
+                    })?)
+                } catch {
+                    http.WorkerLimitExceeded { .. } => .None,
                 }
-                exit_code
+                match pool_opt {
+                    .None => {
+                        log_err("triage-server: failed to create discovery worker pool")
+                        1u8
+                    },
+                    .Some(discover_pool) => {
+                        defer {
+                            http.WorkerPool.release(move discover_pool)
+                        }
+                        provide {
+                            http.WorkerLane.FromPool(discover_pool),
+                        } {
+                            // Crash-recovery on startup: resume any pending FALSE_ALARM cancellations
+                            let _ = runtime.with { mut r =>
+                                try { r.reconcile_pending_cancels(current_wall_ms())? } catch {
+                                    triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => 0u64,
+                                }
+                            }
+                            let exit_code: u8 = 0u8
+                            scope {
+                                let discover_task = fork {
+                                    let pool_ref = http.WorkerPool.share(discover_pool)
+                                    defer { http.WorkerPool.release(move pool_ref) }
+                                    http.WorkerPool.run(pool_ref)
+                                }
+                                let mqtt_task = fork {
+                                    scope {
+                                        let mqtt_tok = std.tasks.scope_token()
+                                        let mqtt_sink = std.sync.Channel.sink(mqtt_ch)
+                                        run_mqtt_subscriber_loop(mqtt_cfg_box, move mqtt_sink, mqtt_ack_ch, mqtt_tok)
+                                    }
+                                }
+                                let mon_task = fork {
+                                    scope {
+                                        let mon_tok = std.tasks.scope_token()
+                                        let mon_sink = std.sync.Channel.sink(mon_ch)
+                                        run_monitor_poller_loop(mon_cfg_box, move mon_sink, mon_tok)
+                                    }
+                                }
+                                let ai_brief_task = fork {
+                                    scope {
+                                        let ai_tok = std.tasks.scope_token()
+                                        let brief_bridge_sink = std.sync.Channel.sink(ai_bridge_ch)
+                                        run_auto_brief_worker_loop_with_bridge(ai_job_ch, ai_done_ch, move brief_bridge_sink, ai_tok)
+                                    }
+                                }
+                                let ai_bridge_task = fork {
+                                    scope {
+                                        let bridge_tok = std.tasks.scope_token()
+                                        run_ai_bridge_loop(runtime, ai_bridge_ch, bridge_tok)
+                                    }
+                                }
+                                exit_code = try {
+                                    http.serve_exchange(port, opts)?
+                                    0u8
+                                } catch {
+                                    std.sys.IoError { .. } => {
+                                        log_err("triage-server exited with I/O error")
+                                        1u8
+                                    },
+                                    e => {
+                                        log_err("triage-server exited with route conflict: $e")
+                                        1u8
+                                    },
+                                }
+                                http.WorkerPool.close(discover_pool)
+                                std.tasks.Task.cancel(move mon_task)
+                                std.tasks.Task.cancel(move mqtt_task)
+                                std.tasks.Task.cancel(move ai_brief_task)
+                                std.tasks.Task.cancel(move ai_bridge_task)
+                                std.tasks.Task.cancel(move discover_task)
+                            }
+                            exit_code
+                        }
+                    },
+                }
             }
         }
     } catch {
         std.sys.IoError { .. } => {
-            std.sys.Stdio.eprintln("triage-server exited with I/O error")
+            log_err("triage-server exited with I/O error")
             1u8
         },
     }
 }
 
 test "banner formats core and schema versions" {
-    assert banner() == "triage-server v0.1.0 (schema v5)\n"
+    assert banner() == "triage-server v0.1.0 (schema v6)\n"
 }
