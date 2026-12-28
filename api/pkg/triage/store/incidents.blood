@@ -642,6 +642,51 @@ pub fn Store.try_reserve_idempotency(
     result
 }
 
+/// Read-only check of idempotency status without mutating local SQLite (used in HA Raft
+/// mode so uncommitted reservations are never written locally prior to Raft apply).
+pub fn Store.peek_idempotency_reservation(
+    mut store: Store,
+    actor: str,
+    operation_id: str,
+    key: str,
+    request_hash: str,
+    now_ms: i64,
+) -> IdempotencyReservation needs { std.sys.Fs } fails { Error } {
+    let stale_cutoff = now_ms - 600_000
+    let rows = query_sql(
+        mut store.db,
+        "SELECT key, operation_id, actor, request_hash, response_json, status_code, created_at_ms FROM idempotency_keys WHERE actor = ? AND operation_id = ? AND key = ?",
+        [val_text(actor), val_text(operation_id), val_text(key)],
+    )?
+    if rows.is_empty() {
+        return IdempotencyReservation.Reserved
+    }
+    let existing_hash = col_str(rows, 0u64, 3u64)?
+    let existing_resp = col_str(rows, 0u64, 4u64)?
+    let existing_status = col_i64_req(rows, 0u64, 5u64)?
+    let existing_created = col_i64_req(rows, 0u64, 6u64)?
+    if existing_hash != request_hash {
+        return IdempotencyReservation.Conflict
+    }
+    if existing_status == 0 {
+        if existing_created <= stale_cutoff {
+            return IdempotencyReservation.Reserved
+        }
+        return IdempotencyReservation.InFlight
+    }
+    IdempotencyReservation.Replayed {
+        record: IdempotencyRecord {
+            key: key.clone(),
+            operation_id: operation_id.clone(),
+            actor: actor.clone(),
+            request_hash: existing_hash,
+            response_json: existing_resp,
+            status_code: existing_status,
+            created_at_ms: existing_created,
+        },
+    }
+}
+
 /// Releases an in-flight idempotency reservation (`status_code = 0`) when a command
 /// fails before finalizing or is aborted/cancelled. When `lease_id` is non-empty,
 /// only releases the reservation owned by that exact lease.

@@ -82,10 +82,22 @@ pub enum McpParsedRequest {
     },
 }
 
-pub fn encode_mcp_tool_result(id_raw: str, op_res: OperationResult) -> (u16, str) {
+/// Staged outcome of an MCP JSON-RPC request so HA mode commits proposals and runs
+/// external side effects off-lock strictly AFTER Raft commitment (#1/#5).
+pub enum McpRequestOutcome {
+    Immediate { status: u16, body_json: str },
+    Staged { rpc_id_raw: str, staged: StagedRaftOp },
+}
+
+/// Wraps a completed `OperationResult` into the canonical MCP `tools/call` JSON-RPC response.
+pub fn format_mcp_tool_call_response(rpc_id_raw: str, op_res: OperationResult) -> (u16, str) {
     let is_err = op_res.status >= 400u16
     let tool_res = "{\"content\":[{\"type\":\"text\",\"text\":${json_escape_str(op_res.body_json)}}],\"isError\":${is_err},\"status\":${op_res.status}}"
-    (200u16, encode_rpc_ok(id_raw, tool_res))
+    (200u16, encode_rpc_ok(rpc_id_raw, tool_res))
+}
+
+pub fn encode_mcp_tool_result(id_raw: str, op_res: OperationResult) -> (u16, str) {
+    format_mcp_tool_call_response(id_raw, op_res)
 }
 
 /// Parses a Streamable HTTP JSON-RPC 2.0 MCP request without touching the runtime lock,
@@ -159,7 +171,31 @@ pub fn parse_mcp_request(
     }
 }
 
-/// Handles a single Streamable HTTP JSON-RPC 2.0 MCP request body.
+/// Handles a single Streamable HTTP JSON-RPC 2.0 MCP request body, returning a staged
+/// Raft proposal/intent when `cluster.enabled` so external I/O NEVER runs before quorum commit (#1/#5).
+pub fn handle_mcp_request_staged(
+    mut rt: Runtime,
+    principal: Principal,
+    body_text: str,
+    header_idempotency_key: Option<str>,
+    now_ms: i64,
+) -> McpRequestOutcome needs { std.sys.Fs, http.Client, std.sys.Clock, std.sys.Random } {
+    match parse_mcp_request(principal.clone(), body_text, header_idempotency_key) {
+        .Immediate { status, body } => .Immediate { status, body_json: body },
+        .ToolCall { id_raw, name, args_json, idempotency_key } => {
+            let staged = execute_operation_staged(mut rt, principal, name, args_json, idempotency_key, now_ms)
+            match staged {
+                .Immediate(op_res) => {
+                    let (st, rb) = format_mcp_tool_call_response(id_raw, op_res)
+                    .Immediate { status: st, body_json: rb }
+                },
+                other => .Staged { rpc_id_raw: id_raw, staged: other },
+            }
+        },
+    }
+}
+
+/// Handles a single Streamable HTTP JSON-RPC 2.0 MCP request body (standalone & unit-test helper).
 pub fn handle_mcp_request(
     mut rt: Runtime,
     principal: Principal,
@@ -167,11 +203,23 @@ pub fn handle_mcp_request(
     header_idempotency_key: Option<str>,
     now_ms: i64,
 ) -> (u16, str) needs { std.sys.Fs, http.Client, std.sys.Clock, std.sys.Random } {
-    match parse_mcp_request(principal.clone(), body_text, header_idempotency_key) {
-        .Immediate { status, body } => (status, body),
-        .ToolCall { id_raw, name, args_json, idempotency_key } => {
-            let op_res = execute_operation(mut rt, principal, name, args_json, idempotency_key, now_ms)
-            encode_mcp_tool_result(id_raw, op_res)
+    match handle_mcp_request_staged(mut rt, principal, body_text, header_idempotency_key, now_ms) {
+        .Immediate { status, body_json } => (status, body_json),
+        .Staged { rpc_id_raw, staged } => match staged {
+            .Immediate(op_res) => format_mcp_tool_call_response(rpc_id_raw, op_res),
+            .Proposed { result, sse_events, .. } => {
+                for ev in sse_events {
+                    rt.pending_sse.push(ev.clone())
+                }
+                format_mcp_tool_call_response(rpc_id_raw, result)
+            },
+            .ExternalIntent { .. } => {
+                // Fail closed if non-staged helper is invoked on an external op in HA cluster mode (#1/#5).
+                format_mcp_tool_call_response(
+                    rpc_id_raw,
+                    err_result(503u16, "raft_commit_required", "External MCP operations must execute via staged Raft commit"),
+                )
+            },
         },
     }
 }

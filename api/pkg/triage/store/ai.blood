@@ -443,6 +443,30 @@ pub fn Store.save_ai_profile_oauth_state(
     )?
 }
 
+/// Read-only lookup of an OAuth authorization state row (used in HA cluster mode
+/// before proposing atomic Raft consumption).
+pub fn Store.get_ai_profile_oauth_state(
+    mut store: Store,
+    state: str,
+) -> Option<triage.core.AiProfileOAuthState> needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(
+        mut store.db,
+        "SELECT state, profile_id, code_verifier, redirect_uri, created_by, expires_at_ms FROM ai_profile_oauth_states WHERE state = ?",
+        [val_text(state)],
+    )?
+    if rows.is_empty() {
+        return .None
+    }
+    .Some(triage.core.AiProfileOAuthState {
+        state: col_str(rows, 0u64, 0u64)?,
+        profile_id: col_str(rows, 0u64, 1u64)?,
+        code_verifier: col_str(rows, 0u64, 2u64)?,
+        redirect_uri: col_str(rows, 0u64, 3u64)?,
+        created_by: col_str(rows, 0u64, 4u64)?,
+        expires_at_ms: col_i64_req(rows, 0u64, 5u64)?,
+    })
+}
+
 /// Atomically consumes a single-use OAuth authorization state row. Expired rows
 /// are deleted and discarded (`.None`); valid rows are returned.
 pub fn Store.consume_ai_profile_oauth_state(
@@ -754,6 +778,23 @@ pub fn Store.get_latest_ai_artifact(
         return .None
     }
     .Some(decode_ai_artifact_row(rows, 0u64)?)
+}
+
+pub fn Store.list_ai_artifacts_by_kind_status(
+    mut store: Store,
+    kind: triage.core.AiArtifactKind,
+    status: triage.core.AiArtifactStatus,
+) -> Vec<triage.core.AiArtifact> needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(
+        mut store.db,
+        "SELECT ${AI_ARTIFACT_COLS} FROM ai_artifacts WHERE kind = ? AND status = ? ORDER BY updated_at_ms ASC, id ASC",
+        [val_text(kind.as_str()), val_text(status.as_str())],
+    )?
+    let out: Vec<triage.core.AiArtifact> = []
+    for i in 0..rows.len() {
+        out.push(decode_ai_artifact_row(rows, i)?)
+    }
+    out
 }
 
 pub fn Store.list_ai_artifacts(mut store: Store, incident_id: str) -> Vec<triage.core.AiArtifact> needs { std.sys.Fs } fails { Error } {

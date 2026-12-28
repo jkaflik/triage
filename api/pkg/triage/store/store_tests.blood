@@ -655,8 +655,8 @@ test "v5 source_monitors migration, composite PK, and CRUD" {
 
         let store = Store.open(db_path)?
         defer { Store.close(move store) }
-        assert store.applied_schema_version()? == 6
-        assert CURRENT_SCHEMA_VERSION == 6
+        assert store.applied_schema_version()? == CURRENT_SCHEMA_VERSION
+        assert CURRENT_SCHEMA_VERSION >= 5
 
         let mig = query_sql(
             mut store.db,
@@ -1508,12 +1508,12 @@ test "v4 database migrates losslessly to v6 with AI tables and escalation ai_con
         {
             let s1 = Store.open(db_path)?
             defer { Store.close(move s1) }
-            assert s1.applied_schema_version()? == 6
-            assert CURRENT_SCHEMA_VERSION == 6
+            assert s1.applied_schema_version()? == 10
+            assert CURRENT_SCHEMA_VERSION == 10
 
-            let mig = query_sql(mut s1.db, "SELECT name FROM schema_migrations WHERE version = 6", [])?
+            let mig = query_sql(mut s1.db, "SELECT name FROM schema_migrations WHERE version = 10", [])?
             assert mig.len() == 1u64
-            assert col_str(mig, 0u64, 0u64)? == "v6_byo_opencode_ai"
+            assert col_str(mig, 0u64, 0u64)? == "v10_byo_opencode_ai"
 
             let ai_tables: Vec<str> = [
                 "ai_profiles",
@@ -1649,11 +1649,11 @@ test "v4 database migrates losslessly to v6 with AI tables and escalation ai_con
             assert seen_clear
         }
 
-        // Reopen to verify v6 migration idempotency and persistence
+        // Reopen to verify v10 migration idempotency and persistence
         {
             let s2 = Store.open(db_path)?
             defer { Store.close(move s2) }
-            assert s2.applied_schema_version()? == 6
+            assert s2.applied_schema_version()? == CURRENT_SCHEMA_VERSION
             let .Some(path_ai) = s2.get_escalation_path("path-ai")? else {
                 assert false
                 return
@@ -1862,11 +1862,11 @@ test "v5 database with populated source_monitors migrates losslessly to v6 with 
         {
             let s1 = Store.open(db_path)?
             defer { Store.close(move s1) }
-            assert s1.applied_schema_version()? == 6
+            assert s1.applied_schema_version()? == 10
             let m5 = query_sql(mut s1.db, "SELECT name FROM schema_migrations WHERE version = 5", [])?
-            let m6 = query_sql(mut s1.db, "SELECT name FROM schema_migrations WHERE version = 6", [])?
+            let m10 = query_sql(mut s1.db, "SELECT name FROM schema_migrations WHERE version = 10", [])?
             assert m5.len() == 1u64 && col_str(m5, 0u64, 0u64)? == "v5_source_monitors"
-            assert m6.len() == 1u64 && col_str(m6, 0u64, 0u64)? == "v6_byo_opencode_ai"
+            assert m10.len() == 1u64 && col_str(m10, 0u64, 0u64)? == "v10_byo_opencode_ai"
 
             let .Some(eu) = s1.get_source_monitor("clickhouse", "analytics-eu", "mon-shared")? else {
                 assert false
@@ -1906,10 +1906,81 @@ test "v5 database with populated source_monitors migrates losslessly to v6 with 
         {
             let s2 = Store.open(db_path)?
             defer { Store.close(move s2) }
-            assert s2.applied_schema_version()? == 6
+            assert s2.applied_schema_version()? == CURRENT_SCHEMA_VERSION
             assert s2.list_source_monitors(.Some("clickhouse"), .None)?.len() == 2u64
             assert s2.get_incident("inc-v5")? is .Some(_)
             assert s2.get_ai_profile("prof-v6")? is .Some(_)
+        }
+    }
+}
+
+test "pre-merge v6_byo_opencode_ai database upgrades losslessly to v10 with Raft tables" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-store-premerge-v6-ai-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("premerge.db")?
+
+        // Create a populated database, then reshape it to match a pre-merge v6_byo_opencode_ai DB
+        // (AI tables + data present, Raft v6..v9 tables absent, schema_migrations max version = 6).
+        {
+            let s0 = Store.open(db_path)?
+            defer { Store.close(move s0) }
+            s0.upsert_ai_profile(triage.core.AiProfile {
+                id: "prof-premerge",
+                name: "Existing BYO OpenCode",
+                is_default: true,
+                enabled: true,
+                base_url: "https://opencode.example.com",
+                default_agent: "sre-triage",
+                default_model: "anthropic/claude-sonnet-4",
+                created_at_ms: 1_000,
+                updated_at_ms: 1_000,
+            })?
+            s0.upsert_escalation_path(triage.core.EscalationPath {
+                id: "path-premerge",
+                name: "Premerge AI Path",
+                description: "",
+                steps: [],
+                ai_config: .Some(triage.core.EscalationAiConfig {
+                    enabled: true,
+                    auto_investigate: true,
+                    ai_profile_id: .Some("prof-premerge"),
+                }),
+            }, 1_000)?
+        }
+        {
+            let db = bsqlite.Database.open_rw(db_path)?
+            defer { bsqlite.Database.close(move db) }
+            let _ = db.exec("DROP TABLE IF EXISTS local_effect_fences")?
+            let _ = db.exec("DROP TABLE IF EXISTS effect_ledger")?
+            let _ = db.exec("DROP TABLE IF EXISTS effect_fences")?
+            let _ = db.exec("DROP TABLE IF EXISTS minority_emergency_log")?
+            let _ = db.exec("DROP TABLE IF EXISTS raft_snapshots")?
+            let _ = db.exec("DROP TABLE IF EXISTS raft_log")?
+            let _ = db.exec("DROP TABLE IF EXISTS raft_meta")?
+            let _ = db.exec("DELETE FROM schema_migrations WHERE version >= 6")?
+            let _ = db.exec("INSERT INTO schema_migrations (version, name, applied_at_ms) VALUES (6, 'v6_byo_opencode_ai', 0)")?
+        }
+
+        // Reopen: must upgrade cleanly to v10 with all Raft tables AND all pre-existing AI data intact!
+        {
+            let s1 = Store.open(db_path)?
+            defer { Store.close(move s1) }
+            assert s1.applied_schema_version()? == CURRENT_SCHEMA_VERSION
+            let m6 = query_sql(mut s1.db, "SELECT name FROM schema_migrations WHERE version = 6", [])?
+            let m9 = query_sql(mut s1.db, "SELECT name FROM schema_migrations WHERE version = 9", [])?
+            let m10 = query_sql(mut s1.db, "SELECT name FROM schema_migrations WHERE version = 10", [])?
+            assert m6.len() == 1u64 && col_str(m6, 0u64, 0u64)? == "v6_raft_ha"
+            assert m9.len() == 1u64 && col_str(m9, 0u64, 0u64)? == "v9_local_effect_fences"
+            assert m10.len() == 1u64 && col_str(m10, 0u64, 0u64)? == "v10_byo_opencode_ai"
+
+            let _ = s1.load_raft_meta()?
+            let .Some(prof) = s1.get_ai_profile("prof-premerge")? else { assert false; return }
+            assert prof.name == "Existing BYO OpenCode"
+            assert prof.default_model == "anthropic/claude-sonnet-4"
+            let .Some(path) = s1.get_escalation_path("path-premerge")? else { assert false; return }
+            let .Some(ai_cfg) = path.ai_config else { assert false; return }
+            assert ai_cfg.enabled && ai_cfg.ai_profile_id == .Some("prof-premerge")
         }
     }
 }

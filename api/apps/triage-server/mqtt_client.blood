@@ -65,16 +65,17 @@ priv fn push_mqtt_str(mut out: std.bytes.Bytes, s: str) {
     out.push_str(s)
 }
 
-pub fn encode_mqtt_connect(
+pub fn encode_mqtt_connect_with_session(
     client_id: str,
     keep_alive_sec: u16,
     username: Option<str>,
     password: Option<str>,
+    clean_session: bool,
 ) -> Vec<u8> {
     let body = std.bytes.Bytes.new()
     push_mqtt_str(mut body, "MQTT")
     body.push_byte(4u8) // Protocol level 4 = MQTT 3.1.1
-    let flags: u8 = 0x02u8 // Clean Session
+    let flags: u8 = if clean_session { 0x02u8 } else { 0x00u8 }
     if username is .Some(_) {
         flags = flags | 0x80u8
     }
@@ -96,6 +97,15 @@ pub fn encode_mqtt_connect(
     push_remaining_len(mut pkt, body.len())
     pkt.push_bytes(body.view_of())
     std.bytes.Bytes.into_vec(move pkt)
+}
+
+pub fn encode_mqtt_connect(
+    client_id: str,
+    keep_alive_sec: u16,
+    username: Option<str>,
+    password: Option<str>,
+) -> Vec<u8> {
+    encode_mqtt_connect_with_session(client_id, keep_alive_sec, username, password, true)
 }
 
 pub fn encode_mqtt_subscribe(packet_id: u16, topic_filter: str, qos: u8) -> Vec<u8> {
@@ -371,6 +381,7 @@ pub fn resolve_mqtt_client_config(
         topic_prefix: prefix.clone(),
         client_id: client_id.clone(),
         keep_alive_sec: rt_cfg.mqtt.keep_alive_sec,
+        clean_session: !rt_cfg.cluster.enabled,
     }
 }
 
@@ -395,14 +406,28 @@ priv fn persist_frigate_profile_state(
         updated_at_ms: now_ms,
         fail_safe_armed: true,
     }
+    let rec = triage.store.SourceStateRecord {
+        source_type: "frigate",
+        source_id: "default",
+        state_key: "alarm_panel",
+        state_json: std.json.encode(cache.clone()),
+        updated_at_ms: now_ms,
+    }
+    // #8: In HA cluster mode, replicate Frigate profile/alarm state via Raft rather than mutating local SQLite!
+    if rt.config.cluster.enabled {
+        if !rt.can_accept_mutations() {
+            return (false, cache)
+        }
+        let proposed = rt.propose_raft_plan_tracked(triage.store.TxnPlan {
+            kind: "mqtt_source_state",
+            source_state: .Some(rec),
+            replicated_now_ms: now_ms,
+            ..triage.store.TxnPlan {}
+        }, now_ms).is_some()
+        return (proposed, cache)
+    }
     let saved = try {
-        rt.store.upsert_source_state(triage.store.SourceStateRecord {
-            source_type: "frigate",
-            source_id: "default",
-            state_key: "alarm_panel",
-            state_json: std.json.encode(cache.clone()),
-            updated_at_ms: now_ms,
-        })?
+        rt.store.upsert_source_state(rec)?
         true
     } catch {
         triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => false,
@@ -535,9 +560,29 @@ pub fn handle_mqtt_wire_frame(
                         .None => .None,
                     }
                     if normalize_frigate_event(fev, fcfg, alarm_cache, "default", now_ms) is .Some(sig) {
+                        // #8: NEVER call synchronous `run_due_escalations` under Mutex<Runtime> (blocks HTTP reactor & Raft!).
+                        // In cluster mode, stage & propose via Raft without emitting premature SSE;
+                        // TriageTicker's off-reactor BgIoQueue plans & executes escalations after Raft commit.
+                        if rt.config.cluster.enabled {
+                            if !rt.can_accept_mutations() {
+                                return (false, [])
+                            }
+                            let staged: Option<(IngestOutcome, Option<triage.store.TxnPlan>, Vec<LiveEvent>)> = try {
+                                Option.Some(rt.stage_signal_for_raft(sig, now_ms, false, 1u32)?)
+                            } catch {
+                                triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => .None,
+                            }
+                            let ok = match staged {
+                                .Some((_, .Some(plan), _)) => rt.propose_raft_plan_tracked(plan, now_ms).is_some(),
+                                .Some((_, .None, _)) => true,
+                                .None => false,
+                            }
+                            // Only emit QoS1 PUBACK once durable or when standalone; in cluster mode
+                            // defer PUBACK if proposal failed so broker redelivers.
+                            return (ok, if ok { ack } else { [] })
+                        }
                         let persisted = try {
                             let _ = rt.ingest_signal(sig, now_ms, false, 1u32)?
-                            let _ = rt.run_due_escalations(now_ms)?
                             true
                         } catch {
                             triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => false,
@@ -586,14 +631,26 @@ pub fn refresh_live_profile_heartbeat(mut rt: Runtime, now_ms: i64) needs { std.
         updated_at_ms: now_ms,
         ..cache
     }
+    let rec = triage.store.SourceStateRecord {
+        source_type: "frigate",
+        source_id: "default",
+        state_key: "alarm_panel",
+        state_json: std.json.encode(refreshed),
+        updated_at_ms: now_ms,
+    }
+    if rt.config.cluster.enabled {
+        if rt.can_accept_mutations() {
+            let _ = rt.propose_raft_plan_tracked(triage.store.TxnPlan {
+                kind: "mqtt_source_state_heartbeat",
+                source_state: .Some(rec),
+                replicated_now_ms: now_ms,
+                ..triage.store.TxnPlan {}
+            }, now_ms)
+        }
+        return
+    }
     let _ = try {
-        rt.store.upsert_source_state(triage.store.SourceStateRecord {
-            source_type: "frigate",
-            source_id: "default",
-            state_key: "alarm_panel",
-            state_json: std.json.encode(refreshed),
-            updated_at_ms: now_ms,
-        })?
+        rt.store.upsert_source_state(rec)?
         true
     } catch {
         triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => false,
@@ -669,6 +726,7 @@ pub struct MqttClientConfig {
     pub topic_prefix: str = "",
     pub client_id: str = "triage-server",
     pub keep_alive_sec: u16 = 30u16,
+    pub clean_session: bool = true,
     pub config_gen: u64 = 0u64,
 }
 
@@ -962,7 +1020,7 @@ pub fn run_mqtt_session_once(
     } else {
         .None
     }
-    let connect_pkt = encode_mqtt_connect(client_id, keep_alive, user_opt, pass_opt)
+    let connect_pkt = encode_mqtt_connect_with_session(client_id, keep_alive, user_opt, pass_opt, cfg.clean_session)
     if !mqtt_send_all(fd, connect_pkt, cancel) {
         return false
     }

@@ -3,7 +3,7 @@ namespace triage.store
 priv fn run_migrations(mut store: Store) needs { std.sys.Fs } fails { Error } {
     exec_sql(mut store.db, "PRAGMA journal_mode = WAL")?
     exec_sql(mut store.db, "PRAGMA foreign_keys = ON")?
-    exec_sql(mut store.db, "PRAGMA synchronous = NORMAL")?
+    exec_sql(mut store.db, "PRAGMA synchronous = FULL")?
 
     exec_sql(
         mut store.db,
@@ -11,6 +11,46 @@ priv fn run_migrations(mut store: Store) needs { std.sys.Fs } fails { Error } {
     )?
 
     let current = store.applied_schema_version()?
+    if current > CURRENT_SCHEMA_VERSION {
+        fail Error.Db("database schema version ${current} is newer than supported version ${CURRENT_SCHEMA_VERSION}")
+    }
+    if current >= 5 {
+        let v5_rows = query_sql(
+            mut store.db,
+            "SELECT name FROM schema_migrations WHERE version = 5",
+            [],
+        )?
+        let is_legacy_ha_v5 = !v5_rows.is_empty() && col_str(v5_rows, 0u64, 0u64)? == "v5_raft_ha"
+        let has_monitors_tbl = !query_sql(
+            mut store.db,
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'source_monitors'",
+            [],
+        )?.is_empty()
+        if is_legacy_ha_v5 || !has_monitors_tbl {
+            fail Error.Db("pre-rebase HA database detected (schema v5 missing source_monitors); reset or recreate database before upgrading to schema v${CURRENT_SCHEMA_VERSION}")
+        }
+    }
+    if current == 6 {
+        let v6_rows = query_sql(
+            mut store.db,
+            "SELECT name FROM schema_migrations WHERE version = 6",
+            [],
+        )?
+        let is_legacy_byo_v6 = !v6_rows.is_empty() && col_str(v6_rows, 0u64, 0u64)? == "v6_byo_opencode_ai"
+        if is_legacy_byo_v6 {
+            apply_v6(mut store.db)?
+            let _ = exec_params(
+                mut store.db,
+                "UPDATE schema_migrations SET name = 'v6_raft_ha' WHERE version = 6",
+                [],
+            )?
+            apply_v7(mut store.db)?
+            apply_v8(mut store.db)?
+            apply_v9(mut store.db)?
+            apply_v10(mut store.db)?
+            return
+        }
+    }
     if current < 1 {
         apply_v1(mut store.db)?
     }
@@ -28,6 +68,151 @@ priv fn run_migrations(mut store: Store) needs { std.sys.Fs } fails { Error } {
     }
     if current < 6 {
         apply_v6(mut store.db)?
+    }
+    if current < 7 {
+        apply_v7(mut store.db)?
+    }
+    if current < 8 {
+        apply_v8(mut store.db)?
+    }
+    if current < 9 {
+        apply_v9(mut store.db)?
+    }
+    if current < 10 {
+        apply_v10(mut store.db)?
+    }
+}
+
+priv fn apply_v9(mut db: bsqlite.Database) needs { std.sys.Fs } fails { Error } {
+    try {
+        db.transaction_immediate { mut tx =>
+            let _ = tx.exec("CREATE TABLE IF NOT EXISTS local_effect_fences (
+                scope TEXT PRIMARY KEY,
+                max_term INTEGER NOT NULL DEFAULT 0,
+                max_epoch INTEGER NOT NULL DEFAULT 0,
+                updated_at_ms INTEGER NOT NULL
+            )")?
+            let _ = tx.exec_params(
+                "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at_ms) VALUES (?, ?, ?)",
+                [val_i64(9), val_text("v9_local_effect_fences"), val_i64(0)],
+            )?
+        }?
+    } catch {
+        e => fail Error.Db(bsqlite.error_text(e)),
+    }
+}
+
+priv fn apply_v8(mut db: bsqlite.Database) needs { std.sys.Fs } fails { Error } {
+    let has_ledger_gen = table_has_column(mut db, "effect_ledger", "reservation_gen")?
+    let has_ledger_canonical = table_has_column(mut db, "effect_ledger", "canonical")?
+    let has_fences_canonical = table_has_column(mut db, "effect_fences", "canonical")?
+    try {
+        db.transaction_immediate { mut tx =>
+            if !has_ledger_gen {
+                let _ = tx.exec("ALTER TABLE effect_ledger ADD COLUMN reservation_gen INTEGER NOT NULL DEFAULT 0")?
+            }
+            if !has_ledger_canonical {
+                let _ = tx.exec("ALTER TABLE effect_ledger ADD COLUMN canonical INTEGER NOT NULL DEFAULT 1")?
+            }
+            if !has_fences_canonical {
+                let _ = tx.exec("ALTER TABLE effect_fences ADD COLUMN canonical INTEGER NOT NULL DEFAULT 1")?
+            }
+            let _ = tx.exec_params(
+                "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at_ms) VALUES (?, ?, ?)",
+                [val_i64(8), val_text("v8_effect_canonical_and_gen"), val_i64(0)],
+            )?
+        }?
+    } catch {
+        e => fail Error.Db(bsqlite.error_text(e)),
+    }
+}
+
+priv fn apply_v7(mut db: bsqlite.Database) needs { std.sys.Fs } fails { Error } {
+    let has_meta_fence_epoch = table_has_column(mut db, "raft_meta", "fence_epoch")?
+    let has_ledger_expires = table_has_column(mut db, "effect_ledger", "in_flight_expires_at_ms")?
+    let has_minority_origin = table_has_column(mut db, "minority_emergency_log", "origin_node_id")?
+    try {
+        db.transaction_immediate { mut tx =>
+            if !has_meta_fence_epoch {
+                let _ = tx.exec("ALTER TABLE raft_meta ADD COLUMN fence_epoch INTEGER NOT NULL DEFAULT 0")?
+            }
+            if !has_ledger_expires {
+                let _ = tx.exec("ALTER TABLE effect_ledger ADD COLUMN in_flight_expires_at_ms INTEGER NOT NULL DEFAULT 0")?
+            }
+            if !has_minority_origin {
+                let _ = tx.exec("ALTER TABLE minority_emergency_log ADD COLUMN origin_node_id INTEGER NOT NULL DEFAULT 0")?
+            }
+            let _ = tx.exec_params(
+                "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at_ms) VALUES (?, ?, ?)",
+                [val_i64(7), val_text("v7_raft_hardening"), val_i64(0)],
+            )?
+        }?
+    } catch {
+        e => fail Error.Db(bsqlite.error_text(e)),
+    }
+}
+
+priv fn apply_v6(mut db: bsqlite.Database) needs { std.sys.Fs } fails { Error } {
+    try {
+        db.transaction_immediate { mut tx =>
+            let _ = tx.exec("CREATE TABLE IF NOT EXISTS raft_meta (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                current_term INTEGER NOT NULL DEFAULT 0,
+                voted_for INTEGER,
+                snapshot_index INTEGER NOT NULL DEFAULT 0,
+                snapshot_term INTEGER NOT NULL DEFAULT 0,
+                applied_index INTEGER NOT NULL DEFAULT 0,
+                state_hash TEXT NOT NULL DEFAULT ''
+            )")?
+            let _ = tx.exec("CREATE TABLE IF NOT EXISTS raft_log (
+                idx INTEGER PRIMARY KEY,
+                term INTEGER NOT NULL,
+                kind TEXT NOT NULL,
+                payload_json TEXT NOT NULL
+            )")?
+            let _ = tx.exec("CREATE TABLE IF NOT EXISTS raft_snapshots (
+                idx INTEGER PRIMARY KEY,
+                term INTEGER NOT NULL,
+                state_hash TEXT NOT NULL,
+                data_json TEXT NOT NULL,
+                created_at_ms INTEGER NOT NULL
+            )")?
+            let _ = tx.exec("CREATE TABLE IF NOT EXISTS minority_emergency_log (
+                id TEXT PRIMARY KEY,
+                incident_id TEXT NOT NULL,
+                source_type TEXT NOT NULL,
+                correlation_key TEXT NOT NULL,
+                severity TEXT NOT NULL,
+                title TEXT NOT NULL,
+                dispatched_channels_json TEXT NOT NULL,
+                created_at_ms INTEGER NOT NULL,
+                reconciled INTEGER NOT NULL DEFAULT 0
+            )")?
+            let _ = tx.exec("CREATE INDEX IF NOT EXISTS idx_minority_emergency_corr ON minority_emergency_log(source_type, correlation_key, created_at_ms)")?
+            let _ = tx.exec("CREATE TABLE IF NOT EXISTS effect_fences (
+                ns TEXT NOT NULL,
+                incident_id TEXT NOT NULL,
+                max_term INTEGER NOT NULL DEFAULT 0,
+                max_epoch INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (ns, incident_id)
+            )")?
+            let _ = tx.exec("CREATE TABLE IF NOT EXISTS effect_ledger (
+                idempotency_key TEXT PRIMARY KEY,
+                ns TEXT NOT NULL,
+                incident_id TEXT NOT NULL,
+                term INTEGER NOT NULL,
+                epoch INTEGER NOT NULL,
+                state TEXT NOT NULL,
+                response_json TEXT NOT NULL,
+                updated_at_ms INTEGER NOT NULL
+            )")?
+            let _ = tx.exec_params(
+                "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at_ms) VALUES (?, ?, ?)",
+                [val_i64(6), val_text("v6_raft_ha"), val_i64(0)],
+            )?
+        }?
+    } catch {
+        e => fail Error.Db(bsqlite.error_text(e)),
     }
 }
 
@@ -62,7 +247,7 @@ priv fn apply_v5(mut db: bsqlite.Database) needs { std.sys.Fs } fails { Error } 
     }
 }
 
-priv fn apply_v6(mut db: bsqlite.Database) needs { std.sys.Fs } fails { Error } {
+priv fn apply_v10(mut db: bsqlite.Database) needs { std.sys.Fs } fails { Error } {
     let has_ai_config_col = table_has_column(mut db, "escalation_paths", "ai_config_json")?
     try {
         db.transaction_immediate { mut tx =>
@@ -155,7 +340,7 @@ priv fn apply_v6(mut db: bsqlite.Database) needs { std.sys.Fs } fails { Error } 
             let _ = tx.exec("CREATE INDEX IF NOT EXISTS idx_ai_pending_approvals_inc ON ai_pending_approvals(incident_id, status, created_at_ms DESC)")?
             let _ = tx.exec_params(
                 "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at_ms) VALUES (?, ?, ?)",
-                [val_i64(6), val_text("v6_byo_opencode_ai"), val_i64(0)],
+                [val_i64(10), val_text("v10_byo_opencode_ai"), val_i64(0)],
             )?
         }?
     } catch {

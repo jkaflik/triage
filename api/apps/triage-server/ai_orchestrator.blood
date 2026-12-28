@@ -213,6 +213,8 @@ pub struct AiOAuthCallbackPrep {
     pub profile: triage.core.AiProfile,
     pub oauth_state: triage.core.AiProfileOAuthState,
     pub allowed_ai_hosts: Vec<str> = [],
+    pub origin_raft_term: u64 = 0u64,
+    pub origin_raft_epoch: u64 = 0u64,
 }
 
 @derive(Eq, Show)
@@ -478,6 +480,92 @@ priv fn aio_try_set_auth_status(
     }
 }
 
+/// Stages an AI profile auth_status update for Raft commit in cluster mode, or persists
+/// immediately in standalone mode (zero pre-apply local SQLite writes under HA Raft).
+priv fn aio_stage_or_set_auth_status(
+    mut rt: Runtime,
+    profile: triage.core.AiProfile,
+    status: triage.core.AiAuthStatus,
+    now_ms: i64,
+) needs { std.sys.Fs } {
+    rt.ai_commit_profile_mutated = true
+    if rt.ai_commit_profile_expected_gen is .None {
+        rt.ai_commit_profile_expected_gen = .Some(profile.credential_generation)
+    }
+    if rt.config.cluster.enabled {
+        let base = rt.ai_commit_profile_staged.clone() ?? profile.clone()
+        rt.ai_commit_profile_staged = .Some(triage.core.AiProfile {
+            auth_status: status,
+            updated_at_ms: now_ms,
+            ..base
+        })
+    } else {
+        aio_try_set_auth_status(mut rt.store, profile.id.clone(), status, now_ms)
+    }
+}
+
+priv fn aio_stage_or_upsert_oauth_token(
+    mut rt: Runtime,
+    profile: triage.core.AiProfile,
+    tok: triage.core.AiProfileOAuthToken,
+) -> bool needs { std.sys.Fs } {
+    rt.ai_commit_profile_mutated = true
+    if rt.ai_commit_profile_expected_gen is .None {
+        rt.ai_commit_profile_expected_gen = .Some(profile.credential_generation)
+    }
+    if rt.config.cluster.enabled {
+        rt.ai_commit_oauth_token_staged = .Some(tok.clone())
+        true
+    } else {
+        try {
+            rt.store.upsert_ai_profile_oauth_token(tok)?;
+            true
+        } catch {
+            triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => false,
+        }
+    }
+}
+
+priv fn aio_stage_or_upsert_session(mut rt: Runtime, s: triage.core.IncidentAiSession) -> bool needs { std.sys.Fs } {
+    rt.ai_commit_incident_mutated = true
+    if !s.incident_id.trim().is_empty() {
+        rt.ai_commit_incident_id = s.incident_id.clone()
+    }
+    if rt.config.cluster.enabled {
+        rt.ai_commit_session_staged = .Some(s.clone())
+        rt.ai_commit_session_delete = false
+        true
+    } else {
+        aio_try_upsert_session(mut rt.store, s)
+    }
+}
+
+priv fn aio_stage_or_upsert_artifact(mut rt: Runtime, a: triage.core.AiArtifact) -> bool needs { std.sys.Fs } {
+    rt.ai_commit_incident_mutated = true
+    if !a.incident_id.trim().is_empty() {
+        rt.ai_commit_incident_id = a.incident_id.clone()
+    }
+    rt.ai_commit_artifacts.push(a.clone())
+    if rt.config.cluster.enabled {
+        true
+    } else {
+        aio_try_upsert_artifact(mut rt.store, a)
+    }
+}
+
+priv fn aio_stage_or_upsert_approval(mut rt: Runtime, a: triage.core.AiPendingApproval) -> bool needs { std.sys.Fs } {
+    rt.ai_commit_incident_mutated = true
+    if !a.incident_id.trim().is_empty() {
+        rt.ai_commit_incident_id = a.incident_id.clone()
+    }
+    rt.ai_commit_approvals.push(a.clone())
+    if rt.config.cluster.enabled {
+        true
+    } else {
+        aio_try_upsert_approval(mut rt.store, a)
+    }
+}
+
 priv fn aio_try_upsert_profile(mut store: triage.store.Store, p: triage.core.AiProfile) -> bool needs { std.sys.Fs } {
     try { store.upsert_ai_profile(p)?; true } catch {
         triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => false,
@@ -526,6 +614,39 @@ priv fn aio_list_approvals(
     try { store.list_ai_pending_approvals(incident_id, status_filter)? } catch {
         triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => [],
     }
+}
+
+priv fn aio_list_approvals_with_staged(
+    mut rt: Runtime,
+    incident_id: str,
+    status_filter: Option<triage.core.AiApprovalStatus>,
+) -> Vec<triage.core.AiPendingApproval> needs { std.sys.Fs } {
+    let base = aio_list_approvals(mut rt.store, incident_id, .None)
+    let merged: Vec<triage.core.AiPendingApproval> = []
+    let seen: Set<str> = Set.new()
+    for item in base {
+        let chosen = item.clone()
+        for staged in rt.ai_commit_approvals {
+            if staged.id == item.id {
+                chosen = staged.clone()
+            }
+        }
+        seen.insert(item.id.clone())
+        merged.push(chosen)
+    }
+    for staged in rt.ai_commit_approvals {
+        if !seen.contains(staged.id.clone()) {
+            merged.push(staged.clone())
+        }
+    }
+    let out: Vec<triage.core.AiPendingApproval> = []
+    for item in merged {
+        match status_filter {
+            .Some(st) => if item.status == st { out.push(item.clone()) },
+            .None => out.push(item.clone()),
+        }
+    }
+    out
 }
 
 priv fn aio_list_timeline(mut store: triage.store.Store, incident_id: str) -> Vec<triage.core.IncidentEvent> needs { std.sys.Fs } {
@@ -582,8 +703,14 @@ priv fn aio_emit_timeline_event(
         payload_json: payload_json.clone(),
         created_at_ms: now_ms,
     }
-    let _ = try { rt.store.append_incident_event(ev)?; true } catch {
-        triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => false,
+    if !incident_id.trim().is_empty() {
+        rt.ai_commit_incident_id = incident_id.clone()
+    }
+    rt.ai_commit_events.push(ev.clone())
+    if !rt.config.cluster.enabled {
+        let _ = try { rt.store.append_incident_event(ev)?; true } catch {
+            triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => false,
+        }
     }
 }
 
@@ -1409,6 +1536,15 @@ pub fn ai_profile_needs_oauth_reset(
         || existing.oauth_config != next.oauth_config
 }
 
+pub fn ai_profile_snapshot_valid(mut rt: Runtime, snapshot: triage.core.AiProfile) -> bool needs { std.sys.Fs } {
+    match aio_try_load_profile(mut rt.store, snapshot.id.clone()) {
+        .Some(cur) => cur.enabled
+            && aio_profile_matches_snapshot(cur.clone(), snapshot.clone())
+            && cur.oauth_config == snapshot.oauth_config,
+        .None => false,
+    }
+}
+
 priv fn aio_profile_matches_snapshot(
     current: triage.core.AiProfile,
     snapshot: triage.core.AiProfile,
@@ -1555,9 +1691,10 @@ pub fn ai_start_profile_oauth(
         created_by: actor.trim().clone(),
         expires_at_ms: now_ms + 600_000,
     }
-    try { rt.store.save_ai_profile_oauth_state(st)? } catch {
+    try { rt.store.save_ai_profile_oauth_state(st.clone())? } catch {
         triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => fail .Message("failed to save OAuth authorization state"),
     }
+    rt.replicate_ai_oauth_state_saved(st, now_ms)
     AiOAuthStartResult {
         authorize_url,
         state,
@@ -1578,21 +1715,63 @@ pub fn ai_oauth_callback_reason(message: str) -> str {
 
 /// Step 1 of the OAuth callback (fast DB-only): atomically consume the single-use state
 /// and snapshot the profile. Must be called BEFORE reflecting any provider error query param.
+/// In HA Raft mode, validates the state read-only and stages atomic Raft consumption with
+/// `ai_profile_oauth_state_require_present: true` so local SQLite is never mutated before apply.
 pub fn ai_prepare_profile_oauth_callback(
     mut rt: Runtime,
     profile_id: str,
     state: str,
     now_ms: i64,
 ) -> AiOAuthCallbackPrep needs { std.sys.Fs } fails { AiOrchestratorError } {
+    rt.reset_ai_commit_trackers()
+    if rt.config.cluster.enabled && !rt.can_accept_mutations() {
+        fail .Message("Cluster has no active Raft leader")
+    }
     let clean_state = state.trim()
     if clean_state.is_empty() {
         fail .Message("OAuth authorization state is invalid or expired")
     }
-    let consumed = try { rt.store.consume_ai_profile_oauth_state(clean_state, now_ms)? } catch {
-        triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => fail .Message("failed to consume OAuth authorization state"),
-    }
-    let .Some(st) = consumed else {
-        fail .Message("OAuth authorization state is invalid or expired")
+    let (origin_raft_term, origin_raft_epoch) = rt.raft_term_epoch()
+    let st: triage.core.AiProfileOAuthState = if rt.config.cluster.enabled {
+        let peeked = try { rt.store.get_ai_profile_oauth_state(clean_state.clone())? } catch {
+            triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => fail .Message("failed to load OAuth authorization state"),
+        }
+        let .Some(found) = peeked else {
+            fail .Message("OAuth authorization state is invalid or expired")
+        }
+        if found.expires_at_ms <= now_ms {
+            fail .Message("OAuth authorization state is invalid or expired")
+        }
+        if found.profile_id != profile_id.trim() {
+            fail .Message("OAuth authorization state does not match this profile")
+        }
+        let profile = aio_load_profile(mut rt.store, profile_id.clone())?
+        if profile.auth_mode != .OAuth2AuthCode {
+            fail .Message("OAuth authorization code flow is not enabled for this profile")
+        }
+        let host_err = validate_ai_profile_allowed_hosts(profile.clone(), rt.config.ai_allowed_hosts.clone())
+        if !host_err.is_empty() {
+            fail .Message(host_err)
+        }
+        let prop = rt.replicate_ai_oauth_state_consumed(clean_state.clone(), true, now_ms)
+        if prop is .None {
+            fail .Message("Cluster has no active Raft leader")
+        }
+        return AiOAuthCallbackPrep {
+            profile,
+            oauth_state: found,
+            allowed_ai_hosts: rt.config.ai_allowed_hosts.clone(),
+            origin_raft_term,
+            origin_raft_epoch,
+        }
+    } else {
+        let consumed = try { rt.store.consume_ai_profile_oauth_state(clean_state, now_ms)? } catch {
+            triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => fail .Message("failed to consume OAuth authorization state"),
+        }
+        let .Some(found) = consumed else {
+            fail .Message("OAuth authorization state is invalid or expired")
+        }
+        found
     }
     if st.profile_id != profile_id.trim() {
         fail .Message("OAuth authorization state does not match this profile")
@@ -1609,6 +1788,8 @@ pub fn ai_prepare_profile_oauth_callback(
         profile,
         oauth_state: st,
         allowed_ai_hosts: rt.config.ai_allowed_hosts.clone(),
+        origin_raft_term,
+        origin_raft_epoch,
     }
 }
 
@@ -1657,12 +1838,39 @@ pub fn ai_commit_profile_oauth_callback(
     execution: AiOAuthCallbackExecution,
     now_ms: i64,
 ) -> AiProfileView needs { std.sys.Fs } fails { AiOrchestratorError } {
+    if !rt.ai_raft_fence_matches(prep.origin_raft_term, prep.origin_raft_epoch) {
+        fail .Message("Cluster leadership changed during OAuth callback")
+    }
     let current = aio_load_profile(mut rt.store, prep.profile.id.clone())?
     if !aio_profile_matches_snapshot(current.clone(), prep.profile.clone())
         || current.auth_mode != .OAuth2AuthCode
         || current.oauth_config != prep.profile.oauth_config
     {
         fail .Message("AI profile configuration changed during OAuth callback")
+    }
+    if rt.config.cluster.enabled {
+        let updated = triage.core.AiProfile {
+            auth_status: .Ready,
+            credential_generation: current.credential_generation + 1,
+            updated_at_ms: now_ms,
+            ..current.clone()
+        }
+        let plan = triage.store.TxnPlan {
+            kind: "ai_oauth_callback_commit",
+            ai_profile: .Some(updated.clone()),
+            ai_profile_require_exists_id: .Some(current.id.clone()),
+            ai_profile_expected_generation: .Some(current.credential_generation),
+            ai_profile_invalidate_sessions: true,
+            ai_profile_oauth_token: .Some(execution.token.clone()),
+            replicated_now_ms: now_ms,
+            ..triage.store.TxnPlan {}
+        }
+        let tracked = rt.propose_raft_plan_tracked(plan, now_ms)
+        if tracked is .None {
+            fail .Message("Cluster has no active Raft leader")
+        }
+        rt.ai_last_raft_proposal = tracked
+        return sanitize_ai_profile(updated, true)
     }
     try { rt.store.upsert_ai_profile_oauth_token(execution.token.clone())? } catch {
         triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => fail .Message("failed to persist OAuth token"),
@@ -2118,6 +2326,8 @@ pub struct AutoBriefJob {
     pub is_automated: bool = true,
     pub now_ms: i64 = 0,
     pub allowed_ai_hosts: Vec<str> = [],
+    pub origin_raft_term: u64 = 0u64,
+    pub origin_raft_epoch: u64 = 0u64,
 }
 
 @derive(Eq, Show)
@@ -2494,12 +2704,10 @@ priv fn aio_apply_auth_updates(
         }
     }
     if token_update is .Some(tok) {
-        let _ = try { rt.store.upsert_ai_profile_oauth_token(tok)?; true } catch {
-            triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => false,
-        }
+        let _ = aio_stage_or_upsert_oauth_token(mut rt, current.clone(), tok)
     }
     if status_update is .Some(status) {
-        aio_try_set_auth_status(mut rt.store, profile_snapshot.id.clone(), status, now_ms)
+        aio_stage_or_set_auth_status(mut rt, current.clone(), status, now_ms)
     }
 }
 
@@ -2509,7 +2717,7 @@ priv fn aio_apply_prompt_session(
     now_ms: i64,
 ) needs { std.sys.Fs } {
     if outcome.session is .Some(session) {
-        let _ = aio_try_upsert_session(mut rt.store, session.clone())
+        let _ = aio_stage_or_upsert_session(mut rt, session.clone())
         if session.status == .Error {
             aio_sse_session_status(mut rt, session.incident_id.clone(), session, now_ms)
         }
@@ -2521,8 +2729,13 @@ priv fn aio_expire_old_approvals(
     incident_id: str,
     now_ms: i64,
 ) needs { std.sys.Fs } {
-    let _ = try { rt.store.expire_pending_approvals_for_incident(incident_id, now_ms)?; true } catch {
-        triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => false,
+    rt.ai_commit_incident_mutated = true
+    rt.ai_commit_incident_id = incident_id.clone()
+    rt.ai_commit_approvals_expired_incident = .Some(incident_id.clone())
+    if !rt.config.cluster.enabled {
+        let _ = try { rt.store.expire_pending_approvals_for_incident(incident_id, now_ms)?; true } catch {
+            triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => false,
+        }
     }
 }
 
@@ -2532,6 +2745,20 @@ priv fn aio_expire_other_session_approvals(
     keep_opencode_session_id: str,
     now_ms: i64,
 ) needs { std.sys.Fs } {
+    if rt.config.cluster.enabled {
+        let pending = aio_list_approvals(mut rt.store, incident_id.clone(), .Some(.Pending))
+        for ap in pending {
+            if ap.opencode_session_id != keep_opencode_session_id {
+                let expired = triage.core.AiPendingApproval {
+                    status: .Expired,
+                    updated_at_ms: now_ms,
+                    ..ap.clone()
+                }
+                let _ = aio_stage_or_upsert_approval(mut rt, expired)
+            }
+        }
+        return
+    }
     let _ = try { rt.store.expire_pending_approvals_except_session(incident_id, keep_opencode_session_id, now_ms)?; true } catch {
         triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => false,
     }
@@ -2720,6 +2947,20 @@ pub fn aio_prepare_next_auto_brief(mut rt: Runtime, now_ms: i64) -> Option<AutoB
     let .Some(eff) = resolve_incident_ai_for_auto(mut rt, inc.clone()) else {
         return .None
     }
+    let existing_brief = aio_try_latest_artifact(mut rt.store, inc.id.clone(), .Brief)
+    if existing_brief is .Some(prev_brief) {
+        let is_stale_running = prev_brief.status == .Running
+            && ((now_ms - prev_brief.updated_at_ms) >= 600_000 || rt.ai_briefs_in_flight == 0u64)
+        if !is_stale_running {
+            if prev_brief.status == .Running
+                && !rt.pending_auto_briefs.contains(inc.id.clone())
+                && rt.pending_auto_briefs.len() < 64u64
+            {
+                rt.pending_auto_briefs.push(inc.id.clone())
+            }
+            return .None
+        }
+    }
     let timeline = aio_list_timeline(mut rt.store, inc.id.clone())
     let task = "Produce a concise incident brief in Markdown with sections: Summary, Impact, Likely Cause, Evidence, and Recommended Next Steps. Ground every statement in the provided incident context. This is advisory only: do not modify infrastructure or trigger external actions."
     let prompt_text = build_incident_context_prompt(inc.clone(), timeline.clone(), eff.clone(), task)
@@ -2732,6 +2973,11 @@ pub fn aio_prepare_next_auto_brief(mut rt: Runtime, now_ms: i64) -> Option<AutoB
     } else {
         .None
     }
+    if rt.config.cluster.enabled && !rt.can_accept_mutations() {
+        return .None
+    }
+    rt.reset_ai_commit_trackers()
+    let (origin_raft_term, origin_raft_epoch) = rt.raft_term_epoch()
     let running = aio_new_artifact(mut rt, inc.id.clone(), .Brief, now_ms)
     let artifact_id = running.id.clone()
     let save_res: Result<(), AiOrchestratorError> = try {
@@ -2740,6 +2986,20 @@ pub fn aio_prepare_next_auto_brief(mut rt: Runtime, now_ms: i64) -> Option<AutoB
     match save_res {
         .Ok(_) => {},
         .Err(_) => return .None,
+    }
+    if rt.config.cluster.enabled {
+        let prep_prop = rt.replicate_ai_incident_state(
+            inc.id.clone(),
+            now_ms,
+            eff.profile.id.clone(),
+            .Some(eff.profile.credential_generation),
+        )
+        if prep_prop is .None {
+            if !rt.pending_auto_briefs.contains(inc.id.clone()) && rt.pending_auto_briefs.len() < 64u64 {
+                rt.pending_auto_briefs.push(inc.id.clone())
+            }
+            return .None
+        }
     }
     .Some(AutoBriefJob {
         incident: inc,
@@ -2753,16 +3013,17 @@ pub fn aio_prepare_next_auto_brief(mut rt: Runtime, now_ms: i64) -> Option<AutoB
         is_automated: true,
         now_ms,
         allowed_ai_hosts: rt.config.ai_allowed_hosts.clone(),
+        origin_raft_term,
+        origin_raft_epoch,
     })
 }
 
-/// Applies a completed auto-brief execution under the runtime lock (DB writes + SSE queue only).
-pub fn aio_commit_auto_brief(
+priv fn aio_commit_auto_brief_inner(
     mut rt: Runtime,
     job: AutoBriefJob,
     outcome: AiPromptExecution,
     now_ms: i64,
-) needs { std.sys.Fs } {
+) -> triage.core.AiArtifact needs { std.sys.Fs } {
     aio_apply_auth_updates(
         mut rt,
         job.effective_ai_config.profile.clone(),
@@ -2841,6 +3102,34 @@ pub fn aio_commit_auto_brief(
         now_ms,
     )
     aio_sse_brief_updated(mut rt, job.incident.id.clone(), artifact.clone(), now_ms)
+    artifact
+}
+
+/// Applies a completed auto-brief execution under the runtime lock (DB writes + SSE queue only).
+/// Fenced by `(origin_raft_term, origin_raft_epoch)` so a deposed leader discards stale work.
+/// Returns the single atomic Raft proposal `(index, term)` in cluster mode (caller awaits apply
+/// OUTSIDE `Mutex<Runtime>` before treating the brief as durably visible).
+pub fn aio_commit_auto_brief(
+    mut rt: Runtime,
+    job: AutoBriefJob,
+    outcome: AiPromptExecution,
+    now_ms: i64,
+) -> Option<(u64, u64)> needs { std.sys.Fs } {
+    if !rt.ai_raft_fence_matches(job.origin_raft_term, job.origin_raft_epoch) {
+        return .None
+    }
+    rt.reset_ai_commit_trackers()
+    if rt.config.cluster.enabled {
+        rt.ai_commit_profile_mutated = true
+        rt.ai_commit_profile_expected_gen = .Some(job.effective_ai_config.profile.credential_generation)
+    }
+    let _ = aio_commit_auto_brief_inner(mut rt, job.clone(), outcome, now_ms)
+    let _ = rt.replicate_ai_commit_delta(
+        job.effective_ai_config.profile.id.clone(),
+        job.incident.id.clone(),
+        now_ms,
+    )
+    rt.take_ai_last_raft_proposal()
 }
 
 priv fn aio_ensure_incident_session(
@@ -3027,8 +3316,15 @@ priv fn aio_save_artifact_or_fail(
     mut rt: Runtime,
     artifact: triage.core.AiArtifact,
 ) -> () needs { std.sys.Fs } fails { AiOrchestratorError } {
-    try { rt.store.upsert_ai_artifact(artifact)? } catch {
-        triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => fail .Message("failed to save AI artifact"),
+    rt.ai_commit_incident_mutated = true
+    if !artifact.incident_id.trim().is_empty() {
+        rt.ai_commit_incident_id = artifact.incident_id.clone()
+    }
+    rt.ai_commit_artifacts.push(artifact.clone())
+    if !rt.config.cluster.enabled {
+        try { rt.store.upsert_ai_artifact(artifact)? } catch {
+            triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => fail .Message("failed to save AI artifact"),
+        }
     }
 }
 
@@ -3198,7 +3494,10 @@ pub fn ai_apply_opencode_stream_event(
     ev: OpenCodeStreamEvent,
     now_ms: i64,
 ) -> Option<triage.core.IncidentAiSession> needs { std.sys.Fs } {
-    let session_opt = aio_try_load_session(mut rt.store, incident_id)
+    let session_opt: Option<triage.core.IncidentAiSession> = match rt.ai_commit_session_staged.clone() {
+        .Some(staged) if staged.incident_id == incident_id => .Some(staged),
+        _ => aio_try_load_session(mut rt.store, incident_id.clone()),
+    }
     if !ev.delta_text.is_empty() && (ev.event_type == "message.delta" || ev.event_type == "delta" || ev.event_type == "session.text.delta") {
         let delta_gen: i64 = match session_opt.clone() {
             .Some(s) if s.status != .Closed && (ev.session_id.trim().is_empty() || s.opencode_session_id == ev.session_id.trim()) => s.session_generation,
@@ -3224,13 +3523,13 @@ pub fn ai_apply_opencode_stream_event(
     if !ev.status.trim().is_empty() {
         if aio_map_opencode_session_status(ev.status) is .Some(next_status) {
             if session_opt is .Some(session) {
-                if session.status != next_status {
+                if session.status != .Closed && session.status != next_status {
                     let updated = triage.core.IncidentAiSession {
                         status: next_status,
                         updated_at_ms: now_ms,
                         ..session.clone()
                     }
-                    let _ = aio_try_upsert_session(mut rt.store, updated.clone())
+                    let _ = aio_stage_or_upsert_session(mut rt, updated.clone())
                     aio_sse_session_status(mut rt, incident_id, updated.clone(), now_ms)
                     return .Some(updated)
                 }
@@ -3795,8 +4094,12 @@ priv fn aio_append_audit_best_effort(
         detail_json: detail_json.clone(),
         created_at_ms: now_ms,
     }
-    let _ = try { rt.store.append_audit(entry)?; true } catch {
-        triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => false,
+    if rt.config.cluster.enabled {
+        rt.ai_commit_extra_audits.push(entry)
+    } else {
+        let _ = try { rt.store.append_audit(entry)?; true } catch {
+            triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => false,
+        }
     }
 }
 
@@ -5012,7 +5315,13 @@ pub enum AiPrepOutcome {
 
 pub enum AiPreparedOp {
     Immediate { outcome: AiOperationOutcome },
-    Work { work_id: str, ctx: OperationContext, target_id: str, work: AiWork },
+    Work {
+        work_id: str,
+        ctx: OperationContext,
+        target_id: str,
+        work: AiWork,
+        raft_proposal: Option<(u64, u64)> = .None,
+    },
 }
 
 @derive(Eq, Show)
@@ -5119,21 +5428,16 @@ priv fn aio_commit_auth_resolution(
     }
     let token_update = res.token_update.clone()
     if token_update is .Some(tok) {
-        let saved = try {
-            rt.store.upsert_ai_profile_oauth_token(tok)?;
-            true
-        } catch {
-            triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => false,
-        }
+        let saved = aio_stage_or_upsert_oauth_token(mut rt, current.clone(), tok)
         if !saved {
             if profile_snapshot.auth_mode == .OAuth2ClientCredentials || profile_snapshot.auth_mode == .OAuth2AuthCode {
-                aio_try_set_auth_status(mut rt.store, profile_snapshot.id.clone(), .ReauthRequired, now_ms)
+                aio_stage_or_set_auth_status(mut rt, current.clone(), .ReauthRequired, now_ms)
             }
             return "failed to persist OAuth token"
         }
     }
     if res.status_update is .Some(status) {
-        aio_try_set_auth_status(mut rt.store, profile_snapshot.id.clone(), status, now_ms)
+        aio_stage_or_set_auth_status(mut rt, current.clone(), status, now_ms)
     }
     res.error.clone()
 }
@@ -5287,7 +5591,7 @@ priv fn aio_commit_artifact_prompt(
             ..spec.base_artifact.clone()
         }
     }
-    let _ = aio_try_upsert_artifact(mut rt.store, artifact.clone())
+    let _ = aio_stage_or_upsert_artifact(mut rt, artifact.clone())
     let (ev_type, ev_msg) = if artifact.status == .Ready {
         (spec.ready_event.clone(), spec.ready_message.clone())
     } else {
@@ -5400,7 +5704,10 @@ priv fn aio_commit_approvals_remote(
     let current_gen = try { rt.store.get_incident_ai_generation(incident_id.clone())? } catch {
         triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => session.session_generation,
     }
-    let current_sess = aio_try_load_session(mut rt.store, incident_id.clone())
+    let current_sess: Option<triage.core.IncidentAiSession> = match rt.ai_commit_session_staged.clone() {
+        .Some(staged) if staged.incident_id == incident_id => .Some(staged),
+        _ => aio_try_load_session(mut rt.store, incident_id.clone()),
+    }
     let session_valid = match current_sess {
         .Some(cur) => cur.opencode_session_id == session.opencode_session_id
             && cur.status != .Closed
@@ -5410,9 +5717,13 @@ priv fn aio_commit_approvals_remote(
     if !session_valid {
         return aio_list_approvals(mut rt.store, incident_id, .Some(.Pending))
     }
+    if rt.config.cluster.enabled {
+        rt.ai_commit_generation_expected = .Some((incident_id.clone(), session.session_generation))
+    }
 
     let all_approvals = aio_list_approvals(mut rt.store, incident_id.clone(), .None)
     let reconciled_expired = false
+    let expired_ids: Set<str> = Set.new()
     for existing in all_approvals {
         if existing.status != .Pending || existing.opencode_session_id != session.opencode_session_id {
             continue
@@ -5436,7 +5747,8 @@ priv fn aio_commit_approvals_remote(
                 updated_at_ms: now_ms,
                 ..existing.clone()
             }
-            let _ = aio_try_upsert_approval(mut rt.store, expired.clone())
+            let _ = aio_stage_or_upsert_approval(mut rt, expired.clone())
+            expired_ids.insert(expired.id.clone())
             aio_sse_approval_event(mut rt, "ai.approval.resolved", incident_id, expired, now_ms)
             reconciled_expired = true
         }
@@ -5491,7 +5803,7 @@ priv fn aio_commit_approvals_remote(
                     updated_at_ms: now_ms,
                     ..base_approval.clone()
                 }
-                let _ = aio_try_upsert_approval(mut rt.store, rejected.clone())
+                let _ = aio_stage_or_upsert_approval(mut rt, rejected.clone())
                 all_approvals.push(rejected.clone())
                 aio_emit_timeline_event(
                     mut rt,
@@ -5515,7 +5827,7 @@ priv fn aio_commit_approvals_remote(
                 aio_sse_approval_event(mut rt, "ai.approval.resolved", incident_id, rejected, now_ms)
             }
         } else {
-            let _ = aio_try_upsert_approval(mut rt.store, base_approval.clone())
+            let _ = aio_stage_or_upsert_approval(mut rt, base_approval.clone())
             all_approvals.push(base_approval.clone())
             new_pending = true
             aio_emit_timeline_event(
@@ -5567,7 +5879,7 @@ priv fn aio_commit_approvals_remote(
             created_at_ms: created_at,
             updated_at_ms: now_ms,
         }
-        let _ = aio_try_upsert_approval(mut rt.store, approval.clone())
+        let _ = aio_stage_or_upsert_approval(mut rt, approval.clone())
         all_approvals.push(approval.clone())
         new_pending = true
         aio_emit_timeline_event(
@@ -5581,14 +5893,24 @@ priv fn aio_commit_approvals_remote(
         )
         aio_sse_approval_event(mut rt, "ai.approval.requested", incident_id, approval, now_ms)
     }
-    let pending_now = aio_list_approvals(mut rt.store, incident_id.clone(), .Some(.Pending))
+    let pending_now: Vec<triage.core.AiPendingApproval> = if rt.config.cluster.enabled {
+        let out_p: Vec<triage.core.AiPendingApproval> = []
+        for ap in all_approvals {
+            if ap.status == .Pending && !expired_ids.contains(ap.id.clone()) {
+                out_p.push(ap.clone())
+            }
+        }
+        out_p
+    } else {
+        aio_list_approvals(mut rt.store, incident_id.clone(), .Some(.Pending))
+    }
     if new_pending {
         let waiting = triage.core.IncidentAiSession {
             status: .WaitingApproval,
             updated_at_ms: now_ms,
             ..session.clone()
         }
-        let _ = aio_try_upsert_session(mut rt.store, waiting.clone())
+        let _ = aio_stage_or_upsert_session(mut rt, waiting.clone())
         aio_sse_session_status(mut rt, incident_id.clone(), waiting, now_ms)
     } else if reconciled_expired && pending_now.is_empty() && session.status == .WaitingApproval {
         let resumed = triage.core.IncidentAiSession {
@@ -5596,7 +5918,7 @@ priv fn aio_commit_approvals_remote(
             updated_at_ms: now_ms,
             ..session.clone()
         }
-        let _ = aio_try_upsert_session(mut rt.store, resumed.clone())
+        let _ = aio_stage_or_upsert_session(mut rt, resumed.clone())
         aio_sse_session_status(mut rt, incident_id.clone(), resumed, now_ms)
     }
     pending_now
@@ -5888,6 +6210,29 @@ priv fn aio_prep_prompt(
         try { rt.store.get_incident_ai_generation(inc.id.clone())? } catch {
             triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => return aio_imm(ai_err_to_op(.Message("failed to load AI session generation")), target_id),
         }
+    } else if rt.config.cluster.enabled {
+        // Stage the displacement atomically in the Raft intent plan: never write local SQLite
+        // before quorum apply in HA mode.
+        let cur_gen = try { rt.store.get_incident_ai_generation(inc.id.clone())? } catch {
+            triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => 1,
+        }
+        let bumped_gen = cur_gen + 1
+        rt.ai_commit_incident_mutated = true
+        rt.ai_commit_incident_id = inc.id.clone()
+        rt.ai_commit_session_staged = .None
+        rt.ai_commit_session_delete = true
+        rt.ai_commit_generation_staged = .Some(bumped_gen)
+        rt.ai_commit_generation_expected = .Some((inc.id.clone(), cur_gen))
+        rt.ai_commit_approvals_expired_incident = .Some(inc.id.clone())
+        if existing_opt.clone() is .Some(old_sess) {
+            let closed = triage.core.IncidentAiSession {
+                status: .Closed,
+                updated_at_ms: now_ms,
+                ..old_sess
+            }
+            aio_sse_session_status(mut rt, inc.id.clone(), closed, now_ms)
+        }
+        bumped_gen
     } else {
         // Atomically invalidate any displaced non-reusable session and expire its approvals
         // together with advancing the incident generation, so a failed or cancelled session
@@ -5909,6 +6254,9 @@ priv fn aio_prep_prompt(
         }
         bumped_gen
     }
+    if rt.config.cluster.enabled && reusable {
+        rt.ai_commit_generation_expected = .Some((inc.id.clone(), session_gen))
+    }
     let policy = authoritative_policy
     let existing_approvals = aio_list_approvals(mut rt.store, inc.id.clone(), .None)
     let job_existing: Option<triage.core.IncidentAiSession> = if reusable {
@@ -5916,6 +6264,7 @@ priv fn aio_prep_prompt(
     } else {
         Option.None
     }
+    let (origin_raft_term, origin_raft_epoch) = rt.raft_term_epoch()
     let job = AutoBriefJob {
         incident: inc.clone(),
         timeline: [],
@@ -5930,6 +6279,8 @@ priv fn aio_prep_prompt(
         is_automated: false,
         now_ms,
         allowed_ai_hosts: rt.config.ai_allowed_hosts.clone(),
+        origin_raft_term,
+        origin_raft_epoch,
     }
     aio_work(AiWork.Prompt {
         job,
@@ -6468,17 +6819,18 @@ priv fn aio_finalize_abort_success(
     if !same_session {
         return err_result(409u16, "session_reset", "AI session was reset or replaced while aborting")
     }
-    let _ = try { let _ = rt.store.expire_pending_approvals_for_incident(incident_id.clone(), now_ms)?; 0i64 } catch {
-        triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => 0i64,
+    if rt.config.cluster.enabled {
+        rt.ai_commit_generation_expected = .Some((incident_id.clone(), session0.session_generation))
     }
+    aio_expire_old_approvals(mut rt, incident_id.clone(), now_ms)
     let updated = triage.core.IncidentAiSession {
         status: .Idle,
         last_error: "",
         updated_at_ms: now_ms,
         ..session0.clone()
     }
-    try { rt.store.upsert_incident_ai_session(updated.clone())? } catch {
-        triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => return ai_err_to_op(.Message("failed to update AI session")),
+    if !aio_stage_or_upsert_session(mut rt, updated.clone()) {
+        return ai_err_to_op(.Message("failed to update AI session"))
     }
     let event_actor = if actor.trim().is_empty() { "system:ai" } else { actor.trim().clone() }
     aio_emit_timeline_event(
@@ -6520,8 +6872,11 @@ priv fn aio_finalize_abort_failure(
     }
     let current_sess = aio_try_load_session(mut rt.store, incident_id.clone())
     if current_sess is .Some(cur) && cur.opencode_session_id == session0.opencode_session_id && current_gen == session0.session_generation {
-        try { rt.store.upsert_incident_ai_session(failed.clone())? } catch {
-            triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => return ai_err_to_op(.Message("failed to update AI session")),
+        if rt.config.cluster.enabled {
+            rt.ai_commit_generation_expected = .Some((incident_id.clone(), session0.session_generation))
+        }
+        if !aio_stage_or_upsert_session(mut rt, failed.clone()) {
+            return ai_err_to_op(.Message("failed to update AI session"))
         }
         aio_sse_session_status(mut rt, incident_id.clone(), failed.clone(), now_ms)
     }
@@ -6552,24 +6907,37 @@ priv fn aio_finalize_reset(
     remote_confirmed: bool,
     warning: str,
 ) -> OperationResult needs { std.sys.Fs } {
+    let cur_gen_before = try { rt.store.get_incident_ai_generation(incident_id.clone())? } catch {
+        triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => 1,
+    }
     if session_opt is .Some(expected) {
-        let current_gen = try { rt.store.get_incident_ai_generation(incident_id.clone())? } catch {
-            triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => expected.session_generation,
-        }
         let current_sess = aio_try_load_session(mut rt.store, incident_id.clone())
         let replaced = match current_sess {
             .Some(cur) => cur.opencode_session_id != expected.opencode_session_id
-                || current_gen != expected.session_generation,
-            .None => current_gen != expected.session_generation,
+                || cur_gen_before != expected.session_generation,
+            .None => cur_gen_before != expected.session_generation,
         }
         if replaced {
             return err_result(409u16, "session_reset", "AI session was already reset or replaced")
         }
     }
-    let (expired, reset_gen) = try {
-        rt.store.reset_incident_ai_session_atomic(incident_id.clone(), now_ms)?
-    } catch {
-        triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => return ai_err_to_op(.Message("failed to reset AI session")),
+    let (expired, reset_gen): (i64, i64) = if rt.config.cluster.enabled {
+        let pending_count = aio_list_approvals(mut rt.store, incident_id.clone(), .Some(.Pending)).len().to_i64()
+        let next_gen = cur_gen_before + 1
+        rt.ai_commit_incident_mutated = true
+        rt.ai_commit_incident_id = incident_id.clone()
+        rt.ai_commit_session_staged = .None
+        rt.ai_commit_session_delete = true
+        rt.ai_commit_generation_staged = .Some(next_gen)
+        rt.ai_commit_generation_expected = .Some((incident_id.clone(), cur_gen_before))
+        rt.ai_commit_approvals_expired_incident = .Some(incident_id.clone())
+        (pending_count, next_gen)
+    } else {
+        try {
+            rt.store.reset_incident_ai_session_atomic(incident_id.clone(), now_ms)?
+        } catch {
+            triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => return ai_err_to_op(.Message("failed to reset AI session")),
+        }
     }
     let event_actor = if actor.trim().is_empty() { "system:ai" } else { actor.trim().clone() }
     aio_emit_timeline_event(
@@ -6617,6 +6985,9 @@ priv fn aio_prep_abort(
         std.json.Bad { .. } => return aio_imm(err_result(400u16, "invalid_input", "Invalid JSON for incidents_ai_abort"), ""),
     }
     let target_id = input.incident_id.clone()
+    let _inc = try { aio_load_incident(mut rt.store, input.incident_id.clone())? } catch {
+        err => return aio_imm(ai_err_to_op(err), target_id),
+    }
     let actor = if principal.actor.trim().is_empty() { "system:ai" } else { principal.actor.trim().clone() }
     let session_opt = aio_try_load_session(mut rt.store, input.incident_id.clone())
     let .Some(session0) = session_opt else {
@@ -6664,6 +7035,9 @@ priv fn aio_prep_reset(
         std.json.Bad { .. } => return aio_imm(err_result(400u16, "invalid_input", "Invalid JSON for incidents_ai_reset"), ""),
     }
     let target_id = input.incident_id.clone()
+    let _inc = try { aio_load_incident(mut rt.store, input.incident_id.clone())? } catch {
+        err => return aio_imm(ai_err_to_op(err), target_id),
+    }
     let actor = if principal.actor.trim().is_empty() { "system:ai" } else { principal.actor.trim().clone() }
     let session_opt = aio_try_load_session(mut rt.store, input.incident_id.clone())
     let .Some(session0) = session_opt.clone() else {
@@ -6852,22 +7226,37 @@ pub fn ai_prepare_operation(
         .Context(c) => c,
         .Reply(r) => return AiPreparedOp.Immediate { outcome: AiOperationOutcome.from_result(r) },
     }
+    if rt.config.cluster.enabled && !rt.can_accept_mutations() {
+        abort_operation_reservation(mut rt, ctx)
+        return AiPreparedOp.Immediate {
+            outcome: AiOperationOutcome.from_result(err_result(
+                503u16,
+                "no_raft_leader",
+                "Cluster has no active Raft leader; AI worker operations paused",
+            )),
+        }
+    }
     let is_control = aio_operation_is_control_slot(operation_id)
     if is_control {
         if rt.ai_control_in_flight >= 4u64 {
             let overload = err_result(503u16, "ai_worker_busy", "AI control capacity saturated; retry shortly")
             let fin = finish_operation(mut rt, ctx.clone(), overload, "", now_ms)
+            let _ = rt.replicate_ai_op_outcome(ctx.clone(), fin.clone(), "", "", "", false, now_ms)
             let outcome = AiOperationOutcome.from_result(fin)
             outcome.retry_after_secs = .Some(1u64)
+            outcome.raft_proposal = rt.take_ai_last_raft_proposal()
             return AiPreparedOp.Immediate { outcome }
         }
     } else if aio_operation_uses_worker_slot(operation_id) && rt.ai_worker_in_flight >= 4u64 {
         let overload = err_result(503u16, "ai_worker_busy", "AI worker capacity saturated; retry shortly")
         let fin = finish_operation(mut rt, ctx.clone(), overload, "", now_ms)
+        let _ = rt.replicate_ai_op_outcome(ctx.clone(), fin.clone(), "", "", "", false, now_ms)
         let outcome = AiOperationOutcome.from_result(fin)
         outcome.retry_after_secs = .Some(2u64)
+        outcome.raft_proposal = rt.take_ai_last_raft_proposal()
         return AiPreparedOp.Immediate { outcome }
     }
+    rt.reset_ai_commit_trackers()
     let prep = match operation_id {
         "incidents_ai_brief_refresh" => aio_prep_brief_refresh(mut rt, params_json.clone(), now_ms),
         "incidents_ai_prompt" => aio_prep_prompt(mut rt, principal.clone(), params_json.clone(), now_ms),
@@ -6890,8 +7279,25 @@ pub fn ai_prepare_operation(
     }
     match prep {
         .Immediate { result, target_id } => {
-            let fin = finish_operation(mut rt, ctx, result, target_id, now_ms)
-            AiPreparedOp.Immediate { outcome: AiOperationOutcome.from_result(fin) }
+            let fin = finish_operation(mut rt, ctx.clone(), result, target_id.clone(), now_ms)
+            let rep_prof = if operation_id.starts_with("ai_profiles_") { target_id.clone() } else { "" }
+            let rep_inc = if operation_id.starts_with("incidents_ai_") { target_id.clone() } else { "" }
+            let need_plan = rt.config.cluster.enabled
+                && (ctx.is_command || rt.ai_has_staged_prepare_state() || rt.ai_commit_audit.is_some())
+            let _ = rt.replicate_ai_op_outcome(ctx, fin.clone(), target_id, rep_prof, rep_inc, false, now_ms)
+            let prop = rt.take_ai_last_raft_proposal()
+            let outcome = if need_plan && prop is .None {
+                AiOperationOutcome.from_result(err_result(
+                    503u16,
+                    "raft_commit_failed",
+                    "AI operation outcome was not durably committed by Raft quorum",
+                ))
+            } else {
+                let o = AiOperationOutcome.from_result(fin)
+                o.raft_proposal = prop
+                o
+            }
+            AiPreparedOp.Immediate { outcome }
         },
         .Work { work, target_id } => {
             let work_id = rt.next_id("aiw", now_ms)
@@ -6904,7 +7310,33 @@ pub fn ai_prepare_operation(
             if work is AiWork.Prompt { incident_id, .. } {
                 rt.in_flight_ai_incidents.insert(incident_id.clone(), (work_id.clone(), now_ms))
             }
-            AiPreparedOp.Work { work_id, ctx, target_id, work }
+            let intent_prop: Option<(u64, u64)> = .None
+            if rt.config.cluster.enabled {
+                intent_prop = rt.propose_ai_prepare_intent(ctx.clone(), now_ms)
+                if intent_prop is .None {
+                    let _ = rt.active_ai_work_ids.remove(work_id.clone())
+                    if is_control {
+                        if rt.ai_control_in_flight > 0u64 {
+                            rt.ai_control_in_flight = rt.ai_control_in_flight - 1u64
+                        }
+                    } else if rt.ai_worker_in_flight > 0u64 {
+                        rt.ai_worker_in_flight = rt.ai_worker_in_flight - 1u64
+                    }
+                    if work is AiWork.Prompt { incident_id, .. } {
+                        aio_release_incident_lock(mut rt, incident_id, work_id.clone())
+                    }
+                    abort_operation_reservation(mut rt, ctx)
+                    rt.reset_ai_commit_trackers()
+                    return AiPreparedOp.Immediate {
+                        outcome: AiOperationOutcome.from_result(err_result(
+                            503u16,
+                            "raft_commit_failed",
+                            "Failed proposing AI operation intent to Raft cluster",
+                        )),
+                    }
+                }
+            }
+            AiPreparedOp.Work { work_id, ctx, target_id, work, raft_proposal: intent_prop }
         },
     }
 }
@@ -7472,11 +7904,20 @@ priv fn aio_commit_prompt_chat(
     if !profile_valid {
         return err_result(409u16, "profile_changed", "AI profile changed or was deleted while this prompt was running")
     }
+    if rt.config.cluster.enabled {
+        rt.ai_commit_profile_mutated = true
+        if rt.ai_commit_profile_expected_gen is .None {
+            rt.ai_commit_profile_expected_gen = .Some(job.effective_ai_config.profile.credential_generation)
+        }
+    }
     let current_gen = try { rt.store.get_incident_ai_generation(incident_id.clone())? } catch {
         triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => job.session_generation,
     }
     if current_gen != job.session_generation {
         return err_result(409u16, "session_reset", "AI session was reset while this prompt was running")
+    }
+    if rt.config.cluster.enabled {
+        rt.ai_commit_generation_expected = .Some((incident_id.clone(), job.session_generation))
     }
     let fatal = !outcome.error.is_empty() && outcome.error != "OpenCode returned no response text"
     if fatal {
@@ -7498,8 +7939,8 @@ priv fn aio_commit_prompt_chat(
         .None => OpenCodePromptAck {},
     }
     let pending_approvals = if sent_ok && approvals.cfg_ok {
-        // Persist session first so aio_commit_approvals_remote sees the matching session.
-        let _ = aio_try_upsert_session(mut rt.store, session0.clone())
+        // Stage or persist session first so aio_commit_approvals_remote sees the matching session.
+        let _ = aio_stage_or_upsert_session(mut rt, session0.clone())
         aio_commit_approvals_remote(
             mut rt,
             incident_id.clone(),
@@ -7549,8 +7990,8 @@ priv fn aio_commit_prompt_chat(
         updated_at_ms: now_ms,
         ..session0.clone()
     }
-    try { rt.store.upsert_incident_ai_session(final_session.clone())? } catch {
-        triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => return ai_err_to_op(.Message("failed to update AI session")),
+    if !aio_stage_or_upsert_session(mut rt, final_session.clone()) {
+        return ai_err_to_op(.Message("failed to update AI session"))
     }
     aio_sse_session_status(mut rt, incident_id.clone(), final_session.clone(), now_ms)
     let event_actor = if actor.trim().is_empty() { "operator" } else { actor.trim().clone() }
@@ -7604,7 +8045,10 @@ priv fn aio_commit_session_get(
     } else {
         aio_list_approvals(mut rt.store, work.incident_id.clone(), .Some(.Pending))
     }
-    let session_cur_opt = aio_try_load_session(mut rt.store, work.incident_id.clone())
+    let session_cur_opt: Option<triage.core.IncidentAiSession> = match rt.ai_commit_session_staged.clone() {
+        .Some(staged) if staged.incident_id == work.incident_id => .Some(staged),
+        _ => aio_try_load_session(mut rt.store, work.incident_id.clone()),
+    }
     let .Some(session0) = session_cur_opt else {
         let view = IncidentAiSessionView {
             enabled: work.enabled,
@@ -7679,22 +8123,50 @@ priv fn aio_commit_approval_respond(
     if !still_active {
         return err_result(409u16, "session_reset", "AI session was reset while responding to approval")
     }
-    try { rt.store.upsert_ai_pending_approval(updated.clone())? } catch {
-        triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => return ai_err_to_op(.Message("failed to update approval")),
+    if rt.config.cluster.enabled {
+        rt.ai_commit_generation_expected = .Some((work.incident_id.clone(), work.session.session_generation))
     }
+    if !aio_stage_or_upsert_approval(mut rt, updated.clone()) {
+        return ai_err_to_op(.Message("failed to update approval"))
+    }
+    let resolved_ids: Set<str> = Set.new()
+    resolved_ids.insert(updated.id.clone())
     if updated.kind == .Permission && updated.status == .Rejected {
-        let siblings = try {
-            rt.store.expire_sibling_pending_permissions(
-                work.incident_id.clone(),
-                work.session.opencode_session_id.clone(),
-                updated.id.clone(),
-                work.actor.clone(),
-                now_ms,
-            )?
-        } catch {
-            triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => [],
+        let siblings: Vec<triage.core.AiPendingApproval> = if rt.config.cluster.enabled {
+            let pending_all = aio_list_approvals(mut rt.store, work.incident_id.clone(), .Some(.Pending))
+            let out_sibs: Vec<triage.core.AiPendingApproval> = []
+            for p in pending_all {
+                if p.kind == .Permission
+                    && p.opencode_session_id == work.session.opencode_session_id
+                    && p.id != updated.id
+                {
+                    let exp = triage.core.AiPendingApproval {
+                        status: .Expired,
+                        resolved_by: work.actor.clone(),
+                        resolution_json: "{\"reason\":\"sibling_permission_rejected\"}",
+                        updated_at_ms: now_ms,
+                        ..p.clone()
+                    }
+                    let _ = aio_stage_or_upsert_approval(mut rt, exp.clone())
+                    out_sibs.push(exp)
+                }
+            }
+            out_sibs
+        } else {
+            try {
+                rt.store.expire_sibling_pending_permissions(
+                    work.incident_id.clone(),
+                    work.session.opencode_session_id.clone(),
+                    updated.id.clone(),
+                    work.actor.clone(),
+                    now_ms,
+                )?
+            } catch {
+                triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => [],
+            }
         }
         for sib in siblings {
+            resolved_ids.insert(sib.id.clone())
             aio_sse_approval_event(mut rt, "ai.approval.resolved", work.incident_id, sib, now_ms)
         }
     }
@@ -7719,8 +8191,19 @@ priv fn aio_commit_approval_respond(
         now_ms,
     )
     aio_sse_approval_event(mut rt, "ai.approval.resolved", work.incident_id.clone(), updated.clone(), now_ms)
-    let pending_left = aio_list_approvals(mut rt.store, work.incident_id.clone(), .Some(.Pending))
-    let next_status: triage.core.AiSessionStatus = if pending_left.is_empty() {
+    let pending_left_count: u64 = if rt.config.cluster.enabled {
+        let cur_pending = aio_list_approvals(mut rt.store, work.incident_id.clone(), .Some(.Pending))
+        let count: u64 = 0u64
+        for ap in cur_pending {
+            if !resolved_ids.contains(ap.id.clone()) {
+                count = count + 1u64
+            }
+        }
+        count
+    } else {
+        aio_list_approvals(mut rt.store, work.incident_id.clone(), .Some(.Pending)).len()
+    }
+    let next_status: triage.core.AiSessionStatus = if pending_left_count == 0u64 {
         .Idle
     } else {
         .WaitingApproval
@@ -7730,13 +8213,33 @@ priv fn aio_commit_approval_respond(
         updated_at_ms: now_ms,
         ..work.session.clone()
     }
-    let _ = aio_try_upsert_session(mut rt.store, next_session.clone())
+    let _ = aio_stage_or_upsert_session(mut rt, next_session.clone())
     aio_sse_session_status(mut rt, work.incident_id.clone(), next_session, now_ms)
     ok_json(200u16, updated)
 }
 
 /// Apply one completed off-mutex AI work item under the runtime lock and finalize operation logging.
 /// Mutually exclusive and idempotent with `ai_abort_prepared_work` via `work_id`.
+priv fn aio_work_replication_ids(work: AiWork) -> (str, str) {
+    match work {
+        .BriefRefresh { spec } => (spec.job.effective_ai_config.profile.id.clone(), spec.job.incident.id.clone()),
+        .ArtifactPrompt { spec } => (spec.job.effective_ai_config.profile.id.clone(), spec.job.incident.id.clone()),
+        .Snapshot { spec } => (spec.eff.profile.id.clone(), spec.incident.id.clone()),
+        .Prompt { profile_id, incident_id, .. } => (profile_id.clone(), incident_id.clone()),
+        .Stateless { job } => (job.profile.id.clone(), ""),
+        .ProfileTest { auth } => (auth.profile.id.clone(), ""),
+        .ProfileAgents { auth } => (auth.profile.id.clone(), ""),
+        .ProfileModels { auth } => (auth.profile.id.clone(), ""),
+        .ProfilePair { work: w } => (w.profile.id.clone(), ""),
+        .ProfileOAuthStart { work: w } => (w.profile.id.clone(), ""),
+        .ApprovalsList { ctx } => (ctx.auth.profile.id.clone(), ctx.incident_id.clone()),
+        .SessionGet { work: w } => (w.profile_id.clone(), w.incident_id.clone()),
+        .Abort { work: w } => (w.auth.profile.id.clone(), w.incident_id.clone()),
+        .Reset { work: w } => (w.auth.profile.id.clone(), w.incident_id.clone()),
+        .ApprovalRespond { work: w } => (w.auth.profile.id.clone(), w.incident_id.clone()),
+    }
+}
+
 pub fn ai_commit_operation(
     mut rt: Runtime,
     work_id: str,
@@ -7758,18 +8261,23 @@ pub fn ai_commit_operation(
     } else if rt.ai_worker_in_flight > 0u64 {
         rt.ai_worker_in_flight = rt.ai_worker_in_flight - 1u64
     }
+    if !rt.ai_raft_fence_matches(ctx.origin_raft_term, ctx.origin_raft_epoch) {
+        if work.clone() is AiWork.Prompt { incident_id, .. } {
+            aio_release_incident_lock(mut rt, incident_id, work_id)
+        }
+        abort_operation_reservation(mut rt, ctx)
+        return AiOperationOutcome.from_result(err_result(
+            503u16,
+            "no_raft_leader",
+            "Cluster leadership changed while AI operation was running",
+        ))
+    }
+    rt.reset_ai_commit_trackers()
+    let (rep_profile_id, rep_incident_id) = aio_work_replication_ids(work.clone())
     let res: OperationResult = match (work, execution) {
         (AiWork.BriefRefresh { spec }, AiWorkExecution.PromptDispatch { outcome }) => {
-            aio_commit_auto_brief(mut rt, spec.job.clone(), outcome.clone(), now_ms)
-            let art_opt = try {
-                rt.store.get_ai_artifact(spec.job.running_artifact_id.clone())?
-            } catch {
-                triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => .None,
-            }
-            match art_opt {
-                .Some(art) => ok_json(200u16, art),
-                .None => ai_err_to_op(.Message("failed to load AI artifact")),
-            }
+            let art = aio_commit_auto_brief_inner(mut rt, spec.job.clone(), outcome.clone(), now_ms)
+            ok_json(200u16, art)
         },
         (AiWork.ArtifactPrompt { spec }, AiWorkExecution.PromptDispatch { outcome }) => {
             let artifact = aio_commit_artifact_prompt(mut rt, spec.clone(), outcome.clone(), now_ms)
@@ -7871,14 +8379,14 @@ pub fn ai_commit_operation(
             )
             if !perr.is_empty() {
                 if matches_snap && is_oauth && token_rev_ok {
-                    aio_try_set_auth_status(mut rt.store, auth.profile.id.clone(), .ReauthRequired, now_ms)
+                    aio_stage_or_set_auth_status(mut rt, auth.profile.clone(), .ReauthRequired, now_ms)
                 }
                 result.ok = false
                 result.error = perr.clone()
             } else if exec.mark_reauth && matches_snap && token_rev_ok {
-                aio_try_set_auth_status(mut rt.store, auth.profile.id.clone(), .ReauthRequired, now_ms)
+                aio_stage_or_set_auth_status(mut rt, auth.profile.clone(), .ReauthRequired, now_ms)
             }
-            let current = aio_try_load_profile(mut rt.store, auth.profile.id.clone()) ?? auth.profile.clone()
+            let current = rt.ai_commit_profile_staged.clone() ?? aio_try_load_profile(mut rt.store, auth.profile.id.clone()) ?? auth.profile.clone()
             result.auth_status = current.auth_status
             ok_json(200u16, result)
         },
@@ -7921,6 +8429,24 @@ pub fn ai_commit_operation(
                     .Some(current) => {
                         if !aio_profile_matches_snapshot(current.clone(), work.profile.clone()) {
                             err_result(409u16, "conflict", "AI profile configuration changed during pairing")
+                        } else if rt.config.cluster.enabled {
+                            let updated = triage.core.AiProfile {
+                                auth_mode: .Bearer,
+                                auth_secret: exec.token.trim().clone(),
+                                auth_status: .Ready,
+                                credential_generation: current.credential_generation + 1,
+                                updated_at_ms: now_ms,
+                                ..current.clone()
+                            }
+                            rt.ai_commit_profile_mutated = true
+                            rt.ai_commit_profile_clear_oauth = true
+                            rt.ai_commit_profile_invalidate_sessions = true
+                            rt.ai_commit_profile_expected_gen = .Some(current.credential_generation)
+                            rt.ai_commit_profile_staged = .Some(updated.clone())
+                            ok_json(200u16, AiProfilePairResult {
+                                profile: sanitize_ai_profile(updated, false),
+                                paired: true,
+                            })
                         } else {
                             let updated = triage.core.AiProfile {
                                 auth_mode: .Bearer,
@@ -7955,6 +8481,22 @@ pub fn ai_commit_operation(
                     .Some(current) => {
                         if !aio_profile_matches_snapshot(current.clone(), work.profile.clone()) {
                             err_result(409u16, "conflict", "AI profile configuration changed while starting OAuth")
+                        } else if rt.config.cluster.enabled {
+                            let st = triage.core.AiProfileOAuthState {
+                                state: exec.state.clone(),
+                                profile_id: work.profile.id.clone(),
+                                code_verifier: exec.verifier.clone(),
+                                redirect_uri: exec.redirect_uri.clone(),
+                                created_by: work.actor.trim().clone(),
+                                expires_at_ms: now_ms + 600_000,
+                            }
+                            rt.ai_commit_profile_mutated = true
+                            rt.ai_commit_profile_expected_gen = .Some(current.credential_generation)
+                            rt.ai_commit_oauth_state_staged = .Some(st)
+                            ok_json(200u16, AiOAuthStartResult {
+                                authorize_url: exec.authorize_url.clone(),
+                                state: exec.state.clone(),
+                            })
                         } else {
                             let _ = try { rt.store.purge_expired_ai_profile_oauth_states(now_ms)?; true } catch {
                                 triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => false,
@@ -8007,13 +8549,8 @@ pub fn ai_commit_operation(
                     now_ms,
                 )
             }
-            let items_res: Result<Vec<triage.core.AiPendingApproval>, triage.store.Error> = try {
-                rt.store.list_ai_pending_approvals(sync_ctx.incident_id.clone(), .None)?
-            }
-            match items_res {
-                .Ok(items) => ok_json(200u16, items),
-                .Err(e) => err_result(500u16, "store_error", "Operation failed: $e"),
-            }
+            let items = aio_list_approvals_with_staged(mut rt, sync_ctx.incident_id.clone(), .None)
+            ok_json(200u16, items)
         },
         (
             AiWork.SessionGet { work: session_work },
@@ -8139,14 +8676,27 @@ pub fn ai_commit_operation(
         },
         _ => err_result(500u16, "internal_error", "AI work execution mismatch"),
     }
-    let fin = finish_operation(mut rt, ctx, res, target_id, now_ms)
-    AiOperationOutcome.from_result(fin)
+    let fin = finish_operation(mut rt, ctx.clone(), res, target_id.clone(), now_ms)
+    let need_plan = rt.config.cluster.enabled
+        && (ctx.is_command || rt.ai_has_staged_prepare_state() || rt.ai_commit_audit.is_some())
+    let _ = rt.replicate_ai_op_outcome(ctx, fin.clone(), target_id, rep_profile_id, rep_incident_id, true, now_ms)
+    let prop = rt.take_ai_last_raft_proposal()
+    if need_plan && prop is .None {
+        return AiOperationOutcome.from_result(err_result(
+            503u16,
+            "raft_commit_failed",
+            "AI operation outcome was not durably committed by Raft quorum",
+        ))
+    }
+    let outcome = AiOperationOutcome.from_result(fin)
+    outcome.raft_proposal = prop
+    outcome
 }
 
 /// Persists a newly created interactive OpenCode session BEFORE submitting/waiting on its
 /// first prompt so `POST /api/incidents/{id}/ai/abort` can reach an in-progress first turn.
-/// Guarded by both `expected_generation` and `profile_snapshot` so neither a concurrent reset
-/// nor a profile destination/credential change can be overwritten.
+/// Guarded by Raft leadership fence, `expected_generation`, and `profile_snapshot` so neither
+/// a deposed leader, concurrent reset, nor profile destination/credential change can be overwritten.
 pub fn ai_register_prompt_session(
     mut rt: Runtime,
     incident_id: str,
@@ -8154,7 +8704,12 @@ pub fn ai_register_prompt_session(
     profile_snapshot: triage.core.AiProfile,
     expected_generation: i64,
     now_ms: i64,
+    origin_raft_term: u64 = 0u64,
+    origin_raft_epoch: u64 = 0u64,
 ) -> bool needs { std.sys.Fs } {
+    if !rt.ai_raft_fence_matches(origin_raft_term, origin_raft_epoch) {
+        return false
+    }
     let profile_valid = match aio_try_load_profile(mut rt.store, profile_snapshot.id.clone()) {
         .Some(current) => current.enabled && aio_profile_matches_snapshot(current, profile_snapshot.clone()),
         .None => false,
@@ -8168,6 +8723,8 @@ pub fn ai_register_prompt_session(
     if current_gen != expected_generation {
         return false
     }
+    rt.reset_ai_commit_trackers()
+    rt.ai_commit_generation_expected = .Some((incident_id.clone(), expected_generation))
     aio_expire_other_session_approvals(mut rt, incident_id.clone(), session.opencode_session_id.clone(), now_ms)
     let running = triage.core.IncidentAiSession {
         status: .Running,
@@ -8175,10 +8732,19 @@ pub fn ai_register_prompt_session(
         updated_at_ms: now_ms,
         ..session.clone()
     }
-    if !aio_try_upsert_session(mut rt.store, running.clone()) {
+    if !aio_stage_or_upsert_session(mut rt, running.clone()) {
         return false
     }
-    aio_sse_session_status(mut rt, incident_id, running, now_ms)
+    aio_sse_session_status(mut rt, incident_id.clone(), running, now_ms)
+    let prop = rt.replicate_ai_incident_state(
+        incident_id,
+        now_ms,
+        profile_snapshot.id.clone(),
+        .Some(profile_snapshot.credential_generation),
+    )
+    if rt.config.cluster.enabled && prop is .None {
+        return false
+    }
     true
 }
 
@@ -8216,6 +8782,8 @@ pub enum AiOAuthRefreshBeginResult {
         profile: triage.core.AiProfile,
         cached_token: Option<triage.core.AiProfileOAuthToken>,
         allowed_ai_hosts: Vec<str>,
+        origin_raft_term: u64 = 0u64,
+        origin_raft_epoch: u64 = 0u64,
     },
     /// Another worker currently holds the refresh lease for this profile; wait briefly and retry.
     InProgress,
@@ -8232,7 +8800,18 @@ pub fn ai_oauth_refresh_begin(
     mut rt: Runtime,
     profile_snapshot: triage.core.AiProfile,
     now_ms: i64,
+    origin_raft_term: u64 = 0u64,
+    origin_raft_epoch: u64 = 0u64,
 ) -> AiOAuthRefreshBeginResult needs { std.sys.Fs } {
+    if rt.config.cluster.enabled && !rt.can_accept_mutations() {
+        return .ProfileChanged
+    }
+    if rt.config.cluster.enabled
+        && (origin_raft_term != 0u64 || origin_raft_epoch != 0u64)
+        && !rt.ai_raft_fence_matches(origin_raft_term, origin_raft_epoch)
+    {
+        return .ProfileChanged
+    }
     let profile_id = profile_snapshot.id.clone()
     let .Some(profile) = aio_try_load_profile(mut rt.store, profile_id.clone()) else {
         return .ProfileChanged
@@ -8266,6 +8845,7 @@ pub fn ai_oauth_refresh_begin(
             return .InProgress
         }
     }
+    let (origin_raft_term, origin_raft_epoch) = rt.raft_term_epoch()
     let lease_id = rt.next_id("oauth_ref", now_ms)
     rt.oauth_refresh_in_flight.insert(profile_id.clone(), (lease_id.clone(), now_ms))
     .Acquired {
@@ -8273,23 +8853,71 @@ pub fn ai_oauth_refresh_begin(
         profile,
         cached_token: cached_opt,
         allowed_ai_hosts: rt.config.ai_allowed_hosts.clone(),
+        origin_raft_term,
+        origin_raft_epoch,
+    }
+}
+
+/// Releases the per-profile OAuth refresh lease if `lease_id` still owns it.
+pub fn ai_oauth_refresh_release(mut rt: Runtime, profile_id: str, lease_id: str) {
+    if lease_id.is_empty() {
+        return
+    }
+    let cur_lease: Option<(str, i64)> = try { .Some(rt.oauth_refresh_in_flight.get(profile_id.clone())?) } catch { NotFound => .None }
+    if cur_lease is .Some((owner_lease, _)) && owner_lease == lease_id {
+        let _ = rt.oauth_refresh_in_flight.remove(profile_id)
     }
 }
 
 /// Releases the per-profile OAuth refresh lease and persists the refreshed token/status
-/// immediately (conditioned on profile snapshot + cached token revision CAS).
+/// immediately (conditioned on Raft leadership fence, profile snapshot, and cached token revision CAS).
 pub fn ai_oauth_refresh_commit(
     mut rt: Runtime,
     profile_snapshot: triage.core.AiProfile,
     lease_id: str,
     res: AiAuthResolution,
     now_ms: i64,
+    origin_raft_term: u64 = 0u64,
+    origin_raft_epoch: u64 = 0u64,
 ) -> Option<triage.core.AiProfileOAuthToken> needs { std.sys.Fs } {
     let cur_lease: Option<(str, i64)> = try { .Some(rt.oauth_refresh_in_flight.get(profile_snapshot.id.clone())?) } catch { NotFound => .None }
-    if cur_lease is .Some((owner_lease, _)) && (lease_id.is_empty() || owner_lease == lease_id) {
-        let _ = rt.oauth_refresh_in_flight.remove(profile_snapshot.id.clone())
+    let owns_lease = match cur_lease {
+        .Some((owner_lease, _)) => !lease_id.is_empty() && owner_lease == lease_id,
+        .None => false,
     }
-    let _ = aio_commit_auth_resolution(mut rt, profile_snapshot.clone(), res, now_ms)
+    if !owns_lease {
+        return .None
+    }
+    if !rt.config.cluster.enabled {
+        ai_oauth_refresh_release(mut rt, profile_snapshot.id.clone(), lease_id)
+    }
+    if !rt.ai_raft_fence_matches(origin_raft_term, origin_raft_epoch) {
+        return .None
+    }
+    rt.reset_ai_commit_trackers()
+    let _ = aio_commit_auth_resolution(mut rt, profile_snapshot.clone(), res.clone(), now_ms)
+    let staged_tok = rt.ai_commit_oauth_token_staged.clone()
+    let tracked = rt.replicate_ai_profile_state_checked(
+        profile_snapshot.id.clone(),
+        .Some(profile_snapshot.credential_generation),
+        false,
+        false,
+        now_ms,
+        .Some((res.base_token_updated_at_ms, res.base_refresh_token.clone())),
+    )
+    if rt.config.cluster.enabled {
+        if staged_tok.is_some() {
+            if tracked is .Some(_) {
+                return staged_tok
+            }
+            return .None
+        }
+        if res.token_update is .Some(_) || res.status_update is .Some(_) {
+            if tracked is .None {
+                return .None
+            }
+        }
+    }
     let .Some(current) = aio_try_load_profile(mut rt.store, profile_snapshot.id.clone()) else {
         return .None
     }
@@ -8461,11 +9089,15 @@ pub fn ai_abort_prepared_work(
     } else if rt.ai_worker_in_flight > 0u64 {
         rt.ai_worker_in_flight = rt.ai_worker_in_flight - 1u64
     }
-    abort_operation_reservation(mut rt, ctx)
+    abort_operation_reservation(mut rt, ctx.clone())
+    if work.clone() is AiWork.Prompt { incident_id, .. } {
+        aio_release_incident_lock(mut rt, incident_id, work_id)
+    }
+    if !rt.ai_raft_fence_matches(ctx.origin_raft_term, ctx.origin_raft_epoch) {
+        return
+    }
+    rt.reset_ai_commit_trackers()
     match work {
-        AiWork.Prompt { incident_id, .. } => {
-            aio_release_incident_lock(mut rt, incident_id, work_id)
-        },
         AiWork.BriefRefresh { spec } => {
             let failed = triage.core.AiArtifact {
                 status: .Failed,
@@ -8473,7 +9105,7 @@ pub fn ai_abort_prepared_work(
                 updated_at_ms: now_ms,
                 ..spec.base_artifact.clone()
             }
-            let _ = aio_try_upsert_artifact(mut rt.store, failed.clone())
+            let _ = aio_stage_or_upsert_artifact(mut rt, failed.clone())
             aio_sse_brief_updated(mut rt, spec.job.incident.id.clone(), failed, now_ms)
         },
         AiWork.ArtifactPrompt { spec } => {
@@ -8483,7 +9115,7 @@ pub fn ai_abort_prepared_work(
                 updated_at_ms: now_ms,
                 ..spec.base_artifact.clone()
             }
-            let _ = aio_try_upsert_artifact(mut rt.store, failed.clone())
+            let _ = aio_stage_or_upsert_artifact(mut rt, failed.clone())
             aio_sse_brief_updated(mut rt, spec.job.incident.id.clone(), failed, now_ms)
         },
         AiWork.Snapshot { spec } => {
@@ -8493,11 +9125,12 @@ pub fn ai_abort_prepared_work(
                 updated_at_ms: now_ms,
                 ..spec.base_artifact.clone()
             }
-            let _ = aio_try_upsert_artifact(mut rt.store, failed.clone())
+            let _ = aio_stage_or_upsert_artifact(mut rt, failed.clone())
             aio_sse_brief_updated(mut rt, spec.incident.id.clone(), failed, now_ms)
         },
         _ => {},
     }
+    let _ = rt.replicate_ai_abort_outcome(ctx, now_ms)
 }
 
 /// Runs an interactive prompt on a production worker with:
@@ -8512,6 +9145,26 @@ pub fn ai_execute_prompt_live(
     existing_approvals: [triage.core.AiPendingApproval],
     on_session_created: |triage.core.IncidentAiSession| -> bool,
     is_session_current: |str, str, i64| -> bool,
+) -> AiWorkExecution needs { http.Client, http.SseHub, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+    ai_execute_prompt_live_with_relay(
+        job,
+        policy,
+        existing_approvals,
+        on_session_created,
+        is_session_current,
+        |_ev: LiveEvent| {},
+    )
+}
+
+/// Same as `ai_execute_prompt_live`, additionally invoking `on_delta` for each live
+/// `ai.message.delta` SSE frame so HA clusters can relay streaming tokens to follower nodes.
+pub fn ai_execute_prompt_live_with_relay(
+    job: AutoBriefJob,
+    policy: triage.core.AiPermissionPolicy,
+    existing_approvals: [triage.core.AiPendingApproval],
+    on_session_created: |triage.core.IncidentAiSession| -> bool,
+    is_session_current: |str, str, i64| -> bool,
+    on_delta: |LiveEvent| -> (),
 ) -> AiWorkExecution needs { http.Client, http.SseHub, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
     let eff = job.effective_ai_config.clone()
     let inc = job.incident.clone()
@@ -8616,6 +9269,10 @@ pub fn ai_execute_prompt_live(
         let before = aio_fetch_session_messages(cfg.clone(), sid.clone())
         pre_ids = aio_assistant_message_ids(before)
     }
+    if !is_session_current(inc.id.clone(), sid.clone(), job.session_generation) {
+        out.error = "AI session or Raft leadership changed before prompt execution"
+        return AiWorkExecution.PromptChat { outcome: out, approvals: AiApprovalsRemote {}, sent_ok: false }
+    }
 
     // Attach live upstream OpenCode V2 SSE stream in parallel so `session.text.delta` frames
     // reach connected Triage Web/iOS clients in real time while waiting for completion.
@@ -8664,10 +9321,16 @@ pub fn ai_execute_prompt_live(
                                 w.field_i64("created_at_ms", now_ev)
                                 w.field_bool("done", false)
                                 w.end_object()
+                                let frame_data = std.json.Writer.finish(move w)
                                 let _ = http.SseHub.publish("events", http.SseFrame {
                                     event: "ai.message.delta",
                                     id: "",
-                                    data: std.json.Writer.finish(move w),
+                                    data: frame_data.clone(),
+                                })
+                                on_delta(LiveEvent {
+                                    id: "",
+                                    event: "ai.message.delta",
+                                    data: frame_data,
                                 })
                             }
                             if ev.event_type == "session.idle" || ev.event_type == "session.error" || ev.status == "idle" || ev.status == "error" || ev.status == "closed" {
@@ -8769,7 +9432,7 @@ pub fn execute_ai_operation_off_mutex(
     params_json: str,
     idempotency_key: Option<str>,
     now_ms: i64,
-) -> (AiOperationOutcome, Vec<LiveEvent>) needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+) -> (AiOperationOutcome, Vec<LiveEvent>) needs { http.Client, RaftOutboundQueue, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let (plan, prep_events) = runtime.with { mut rt =>
         let p = ai_prepare_operation(
             mut rt,
@@ -8782,20 +9445,79 @@ pub fn execute_ai_operation_off_mutex(
         let evs = rt.drain_sse()
         (p, evs)
     }
-    let events: Vec<LiveEvent> = prep_events
     match plan {
-        .Immediate { outcome } => (outcome, events),
-        .Work { work_id, ctx, target_id, work } => {
+        .Immediate { outcome } => await_ai_operation_outcome_with_events(runtime, outcome, prep_events),
+        .Work { work_id, ctx, target_id, work, raft_proposal } => {
+            let intent_wait = await_raft_proposal(runtime, raft_proposal, 5_000u64)
+            if intent_wait != .Applied {
+                let (_abort_prop, _abort_events) = runtime.with { mut rt =>
+                    ai_abort_prepared_work(
+                        mut rt,
+                        work_id,
+                        ctx,
+                        target_id,
+                        work,
+                        "AI operation intent commit failed",
+                        current_wall_ms(),
+                    )
+                    let prop = rt.take_ai_last_raft_proposal()
+                    let evs = rt.drain_sse()
+                    (prop, evs)
+                }
+                let _ = await_raft_proposal(runtime, _abort_prop, 2_000u64)
+                let outcome = if intent_wait == .PreconditionFailed {
+                    AiOperationOutcome.from_result(err_result(
+                        409u16,
+                        "operation_conflict",
+                        "AI operation intent conflicted with a concurrent request; retry shortly",
+                    ))
+                } else {
+                    AiOperationOutcome.from_result(err_result(
+                        503u16,
+                        "raft_commit_failed",
+                        "AI operation intent was not durably committed by Raft quorum",
+                    ))
+                }
+                return (outcome, [])
+            }
+            let fence_ok = runtime.with { mut rt =>
+                rt.ai_raft_fence_matches(ctx.origin_raft_term, ctx.origin_raft_epoch)
+            }
+            if !fence_ok {
+                let (_abort_prop, _abort_events) = runtime.with { mut rt =>
+                    ai_abort_prepared_work(
+                        mut rt,
+                        work_id,
+                        ctx,
+                        target_id,
+                        work,
+                        "Raft leadership changed before AI execution",
+                        current_wall_ms(),
+                    )
+                    let prop = rt.take_ai_last_raft_proposal()
+                    let evs = rt.drain_sse()
+                    (prop, evs)
+                }
+                let _ = await_raft_proposal(runtime, _abort_prop, 2_000u64)
+                return (AiOperationOutcome.from_result(err_result(
+                    503u16,
+                    "no_raft_leader",
+                    "Cluster leadership changed before AI operation executed",
+                )), [])
+            }
             let execution = ai_execute_operation(work.clone())
             let (outcome, commit_events) = runtime.with { mut rt =>
                 let o = ai_commit_operation(mut rt, work_id, ctx, target_id, work, execution, now_ms)
                 let evs = rt.drain_sse()
                 (o, evs)
             }
-            for ev in commit_events {
+            let (final_outcome, kept_commit_events) =
+                await_ai_operation_outcome_with_events(runtime, outcome, commit_events)
+            let events: Vec<LiveEvent> = prep_events
+            for ev in kept_commit_events {
                 events.push(ev.clone())
             }
-            (outcome, events)
+            (final_outcome, events)
         },
     }
 }

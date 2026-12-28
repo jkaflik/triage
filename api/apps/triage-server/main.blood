@@ -29,6 +29,7 @@ priv fn env_bool(name: str, fallback: bool) -> bool needs { std.sys.Env } {
 }
 
 pub fn load_config_from_env() -> (u16, RuntimeConfig) needs { std.sys.Env } {
+
     let port_str = env_or("TRIAGE_PORT", "8080")
     let port = (std.num.parse_u64(port_str) ?? 8080u64).to_u16()
     let db_path = env_or("TRIAGE_DB_PATH", "triage.db")
@@ -65,7 +66,7 @@ pub fn load_config_from_env() -> (u16, RuntimeConfig) needs { std.sys.Env } {
     let mqtt_username = env_or("TRIAGE_MQTT_USERNAME", "")
     let mqtt_password = env_or("TRIAGE_MQTT_PASSWORD", "")
     let mqtt_topic_prefix = env_or("TRIAGE_MQTT_TOPIC_PREFIX", "")
-    let mqtt_client_id = env_or("TRIAGE_MQTT_CLIENT_ID", "triage-server")
+    let mqtt_client_id_base = env_or("TRIAGE_MQTT_CLIENT_ID", "triage-server")
     let mqtt_allowed_hosts = parse_csv_list(env_or("TRIAGE_MQTT_ALLOWED_HOSTS", ""))
     let frigate_allowed_hosts = parse_csv_list(env_or("TRIAGE_FRIGATE_ALLOWED_HOSTS", ""))
     let prometheus_allowed_hosts = parse_csv_list(env_or("TRIAGE_PROMETHEUS_ALLOWED_HOSTS", ""))
@@ -89,6 +90,23 @@ pub fn load_config_from_env() -> (u16, RuntimeConfig) needs { std.sys.Env } {
     let ai_permission_policy = env_or("TRIAGE_AI_PERMISSION_POLICY", "read_only")
     let ai_allow_media_evidence = env_bool("TRIAGE_AI_ALLOW_MEDIA_EVIDENCE", false)
     let ai_timeout_ms = std.num.parse_u64(env_or("TRIAGE_AI_TIMEOUT_MS", "30000")) ?? 30_000u64
+    let cluster_enabled = env_bool("TRIAGE_CLUSTER_ENABLED", false)
+    let cluster_allow_single = env_bool("TRIAGE_CLUSTER_ALLOW_SINGLE", false)
+    let cluster_node_id = resolve_node_id_from_env()
+    // #3: In HA cluster mode, ONLY the active Raft leader connects to MQTT, using a shared
+    // persistent-session client_id (`clean_session = false`) so leader failover seamlessly
+    // takes over the broker session and redelivers un-PUBACKed QoS1 frames.
+    let mqtt_client_id = mqtt_client_id_base
+    let cluster_peers = parse_cluster_peers(env_or("TRIAGE_CLUSTER_PEERS", ""))
+    let cluster_auth_token = env_or("TRIAGE_CLUSTER_AUTH_TOKEN", "")
+    let cluster_peer_tokens_raw = env_or("TRIAGE_CLUSTER_PEER_TOKENS", "")
+    let cluster_peer_tokens: Map<str, str> = try { parse_cluster_peer_tokens(cluster_peer_tokens_raw)? } catch {
+        triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => Map.new(),
+    }
+    let cluster_election_timeout_ms = (std.num.parse_u64(env_or("TRIAGE_CLUSTER_ELECTION_TIMEOUT_MS", "1500")) ?? 1500u64)
+    let cluster_heartbeat_ms = (std.num.parse_u64(env_or("TRIAGE_CLUSTER_HEARTBEAT_MS", "300")) ?? 300u64)
+    let cluster_quorum_timeout_ms = (std.num.parse_u64(env_or("TRIAGE_CLUSTER_QUORUM_TIMEOUT_MS", "5000")) ?? 5000u64)
+    let cluster_snapshot_threshold = (std.num.parse_u64(env_or("TRIAGE_CLUSTER_SNAPSHOT_THRESHOLD", "500")) ?? 500u64)
 
     let cfg = RuntimeConfig {
         db_path,
@@ -160,6 +178,38 @@ pub fn load_config_from_env() -> (u16, RuntimeConfig) needs { std.sys.Env } {
             timeout_ms: ai_timeout_ms,
         },
         enable_stream_pipe: true,
+        cluster: ClusterConfig {
+            enabled: cluster_enabled,
+            node_id: cluster_node_id,
+            peers: cluster_peers,
+            auth_token: cluster_auth_token,
+            peer_tokens: cluster_peer_tokens,
+            election_timeout_ms: cluster_election_timeout_ms,
+            heartbeat_ms: cluster_heartbeat_ms,
+            quorum_timeout_ms: cluster_quorum_timeout_ms,
+            snapshot_threshold: cluster_snapshot_threshold,
+            allow_single_node: cluster_allow_single,
+        },
+    }
+    (port, cfg)
+}
+
+/// Strict startup configuration loader (H10): when `TRIAGE_CLUSTER_ENABLED=true`,
+/// validates `TRIAGE_NODE_ID`/`TRIAGE_NODE_NAME`, `TRIAGE_CLUSTER_PEERS`, and all
+/// HA Raft invariants fail-closed rather than silently dropping malformed entries.
+pub fn load_config_from_env_strict() -> (u16, RuntimeConfig) needs { std.sys.Env } fails { triage.store.Error } {
+    let (port, cfg) = load_config_from_env()
+    if cfg.cluster.enabled {
+        let strict_node_id = resolve_node_id_from_env_strict()?
+        let strict_peers = parse_cluster_peers_strict(env_or("TRIAGE_CLUSTER_PEERS", ""))?
+        let strict_peer_tokens = parse_cluster_peer_tokens(env_or("TRIAGE_CLUSTER_PEER_TOKENS", ""))?
+        cfg.cluster.node_id = strict_node_id
+        cfg.cluster.peers = strict_peers
+        cfg.cluster.peer_tokens = strict_peer_tokens
+        // #3: Preserve the shared cluster MQTT client_id across all node IDs so leader failover
+        // resumes the single leader-only persistent broker session cleanly.
+        cfg.mqtt.client_id = env_or("TRIAGE_MQTT_CLIENT_ID", "triage-server")
+        validate_cluster_config(cfg.cluster.clone())?
     }
     (port, cfg)
 }
@@ -173,7 +223,12 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net,
         }
     }
 
-    let (port, cfg) = load_config_from_env()
+    let (port, cfg) = try { load_config_from_env_strict()? } catch {
+        e => {
+            std.sys.Stdio.eprintln("triage-server: invalid cluster configuration: $e")
+            return 1u8
+        },
+    }
     let rt = try { Runtime.open(cfg)? } catch {
         e => {
             log_err("triage-server: failed to open store: $e")
@@ -181,9 +236,21 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net,
         },
     }
     // Resolve initial live MQTT config from env baseline + persisted frigate/default source config.
-    // Subsequent source config edits mark `mqtt_config_dirty` and hot-reload `mqtt_cfg_box` on tick.
+    // #3: In HA cluster mode, start with an idle MQTT config (`broker = ""`) so followers NEVER
+    // subscribe or fill broker inflight windows; `TriageTicker` activates the persistent MQTT
+    // session strictly when this replica becomes the active Raft leader.
     let (f_en, f_cfg) = load_frigate_config(mut rt.store, "default")
-    let initial_mqtt_cfg = resolve_mqtt_client_config(rt.config, f_en, f_cfg)
+    let cluster_mode_enabled = rt.config.cluster.enabled
+    let initial_mqtt_cfg = if cluster_mode_enabled {
+        MqttClientConfig {
+            broker: "",
+            clean_session: false,
+            client_id: rt.config.mqtt.client_id.clone(),
+            ..MqttClientConfig {}
+        }
+    } else {
+        resolve_mqtt_client_config(rt.config, f_en, f_cfg)
+    }
     rt.mqtt_config_dirty = false
     rt.active_mqtt_broker = initial_mqtt_cfg.broker.clone()
     rt.active_mqtt_topic_prefix = initial_mqtt_cfg.topic_prefix.clone()
@@ -211,11 +278,11 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net,
             MonitorPollerSnapshot {}
         },
     }
-    let ch_db_path = rt.config.db_path.clone()
-    let runtime = std.sync.Mutex.new(move rt)
+    let runtime_shared = std.sync.Shared.new_mutex(move rt)
     defer {
-        let inner = std.sync.Mutex.into_inner(move runtime)
-        Runtime.close(move inner)
+        std.sync.Shared.release_mutex_with(move runtime_shared, |move r| {
+            Runtime.close(move r)
+        })
     }
     let mqtt_cfg_box = std.sync.Mutex.new(initial_mqtt_cfg)
     defer {
@@ -258,7 +325,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net,
 
     let opts = http.ServeOptions {
         addr: http.ANY_ADDR,
-        tick_ms: .Some(250u64),
+        tick_ms: if cluster_mode_enabled { .Some(50u64) } else { .Some(250u64) },
     }
 
     let client_cfg = http.ClientFetchConfig {
@@ -280,103 +347,126 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net,
             http.DnsLookup,
             http.ClientFetch(client_cfg),
             http.SseHub.Memory(http.SseHubConfig {}),
+            RaftOutboundQueue.Live,
+            BgIoQueue.Live,
+            AiSseRelayLane.Live,
+            ProposalGate.Live,
             FrigateMediaState.Memory(initial_media_snap),
             PrometheusQueryState.Memory,
             http.PipeLane.Live(pipe_cfg),
+            TriageClusterWorker(std.sync.Shared.share(runtime_shared), discover_cors, discover_allowed_hosts, discover_frigate_allowed_hosts, discover_prometheus_allowed_hosts),
+            TriageClusterExchange(runtime_shared),
+            TriageTicker(runtime_shared, mqtt_ch, mqtt_ack_ch, mqtt_cfg_box, mon_ch, mon_cfg_box, ai_job_ch, ai_done_ch),
         } {
-            let worker_bridge_sink = std.sync.Channel.sink(ai_bridge_ch)
+            let discover_pool = try {
+                http.WorkerPool.new(http.WorkerConfig {
+                    offload: http.OffloadOptions {
+                        max_in_flight: 64u64,
+                        retry_after_secs: .Some(1u64),
+                    },
+                    // Reserve >=4 worker threads for HA Raft mutations/forwards/webhooks even when
+                    // all 4 AI prompt workers + 4 AI control slots are simultaneously active.
+                    workers: 12u64,
+                })?
+            } catch {
+                http.WorkerLimitExceeded { .. } => {
+                    log_err("triage-server: failed to create discovery worker pool")
+                    return 1u8
+                },
+            }
+            defer {
+                http.WorkerPool.release(move discover_pool)
+            }
+
             provide {
-                TriageRuntimeWorker(ch_db_path, discover_cors, discover_allowed_hosts, discover_frigate_allowed_hosts, discover_prometheus_allowed_hosts, move worker_bridge_sink),
-                TriageExchange(runtime),
-                TriageTicker(runtime, mqtt_ch, mqtt_ack_ch, mqtt_cfg_box, mon_ch, mon_cfg_box, ai_job_ch, ai_done_ch),
+                http.WorkerLane.FromPool(discover_pool),
             } {
-                let pool_opt: Option<http.WorkerPool> = try {
-                    .Some(http.WorkerPool.new(http.WorkerConfig {
-                        offload: http.OffloadOptions {
-                            max_in_flight: 24u64,
-                            retry_after_secs: .Some(1u64),
+                // Crash-recovery on startup in standalone mode only (H3):
+                // in HA cluster mode, the elected leader's off-reactor BgIoQueue runs
+                // pending false-alarm cancellations after acquiring a Raft leader lease.
+                if !cluster_mode_enabled {
+                    let _ = std.sync.Shared.with_mutex(runtime_shared, |mut r| {
+                        try { r.reconcile_pending_cancels(current_wall_ms())? } catch {
+                            triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => 0u64,
+                        }
+                    })
+                }
+                // Run the MQTT subscriber, bounded HTTP worker pool, AI workers, and off-reactor
+                // Raft RPC & background dispatch workers completely off the HTTP reactor!
+                let exit_code: u8 = 0u8
+                scope {
+                    let discover_task = fork {
+                        let pool_ref = http.WorkerPool.share(discover_pool)
+                        defer { http.WorkerPool.release(move pool_ref) }
+                        http.WorkerPool.run(pool_ref)
+                    }
+                    let mqtt_task = fork {
+                        scope {
+                            let mqtt_tok = std.tasks.scope_token()
+                            let mqtt_sink = std.sync.Channel.sink(mqtt_ch)
+                            run_mqtt_subscriber_loop(mqtt_cfg_box, move mqtt_sink, mqtt_ack_ch, mqtt_tok)
+                        }
+                    }
+                    let mon_task = fork {
+                        scope {
+                            let mon_tok = std.tasks.scope_token()
+                            let mon_sink = std.sync.Channel.sink(mon_ch)
+                            run_monitor_poller_loop(mon_cfg_box, move mon_sink, mon_tok)
+                        }
+                    }
+                    let ai_brief_task = fork {
+                        scope {
+                            let ai_tok = std.tasks.scope_token()
+                            let brief_bridge_sink = std.sync.Channel.sink(ai_bridge_ch)
+                            run_auto_brief_worker_loop_with_bridge(ai_job_ch, ai_done_ch, move brief_bridge_sink, ai_tok)
+                        }
+                    }
+                    let ai_bridge_task = fork {
+                        scope {
+                            let bridge_tok = std.tasks.scope_token()
+                            std.sync.Shared.with(runtime_shared, |mtx| {
+                                run_ai_bridge_loop(mtx, ai_bridge_ch, bridge_tok)
+                            })
+                        }
+                    }
+                    let raft_w1 = fork { run_raft_outbound_worker(runtime_shared) }
+                    let raft_w2 = fork { run_raft_outbound_worker(runtime_shared) }
+                    let raft_w3 = fork { run_raft_outbound_worker(runtime_shared) }
+                    let raft_w4 = fork { run_raft_outbound_worker(runtime_shared) }
+                    let bg_w1 = fork { run_bg_io_worker(runtime_shared) }
+                    let bg_w2 = fork { run_bg_io_worker(runtime_shared) }
+                    let ai_sse_relay_task = fork { run_ai_sse_relay_worker() }
+                    exit_code = try {
+                        http.serve_exchange(port, opts)?
+                        0u8
+                    } catch {
+                        std.sys.IoError { .. } => {
+                            log_err("triage-server exited with I/O error")
+                            1u8
                         },
-                        workers: 8u64,
-                    })?)
-                } catch {
-                    http.WorkerLimitExceeded { .. } => .None,
+                        e => {
+                            log_err("triage-server exited with route conflict: $e")
+                            1u8
+                        },
+                    }
+                    http.WorkerPool.close(discover_pool)
+                    RaftOutboundQueue.close()
+                    BgIoQueue.close()
+                    AiSseRelayLane.close()
+                    std.tasks.Task.cancel(move mon_task)
+                    std.tasks.Task.cancel(move mqtt_task)
+                    std.tasks.Task.cancel(move ai_brief_task)
+                    std.tasks.Task.cancel(move ai_bridge_task)
+                    std.tasks.Task.cancel(move discover_task)
+                    std.tasks.Task.cancel(move raft_w1)
+                    std.tasks.Task.cancel(move raft_w2)
+                    std.tasks.Task.cancel(move raft_w3)
+                    std.tasks.Task.cancel(move raft_w4)
+                    std.tasks.Task.cancel(move bg_w1)
+                    std.tasks.Task.cancel(move bg_w2)
+                    std.tasks.Task.cancel(move ai_sse_relay_task)
                 }
-                match pool_opt {
-                    .None => {
-                        log_err("triage-server: failed to create discovery worker pool")
-                        1u8
-                    },
-                    .Some(discover_pool) => {
-                        defer {
-                            http.WorkerPool.release(move discover_pool)
-                        }
-                        provide {
-                            http.WorkerLane.FromPool(discover_pool),
-                        } {
-                            // Crash-recovery on startup: resume any pending FALSE_ALARM cancellations
-                            let _ = runtime.with { mut r =>
-                                try { r.reconcile_pending_cancels(current_wall_ms())? } catch {
-                                    triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => 0u64,
-                                }
-                            }
-                            let exit_code: u8 = 0u8
-                            scope {
-                                let discover_task = fork {
-                                    let pool_ref = http.WorkerPool.share(discover_pool)
-                                    defer { http.WorkerPool.release(move pool_ref) }
-                                    http.WorkerPool.run(pool_ref)
-                                }
-                                let mqtt_task = fork {
-                                    scope {
-                                        let mqtt_tok = std.tasks.scope_token()
-                                        let mqtt_sink = std.sync.Channel.sink(mqtt_ch)
-                                        run_mqtt_subscriber_loop(mqtt_cfg_box, move mqtt_sink, mqtt_ack_ch, mqtt_tok)
-                                    }
-                                }
-                                let mon_task = fork {
-                                    scope {
-                                        let mon_tok = std.tasks.scope_token()
-                                        let mon_sink = std.sync.Channel.sink(mon_ch)
-                                        run_monitor_poller_loop(mon_cfg_box, move mon_sink, mon_tok)
-                                    }
-                                }
-                                let ai_brief_task = fork {
-                                    scope {
-                                        let ai_tok = std.tasks.scope_token()
-                                        let brief_bridge_sink = std.sync.Channel.sink(ai_bridge_ch)
-                                        run_auto_brief_worker_loop_with_bridge(ai_job_ch, ai_done_ch, move brief_bridge_sink, ai_tok)
-                                    }
-                                }
-                                let ai_bridge_task = fork {
-                                    scope {
-                                        let bridge_tok = std.tasks.scope_token()
-                                        run_ai_bridge_loop(runtime, ai_bridge_ch, bridge_tok)
-                                    }
-                                }
-                                exit_code = try {
-                                    http.serve_exchange(port, opts)?
-                                    0u8
-                                } catch {
-                                    std.sys.IoError { .. } => {
-                                        log_err("triage-server exited with I/O error")
-                                        1u8
-                                    },
-                                    e => {
-                                        log_err("triage-server exited with route conflict: $e")
-                                        1u8
-                                    },
-                                }
-                                http.WorkerPool.close(discover_pool)
-                                std.tasks.Task.cancel(move mon_task)
-                                std.tasks.Task.cancel(move mqtt_task)
-                                std.tasks.Task.cancel(move ai_brief_task)
-                                std.tasks.Task.cancel(move ai_bridge_task)
-                                std.tasks.Task.cancel(move discover_task)
-                            }
-                            exit_code
-                        }
-                    },
-                }
+                exit_code
             }
         }
     } catch {
@@ -388,5 +478,34 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net,
 }
 
 test "banner formats core and schema versions" {
-    assert banner() == "triage-server v0.1.0 (schema v6)\n"
+    assert banner() == "triage-server v0.1.0 (schema v10)\n"
+}
+
+priv layer TestClusterMqttEnv(node_id: str): std.sys.Env {
+    fn var(name: str) -> Option<str> {
+        match name {
+            "TRIAGE_CLUSTER_ENABLED" => .Some("true"),
+            "TRIAGE_NODE_ID" => .Some(node_id.clone()),
+            "TRIAGE_CLUSTER_PEERS" => .Some("1=http://127.0.0.1:18081,2=http://127.0.0.1:18082,3=http://127.0.0.1:18083"),
+            "TRIAGE_CLUSTER_AUTH_TOKEN" => .Some("test-cluster-secret"),
+            "TRIAGE_MQTT_CLIENT_ID" => .Some("triage-ha-shared"),
+            _ => .None,
+        }
+    }
+    fn var_bytes(_name: str) -> Option<std.bytes.Bytes> { .None }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { [] }
+    fn arg(_i: u64) -> Option<str> { .None }
+    fn arg_bytes(_i: u64) -> Option<std.bytes.Bytes> { .None }
+    fn hostname() -> str fails { std.sys.IoError } { "test-host" }
+}
+
+test "strict cluster startup preserves shared MQTT client_id across distinct node IDs" {
+    let (_, cfg1) = provide { TestClusterMqttEnv("1") } { load_config_from_env_strict()? }
+    let (_, cfg2) = provide { TestClusterMqttEnv("2") } { load_config_from_env_strict()? }
+    assert cfg1.cluster.enabled
+    assert cfg2.cluster.enabled
+    assert cfg1.cluster.node_id == 1u64
+    assert cfg2.cluster.node_id == 2u64
+    assert cfg1.mqtt.client_id == "triage-ha-shared"
+    assert cfg2.mqtt.client_id == "triage-ha-shared"
 }

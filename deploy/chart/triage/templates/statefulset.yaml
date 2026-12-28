@@ -1,0 +1,237 @@
+{{- if .Values.cluster.enabled }}
+{{- /* Do not mutate cluster.replicas in place on a running cluster: voting membership is pinned at bootstrap. */ -}}
+{{- if and (lt (int .Values.cluster.replicas) 3) (not .Values.cluster.allowUnsafeReplicas) }}
+{{- fail "cluster.replicas must be >= 3 for HA quorum (set cluster.allowUnsafeReplicas=true only for testing)" }}
+{{- end }}
+{{- if and (ne (mod (int .Values.cluster.replicas) 2) 1) (not .Values.cluster.allowUnsafeReplicas) }}
+{{- fail "cluster.replicas must be odd (e.g. 3 or 5 voting replicas) for Raft membership (set cluster.allowUnsafeReplicas=true only for testing)" }}
+{{- end }}
+{{- if and (not .Values.persistence.enabled) (not .Values.cluster.allowEphemeralPersistence) }}
+{{- fail "persistence.enabled must be true in HA mode so Raft votes/log survive restarts (set cluster.allowEphemeralPersistence=true only for ephemeral testing)" }}
+{{- end }}
+{{- if and (empty .Values.cluster.existingAuthSecret) (empty .Values.cluster.authToken) }}
+{{- fail "HA mode requires cluster.existingAuthSecret (recommended) or cluster.authToken for peer authentication" }}
+{{- end }}
+{{- $fullname := include "triage.fullname" . -}}
+{{- $headless := printf "%s-headless" $fullname -}}
+{{- $containerPort := 8080 -}}
+{{- $peers := list -}}
+{{- range $i := until (int .Values.cluster.replicas) -}}
+{{- $peers = append $peers (printf "%d=http://%s-%d.%s.%s.svc.cluster.local:%d" (add $i 1) $fullname $i $headless $.Release.Namespace $containerPort) -}}
+{{- end -}}
+{{- $affinity := deepCopy (default (dict) .Values.affinity) -}}
+{{- $anti := default "soft" .Values.cluster.podAntiAffinity -}}
+{{- if ne $anti "none" -}}
+  {{- $podAntiAffinity := default (dict) (index $affinity "podAntiAffinity") -}}
+  {{- $term := dict "labelSelector" (dict "matchLabels" (include "triage.selectorLabels" . | fromYaml)) "topologyKey" "kubernetes.io/hostname" -}}
+  {{- if eq $anti "hard" -}}
+    {{- $required := append (default (list) (index $podAntiAffinity "requiredDuringSchedulingIgnoredDuringExecution")) $term -}}
+    {{- $_ := set $podAntiAffinity "requiredDuringSchedulingIgnoredDuringExecution" $required -}}
+  {{- else -}}
+    {{- $preferred := append (default (list) (index $podAntiAffinity "preferredDuringSchedulingIgnoredDuringExecution")) (dict "weight" 100 "podAffinityTerm" $term) -}}
+    {{- $_ := set $podAntiAffinity "preferredDuringSchedulingIgnoredDuringExecution" $preferred -}}
+  {{- end -}}
+  {{- $_ := set $affinity "podAntiAffinity" $podAntiAffinity -}}
+{{- end -}}
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ $fullname }}
+  labels:
+    {{- include "triage.labels" . | nindent 4 }}
+spec:
+  serviceName: {{ $headless }}
+  podManagementPolicy: Parallel
+  # Voting membership is pinned at bootstrap; do not change cluster.replicas in
+  # place on a running cluster (see docs/ha-raft.md).
+  replicas: {{ .Values.cluster.replicas }}
+  selector:
+    matchLabels:
+      {{- include "triage.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "triage.selectorLabels" . | nindent 8 }}
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: triage-server
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          ports:
+            - name: http
+              containerPort: {{ $containerPort }}
+              protocol: TCP
+          env:
+            {{- range $key, $value := .Values.env }}
+            - name: {{ $key }}
+              value: {{ $value | quote }}
+            {{- end }}
+            {{- if .Values.apnsRelay.enabled }}
+            - name: TRIAGE_APNS_RELAY_URL
+              value: "http://{{ .Values.apnsRelay.addr }}"
+            - name: TRIAGE_OIDC_VERIFY_RELAY_URL
+              value: "http://{{ .Values.apnsRelay.addr }}"
+            {{- end }}
+            - name: TRIAGE_CLUSTER_ENABLED
+              value: "true"
+            - name: TRIAGE_NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: TRIAGE_CLUSTER_PEERS
+              value: {{ join "," $peers | quote }}
+            - name: TRIAGE_CLUSTER_ELECTION_TIMEOUT_MS
+              value: {{ .Values.cluster.electionTimeoutMs | quote }}
+            - name: TRIAGE_CLUSTER_HEARTBEAT_MS
+              value: {{ .Values.cluster.heartbeatMs | quote }}
+            - name: TRIAGE_CLUSTER_QUORUM_TIMEOUT_MS
+              value: {{ .Values.cluster.quorumTimeoutMs | quote }}
+            - name: TRIAGE_CLUSTER_SNAPSHOT_THRESHOLD
+              value: {{ .Values.cluster.snapshotThreshold | quote }}
+            {{- if .Values.cluster.existingAuthSecret }}
+            - name: TRIAGE_CLUSTER_AUTH_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.cluster.existingAuthSecret }}
+                  key: {{ .Values.cluster.authSecretKey }}
+            {{- else if .Values.cluster.authToken }}
+            - name: TRIAGE_CLUSTER_AUTH_TOKEN
+              value: {{ .Values.cluster.authToken | quote }}
+            {{- end }}
+          {{- with .Values.envFrom }}
+          envFrom:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 2
+            failureThreshold: 30
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 30
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/triage
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+        {{- if .Values.web.enabled }}
+        - name: triage-web
+          image: "{{ .Values.web.image.repository }}:{{ .Values.web.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.web.image.pullPolicy }}
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 101
+            runAsGroup: 101
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          ports:
+            - name: web
+              containerPort: {{ .Values.web.port }}
+              protocol: TCP
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: web
+            initialDelaySeconds: 2
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: web
+            initialDelaySeconds: 5
+            periodSeconds: 30
+          volumeMounts:
+            - name: web-tmp
+              mountPath: /tmp
+            - name: web-cache
+              mountPath: /var/cache/nginx
+          resources:
+            {{- toYaml .Values.web.resources | nindent 12 }}
+        {{- end }}
+        {{- if .Values.apnsRelay.enabled }}
+        - name: apns-relay
+          image: "{{ .Values.apnsRelay.image.repository }}:{{ .Values.apnsRelay.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.apnsRelay.image.pullPolicy }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          env:
+            - name: APNS_RELAY_ADDR
+              value: {{ .Values.apnsRelay.addr | quote }}
+            {{- range $key, $value := .Values.apnsRelay.env }}
+            - name: {{ $key }}
+              value: {{ $value | quote }}
+            {{- end }}
+          {{- if or .Values.apnsRelay.existingSecret .Values.apnsRelay.envFrom }}
+          envFrom:
+            {{- if .Values.apnsRelay.existingSecret }}
+            - secretRef:
+                name: {{ .Values.apnsRelay.existingSecret }}
+            {{- end }}
+            {{- with .Values.apnsRelay.envFrom }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- end }}
+          resources:
+            {{- toYaml .Values.apnsRelay.resources | nindent 12 }}
+        {{- end }}
+      {{- if or (not .Values.persistence.enabled) .Values.web.enabled }}
+      volumes:
+        {{- if not .Values.persistence.enabled }}
+        - name: data
+          emptyDir: {}
+        {{- end }}
+        {{- if .Values.web.enabled }}
+        - name: web-tmp
+          emptyDir: {}
+        - name: web-cache
+          emptyDir: {}
+        {{- end }}
+      {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if $affinity }}
+      affinity:
+        {{- toYaml $affinity | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+  {{- if .Values.persistence.enabled }}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+        labels:
+          {{- include "triage.labels" . | nindent 10 }}
+      spec:
+        accessModes:
+          - {{ .Values.persistence.accessMode }}
+        {{- if .Values.persistence.storageClassName }}
+        storageClassName: {{ .Values.persistence.storageClassName }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.persistence.size }}
+  {{- end }}
+{{- end }}

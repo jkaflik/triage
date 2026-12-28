@@ -292,6 +292,61 @@ pub fn handle_oauth_register(
     (201u16, std.json.encode(resp))
 }
 
+/// Cluster-aware Dynamic Client Registration: stages a Raft `TxnPlan` without mutating
+/// local SQLite before commit when `rt.config.cluster.enabled` is true (H9/C1).
+pub fn handle_oauth_register_staged(
+    mut rt: Runtime,
+    body_json: str,
+    now_ms: i64,
+) -> (u16, str, Option<triage.store.TxnPlan>) needs { std.sys.Fs, std.sys.Random } {
+    if !rt.config.cluster.enabled {
+        let (st, resp_body) = handle_oauth_register(mut rt, body_json, now_ms)
+        return (st, resp_body, .None)
+    }
+    let req = try { std.json.decode<OAuthRegisterRequest>(body_json)? } catch {
+        std.json.Bad { .. } => return (400u16, "{\"error\":\"invalid_client_metadata\",\"error_description\":\"Malformed JSON body\"}", .None),
+    }
+    if req.redirect_uris.is_empty() || req.redirect_uris.len() > 8u64 {
+        return (400u16, "{\"error\":\"invalid_redirect_uri\",\"error_description\":\"Provide between 1 and 8 redirect_uris\"}", .None)
+    }
+    for uri in req.redirect_uris {
+        if !is_valid_redirect_uri(uri) {
+            return (400u16, "{\"error\":\"invalid_redirect_uri\",\"error_description\":\"Redirect URI failed strict validation\"}", .None)
+        }
+    }
+    let client_id = try { random_token_hex("triage_dcr_", 16u64)? } catch {
+        std.os.Errno { .. } => return (500u16, "{\"error\":\"server_error\",\"error_description\":\"OS entropy unavailable\"}", .None),
+    }
+    let rec = triage.store.OAuthClientRecord {
+        client_id: client_id.clone(),
+        client_name: if req.client_name.trim().is_empty() { "MCP Client" } else { triage.core.sanitize_plain_text(req.client_name, 80u64) },
+        redirect_uris: req.redirect_uris.clone(),
+        grant_types: ["authorization_code"],
+        response_types: ["code"],
+        token_endpoint_auth_method: "none",
+        scope: req.scope.clone(),
+        issued_at_ms: now_ms,
+    }
+    let resp = OAuthRegisterResponse {
+        client_id: rec.client_id.clone(),
+        client_name: rec.client_name.clone(),
+        redirect_uris: rec.redirect_uris.clone(),
+        grant_types: rec.grant_types.clone(),
+        response_types: rec.response_types.clone(),
+        token_endpoint_auth_method: rec.token_endpoint_auth_method.clone(),
+        scope: rec.scope.clone(),
+        client_id_issued_at: now_ms / 1_000,
+    }
+    let plan = triage.store.TxnPlan {
+        id: "oauth_reg:${rec.client_id}",
+        kind: "oauth_register",
+        oauth_client: .Some(rec),
+        replicated_now_ms: now_ms,
+        ..triage.store.TxnPlan {}
+    }
+    (201u16, std.json.encode(resp), .Some(plan))
+}
+
 pub fn parse_form_urlencoded(raw: str) -> Map<str, str> {
     let out: Map<str, str> = Map.new()
     for pair in raw.split("&") {
@@ -704,6 +759,91 @@ pub fn handle_oauth_authorize_decision(
     (302u16, .Some(loc), "")
 }
 
+/// Cluster-aware OAuth consent decision: stages `oauth_auth_code` via Raft `TxnPlan` (H9/C1).
+pub fn handle_oauth_authorize_decision_staged(
+    mut rt: Runtime,
+    principal: Principal,
+    content_type: Option<str>,
+    body_text: str,
+    now_ms: i64,
+) -> (u16, Option<str>, str, Option<triage.store.TxnPlan>) needs { std.sys.Fs, std.sys.Random } {
+    if !rt.config.cluster.enabled {
+        let (st, loc, rb) = handle_oauth_authorize_decision(mut rt, principal, content_type, body_text, now_ms)
+        return (st, loc, rb, .None)
+    }
+    if principal.auth_method == "oauth_bearer" {
+        return (403u16, .None, "{\"error\":\"access_denied\",\"error_description\":\"Delegated OAuth tokens cannot approve consent\"}", .None)
+    }
+    let is_json = match content_type {
+        .Some(ct) => ct.contains("application/json"),
+        .None => body_text.trim().starts_with("{"),
+    }
+    let dec = if is_json {
+        try { std.json.decode<OAuthConsentDecision>(body_text)? } catch {
+            std.json.Bad { .. } => return (400u16, .None, "{\"error\":\"invalid_request\",\"error_description\":\"Invalid consent JSON\"}", .None),
+        }
+    } else {
+        let form = parse_form_urlencoded(body_text)
+        OAuthConsentDecision {
+            consent_nonce: form.lookup("consent_nonce") ?? "",
+            decision: form.lookup("decision") ?? "",
+        }
+    }
+    if dec.consent_nonce.trim().is_empty() {
+        return (400u16, .None, "{\"error\":\"invalid_request\",\"error_description\":\"consent_nonce is required\"}", .None)
+    }
+    let consent_opt = try { rt.store.consume_oauth_consent(dec.consent_nonce.trim(), principal.owner_key())? } catch {
+        e => return (500u16, .None, "{\"error\":\"server_error\",\"error_description\":\"$e\"}", .None),
+    }
+    let .Some(consent) = consent_opt else {
+        return (400u16, .None, "{\"error\":\"invalid_request\",\"error_description\":\"Invalid, mismatched, or already used consent_nonce\"}", .None)
+    }
+    if now_ms >= consent.expires_at_ms {
+        return (400u16, .None, "{\"error\":\"invalid_request\",\"error_description\":\"Consent prompt expired\"}", .None)
+    }
+    let sep = if consent.redirect_uri.contains("?") { "&" } else { "?" }
+    let encoded_state = url_encode_param(consent.state)
+    if dec.decision != "approve" {
+        let deny_loc = if consent.state.is_empty() {
+            "${consent.redirect_uri}${sep}error=access_denied"
+        } else {
+            "${consent.redirect_uri}${sep}error=access_denied&state=${encoded_state}"
+        }
+        return (302u16, .Some(deny_loc), "", .None)
+    }
+    let code = try { random_token_hex("triage_code_", 24u64)? } catch {
+        std.os.Errno { .. } => return (500u16, .None, "{\"error\":\"server_error\",\"error_description\":\"OS entropy unavailable\"}", .None),
+    }
+    let code_hash = sha256_base64url(code.clone())
+    let code_rec = triage.store.OAuthCodeRecord {
+        code_hash: code_hash.clone(),
+        client_id: consent.client_id,
+        redirect_uri: consent.redirect_uri.clone(),
+        code_challenge: consent.code_challenge,
+        code_challenge_method: consent.code_challenge_method,
+        actor: consent.actor,
+        subject: consent.subject,
+        email: consent.email,
+        groups: consent.groups,
+        scopes: consent.scopes,
+        expires_at_ms: now_ms + 300_000,
+        consumed: false,
+    }
+    let loc = if consent.state.is_empty() {
+        "${consent.redirect_uri}${sep}code=${code}"
+    } else {
+        "${consent.redirect_uri}${sep}code=${code}&state=${encoded_state}"
+    }
+    let plan = triage.store.TxnPlan {
+        id: "oauth_code:${code_hash}",
+        kind: "oauth_authorize",
+        oauth_auth_code: .Some(code_rec),
+        replicated_now_ms: now_ms,
+        ..triage.store.TxnPlan {}
+    }
+    (302u16, .Some(loc), "", .Some(plan))
+}
+
 /// Handles `POST /oauth/token` (Authorization Code + PKCE S256 exchange).
 /// Verifies client binding, redirect_uri, expiry, and PKCE S256 BEFORE atomically consuming the code
 /// and persisting the SHA-256 digest of the issued access token.
@@ -788,4 +928,91 @@ pub fn handle_oauth_token(
         scope: scope_str,
     }
     (200u16, std.json.encode(resp))
+}
+
+/// Cluster-aware OAuth token exchange: stages `oauth_access_token` + code consumption
+/// via Raft `TxnPlan` without mutating SQLite locally before commit (H9/C1).
+pub fn handle_oauth_token_staged(
+    mut rt: Runtime,
+    content_type: Option<str>,
+    body_text: str,
+    now_ms: i64,
+) -> (u16, str, Option<triage.store.TxnPlan>) needs { std.sys.Fs, std.sys.Random } {
+    if !rt.config.cluster.enabled {
+        let (st, rb) = handle_oauth_token(mut rt, content_type, body_text, now_ms)
+        return (st, rb, .None)
+    }
+    let is_json = match content_type {
+        .Some(ct) => ct.contains("application/json"),
+        .None => body_text.trim().starts_with("{"),
+    }
+    let req = if is_json {
+        try { std.json.decode<OAuthTokenRequest>(body_text)? } catch {
+            std.json.Bad { .. } => return (400u16, "{\"error\":\"invalid_request\",\"error_description\":\"Invalid JSON token request\"}", .None),
+        }
+    } else {
+        let form = parse_form_urlencoded(body_text)
+        OAuthTokenRequest {
+            grant_type: form.lookup("grant_type") ?? "",
+            code: form.lookup("code") ?? "",
+            redirect_uri: form.lookup("redirect_uri") ?? "",
+            client_id: form.lookup("client_id") ?? "",
+            code_verifier: form.lookup("code_verifier") ?? "",
+        }
+    }
+    if req.grant_type != "authorization_code" {
+        return (400u16, "{\"error\":\"unsupported_grant_type\",\"error_description\":\"Only authorization_code is supported\"}", .None)
+    }
+    if req.code.is_empty() || req.client_id.is_empty() || req.code_verifier.is_empty() {
+        return (400u16, "{\"error\":\"invalid_request\",\"error_description\":\"code, client_id, and code_verifier are required\"}", .None)
+    }
+    let code_hash = sha256_base64url(req.code)
+    let code_opt = try { rt.store.get_oauth_code(code_hash.clone())? } catch {
+        e => return (500u16, "{\"error\":\"server_error\",\"error_description\":\"$e\"}", .None),
+    }
+    let .Some(rec) = code_opt else {
+        return (400u16, "{\"error\":\"invalid_grant\",\"error_description\":\"Unknown authorization code\"}", .None)
+    }
+    if rec.consumed || now_ms >= rec.expires_at_ms {
+        return (400u16, "{\"error\":\"invalid_grant\",\"error_description\":\"Authorization code expired or already used\"}", .None)
+    }
+    if rec.client_id != req.client_id || rec.redirect_uri != req.redirect_uri {
+        return (400u16, "{\"error\":\"invalid_grant\",\"error_description\":\"client_id or redirect_uri mismatch\"}", .None)
+    }
+    if !verify_pkce_s256(rec.code_challenge_method, rec.code_challenge, req.code_verifier) {
+        return (400u16, "{\"error\":\"invalid_grant\",\"error_description\":\"PKCE S256 code_verifier mismatch\"}", .None)
+    }
+    let token = try { random_token_hex("triage_at_", 32u64)? } catch {
+        std.os.Errno { .. } => return (500u16, "{\"error\":\"server_error\",\"error_description\":\"OS entropy unavailable\"}", .None),
+    }
+    let ttl_sec: i64 = 3600
+    let tok_hash = sha256_base64url(token.clone())
+    let tok_rec = triage.store.OAuthAccessTokenRecord {
+        token_hash: tok_hash.clone(),
+        client_id: rec.client_id,
+        actor: rec.actor,
+        subject: rec.subject,
+        email: rec.email,
+        groups: rec.groups,
+        scopes: rec.scopes.clone(),
+        expires_at_ms: now_ms + ttl_sec * 1_000,
+        revoked: false,
+    }
+    let scope_str = std.text.join(rec.scopes, " ")
+    let resp = OAuthTokenResponse {
+        access_token: token,
+        token_type: "Bearer",
+        expires_in: ttl_sec,
+        scope: scope_str,
+    }
+    let plan = triage.store.TxnPlan {
+        id: "oauth_tok:${tok_hash}",
+        kind: "oauth_token",
+        oauth_access_token: .Some(tok_rec),
+        delete_entity: .Some("oauth_auth_code"),
+        delete_id: .Some(code_hash),
+        replicated_now_ms: now_ms,
+        ..triage.store.TxnPlan {}
+    }
+    (200u16, std.json.encode(resp), .Some(plan))
 }

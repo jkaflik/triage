@@ -2829,7 +2829,7 @@ test "ai_orchestrator V2 reply filtering and auto-brief prepare/execute/commit s
             assert saw_wait
             // Step 3: commit under runtime lock persists artifact/timeline/SSE without polluting interactive session.
             let _ = rt.drain_sse()
-            aio_commit_auto_brief(mut rt, job, outcome, now_ms)
+            let _ = aio_commit_auto_brief(mut rt, job, outcome, now_ms)
             let final_art = aio_t_take_artifact(rt.store.get_latest_ai_artifact("inc-auto-v2", .Brief)?)
             assert final_art.status == .Ready
             assert final_art.content_markdown == "Final brief"
@@ -3803,5 +3803,50 @@ test "wave 9 hardening: profile binding, atomic replacement recovery, active loc
         }
         assert tok_after.access_token == "at-new"
         assert tok_after.refresh_token == "rt-2"
+    }
+}
+
+test "AI reset and abort reject nonexistent incidents before staging timeline events" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-ai-missing-incident-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+        let rt = Runtime.open(aio_t_config(db_path))?
+        defer { Runtime.close(move rt) }
+
+        let admin = Principal {
+            actor: "owner",
+            scopes: [.Admin],
+            auth_method: "static_token",
+        }
+        let reset_prep = ai_prepare_operation(
+            mut rt,
+            admin.clone(),
+            "incidents_ai_reset",
+            "{\"incident_id\":\"inc-missing-reset\"}",
+            .Some("idem-reset-missing"),
+            1_000,
+        )
+        match reset_prep {
+            .Immediate { outcome } => assert outcome.status == 404u16,
+            _ => assert false,
+        }
+        let abort_prep = ai_prepare_operation(
+            mut rt,
+            admin.clone(),
+            "incidents_ai_abort",
+            "{\"incident_id\":\"inc-missing-abort\"}",
+            .Some("idem-abort-missing"),
+            1_001,
+        )
+        match abort_prep {
+            .Immediate { outcome } => assert outcome.status == 404u16,
+            _ => assert false,
+        }
+        assert rt.ai_commit_events.is_empty()
+        let events = try { rt.store.list_incident_events("inc-missing-reset")? } catch {
+            triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => [],
+        }
+        assert events.is_empty()
     }
 }

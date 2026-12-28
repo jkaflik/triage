@@ -1,0 +1,2933 @@
+namespace triage.store
+
+test "schema v9 creates raft and fencing tables and rejects newer schema versions" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-store-v9-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+
+        {
+            let store = Store.open(db_path)?
+            defer { Store.close(move store) }
+            assert CURRENT_SCHEMA_VERSION >= 9
+            assert store.applied_schema_version()? == CURRENT_SCHEMA_VERSION
+
+            let mig5 = query_sql(
+                mut store.db,
+                "SELECT name FROM schema_migrations WHERE version = 5",
+                [],
+            )?
+            assert mig5.len() == 1u64
+            assert col_str(mig5, 0u64, 0u64)? == "v5_source_monitors"
+
+            let mig6 = query_sql(
+                mut store.db,
+                "SELECT name FROM schema_migrations WHERE version = 6",
+                [],
+            )?
+            assert mig6.len() == 1u64
+            assert col_str(mig6, 0u64, 0u64)? == "v6_raft_ha"
+
+            let mig7 = query_sql(
+                mut store.db,
+                "SELECT name FROM schema_migrations WHERE version = 7",
+                [],
+            )?
+            assert mig7.len() == 1u64
+            assert col_str(mig7, 0u64, 0u64)? == "v7_raft_hardening"
+
+            let mig8 = query_sql(
+                mut store.db,
+                "SELECT name FROM schema_migrations WHERE version = 8",
+                [],
+            )?
+            assert mig8.len() == 1u64
+            assert col_str(mig8, 0u64, 0u64)? == "v8_effect_canonical_and_gen"
+
+            let mig9 = query_sql(
+                mut store.db,
+                "SELECT name FROM schema_migrations WHERE version = 9",
+                [],
+            )?
+            assert mig9.len() == 1u64
+            assert col_str(mig9, 0u64, 0u64)? == "v9_local_effect_fences"
+
+            assert table_has_column(mut store.db, "raft_meta", "fence_epoch")?
+            assert table_has_column(mut store.db, "effect_ledger", "in_flight_expires_at_ms")?
+            assert table_has_column(mut store.db, "minority_emergency_log", "origin_node_id")?
+            assert table_has_column(mut store.db, "effect_ledger", "reservation_gen")?
+            assert table_has_column(mut store.db, "effect_ledger", "canonical")?
+            assert table_has_column(mut store.db, "effect_fences", "canonical")?
+            assert table_has_column(mut store.db, "local_effect_fences", "scope")?
+            assert table_has_column(mut store.db, "local_effect_fences", "max_term")?
+            assert table_has_column(mut store.db, "local_effect_fences", "max_epoch")?
+            assert table_has_column(mut store.db, "local_effect_fences", "updated_at_ms")?
+
+            let tables = ["raft_meta", "raft_log", "raft_snapshots", "minority_emergency_log", "effect_fences", "local_effect_fences", "effect_ledger"]
+            for i in 0..tables.len() {
+                let tbl = tables[i]
+                let rows = query_sql(
+                    mut store.db,
+                    "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?",
+                    [val_text(tbl)],
+                )?
+                assert rows.len() == 1u64
+            }
+
+            let idx = query_sql(
+                mut store.db,
+                "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_minority_emergency_corr'",
+                [],
+            )?
+            assert idx.len() == 1u64
+
+            let sync_rows = query_sql(mut store.db, "PRAGMA synchronous", [])?
+            assert col_i64(sync_rows, 0u64, 0u64) == .Some(2)
+        }
+
+        // Manually bump the recorded schema version beyond what this build supports.
+        {
+            let db = bsqlite.Database.open_rw(db_path)?
+            defer { bsqlite.Database.close(move db) }
+            let _ = db.exec("INSERT OR REPLACE INTO schema_migrations (version, name, applied_at_ms) VALUES (99, 'future_schema', 0)")?
+        }
+
+        let is_db_error = try {
+            let reopened = Store.open(db_path)?
+            Store.close(move reopened)
+            false
+        } catch {
+            Error.Db(_) => true,
+            Error.Decode(_) | Error.NotFound(_) | Error.Conflict(_) => false,
+        }
+        assert is_db_error
+    }
+}
+
+test "raft hard state persists and raft log supports append, truncate and compaction" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-store-raftlog-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+        let store = Store.open(db_path)?
+        defer { Store.close(move store) }
+
+        let initial = store.load_raft_meta()?
+        assert initial.current_term == 0u64
+        assert initial.voted_for is .None
+        assert initial.snapshot_index == 0u64
+        assert initial.snapshot_term == 0u64
+        assert initial.applied_index == 0u64
+        assert initial.state_hash == ""
+        assert initial.fence_epoch == 0u64
+
+        store.save_raft_hard_state(7u64, .Some(2u64), 3u64, 2u64, "hash-a")?
+        let loaded = store.load_raft_meta()?
+        assert loaded.current_term == 7u64
+        assert loaded.voted_for == .Some(2u64)
+        assert loaded.snapshot_index == 3u64
+        assert loaded.snapshot_term == 2u64
+        assert loaded.applied_index == 0u64
+        assert loaded.state_hash == "hash-a"
+        assert loaded.fence_epoch == 0u64
+
+        store.save_raft_fence_epoch(5u64)?
+        store.save_raft_fence_epoch(3u64)?
+        assert store.load_raft_meta()?.fence_epoch == 5u64
+
+        for i in 0..10u64 {
+            store.mark_raft_applied_index(i + 1u64)?
+        }
+        store.mark_raft_applied_index(4u64)?
+        assert store.load_raft_meta()?.applied_index == 10u64
+
+        // Saving hard state must not reset applied_index or fence_epoch.
+        store.save_raft_hard_state(8u64, .None, 3u64, 2u64, "hash-a")?
+        let loaded2 = store.load_raft_meta()?
+        assert loaded2.current_term == 8u64
+        assert loaded2.voted_for is .None
+        assert loaded2.applied_index == 10u64
+        assert loaded2.fence_epoch == 5u64
+
+        store.append_raft_entries(4u64, [
+            RaftLogEntryRecord { idx: 4u64, term: 2u64, kind: "noop", payload_json: "{}" },
+            RaftLogEntryRecord { idx: 5u64, term: 2u64, kind: "txn", payload_json: "{\"n\":5}" },
+            RaftLogEntryRecord { idx: 6u64, term: 2u64, kind: "txn", payload_json: "{\"n\":6}" },
+            RaftLogEntryRecord { idx: 7u64, term: 2u64, kind: "txn", payload_json: "{\"n\":7}" },
+        ])?
+        let all = store.load_raft_entries(0u64)?
+        assert all.len() == 4u64
+        assert all[0].idx == 4u64
+        assert all[3].idx == 7u64
+        let tail = store.load_raft_entries(6u64)?
+        assert tail.len() == 2u64
+        assert tail[0].idx == 6u64
+
+        // Append from 6 truncates 6 and 7, then installs the replacement entry.
+        store.append_raft_entries(6u64, [
+            RaftLogEntryRecord { idx: 6u64, term: 3u64, kind: "txn", payload_json: "{\"n\":60}" },
+        ])?
+        let truncated = store.load_raft_entries(4u64)?
+        assert truncated.len() == 3u64
+        assert truncated[2].idx == 6u64
+        assert truncated[2].term == 3u64
+        assert truncated[2].payload_json == "{\"n\":60}"
+
+        // Compaction drops entries at or below the snapshot index and updates meta.
+        store.compact_raft_log(5u64, 2u64, "hash-b")?
+        let remaining = store.load_raft_entries(0u64)?
+        assert remaining.len() == 1u64
+        assert remaining[0].idx == 6u64
+        let meta = store.load_raft_meta()?
+        assert meta.snapshot_index == 5u64
+        assert meta.snapshot_term == 2u64
+        assert meta.state_hash == "hash-b"
+        assert meta.current_term == 8u64
+        assert meta.applied_index == 10u64
+    }
+}
+
+test "apply_raft_entry applies a TxnPlan atomically and skips revisited indexes" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-store-apply-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+        let store = Store.open(db_path)?
+        defer { Store.close(move store) }
+
+        let inc = triage.core.Incident {
+            id: "inc-raft-1",
+            source_type: "alertmanager",
+            source_id: "default",
+            correlation_key: "ck-1",
+            title: "Raft incident",
+            summary: "replicated state",
+            severity: .Critical,
+            status: .New,
+            activity_state: .Live,
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+            last_signal_at_ms: 1_000,
+        }
+        let ev = triage.core.IncidentEvent {
+            id: "ev-raft-1",
+            incident_id: "inc-raft-1",
+            event_type: "incident_created",
+            actor: "source:alertmanager",
+            message: "created",
+            created_at_ms: 1_000,
+        }
+        let run = triage.core.EscalationRun {
+            id: "run-raft-1",
+            incident_id: "inc-raft-1",
+            escalation_path_id: "path-1",
+            status: .Active,
+            current_step_index: 0u32,
+            next_step_due_at_ms: .Some(5_000),
+            started_at_ms: 1_000,
+            updated_at_ms: 1_000,
+        }
+        let audit = AuditEntry {
+            id: "aud-raft-1",
+            operation_id: "signals_ingest",
+            actor: "source:alertmanager",
+            scope: "signals:write",
+            target_id: "inc-raft-1",
+            outcome: "ok",
+            created_at_ms: 1_000,
+        }
+        let plan = TxnPlan {
+            id: "txn-1",
+            kind: "incident_transition",
+            incident: .Some(inc),
+            incident_events: [ev],
+            escalation_run: .Some(run),
+            audit: .Some(audit),
+            contact: .Some(triage.core.Contact {
+                id: "c-1",
+                name: "Primary",
+                role: "owner",
+                phone: "+15550100",
+                push_enabled: true,
+                sms_enabled: true,
+                is_external: false,
+            }),
+            contact_group: .Some(triage.core.ContactGroup {
+                id: "g-1",
+                name: "On Call",
+                member_contact_ids: ["c-1"],
+            }),
+            device: .Some(DeviceRecord {
+                id: "dev-1",
+                contact_id: "c-1",
+                name: "Phone",
+                apns_token: "aabbcc",
+                registered_at_ms: 1_000,
+                last_seen_at_ms: 1_000,
+            }),
+            template: .Some(triage.core.MessageTemplate {
+                id: "tpl-1",
+                name: "Critical",
+                channel: .IosCritical,
+                title_template: "{{title}}",
+                body_template: "{{summary}}",
+                max_length: 256u64,
+            }),
+            escalation_path: .Some(triage.core.EscalationPath {
+                id: "path-1",
+                name: "Primary Path",
+                description: "",
+                steps: [
+                    triage.core.EscalationStep {
+                        step_index: 0u32,
+                        delay_sec: 0u64,
+                        channel: .HardwareSms,
+                        target_contact_ids: ["c-1"],
+                        template_id: "tpl-1",
+                    },
+                ],
+            }),
+            routing_rule: .Some(triage.core.RoutingRule {
+                id: "rule-1",
+                name: "Critical alerts",
+                priority: 10,
+                enabled: true,
+                source_type: "alertmanager",
+                min_severity: .Some(.Critical),
+                escalation_path_id: "path-1",
+                grace_window_sec: 0u64,
+                requires_ack: true,
+            }),
+            source_config: .Some(SourceConfigRecord {
+                source_type: "alertmanager",
+                source_id: "default",
+                enabled: true,
+                config_json: "{\"base_url\":\"http://alertmanager.example.com:9093\"}",
+                updated_at_ms: 1_000,
+            }),
+            source_state: .Some(SourceStateRecord {
+                source_type: "frigate",
+                source_id: "default",
+                state_key: "alarm_panel",
+                state_json: "{\"state\":\"armed_away\"}",
+                updated_at_ms: 1_000,
+            }),
+            destination: .Some(DestinationRecord {
+                id: "sms-1",
+                kind: "hardware_sms",
+                name: "Primary SMS",
+                enabled: true,
+                config_json: "{}",
+                updated_at_ms: 1_000,
+            }),
+            user_profile: .Some(UserProfileRecord {
+                owner_key: "bearer:owner",
+                actor: "owner",
+                display_name: "Owner",
+                avatar_data_url: "",
+                updated_at_ms: 1_000,
+            }),
+            replicated_op_id: .Some("op-1"),
+            replicated_actor: .Some("source:alertmanager"),
+            replicated_subject: .Some("inc-raft-1"),
+            replicated_scopes: ["signals:write"],
+            replicated_payload_json: .Some("{\"signal\":\"trigger\"}"),
+            replicated_idem_key: .Some("idem-1"),
+            replicated_now_ms: 1_000,
+        }
+
+        for i in 0..4u64 {
+            assert store.apply_raft_entry(i + 1u64, TxnPlan { kind: "noop" })?
+        }
+        assert store.load_raft_meta()?.applied_index == 4u64
+        assert store.apply_raft_entry(5u64, plan)?
+        assert store.load_raft_meta()?.applied_index == 5u64
+
+        let .Some(got_inc) = store.get_incident("inc-raft-1")? else {
+            assert false
+            return
+        }
+        assert got_inc.title == "Raft incident"
+        assert store.list_incident_events("inc-raft-1")?.len() == 1u64
+        let .Some(got_run) = store.get_escalation_run_for_incident("inc-raft-1")? else {
+            assert false
+            return
+        }
+        assert got_run.id == "run-raft-1"
+        assert store.list_audit(10u64)?.len() == 1u64
+        let .Some(got_idem) = store.get_idempotency("source:alertmanager", "op-1", "idem-1")? else {
+            assert false
+            return
+        }
+        assert got_idem.status_code == 200
+        assert store.list_contacts()?.len() == 1u64
+        assert store.list_contact_groups()?.len() == 1u64
+        assert store.list_devices(.Some("c-1"))?.len() == 1u64
+        assert store.list_message_templates()?.len() == 1u64
+        assert store.get_escalation_path("path-1")? is .Some(_)
+        assert store.list_routing_rules()?.len() == 1u64
+        assert store.get_source_config("alertmanager", "default")? is .Some(_)
+        assert store.get_source_state("frigate", "default", "alarm_panel")? is .Some(_)
+        assert store.list_destinations()?.len() == 1u64
+        assert store.get_user_profile("bearer:owner")? is .Some(_)
+
+        // Re-applying the same or an older index is an idempotent no-op.
+        let changed_inc = triage.core.Incident {
+            id: "inc-raft-1",
+            source_type: "alertmanager",
+            source_id: "default",
+            correlation_key: "ck-1",
+            title: "Should not apply",
+            summary: "replicated state",
+            severity: .Critical,
+            status: .New,
+            activity_state: .Live,
+            created_at_ms: 1_000,
+            updated_at_ms: 2_000,
+            last_signal_at_ms: 2_000,
+        }
+        let replay = TxnPlan {
+            incident: .Some(changed_inc),
+            incident_events: [triage.core.IncidentEvent {
+                id: "ev-raft-1",
+                incident_id: "inc-raft-1",
+                event_type: "incident_updated",
+                actor: "system",
+                message: "duplicate",
+                created_at_ms: 2_000,
+            }],
+        }
+        assert !store.apply_raft_entry(5u64, replay)?
+        assert !store.apply_raft_entry(4u64, TxnPlan {})?
+        let .Some(still) = store.get_incident("inc-raft-1")? else {
+            assert false
+            return
+        }
+        assert still.title == "Raft incident"
+        assert store.list_incident_events("inc-raft-1")?.len() == 1u64
+        assert store.list_audit(10u64)?.len() == 1u64
+
+        // Delete entities through a replicated delete plan.
+        let del_plan = TxnPlan {
+            delete_entity: .Some("contact"),
+            delete_id: .Some("c-1"),
+        }
+        assert store.apply_raft_entry(6u64, del_plan)?
+        assert store.list_contacts()?.len() == 0u64
+        assert store.load_raft_meta()?.applied_index == 6u64
+
+        let del_cfg = TxnPlan {
+            delete_entity: .Some("source_config"),
+            delete_id: .Some("alertmanager"),
+            delete_secondary_id: .Some("default"),
+        }
+        assert store.apply_raft_entry(7u64, del_cfg)?
+        assert store.get_source_config("alertmanager", "default")? is .None
+    }
+}
+
+test "logical snapshot exports and installs into a fresh store" {
+    provide { std.sys.Host } {
+        let dir_a = std.r#test.TempDir.with_prefix("triage-store-snap-a-")?
+        defer { std.r#test.TempDir.close(move dir_a)? }
+        let dir_b = std.r#test.TempDir.with_prefix("triage-store-snap-b-")?
+        defer { std.r#test.TempDir.close(move dir_b)? }
+        let db_a = dir_a.join("triage-a.db")?
+        let db_b = dir_b.join("triage-b.db")?
+
+        let snap = {
+            let store_a = Store.open(db_a)?
+            defer { Store.close(move store_a) }
+
+            store_a.upsert_contact(triage.core.Contact {
+                id: "c-owner",
+                name: "Primary Responder",
+                role: "owner",
+                phone: "+15550100",
+                push_enabled: true,
+                sms_enabled: true,
+                is_external: false,
+            }, 1_000)?
+            store_a.upsert_contact_group(triage.core.ContactGroup {
+                id: "g-oncall",
+                name: "On-Call",
+                member_contact_ids: ["c-owner"],
+            }, 1_000)?
+            store_a.upsert_device(DeviceRecord {
+                id: "dev-1",
+                contact_id: "c-owner",
+                owner_actor: "owner",
+                name: "iPhone",
+                platform: "ios",
+                apns_token: "deadbeef0123",
+                environment: "production",
+                critical_alerts_enabled: true,
+                live_activities_enabled: true,
+                registered_at_ms: 1_000,
+                last_seen_at_ms: 1_000,
+            })?
+            store_a.upsert_message_template(triage.core.MessageTemplate {
+                id: "tpl-crit",
+                name: "Critical Push",
+                channel: .IosCritical,
+                title_template: "[{{severity}}] {{title}}",
+                body_template: "Incident {{incident_id}}",
+                max_length: 256u64,
+            }, 1_000)?
+            store_a.upsert_escalation_path(triage.core.EscalationPath {
+                id: "path-1",
+                name: "Critical Path",
+                description: "Push then SMS",
+                steps: [
+                    triage.core.EscalationStep {
+                        step_index: 0u32,
+                        delay_sec: 0u64,
+                        channel: .IosPush,
+                        target_contact_ids: ["c-owner"],
+                        template_id: "tpl-crit",
+                    },
+                    triage.core.EscalationStep {
+                        step_index: 1u32,
+                        delay_sec: 60u64,
+                        channel: .HardwareSms,
+                        target_group_ids: ["g-oncall"],
+                        template_id: "tpl-crit",
+                        cancel_template_id: .Some("tpl-cancel"),
+                    },
+                ],
+            }, 1_000)?
+            store_a.upsert_routing_rule(triage.core.RoutingRule {
+                id: "rule-1",
+                name: "All critical",
+                priority: 10,
+                enabled: true,
+                source_type: "alertmanager",
+                min_severity: .Some(.Critical),
+                conditions: [
+                    triage.core.AttributeCondition { key: "severity", op: .Equals, value: "critical" },
+                ],
+                time_window: .Some(triage.core.TimeWindow { start_minute: 0u16, end_minute: 1440u16 }),
+                escalation_path_id: "path-1",
+                grace_window_sec: 0u64,
+                requires_ack: true,
+            }, 1_000)?
+            store_a.upsert_source_config(SourceConfigRecord {
+                source_type: "alertmanager",
+                source_id: "default",
+                enabled: true,
+                config_json: "{\"base_url\":\"http://alertmanager.example.com:9093\"}",
+                updated_at_ms: 1_000,
+            })?
+            store_a.upsert_source_state(SourceStateRecord {
+                source_type: "frigate",
+                source_id: "default",
+                state_key: "alarm_panel",
+                state_json: "{\"state\":\"armed_away\"}",
+                updated_at_ms: 1_000,
+            })?
+            store_a.upsert_destination(DestinationRecord {
+                id: "sms-1",
+                kind: "hardware_sms",
+                name: "Primary SMS",
+                enabled: true,
+                config_json: "{\"mode\":\"mock\"}",
+                updated_at_ms: 1_000,
+            })?
+            store_a.upsert_user_profile(UserProfileRecord {
+                owner_key: "bearer:owner",
+                actor: "owner",
+                display_name: "Owner",
+                avatar_data_url: "",
+                updated_at_ms: 1_000,
+            })?
+
+            let inc = triage.core.Incident {
+                id: "inc-snap-1",
+                source_type: "alertmanager",
+                source_id: "default",
+                correlation_key: "ck-snap",
+                title: "Snapshot incident",
+                summary: "survives snapshot",
+                severity: .Critical,
+                status: .Acked,
+                activity_state: .Live,
+                requires_ack: true,
+                created_at_ms: 1_000,
+                updated_at_ms: 2_000,
+                last_signal_at_ms: 2_000,
+                acked_at_ms: .Some(2_000),
+                acked_by: .Some("owner"),
+            }
+            let ev = triage.core.IncidentEvent {
+                id: "ev-snap-1",
+                incident_id: "inc-snap-1",
+                event_type: "incident_created",
+                actor: "source:alertmanager",
+                message: "created",
+                created_at_ms: 1_000,
+            }
+            let run = triage.core.EscalationRun {
+                id: "run-snap-1",
+                incident_id: "inc-snap-1",
+                escalation_path_id: "path-1",
+                status: .Active,
+                current_step_index: 1u32,
+                next_step_due_at_ms: .Some(9_000),
+                started_at_ms: 1_000,
+                updated_at_ms: 2_000,
+            }
+            let attempt = triage.core.DeliveryAttempt {
+                id: "att-snap-1",
+                incident_id: "inc-snap-1",
+                escalation_run_id: "run-snap-1",
+                step_index: 0u32,
+                channel: .IosPush,
+                contact_id: "c-owner",
+                destination: "ios",
+                template_id: "tpl-crit",
+                destination_id: .Some("dest-ios"),
+                status: .Sent,
+                rendered_text: "Rendered body",
+                created_at_ms: 1_500,
+            }
+            let idem = IdempotencyRecord {
+                key: "idem-snap",
+                operation_id: "incidents_ack",
+                actor: "owner",
+                request_hash: "fnv1a:abc",
+                response_json: "{\"ok\":true}",
+                status_code: 200,
+                created_at_ms: 2_000,
+            }
+            let audit = AuditEntry {
+                id: "aud-snap-1",
+                operation_id: "incidents_ack",
+                actor: "owner",
+                scope: "incidents:write",
+                target_id: "inc-snap-1",
+                idempotency_key: .Some("idem-snap"),
+                outcome: "ok",
+                created_at_ms: 2_000,
+            }
+            assert store_a.apply_raft_entry(1u64, TxnPlan {
+                incident: .Some(inc),
+                incident_events: [ev],
+                escalation_run: .Some(run),
+                delivery_attempts: [attempt],
+                idempotency: .Some(idem),
+                audit: .Some(audit),
+            })?
+
+            let s = store_a.export_logical_snapshot(12u64, 4u64, 5_000)?
+            assert s.idx == 12u64
+            assert s.term == 4u64
+            assert s.state_hash.len() == 16u64
+            assert !s.data_json.is_empty()
+            let latest = store_a.load_latest_raft_snapshot()?
+            assert latest is .Some(_)
+            let .Some(got_snap) = latest else {
+                assert false
+                return
+            }
+            assert got_snap.idx == s.idx
+            assert got_snap.state_hash == s.state_hash
+
+            // Exporting identical state produces the same deterministic hash.
+            let s2 = store_a.export_logical_snapshot(12u64, 4u64, 9_999)?
+            assert s2.state_hash == s.state_hash
+            s
+        }
+
+        let store_b = Store.open(db_b)?
+        defer { Store.close(move store_b) }
+
+        // Seed some existing state plus a raft log that the snapshot must replace.
+        store_b.upsert_contact(triage.core.Contact {
+            id: "c-stale",
+            name: "Stale",
+            role: "responder",
+            phone: "+15550999",
+        }, 1)?
+        store_b.append_raft_entries(1u64, [
+            RaftLogEntryRecord { idx: 1u64, term: 1u64, kind: "noop", payload_json: "{}" },
+            RaftLogEntryRecord { idx: 12u64, term: 3u64, kind: "noop", payload_json: "{}" },
+            RaftLogEntryRecord { idx: 13u64, term: 4u64, kind: "noop", payload_json: "{}" },
+        ])?
+
+        store_b.install_logical_snapshot(snap)?
+
+        let contacts_b = store_b.list_contacts()?
+        assert contacts_b.len() == 1u64
+        assert contacts_b[0].id == "c-owner"
+        assert store_b.list_contact_groups()?.len() == 1u64
+        assert store_b.list_devices(.Some("c-owner"))?.len() == 1u64
+        assert store_b.list_message_templates()?.len() == 1u64
+        let .Some(path_b) = store_b.get_escalation_path("path-1")? else {
+            assert false
+            return
+        }
+        assert path_b.steps.len() == 2u64
+        assert path_b.steps[1].cancel_template_id == .Some("tpl-cancel")
+        assert store_b.list_routing_rules()?.len() == 1u64
+        assert store_b.get_source_config("alertmanager", "default")? is .Some(_)
+        assert store_b.get_source_state("frigate", "default", "alarm_panel")? is .Some(_)
+        assert store_b.list_destinations()?.len() == 1u64
+        assert store_b.get_user_profile("bearer:owner")? is .Some(_)
+
+        let .Some(inc_b) = store_b.get_incident("inc-snap-1")? else {
+            assert false
+            return
+        }
+        assert inc_b.title == "Snapshot incident"
+        assert inc_b.status == .Acked
+        assert inc_b.acked_by == .Some("owner")
+        assert store_b.list_incident_events("inc-snap-1")?.len() == 1u64
+        let .Some(run_b) = store_b.get_escalation_run_for_incident("inc-snap-1")? else {
+            assert false
+            return
+        }
+        assert run_b.id == "run-snap-1"
+        assert run_b.current_step_index == 1u32
+        assert store_b.list_delivery_attempts("inc-snap-1")?.len() == 1u64
+        assert store_b.get_idempotency("owner", "incidents_ack", "idem-snap")? is .Some(_)
+        assert store_b.list_audit(10u64)?.len() == 1u64
+
+        let meta_b = store_b.load_raft_meta()?
+        assert meta_b.applied_index == snap.idx
+        assert meta_b.snapshot_index == snap.idx
+        assert meta_b.snapshot_term == snap.term
+        assert meta_b.state_hash == snap.state_hash
+
+        let latest_b = store_b.load_latest_raft_snapshot()?
+        assert latest_b is .Some(_)
+        let .Some(got_b) = latest_b else {
+            assert false
+            return
+        }
+        assert got_b.idx == snap.idx
+        assert got_b.data_json == snap.data_json
+
+        // Default install truncates any conflicting log suffix.
+        let remaining = store_b.load_raft_entries(0u64)?
+        assert remaining.is_empty()
+    }
+}
+
+test "minority emergency log supports record, dedup window and reconciliation" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-store-minority-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+        let store = Store.open(db_path)?
+        defer { Store.close(move store) }
+
+        store.record_minority_emergency(MinorityEmergencyRecord {
+            id: "em-1",
+            incident_id: "inc-em-1",
+            source_type: "alertmanager",
+            correlation_key: "corr-1",
+            severity: "critical",
+            title: "Emergency one",
+            dispatched_channels_json: "[\"ios_push\",\"hardware_sms\"]",
+            created_at_ms: 1_000,
+        })?
+        store.record_minority_emergency(MinorityEmergencyRecord {
+            id: "em-2",
+            incident_id: "inc-em-2",
+            source_type: "frigate",
+            correlation_key: "corr-2",
+            severity: "high",
+            title: "Emergency two",
+            dispatched_channels_json: "[\"ios_push\"]",
+            created_at_ms: 2_000,
+        })?
+
+        let unreconciled = store.list_unreconciled_minority_emergencies()?
+        assert unreconciled.len() == 2u64
+        assert unreconciled[0].id == "em-1"
+        assert unreconciled[1].id == "em-2"
+        assert unreconciled[0].dispatched_channels_json == "[\"ios_push\",\"hardware_sms\"]"
+        assert !unreconciled[0].reconciled
+
+        assert store.has_recent_minority_emergency("alertmanager", "corr-1", 500)?
+        assert !store.has_recent_minority_emergency("alertmanager", "corr-1", 1_500)?
+        assert !store.has_recent_minority_emergency("frigate", "corr-1", 0)?
+        assert store.has_recent_minority_emergency("frigate", "corr-2", 2_000)?
+
+        store.mark_minority_emergency_reconciled("em-1")?
+        let after = store.list_unreconciled_minority_emergencies()?
+        assert after.len() == 1u64
+        assert after[0].id == "em-2"
+    }
+}
+
+test "effect fencing rejects stale terms and epochs and replays completed effects" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-store-fence-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+        let store = Store.open(db_path)?
+        defer { Store.close(move store) }
+
+        let first = store.check_and_begin_effect("idem-1", "notify", "inc-1", 2u64, 5u64, 1_000)?
+        assert first == EffectFenceStatus.Proceed
+
+        let in_flight = store.check_and_begin_effect("idem-1", "notify", "inc-1", 2u64, 5u64, 1_100)?
+        assert in_flight == EffectFenceStatus.InFlight
+
+        let stale_term = store.check_and_begin_effect("idem-2", "notify", "inc-1", 1u64, 99u64, 1_200)?
+        assert stale_term == EffectFenceStatus.StaleFence { max_term: 2u64, max_epoch: 5u64 }
+
+        let stale_epoch = store.check_and_begin_effect("idem-3", "notify", "inc-1", 2u64, 4u64, 1_300)?
+        assert stale_epoch == EffectFenceStatus.StaleFence { max_term: 2u64, max_epoch: 5u64 }
+
+        let newer_epoch = store.check_and_begin_effect("idem-4", "notify", "inc-1", 2u64, 6u64, 1_400)?
+        assert newer_epoch == EffectFenceStatus.Proceed
+
+        let newer_term = store.check_and_begin_effect("idem-5", "notify", "inc-1", 3u64, 0u64, 1_500)?
+        assert newer_term == EffectFenceStatus.Proceed
+
+        store.finish_effect("idem-1", "done", "{\"sent\":true}", 2_000)?
+        let duplicate = store.check_and_begin_effect("idem-1", "notify", "inc-1", 3u64, 1u64, 2_100)?
+        assert duplicate == EffectFenceStatus.Duplicate("{\"sent\":true}")
+
+        // Unknown namespaces/incidents are fenced independently.
+        let other_scope = store.check_and_begin_effect("idem-6", "notify", "inc-2", 1u64, 0u64, 2_200)?
+        assert other_scope == EffectFenceStatus.Proceed
+    }
+}
+
+test "contiguous raft apply rejects gaps and mark_raft_applied_index enforces contiguity" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-store-contig-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+        let store = Store.open(db_path)?
+        defer { Store.close(move store) }
+
+        assert store.apply_raft_entry(1u64, TxnPlan { kind: "noop" })?
+        assert store.load_raft_meta()?.applied_index == 1u64
+
+        let apply_gap_conflict = try {
+            let _ = store.apply_raft_entry(3u64, TxnPlan { kind: "noop" })?
+            false
+        } catch {
+            Error.Conflict(_) => true,
+            Error.Db(_) | Error.Decode(_) | Error.NotFound(_) => false,
+        }
+        assert apply_gap_conflict
+        assert store.load_raft_meta()?.applied_index == 1u64
+
+        let mark_gap_conflict = try {
+            store.mark_raft_applied_index(3u64)?
+            false
+        } catch {
+            Error.Conflict(_) => true,
+            Error.Db(_) | Error.Decode(_) | Error.NotFound(_) => false,
+        }
+        assert mark_gap_conflict
+        assert store.load_raft_meta()?.applied_index == 1u64
+
+        assert store.apply_raft_entry(2u64, TxnPlan { kind: "noop" })?
+        store.mark_raft_applied_index(3u64)?
+        store.mark_raft_applied_index(2u64)?
+        assert store.load_raft_meta()?.applied_index == 3u64
+    }
+}
+
+test "replicated source_state delete removes only the matching triple" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-store-source-state-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+        let store = Store.open(db_path)?
+        defer { Store.close(move store) }
+
+        store.upsert_source_state(SourceStateRecord {
+            source_type: "frigate",
+            source_id: "default",
+            state_key: "alarm_panel",
+            state_json: "{\"state\":\"armed_away\"}",
+            updated_at_ms: 1_000,
+        })?
+        store.upsert_source_state(SourceStateRecord {
+            source_type: "frigate",
+            source_id: "default",
+            state_key: "camera_a",
+            state_json: "{\"state\":\"idle\"}",
+            updated_at_ms: 1_000,
+        })?
+        store.upsert_source_state(SourceStateRecord {
+            source_type: "frigate",
+            source_id: "other",
+            state_key: "alarm_panel",
+            state_json: "{\"state\":\"armed_home\"}",
+            updated_at_ms: 1_000,
+        })?
+
+        assert store.apply_raft_entry(1u64, TxnPlan {
+            delete_entity: .Some("source_state"),
+            delete_id: .Some("frigate"),
+            delete_secondary_id: .Some("default"),
+            delete_tertiary_id: .Some("alarm_panel"),
+        })?
+        assert store.get_source_state("frigate", "default", "alarm_panel")? is .None
+        assert store.get_source_state("frigate", "default", "camera_a")? is .Some(_)
+        assert store.get_source_state("frigate", "other", "alarm_panel")? is .Some(_)
+    }
+}
+
+test "snapshot install verifies state hash and rejects rollback without modifying db" {
+    provide { std.sys.Host } {
+        let dir_src = std.r#test.TempDir.with_prefix("triage-store-snap-src-")?
+        defer { std.r#test.TempDir.close(move dir_src)? }
+        let dir_dst = std.r#test.TempDir.with_prefix("triage-store-snap-dst-")?
+        defer { std.r#test.TempDir.close(move dir_dst)? }
+        let src_path = dir_src.join("src.db")?
+        let dst_path = dir_dst.join("dst.db")?
+
+        let snap = {
+            let src = Store.open(src_path)?
+            defer { Store.close(move src) }
+            src.upsert_contact(triage.core.Contact {
+                id: "c-snap",
+                name: "Snapshot Contact",
+                role: "owner",
+                phone: "+15550100",
+            }, 1_000)?
+            src.export_logical_snapshot(5u64, 2u64, 2_000)?
+        }
+
+        let dst = Store.open(dst_path)?
+        defer { Store.close(move dst) }
+        dst.upsert_contact(triage.core.Contact {
+            id: "c-keep",
+            name: "Keep Contact",
+            role: "owner",
+            phone: "+15550200",
+        }, 1_000)?
+
+        let tampered = RaftSnapshotRecord {
+            idx: snap.idx,
+            term: snap.term,
+            state_hash: "0000000000000000",
+            data_json: snap.data_json.clone(),
+            created_at_ms: snap.created_at_ms,
+        }
+        let hash_rejected = try {
+            dst.install_logical_snapshot(tampered)?
+            false
+        } catch {
+            Error.Conflict(_) => true,
+            Error.Db(_) | Error.Decode(_) | Error.NotFound(_) => false,
+        }
+        assert hash_rejected
+
+        let empty_hash = RaftSnapshotRecord {
+            idx: snap.idx,
+            term: snap.term,
+            state_hash: "",
+            data_json: snap.data_json.clone(),
+            created_at_ms: snap.created_at_ms,
+        }
+        let empty_rejected = try {
+            dst.install_logical_snapshot(empty_hash)?
+            false
+        } catch {
+            Error.Conflict(_) => true,
+            Error.Db(_) | Error.Decode(_) | Error.NotFound(_) => false,
+        }
+        assert empty_rejected
+
+        let keep_contacts = dst.list_contacts()?
+        assert keep_contacts.len() == 1u64
+        assert keep_contacts[0].id == "c-keep"
+        assert dst.load_raft_meta()?.applied_index == 0u64
+        let snaps_after_fail = query_sql(mut dst.db, "SELECT idx FROM raft_snapshots", [])?
+        assert snaps_after_fail.is_empty()
+
+        dst.install_logical_snapshot(snap.clone())?
+        assert dst.load_raft_meta()?.applied_index == 5u64
+        let contacts = dst.list_contacts()?
+        assert contacts.len() == 1u64
+        assert contacts[0].id == "c-snap"
+
+        let rollback_rejected = try {
+            dst.install_logical_snapshot(snap)?
+            false
+        } catch {
+            Error.Conflict(_) => true,
+            Error.Db(_) | Error.Decode(_) | Error.NotFound(_) => false,
+        }
+        assert rollback_rejected
+        assert dst.load_raft_meta()?.applied_index == 5u64
+        let contacts_after = dst.list_contacts()?
+        assert contacts_after.len() == 1u64
+        assert contacts_after[0].id == "c-snap"
+    }
+}
+
+test "snapshot install truncates conflicting log suffix unless retain_matching_suffix is set" {
+    provide { std.sys.Host } {
+        let dir_src = std.r#test.TempDir.with_prefix("triage-store-suffix-src-")?
+        defer { std.r#test.TempDir.close(move dir_src)? }
+        let dir_drop = std.r#test.TempDir.with_prefix("triage-store-suffix-drop-")?
+        defer { std.r#test.TempDir.close(move dir_drop)? }
+        let dir_keep = std.r#test.TempDir.with_prefix("triage-store-suffix-keep-")?
+        defer { std.r#test.TempDir.close(move dir_keep)? }
+        let src_path = dir_src.join("src.db")?
+        let drop_path = dir_drop.join("drop.db")?
+        let keep_path = dir_keep.join("keep.db")?
+
+        let snap = {
+            let src = Store.open(src_path)?
+            defer { Store.close(move src) }
+            src.upsert_contact(triage.core.Contact {
+                id: "c-snap",
+                name: "Snapshot Contact",
+                role: "owner",
+                phone: "+15550100",
+            }, 1_000)?
+            src.export_logical_snapshot(12u64, 4u64, 2_000)?
+        }
+
+        {
+            let drop_store = Store.open(drop_path)?
+            defer { Store.close(move drop_store) }
+            drop_store.append_raft_entries(1u64, [
+                RaftLogEntryRecord { idx: 1u64, term: 1u64, kind: "noop", payload_json: "{}" },
+                RaftLogEntryRecord { idx: 12u64, term: 3u64, kind: "noop", payload_json: "{}" },
+                RaftLogEntryRecord { idx: 13u64, term: 4u64, kind: "noop", payload_json: "{}" },
+            ])?
+            drop_store.install_logical_snapshot_checked(snap.clone(), false)?
+            assert drop_store.load_raft_entries(0u64)?.is_empty()
+            assert drop_store.load_raft_meta()?.applied_index == 12u64
+        }
+
+        {
+            let keep_store = Store.open(keep_path)?
+            defer { Store.close(move keep_store) }
+            keep_store.append_raft_entries(1u64, [
+                RaftLogEntryRecord { idx: 1u64, term: 1u64, kind: "noop", payload_json: "{}" },
+                RaftLogEntryRecord { idx: 12u64, term: 3u64, kind: "noop", payload_json: "{}" },
+                RaftLogEntryRecord { idx: 13u64, term: 4u64, kind: "noop", payload_json: "{}" },
+            ])?
+            keep_store.install_logical_snapshot_checked(snap, true)?
+            let remaining = keep_store.load_raft_entries(0u64)?
+            assert remaining.len() == 1u64
+            assert remaining[0].idx == 13u64
+        }
+    }
+}
+
+test "logical snapshot exports retain at most two snapshots" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-store-snap-retain-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+        let store = Store.open(db_path)?
+        defer { Store.close(move store) }
+
+        let _ = store.export_logical_snapshot(1u64, 1u64, 100)?
+        let _ = store.export_logical_snapshot(2u64, 1u64, 200)?
+        let _ = store.export_logical_snapshot(3u64, 2u64, 300)?
+        let _ = store.export_logical_snapshot(4u64, 2u64, 400)?
+
+        let rows = query_sql(mut store.db, "SELECT idx FROM raft_snapshots ORDER BY idx ASC", [])?
+        assert rows.len() == 2u64
+        assert col_i64_req(rows, 0u64, 0u64)? == 3
+        assert col_i64_req(rows, 1u64, 0u64)? == 4
+        let .Some(latest) = store.load_latest_raft_snapshot()? else {
+            assert false
+            return
+        }
+        assert latest.idx == 4u64
+    }
+}
+
+test "expired effect reservations reclaim, release and fenced finish enforce ownership" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-store-effect-ttl-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+        let store = Store.open(db_path)?
+        defer { Store.close(move store) }
+
+        let first = store.check_and_begin_effect_with_ttl("idem-ttl", "notify", "inc-1", 2u64, 5u64, 1_000, 500)?
+        assert first == EffectFenceStatus.Proceed
+        let active = store.check_and_begin_effect_with_ttl("idem-ttl", "notify", "inc-1", 2u64, 5u64, 1_200, 500)?
+        assert active == EffectFenceStatus.InFlight
+        let reclaimed = store.check_and_begin_effect_with_ttl("idem-ttl", "notify", "inc-1", 2u64, 6u64, 1_600, 500)?
+        assert reclaimed == EffectFenceStatus.Proceed
+        assert !store.finish_effect_fenced("idem-ttl", 2u64, 5u64, "done", "{\"old\":true}", 1_700)?
+        assert store.finish_effect_fenced("idem-ttl", 2u64, 6u64, "done", "{\"sent\":true}", 1_800)?
+        let duplicate = store.check_and_begin_effect("idem-ttl", "notify", "inc-1", 2u64, 6u64, 1_900)?
+        assert duplicate == EffectFenceStatus.Duplicate("{\"sent\":true}")
+
+        let rel_first = store.check_and_begin_effect_with_ttl("idem-rel", "notify", "inc-1", 2u64, 7u64, 2_000, 10_000)?
+        assert rel_first == EffectFenceStatus.Proceed
+        store.release_effect_reservation("idem-rel", 2u64, 6u64)?
+        let still_flight = store.check_and_begin_effect_with_ttl("idem-rel", "notify", "inc-1", 2u64, 7u64, 2_100, 10_000)?
+        assert still_flight == EffectFenceStatus.InFlight
+        store.release_effect_reservation("idem-rel", 2u64, 7u64)?
+        let rel_again = store.check_and_begin_effect_with_ttl("idem-rel", "notify", "inc-1", 2u64, 7u64, 2_200, 10_000)?
+        assert rel_again == EffectFenceStatus.Proceed
+
+        let own_first = store.check_and_begin_effect("idem-own", "notify", "inc-2", 3u64, 1u64, 3_000)?
+        assert own_first == EffectFenceStatus.Proceed
+        assert !store.finish_effect_fenced("idem-own", 3u64, 0u64, "done", "{}", 3_100)?
+        assert !store.finish_effect_fenced("idem-own", 2u64, 1u64, "done", "{}", 3_100)?
+        assert store.finish_effect_fenced("idem-own", 3u64, 1u64, "done", "{\"ok\":true}", 3_200)?
+    }
+}
+
+test "effect fences and ledger replicate through TxnPlan and logical snapshots" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-store-effect-rep-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let dir_snap = std.r#test.TempDir.with_prefix("triage-store-effect-snap-")?
+        defer { std.r#test.TempDir.close(move dir_snap)? }
+        let db_path = dir.join("triage.db")?
+        let snap_path = dir_snap.join("snap.db")?
+
+        let store = Store.open(db_path)?
+        defer { Store.close(move store) }
+
+        let fence = EffectFenceRecord {
+            ns: "sms",
+            incident_id: "inc-rep",
+            max_term: 4u64,
+            max_epoch: 9u64,
+        }
+        let ledger = EffectLedgerRecord {
+            idempotency_key: "idem-rep",
+            ns: "sms",
+            incident_id: "inc-rep",
+            term: 4u64,
+            epoch: 9u64,
+            state: "done",
+            response_json: "{\"replicated\":true}",
+            updated_at_ms: 4_000,
+            in_flight_expires_at_ms: 0,
+        }
+        assert store.apply_raft_entry(1u64, TxnPlan {
+            effect_fences: [fence],
+            effect_ledger: [ledger],
+        })?
+        let duplicate = store.check_and_begin_effect("idem-rep", "sms", "inc-rep", 5u64, 0u64, 4_100)?
+        assert duplicate == EffectFenceStatus.Duplicate("{\"replicated\":true}")
+        let stale = store.check_and_begin_effect("idem-stale", "sms", "inc-rep", 3u64, 99u64, 4_200)?
+        assert stale == EffectFenceStatus.StaleFence { max_term: 4u64, max_epoch: 9u64 }
+
+        // A lower replicated fence must not regress the monotonic fence.
+        assert store.apply_raft_entry(2u64, TxnPlan {
+            effect_fences: [EffectFenceRecord {
+                ns: "sms",
+                incident_id: "inc-rep",
+                max_term: 1u64,
+                max_epoch: 100u64,
+            }],
+        })?
+        let still_stale = store.check_and_begin_effect("idem-stale-2", "sms", "inc-rep", 3u64, 99u64, 4_300)?
+        assert still_stale == EffectFenceStatus.StaleFence { max_term: 4u64, max_epoch: 9u64 }
+
+        // A stale replicated update cannot overwrite a done ledger entry.
+        assert store.apply_raft_entry(3u64, TxnPlan {
+            effect_ledger: [EffectLedgerRecord {
+                idempotency_key: "idem-rep",
+                ns: "sms",
+                incident_id: "inc-rep",
+                term: 1u64,
+                epoch: 1u64,
+                state: "failed",
+                response_json: "{\"stale\":true}",
+                updated_at_ms: 4_400,
+                in_flight_expires_at_ms: 0,
+            }],
+        })?
+        let still_dup = store.check_and_begin_effect("idem-rep", "sms", "inc-rep", 5u64, 0u64, 4_500)?
+        assert still_dup == EffectFenceStatus.Duplicate("{\"replicated\":true}")
+
+        let snap = store.export_logical_snapshot(3u64, 1u64, 5_000)?
+        let store2 = Store.open(snap_path)?
+        defer { Store.close(move store2) }
+        store2.install_logical_snapshot(snap)?
+        let snap_dup = store2.check_and_begin_effect("idem-rep", "sms", "inc-rep", 5u64, 0u64, 5_100)?
+        assert snap_dup == EffectFenceStatus.Duplicate("{\"replicated\":true}")
+        let snap_stale = store2.check_and_begin_effect("idem-stale-3", "sms", "inc-rep", 3u64, 99u64, 5_200)?
+        assert snap_stale == EffectFenceStatus.StaleFence { max_term: 4u64, max_epoch: 9u64 }
+    }
+}
+
+test "replicated device upserts deduplicate apns tokens and support apns token delete" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-store-device-dedup-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+        let store = Store.open(db_path)?
+        defer { Store.close(move store) }
+
+        assert store.apply_raft_entry(1u64, TxnPlan {
+            device: .Some(DeviceRecord {
+                id: "dev-a",
+                contact_id: "c-1",
+                name: "Phone A",
+                apns_token: "token-1",
+                registered_at_ms: 10,
+                last_seen_at_ms: 10,
+            }),
+        })?
+        assert store.apply_raft_entry(2u64, TxnPlan {
+            device: .Some(DeviceRecord {
+                id: "dev-b",
+                contact_id: "c-1",
+                name: "Phone B",
+                apns_token: "token-1",
+                registered_at_ms: 20,
+                last_seen_at_ms: 20,
+            }),
+        })?
+        let devs = store.list_devices(.Some("c-1"))?
+        assert devs.len() == 1u64
+        assert devs[0].id == "dev-b"
+        assert store.get_device("dev-a")? is .None
+
+        assert store.apply_raft_entry(3u64, TxnPlan {
+            delete_entity: .Some("device_by_apns_token"),
+            delete_id: .Some("token-1"),
+        })?
+        assert store.list_devices(.None)?.is_empty()
+
+        // Empty tokens are not deduplicated against each other.
+        assert store.apply_raft_entry(4u64, TxnPlan {
+            device: .Some(DeviceRecord {
+                id: "dev-c",
+                contact_id: "c-1",
+                name: "Phone C",
+                apns_token: "",
+                registered_at_ms: 30,
+                last_seen_at_ms: 30,
+            }),
+        })?
+        assert store.apply_raft_entry(5u64, TxnPlan {
+            device: .Some(DeviceRecord {
+                id: "dev-d",
+                contact_id: "c-1",
+                name: "Phone D",
+                apns_token: "",
+                registered_at_ms: 40,
+                last_seen_at_ms: 40,
+            }),
+        })?
+        assert store.get_device("dev-c")? is .Some(_)
+        assert store.get_device("dev-d")? is .Some(_)
+    }
+}
+
+test "minority emergency origin node persists and reconciliation replicates through TxnPlan" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-store-minority-rep-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+        let store = Store.open(db_path)?
+        defer { Store.close(move store) }
+
+        let direct = MinorityEmergencyRecord {
+            id: "em-direct",
+            incident_id: "inc-direct",
+            source_type: "frigate",
+            correlation_key: "corr-direct",
+            severity: "high",
+            title: "Direct emergency",
+            dispatched_channels_json: "[\"ios_push\"]",
+            created_at_ms: 1_000,
+            reconciled: false,
+            origin_node_id: 2u64,
+        }
+        store.record_minority_emergency(direct.clone())?
+        let pending0 = store.list_unreconciled_minority_emergencies()?
+        assert pending0.len() == 1u64
+        assert pending0[0].origin_node_id == 2u64
+
+        let replicated = MinorityEmergencyRecord {
+            id: "em-rep",
+            incident_id: "inc-rep",
+            source_type: "alertmanager",
+            correlation_key: "corr-rep",
+            severity: "critical",
+            title: "Replicated emergency",
+            dispatched_channels_json: "[\"hardware_sms\"]",
+            created_at_ms: 2_000,
+            reconciled: false,
+            origin_node_id: 3u64,
+        }
+        let audit1 = AuditEntry {
+            id: "aud-minority-1",
+            operation_id: "minority_emergency_recorded",
+            actor: "system:raft",
+            scope: "admin",
+            target_id: "inc-rep",
+            outcome: "ok",
+            created_at_ms: 2_100,
+        }
+        assert store.apply_raft_entry(1u64, TxnPlan {
+            minority_record: .Some(replicated),
+            audit: .Some(audit1),
+        })?
+        let pending1 = store.list_unreconciled_minority_emergencies()?
+        assert pending1.len() == 2u64
+        assert pending1[0].id == "em-direct"
+        assert pending1[1].id == "em-rep"
+        assert pending1[1].origin_node_id == 3u64
+        assert store.list_audit(10u64)?.len() == 1u64
+
+        let audit2 = AuditEntry {
+            id: "aud-minority-2",
+            operation_id: "minority_emergency_reconciled",
+            actor: "system:raft",
+            scope: "admin",
+            target_id: "inc-direct",
+            outcome: "ok",
+            created_at_ms: 3_000,
+        }
+        assert store.apply_raft_entry(2u64, TxnPlan {
+            minority_record: .Some(direct),
+            minority_reconcile_id: .Some("em-direct"),
+            audit: .Some(audit2),
+        })?
+        let pending2 = store.list_unreconciled_minority_emergencies()?
+        assert pending2.len() == 1u64
+        assert pending2[0].id == "em-rep"
+        assert store.list_audit(10u64)?.len() == 2u64
+    }
+}
+
+test "oauth clients, auth codes and access tokens replicate and snapshot" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-store-oauth-rep-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let dir_snap = std.r#test.TempDir.with_prefix("triage-store-oauth-snap-")?
+        defer { std.r#test.TempDir.close(move dir_snap)? }
+        let db_path = dir.join("triage.db")?
+        let snap_path = dir_snap.join("snap.db")?
+
+        let store = Store.open(db_path)?
+        defer { Store.close(move store) }
+
+        let client = OAuthClientRecord {
+            client_id: "cli-1",
+            client_name: "Test Client",
+            redirect_uris: ["http://127.0.0.1:43123/callback"],
+            issued_at_ms: 1_000,
+        }
+        let code = OAuthCodeRecord {
+            code_hash: "code-hash-1",
+            client_id: "cli-1",
+            redirect_uri: "http://127.0.0.1:43123/callback",
+            code_challenge: "challenge-1",
+            code_challenge_method: "S256",
+            actor: "owner",
+            subject: "sub-1",
+            email: "owner@example.com",
+            groups: ["admins"],
+            scopes: ["incidents:read"],
+            expires_at_ms: 5_000,
+            consumed: false,
+        }
+        let tok = OAuthAccessTokenRecord {
+            token_hash: "token-hash-1",
+            client_id: "cli-1",
+            actor: "owner",
+            subject: "sub-1",
+            email: "owner@example.com",
+            groups: ["admins"],
+            scopes: ["incidents:read"],
+            expires_at_ms: 9_000,
+            revoked: false,
+        }
+        assert store.apply_raft_entry(1u64, TxnPlan {
+            oauth_client: .Some(client),
+            oauth_auth_code: .Some(code),
+            oauth_access_token: .Some(tok),
+        })?
+        assert store.get_oauth_client("cli-1")? is .Some(_)
+        let .Some(code_before) = store.get_oauth_code("code-hash-1")? else {
+            assert false
+            return
+        }
+        assert !code_before.consumed
+        let .Some(tok_before) = store.get_oauth_access_token("token-hash-1")? else {
+            assert false
+            return
+        }
+        assert !tok_before.revoked
+
+        assert store.apply_raft_entry(2u64, TxnPlan {
+            delete_entity: .Some("oauth_auth_code"),
+            delete_id: .Some("code-hash-1"),
+        })?
+        assert store.apply_raft_entry(3u64, TxnPlan {
+            delete_entity: .Some("oauth_access_token"),
+            delete_id: .Some("token-hash-1"),
+        })?
+        let .Some(code_after) = store.get_oauth_code("code-hash-1")? else {
+            assert false
+            return
+        }
+        assert code_after.consumed
+        let .Some(tok_after) = store.get_oauth_access_token("token-hash-1")? else {
+            assert false
+            return
+        }
+        assert tok_after.revoked
+
+        let snap = store.export_logical_snapshot(3u64, 1u64, 4_000)?
+        let store2 = Store.open(snap_path)?
+        defer { Store.close(move store2) }
+        store2.install_logical_snapshot(snap)?
+        assert store2.get_oauth_client("cli-1")? is .Some(_)
+        let .Some(code_snap) = store2.get_oauth_code("code-hash-1")? else {
+            assert false
+            return
+        }
+        assert code_snap.consumed
+        let .Some(tok_snap) = store2.get_oauth_access_token("token-hash-1")? else {
+            assert false
+            return
+        }
+        assert tok_snap.revoked
+
+        assert store.apply_raft_entry(4u64, TxnPlan {
+            delete_entity: .Some("oauth_client"),
+            delete_id: .Some("cli-1"),
+        })?
+        assert store.get_oauth_client("cli-1")? is .None
+    }
+}
+
+test "legacy replicated audit synthesis uses a short target id and canonical audit wins" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-store-legacy-audit-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+        let store = Store.open(db_path)?
+        defer { Store.close(move store) }
+
+        assert store.apply_raft_entry(1u64, TxnPlan {
+            replicated_op_id: .Some("op-legacy-1"),
+            replicated_actor: .Some("owner"),
+            replicated_subject: .Some("{\"large\":\"response-body-that-must-not-be-target\"}"),
+            replicated_target_id: .Some("inc-short"),
+            replicated_scopes: ["incidents:write"],
+            replicated_payload_json: .Some("{\"large\":\"response-body\"}"),
+            replicated_now_ms: 1_000,
+        })?
+        let audits1 = store.list_audit(10u64)?
+        assert audits1.len() == 1u64
+        assert audits1[0].id == "op-legacy-1"
+        assert audits1[0].target_id == "inc-short"
+        assert audits1[0].detail_json == "{\"large\":\"response-body\"}"
+
+        let canonical = AuditEntry {
+            id: "aud-canonical-2",
+            operation_id: "op-canonical-2",
+            actor: "owner",
+            scope: "incidents:write",
+            target_id: "inc-canonical",
+            outcome: "ok",
+            detail_json: "{\"ok\":true}",
+            created_at_ms: 2_000,
+        }
+        assert store.apply_raft_entry(2u64, TxnPlan {
+            audit: .Some(canonical),
+            replicated_op_id: .Some("op-legacy-2"),
+            replicated_actor: .Some("owner"),
+            replicated_subject: .Some("{\"ignored\":true}"),
+            replicated_target_id: .Some("ignored-target"),
+            replicated_now_ms: 2_000,
+        })?
+        let audits2 = store.list_audit(10u64)?
+        assert audits2.len() == 2u64
+        let found_canonical = false
+        let found_legacy = false
+        for a in audits2 {
+            if a.id == "aud-canonical-2" {
+                found_canonical = true
+            }
+            if a.id == "op-legacy-2" {
+                found_legacy = true
+            }
+        }
+        assert found_canonical
+        assert !found_legacy
+    }
+}
+
+test "duplicate idempotency key skips domain mutations on subsequent raft apply" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-store-idem-gate-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+        let store = Store.open(db_path)?
+        defer { Store.close(move store) }
+
+        let first_idem = IdempotencyRecord {
+            key: "idem-gate-1",
+            operation_id: "contacts_create",
+            actor: "owner",
+            request_hash: "fnv1a:first",
+            response_json: "{\"id\":\"c-gate\"}",
+            status_code: 200,
+            created_at_ms: 1_000,
+        }
+        assert store.apply_raft_entry(1u64, TxnPlan {
+            idempotency: .Some(first_idem),
+            contact: .Some(triage.core.Contact {
+                id: "c-gate",
+                name: "First Contact",
+                role: "owner",
+                phone: "+15550100",
+                push_enabled: true,
+                sms_enabled: true,
+                is_external: false,
+            }),
+            audit: .Some(AuditEntry {
+                id: "aud-gate-1",
+                operation_id: "contacts_create",
+                actor: "owner",
+                scope: "contacts:write",
+                target_id: "c-gate",
+                idempotency_key: .Some("idem-gate-1"),
+                created_at_ms: 1_000,
+            }),
+            replicated_now_ms: 1_000,
+        })?
+
+        let second_idem = IdempotencyRecord {
+            key: "idem-gate-1",
+            operation_id: "contacts_create",
+            actor: "owner",
+            request_hash: "fnv1a:second",
+            response_json: "{\"id\":\"c-gate\",\"duplicate\":true}",
+            status_code: 200,
+            created_at_ms: 2_000,
+        }
+        assert store.apply_raft_entry(2u64, TxnPlan {
+            idempotency: .Some(second_idem),
+            contact: .Some(triage.core.Contact {
+                id: "c-gate",
+                name: "Overwritten Contact",
+                role: "owner",
+                phone: "+15550200",
+                push_enabled: false,
+                sms_enabled: false,
+                is_external: true,
+            }),
+            audit: .Some(AuditEntry {
+                id: "aud-gate-2",
+                operation_id: "contacts_create",
+                actor: "owner",
+                scope: "contacts:write",
+                target_id: "c-gate",
+                idempotency_key: .Some("idem-gate-1"),
+                created_at_ms: 2_000,
+            }),
+            replicated_now_ms: 2_000,
+        })?
+        assert store.load_raft_meta()?.applied_index == 2u64
+
+        let contacts = store.list_contacts()?
+        assert contacts.len() == 1u64
+        assert contacts[0].id == "c-gate"
+        assert contacts[0].name == "First Contact"
+        assert store.list_audit(10u64)?.len() == 1u64
+        let .Some(idem_row) = store.get_idempotency("owner", "contacts_create", "idem-gate-1")? else {
+            assert false
+            return
+        }
+        assert idem_row.request_hash == "fnv1a:first"
+    }
+}
+
+test "oauth token exchange plan consumes auth code atomically across replays" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-store-oauth-atomic-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+        let store = Store.open(db_path)?
+        defer { Store.close(move store) }
+
+        assert store.apply_raft_entry(1u64, TxnPlan {
+            oauth_auth_code: .Some(OAuthCodeRecord {
+                code_hash: "code-hash-atomic-1",
+                client_id: "cli-1",
+                redirect_uri: "http://127.0.0.1:43123/callback",
+                code_challenge: "challenge-1",
+                code_challenge_method: "S256",
+                actor: "owner",
+                subject: "sub-1",
+                email: "owner@example.com",
+                groups: ["admins"],
+                scopes: ["incidents:read"],
+                expires_at_ms: 5_000,
+                consumed: false,
+            }),
+            replicated_now_ms: 1_000,
+        })?
+
+        assert store.apply_raft_entry(2u64, TxnPlan {
+            oauth_access_token: .Some(OAuthAccessTokenRecord {
+                token_hash: "token-hash-first",
+                client_id: "cli-1",
+                actor: "owner",
+                subject: "sub-1",
+                email: "owner@example.com",
+                groups: ["admins"],
+                scopes: ["incidents:read"],
+                expires_at_ms: 9_000,
+                revoked: false,
+            }),
+            delete_entity: .Some("oauth_auth_code"),
+            delete_id: .Some("code-hash-atomic-1"),
+            replicated_now_ms: 2_000,
+        })?
+        let .Some(code_after_first) = store.get_oauth_code("code-hash-atomic-1")? else {
+            assert false
+            return
+        }
+        assert code_after_first.consumed
+        assert store.get_oauth_access_token("token-hash-first")? is .Some(_)
+
+        assert store.apply_raft_entry(3u64, TxnPlan {
+            oauth_access_token: .Some(OAuthAccessTokenRecord {
+                token_hash: "token-hash-second",
+                client_id: "cli-1",
+                actor: "owner",
+                subject: "sub-1",
+                email: "owner@example.com",
+                groups: ["admins"],
+                scopes: ["incidents:read"],
+                expires_at_ms: 9_000,
+                revoked: false,
+            }),
+            delete_entity: .Some("oauth_auth_code"),
+            delete_id: .Some("code-hash-atomic-1"),
+            replicated_now_ms: 3_000,
+        })?
+        assert store.get_oauth_access_token("token-hash-first")? is .Some(_)
+        assert store.get_oauth_access_token("token-hash-second")? is .None
+        assert store.load_raft_meta()?.applied_index == 3u64
+
+        // Missing auth code also suppresses token issuance while advancing the log.
+        assert store.apply_raft_entry(4u64, TxnPlan {
+            oauth_access_token: .Some(OAuthAccessTokenRecord {
+                token_hash: "token-hash-missing-code",
+                client_id: "cli-1",
+                actor: "owner",
+                subject: "sub-1",
+                email: "owner@example.com",
+                groups: ["admins"],
+                scopes: ["incidents:read"],
+                expires_at_ms: 9_000,
+                revoked: false,
+            }),
+            delete_entity: .Some("oauth_auth_code"),
+            delete_id: .Some("code-hash-unknown"),
+            replicated_now_ms: 4_000,
+        })?
+        assert store.get_oauth_access_token("token-hash-missing-code")? is .None
+        assert store.load_raft_meta()?.applied_index == 4u64
+    }
+}
+
+test "snapshot filters in-flight effects and preserves local unreconciled minority rows" {
+    provide { std.sys.Host } {
+        let dir_src = std.r#test.TempDir.with_prefix("triage-store-snap-filter-src-")?
+        defer { std.r#test.TempDir.close(move dir_src)? }
+        let dir_dst = std.r#test.TempDir.with_prefix("triage-store-snap-filter-dst-")?
+        defer { std.r#test.TempDir.close(move dir_dst)? }
+        let src_path = dir_src.join("src.db")?
+        let dst_path = dir_dst.join("dst.db")?
+
+        let snap = {
+            let src = Store.open(src_path)?
+            defer { Store.close(move src) }
+            src.record_minority_emergency(MinorityEmergencyRecord {
+                id: "em-reconciled",
+                incident_id: "inc-reconciled",
+                source_type: "alertmanager",
+                correlation_key: "corr-reconciled",
+                severity: "critical",
+                title: "Reconciled emergency",
+                dispatched_channels_json: "[\"hardware_sms\"]",
+                created_at_ms: 1_000,
+                reconciled: true,
+                origin_node_id: 2u64,
+            })?
+            src.record_minority_emergency(MinorityEmergencyRecord {
+                id: "em-source-open",
+                incident_id: "inc-source-open",
+                source_type: "frigate",
+                correlation_key: "corr-source-open",
+                severity: "high",
+                title: "Source pending emergency",
+                dispatched_channels_json: "[\"ios_push\"]",
+                created_at_ms: 2_000,
+                reconciled: false,
+                origin_node_id: 2u64,
+            })?
+            assert src.apply_raft_entry(1u64, TxnPlan {
+                effect_ledger: [
+                    EffectLedgerRecord {
+                        idempotency_key: "idem-done",
+                        ns: "notify",
+                        incident_id: "inc-1",
+                        term: 1u64,
+                        epoch: 2u64,
+                        state: "done",
+                        response_json: "{\"ok\":true}",
+                        updated_at_ms: 1_000,
+                        in_flight_expires_at_ms: 0,
+                    },
+                    EffectLedgerRecord {
+                        idempotency_key: "idem-inflight",
+                        ns: "notify",
+                        incident_id: "inc-1",
+                        term: 1u64,
+                        epoch: 3u64,
+                        state: "in_flight",
+                        response_json: "",
+                        updated_at_ms: 1_000,
+                        in_flight_expires_at_ms: 30_000,
+                    },
+                ],
+            })?
+            let s = src.export_logical_snapshot(5u64, 2u64, 2_000)?
+            let payload = std.json.decode<LogicalSnapshotPayload>(s.data_json.clone())?
+            assert payload.effect_ledger.len() == 1u64
+            assert payload.effect_ledger[0].idempotency_key == "idem-done"
+            assert payload.effect_ledger[0].state == "done"
+            assert payload.reconciled_minority_emergencies.len() == 1u64
+            assert payload.reconciled_minority_emergencies[0].id == "em-reconciled"
+            s
+        }
+
+        let dst = Store.open(dst_path)?
+        defer { Store.close(move dst) }
+        dst.record_minority_emergency(MinorityEmergencyRecord {
+            id: "em-local-open",
+            incident_id: "inc-local-open",
+            source_type: "frigate",
+            correlation_key: "corr-local-open",
+            severity: "medium",
+            title: "Local pending emergency",
+            dispatched_channels_json: "[\"ios_push\"]",
+            created_at_ms: 3_000,
+            reconciled: false,
+            origin_node_id: 3u64,
+        })?
+        dst.record_minority_emergency(MinorityEmergencyRecord {
+            id: "em-local-old-reconciled",
+            incident_id: "inc-local-old",
+            source_type: "alertmanager",
+            correlation_key: "corr-local-old",
+            severity: "low",
+            title: "Stale local reconciled emergency",
+            dispatched_channels_json: "[]",
+            created_at_ms: 500,
+            reconciled: true,
+            origin_node_id: 3u64,
+        })?
+
+        dst.install_logical_snapshot(snap)?
+
+        let all_minority = query_sql(
+            mut dst.db,
+            "SELECT id, reconciled FROM minority_emergency_log ORDER BY id ASC",
+            [],
+        )?
+        assert all_minority.len() == 2u64
+        assert col_str(all_minority, 0u64, 0u64)? == "em-local-open"
+        assert !col_bool(all_minority, 0u64, 1u64)
+        assert col_str(all_minority, 1u64, 0u64)? == "em-reconciled"
+        assert col_bool(all_minority, 1u64, 1u64)
+        let pending = dst.list_unreconciled_minority_emergencies()?
+        assert pending.len() == 1u64
+        assert pending[0].id == "em-local-open"
+
+        let ledger_rows = query_sql(
+            mut dst.db,
+            "SELECT idempotency_key, state FROM effect_ledger ORDER BY idempotency_key ASC",
+            [],
+        )?
+        assert ledger_rows.len() == 1u64
+        assert col_str(ledger_rows, 0u64, 0u64)? == "idem-done"
+        assert col_str(ledger_rows, 0u64, 1u64)? == "done"
+    }
+}
+
+test "fenced finish requires in-flight state and fenced release checks ownership" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-store-effect-fenced-owner-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+        let store = Store.open(db_path)?
+        defer { Store.close(move store) }
+
+        let began = store.check_and_begin_effect_with_ttl("idem-fenced-rel", "notify", "inc-f", 4u64, 7u64, 1_000, 10_000)?
+        assert began == EffectFenceStatus.Proceed
+        assert !store.release_effect_reservation_fenced("idem-fenced-rel", 4u64, 6u64)?
+        assert !store.release_effect_reservation_fenced("idem-fenced-rel", 3u64, 7u64)?
+        let still_flight = store.check_and_begin_effect("idem-fenced-rel", "notify", "inc-f", 4u64, 7u64, 1_100)?
+        assert still_flight == EffectFenceStatus.InFlight
+
+        assert store.release_effect_reservation_fenced("idem-fenced-rel", 4u64, 7u64)?
+        let reacquired = store.check_and_begin_effect_with_ttl("idem-fenced-rel", "notify", "inc-f", 5u64, 0u64, 1_200, 10_000)?
+        assert reacquired == EffectFenceStatus.Proceed
+
+        assert store.finish_effect_fenced("idem-fenced-rel", 5u64, 0u64, "done", "{\"ok\":true}", 1_300)?
+        // Completed rows are immutable even for their owning term/epoch.
+        assert !store.finish_effect_fenced("idem-fenced-rel", 5u64, 0u64, "done", "{\"overwritten\":true}", 1_400)?
+        assert !store.finish_effect_fenced("idem-fenced-rel", 5u64, 0u64, "failed", "{\"nope\":true}", 1_500)?
+        // Fenced release never removes a completed row.
+        assert !store.release_effect_reservation_fenced("idem-fenced-rel", 5u64, 0u64)?
+        let duplicate = store.check_and_begin_effect("idem-fenced-rel", "notify", "inc-f", 6u64, 0u64, 1_600)?
+        assert duplicate == EffectFenceStatus.Duplicate("{\"ok\":true}")
+
+        // Stale writer cannot finish a reservation reclaimed by a newer epoch.
+        let stale_owner = store.check_and_begin_effect_with_ttl("idem-reclaim", "notify", "inc-f", 5u64, 1u64, 2_000, 500)?
+        assert stale_owner == EffectFenceStatus.Proceed
+        let new_owner = store.check_and_begin_effect_with_ttl("idem-reclaim", "notify", "inc-f", 5u64, 2u64, 2_600, 500)?
+        assert new_owner == EffectFenceStatus.Proceed
+        assert !store.finish_effect_fenced("idem-reclaim", 5u64, 1u64, "done", "{\"stale\":true}", 2_700)?
+        assert store.finish_effect_fenced("idem-reclaim", 5u64, 2u64, "done", "{\"fresh\":true}", 2_800)?
+    }
+}
+
+test "apply_raft_entry_outcome reports applied, duplicate idempotency and consumed oauth codes" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-store-apply-outcome-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+        let store = Store.open(db_path)?
+        defer { Store.close(move store) }
+
+        let first_idem = IdempotencyRecord {
+            key: "idem-outcome-1",
+            operation_id: "contacts_create",
+            actor: "owner",
+            request_hash: "fnv1a:first",
+            response_json: "{\"id\":\"c-outcome\"}",
+            status_code: 200,
+            created_at_ms: 1_000,
+        }
+        let first = store.apply_raft_entry_outcome(1u64, TxnPlan {
+            idempotency: .Some(first_idem),
+            replicated_now_ms: 1_000,
+        })?
+        assert first == RaftEntryApplyOutcome.Applied
+
+        let duplicate_idem = IdempotencyRecord {
+            key: "idem-outcome-1",
+            operation_id: "contacts_create",
+            actor: "owner",
+            request_hash: "fnv1a:second",
+            response_json: "{\"id\":\"c-outcome\",\"duplicate\":true}",
+            status_code: 200,
+            created_at_ms: 2_000,
+        }
+        let dup = store.apply_raft_entry_outcome(2u64, TxnPlan {
+            idempotency: .Some(duplicate_idem),
+            replicated_now_ms: 2_000,
+        })?
+        assert dup == RaftEntryApplyOutcome.DuplicateIdempotency
+        assert store.load_raft_meta()?.applied_index == 2u64
+
+        // Legacy synthesized idempotency follows the same duplicate gate.
+        let legacy_first = store.apply_raft_entry_outcome(3u64, TxnPlan {
+            replicated_op_id: .Some("op-outcome-legacy"),
+            replicated_actor: .Some("owner"),
+            replicated_scopes: ["contacts:write"],
+            replicated_payload_json: .Some("{\"ok\":true}"),
+            replicated_idem_key: .Some("idem-outcome-legacy"),
+            replicated_now_ms: 3_000,
+        })?
+        assert legacy_first == RaftEntryApplyOutcome.Applied
+        let legacy_dup = store.apply_raft_entry_outcome(4u64, TxnPlan {
+            replicated_op_id: .Some("op-outcome-legacy"),
+            replicated_actor: .Some("owner"),
+            replicated_scopes: ["contacts:write"],
+            replicated_payload_json: .Some("{\"ok\":true,\"dup\":true}"),
+            replicated_idem_key: .Some("idem-outcome-legacy"),
+            replicated_now_ms: 4_000,
+        })?
+        assert legacy_dup == RaftEntryApplyOutcome.DuplicateIdempotency
+        assert store.load_raft_meta()?.applied_index == 4u64
+
+        let code = OAuthCodeRecord {
+            code_hash: "code-hash-outcome",
+            client_id: "cli-1",
+            redirect_uri: "http://127.0.0.1:43123/callback",
+            code_challenge: "challenge-1",
+            code_challenge_method: "S256",
+            actor: "owner",
+            subject: "sub-1",
+            email: "owner@example.com",
+            groups: ["admins"],
+            scopes: ["incidents:read"],
+            expires_at_ms: 5_000,
+            consumed: false,
+        }
+        let code_applied = store.apply_raft_entry_outcome(5u64, TxnPlan {
+            oauth_auth_code: .Some(code),
+            replicated_now_ms: 5_000,
+        })?
+        assert code_applied == RaftEntryApplyOutcome.Applied
+
+        let token1 = OAuthAccessTokenRecord {
+            token_hash: "token-hash-outcome-1",
+            client_id: "cli-1",
+            actor: "owner",
+            subject: "sub-1",
+            email: "owner@example.com",
+            groups: ["admins"],
+            scopes: ["incidents:read"],
+            expires_at_ms: 9_000,
+            revoked: false,
+        }
+        let token1_applied = store.apply_raft_entry_outcome(6u64, TxnPlan {
+            oauth_access_token: .Some(token1),
+            delete_entity: .Some("oauth_auth_code"),
+            delete_id: .Some("code-hash-outcome"),
+            replicated_now_ms: 6_000,
+        })?
+        assert token1_applied == RaftEntryApplyOutcome.Applied
+        assert store.get_oauth_access_token("token-hash-outcome-1")? is .Some(_)
+
+        let token2 = OAuthAccessTokenRecord {
+            token_hash: "token-hash-outcome-2",
+            client_id: "cli-1",
+            actor: "owner",
+            subject: "sub-1",
+            email: "owner@example.com",
+            groups: ["admins"],
+            scopes: ["incidents:read"],
+            expires_at_ms: 9_000,
+            revoked: false,
+        }
+        let token2_consumed = store.apply_raft_entry_outcome(7u64, TxnPlan {
+            oauth_access_token: .Some(token2.clone()),
+            delete_entity: .Some("oauth_auth_code"),
+            delete_id: .Some("code-hash-outcome"),
+            replicated_now_ms: 7_000,
+        })?
+        assert token2_consumed == RaftEntryApplyOutcome.OAuthCodeConsumed
+        assert store.get_oauth_access_token("token-hash-outcome-2")? is .None
+        assert store.load_raft_meta()?.applied_index == 7u64
+
+        // Backward-compatible boolean wrapper treats duplicate/consumed as applied.
+        assert store.apply_raft_entry(8u64, TxnPlan {
+            oauth_access_token: .Some(token2),
+            delete_entity: .Some("oauth_auth_code"),
+            delete_id: .Some("code-hash-outcome"),
+            replicated_now_ms: 8_000,
+        })?
+        assert store.get_oauth_access_token("token-hash-outcome-2")? is .None
+        assert store.load_raft_meta()?.applied_index == 8u64
+
+        let skipped = store.apply_raft_entry_outcome(8u64, TxnPlan {})?
+        assert skipped == RaftEntryApplyOutcome.Skipped
+    }
+}
+
+test "reservation generation fences stale workers sharing term and epoch" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-store-effect-gen-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+        let store = Store.open(db_path)?
+        defer { Store.close(move store) }
+
+        let first = store.check_and_begin_effect_with_gen("idem-gen", "notify", "inc-gen", 2u64, 1u64, 101u64, 1_000, 500)?
+        assert first == EffectFenceStatus.Proceed
+
+        // The first reservation expires; a worker with the same term/epoch but a
+        // higher generation reclaims it.
+        let reacquired = store.check_and_begin_effect_with_gen("idem-gen", "notify", "inc-gen", 2u64, 1u64, 102u64, 1_600, 500)?
+        assert reacquired == EffectFenceStatus.Proceed
+
+        assert !store.finish_effect_with_gen("idem-gen", 2u64, 1u64, 101u64, "done", "{\"old\":true}", 1_700)?
+        assert !store.release_effect_reservation_with_gen("idem-gen", 2u64, 1u64, 101u64)?
+        assert store.finish_effect_with_gen("idem-gen", 2u64, 1u64, 102u64, "done", "{\"sent\":true}", 1_800)?
+
+        let duplicate = store.check_and_begin_effect("idem-gen", "notify", "inc-gen", 2u64, 1u64, 1_900)?
+        assert duplicate == EffectFenceStatus.Duplicate("{\"sent\":true}")
+    }
+}
+
+test "logical snapshot exports only canonical effect fences and ledger rows" {
+    provide { std.sys.Host } {
+        let dir_src = std.r#test.TempDir.with_prefix("triage-store-effect-canonical-src-")?
+        defer { std.r#test.TempDir.close(move dir_src)? }
+        let dir_dst = std.r#test.TempDir.with_prefix("triage-store-effect-canonical-dst-")?
+        defer { std.r#test.TempDir.close(move dir_dst)? }
+        let src_path = dir_src.join("src.db")?
+        let dst_path = dir_dst.join("dst.db")?
+
+        let snap = {
+            let src = Store.open(src_path)?
+            defer { Store.close(move src) }
+
+            // Local reservations and completions stay non-canonical.
+            assert src.check_and_begin_effect_with_gen("idem-local-done", "notify", "inc-local-1", 1u64, 1u64, 11u64, 1_000, 10_000)? == EffectFenceStatus.Proceed
+            assert src.finish_effect_with_gen("idem-local-done", 1u64, 1u64, 11u64, "done", "{\"local\":true}", 1_100)?
+            assert src.check_and_begin_effect_with_gen("idem-local-flight", "notify", "inc-local-2", 2u64, 1u64, 12u64, 1_200, 10_000)? == EffectFenceStatus.Proceed
+
+            let local_ledger = query_sql(
+                mut src.db,
+                "SELECT idempotency_key, canonical FROM effect_ledger ORDER BY idempotency_key ASC",
+                [],
+            )?
+            assert local_ledger.len() == 2u64
+            assert col_i64_req(local_ledger, 0u64, 1u64)? == 0
+            assert col_i64_req(local_ledger, 1u64, 1u64)? == 0
+            let local_fences_in_canonical = query_sql(mut src.db, "SELECT canonical FROM effect_fences", [])?
+            assert local_fences_in_canonical.len() == 0u64
+            let local_fences = query_sql(mut src.db, "SELECT scope FROM local_effect_fences ORDER BY scope ASC", [])?
+            assert local_fences.len() == 2u64
+
+            // Raft-applied effect state is canonical.
+            assert src.apply_raft_entry_outcome(1u64, TxnPlan {
+                effect_fences: [EffectFenceRecord {
+                    ns: "sms",
+                    incident_id: "inc-raft",
+                    max_term: 4u64,
+                    max_epoch: 9u64,
+                }],
+                effect_ledger: [EffectLedgerRecord {
+                    idempotency_key: "idem-raft",
+                    ns: "sms",
+                    incident_id: "inc-raft",
+                    term: 4u64,
+                    epoch: 9u64,
+                    state: "done",
+                    response_json: "{\"raft\":true}",
+                    updated_at_ms: 4_000,
+                    in_flight_expires_at_ms: 0,
+                }],
+            })? == RaftEntryApplyOutcome.Applied
+
+            // A local fence reservation must NOT mutate canonical effect_fences watermarks.
+            assert src.check_and_begin_effect_with_gen("idem-local-on-canonical", "sms", "inc-raft", 5u64, 0u64, 13u64, 5_100, 10_000)? == EffectFenceStatus.Proceed
+            let stale_after_local = src.check_and_begin_effect_with_gen("idem-local-stale", "sms", "inc-raft", 4u64, 9u64, 14u64, 5_150, 10_000)?
+            assert stale_after_local == EffectFenceStatus.StaleFence { max_term: 5u64, max_epoch: 0u64 }
+            let canonical_fence = query_sql(
+                mut src.db,
+                "SELECT max_term, max_epoch, canonical FROM effect_fences WHERE ns = 'sms' AND incident_id = 'inc-raft'",
+                [],
+            )?
+            assert canonical_fence.len() == 1u64
+            assert col_i64_req(canonical_fence, 0u64, 0u64)? == 4
+            assert col_i64_req(canonical_fence, 0u64, 1u64)? == 9
+            assert col_i64_req(canonical_fence, 0u64, 2u64)? == 1
+
+            let s = src.export_logical_snapshot(5u64, 2u64, 5_000)?
+            let payload = std.json.decode<LogicalSnapshotPayload>(s.data_json.clone())?
+            assert payload.effect_fences.len() == 1u64
+            assert payload.effect_fences[0].ns == "sms"
+            assert payload.effect_fences[0].incident_id == "inc-raft"
+            assert payload.effect_fences[0].max_term == 4u64
+            assert payload.effect_fences[0].max_epoch == 9u64
+            assert payload.effect_ledger.len() == 1u64
+            assert payload.effect_ledger[0].idempotency_key == "idem-raft"
+            assert payload.effect_ledger[0].state == "done"
+            s
+        }
+
+        let dst = Store.open(dst_path)?
+        defer { Store.close(move dst) }
+        dst.install_logical_snapshot(snap)?
+        let restored_ledger = query_sql(
+            mut dst.db,
+            "SELECT idempotency_key, canonical FROM effect_ledger ORDER BY idempotency_key ASC",
+            [],
+        )?
+        assert restored_ledger.len() == 1u64
+        assert col_str(restored_ledger, 0u64, 0u64)? == "idem-raft"
+        assert col_i64_req(restored_ledger, 0u64, 1u64)? == 1
+        let restored_fences = query_sql(
+            mut dst.db,
+            "SELECT incident_id, max_term, max_epoch, canonical FROM effect_fences ORDER BY incident_id ASC",
+            [],
+        )?
+        assert restored_fences.len() == 1u64
+        assert col_str(restored_fences, 0u64, 0u64)? == "inc-raft"
+        assert col_i64_req(restored_fences, 0u64, 1u64)? == 4
+        assert col_i64_req(restored_fences, 0u64, 2u64)? == 9
+        assert col_i64_req(restored_fences, 0u64, 3u64)? == 1
+        let restored_local = query_sql(mut dst.db, "SELECT scope FROM local_effect_fences", [])?
+        assert restored_local.len() == 0u64
+        let snap2 = dst.export_logical_snapshot(6u64, 2u64, 6_000)?
+        let payload2 = std.json.decode<LogicalSnapshotPayload>(snap2.data_json)?
+        assert payload2.effect_fences.len() == 1u64
+        assert payload2.effect_fences[0].max_term == 4u64
+        assert payload2.effect_fences[0].max_epoch == 9u64
+        assert payload2.effect_ledger.len() == 1u64
+    }
+}
+
+test "escalation_run_require_active prevents stale completion from overwriting acked or missing run" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-store-h4-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+        let store = Store.open(db_path)?
+        defer { Store.close(move store) }
+
+        let sig = triage.core.Signal {
+            source_type: "alertmanager",
+            source_id: "default",
+            correlation_key: "fp-h4",
+            kind: .Trigger,
+            severity: .Critical,
+            title: "H4 test alert",
+            summary: "Regression test for stale escalation completion",
+        }
+        let inc = triage.core.create_incident_from_signal(
+            "inc-h4",
+            sig,
+            1_000,
+            triage.core.CorrelatorConfig {},
+            false,
+            1u32,
+        )
+        let run_initial = triage.core.EscalationRun {
+            id: "run-h4-1",
+            incident_id: "inc-h4",
+            escalation_path_id: "path-default",
+            status: .Active,
+            current_step_index: 0u32,
+            next_step_due_at_ms: .Some(2_000),
+            started_at_ms: 1_000,
+            updated_at_ms: 1_000,
+        }
+        assert store.apply_raft_entry_outcome(1u64, TxnPlan {
+            incident: .Some(inc),
+            escalation_run: .Some(run_initial),
+            replicated_now_ms: 1_000,
+        })? == RaftEntryApplyOutcome.Applied
+
+        // ACK moves run-h4-1 to .Acked.
+        let run_acked = triage.core.EscalationRun {
+            id: "run-h4-1",
+            incident_id: "inc-h4",
+            escalation_path_id: "path-default",
+            status: .Acked,
+            current_step_index: 0u32,
+            next_step_due_at_ms: .None,
+            started_at_ms: 1_000,
+            updated_at_ms: 2_000,
+        }
+        assert store.apply_raft_entry_outcome(2u64, TxnPlan {
+            escalation_run: .Some(run_acked),
+            replicated_now_ms: 2_000,
+        })? == RaftEntryApplyOutcome.Applied
+
+        // Start a newer active run on the same incident; stale completion for run-h4-1 must not cancel it.
+        let run_newer = triage.core.EscalationRun {
+            id: "run-h4-2",
+            incident_id: "inc-h4",
+            escalation_path_id: "path-default",
+            status: .Active,
+            current_step_index: 0u32,
+            next_step_due_at_ms: .Some(5_000),
+            started_at_ms: 2_500,
+            updated_at_ms: 2_500,
+        }
+        assert store.apply_raft_entry_outcome(3u64, TxnPlan {
+            escalation_run: .Some(run_newer),
+            replicated_now_ms: 2_500,
+        })? == RaftEntryApplyOutcome.Applied
+
+        // Stale background completion tries to set run-h4-1 back to .Active step 1 with precondition enabled.
+        let run_stale = triage.core.EscalationRun {
+            id: "run-h4-1",
+            incident_id: "inc-h4",
+            escalation_path_id: "path-default",
+            status: .Active,
+            current_step_index: 1u32,
+            next_step_due_at_ms: .Some(6_000),
+            started_at_ms: 1_000,
+            updated_at_ms: 3_000,
+        }
+        assert store.apply_raft_entry_outcome(4u64, TxnPlan {
+            escalation_run: .Some(run_stale),
+            escalation_run_require_active: true,
+            replicated_now_ms: 3_000,
+        })? == RaftEntryApplyOutcome.Applied
+
+        let rows1 = query_sql(
+            mut store.db,
+            "SELECT status, current_step_index FROM escalation_runs WHERE id = 'run-h4-1'",
+            [],
+        )?
+        assert rows1.len() == 1u64
+        assert col_str(rows1, 0u64, 0u64)? == "acked"
+        assert col_i64_req(rows1, 0u64, 1u64)? == 0
+
+        let rows2 = query_sql(
+            mut store.db,
+            "SELECT status FROM escalation_runs WHERE id = 'run-h4-2'",
+            [],
+        )?
+        assert rows2.len() == 1u64
+        assert col_str(rows2, 0u64, 0u64)? == "active"
+
+        // Missing run with escalation_run_require_active: true must also be skipped.
+        let run_missing = triage.core.EscalationRun {
+            id: "run-h4-missing",
+            incident_id: "inc-h4",
+            escalation_path_id: "path-default",
+            status: .Active,
+            current_step_index: 0u32,
+            next_step_due_at_ms: .Some(7_000),
+            started_at_ms: 3_100,
+            updated_at_ms: 3_100,
+        }
+        assert store.apply_raft_entry_outcome(5u64, TxnPlan {
+            escalation_run: .Some(run_missing),
+            escalation_run_require_active: true,
+            replicated_now_ms: 3_100,
+        })? == RaftEntryApplyOutcome.Applied
+
+        let missing_rows = query_sql(
+            mut store.db,
+            "SELECT id FROM escalation_runs WHERE id = 'run-h4-missing'",
+            [],
+        )?
+        assert missing_rows.len() == 0u64
+    }
+}
+
+test "update_idempotency atomically replaces provisional 202 with final 200 record" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-store-h5-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+        let store = Store.open(db_path)?
+        defer { Store.close(move store) }
+
+        let provisional = IdempotencyRecord {
+            key: "idem-h5-1",
+            operation_id: "external_send",
+            actor: "owner",
+            request_hash: "fnv1a:req1",
+            response_json: "{\"status\":\"accepted\"}",
+            status_code: 202,
+            created_at_ms: 1_000,
+        }
+        assert store.apply_raft_entry_outcome(1u64, TxnPlan {
+            idempotency: .Some(provisional),
+            replicated_now_ms: 1_000,
+        })? == RaftEntryApplyOutcome.Applied
+
+        let .Some(got_prov) = store.get_idempotency("owner", "external_send", "idem-h5-1")? else {
+            assert false
+            return
+        }
+        assert got_prov.status_code == 202
+        assert got_prov.response_json == "{\"status\":\"accepted\"}"
+
+        let final_rec = IdempotencyRecord {
+            key: "idem-h5-1",
+            operation_id: "external_send",
+            actor: "owner",
+            request_hash: "fnv1a:req1",
+            response_json: "{\"status\":\"delivered\",\"id\":\"msg-42\"}",
+            status_code: 200,
+            created_at_ms: 2_000,
+        }
+        assert store.apply_raft_entry_outcome(2u64, TxnPlan {
+            update_idempotency: .Some(final_rec),
+            replicated_now_ms: 2_000,
+        })? == RaftEntryApplyOutcome.Applied
+
+        let .Some(got_final) = store.get_idempotency("owner", "external_send", "idem-h5-1")? else {
+            assert false
+            return
+        }
+        assert got_final.status_code == 200
+        assert got_final.response_json == "{\"status\":\"delivered\",\"id\":\"msg-42\"}"
+        assert got_final.created_at_ms == 2_000
+    }
+}
+
+test "raft TxnPlan replicates source_monitors CRUD, cascade delete, extra states, and snapshots" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-raft-monitors-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_a = dir.join("node_a.db")?
+        let db_b = dir.join("node_b.db")?
+
+        let snap = {
+            let store_a = Store.open(db_a)?
+            defer { Store.close(move store_a) }
+
+            let cfg = SourceConfigRecord {
+                source_type: "clickhouse",
+                source_id: "analytics",
+                enabled: true,
+                config_json: "{\"base_url\":\"http://clickhouse.example.com:8123\",\"database\":\"default\"}",
+                updated_at_ms: 1_000,
+            }
+            let mon1 = SourceMonitorRecord {
+                id: "high-errors",
+                source_type: "clickhouse",
+                source_id: "analytics",
+                name: "High Error Rate",
+                enabled: true,
+                interval_sec: 30,
+                for_consecutive: 2,
+                clear_after_misses: 1,
+                severity: "High",
+                title_template: "Errors on {{service}}",
+                summary_template: "Count={{cnt}}",
+                static_attributes_json: "{\"env\":\"prod\"}",
+                spec_json: "{\"sql\":\"SELECT 1\"}",
+                updated_at_ms: 1_100,
+            }
+            let mon2 = SourceMonitorRecord {
+                id: "lag-monitor",
+                source_type: "clickhouse",
+                source_id: "analytics",
+                name: "Replication Lag",
+                enabled: true,
+                interval_sec: 60,
+                for_consecutive: 1,
+                clear_after_misses: 1,
+                severity: "Medium",
+                title_template: "Lag",
+                summary_template: "Lag high",
+                static_attributes_json: "{}",
+                spec_json: "{\"sql\":\"SELECT 2\"}",
+                updated_at_ms: 1_200,
+            }
+
+            assert store_a.apply_raft_entry_outcome(1u64, TxnPlan {
+                kind: "sources_config_update",
+                source_config: .Some(cfg),
+                replicated_now_ms: 1_000,
+            })? == RaftEntryApplyOutcome.Applied
+
+            assert store_a.apply_raft_entry_outcome(2u64, TxnPlan {
+                kind: "source_monitors_create",
+                source_monitor: .Some(mon1),
+                replicated_now_ms: 1_100,
+            })? == RaftEntryApplyOutcome.Applied
+
+            assert store_a.apply_raft_entry_outcome(3u64, TxnPlan {
+                kind: "source_monitors_create",
+                source_monitor: .Some(mon2),
+                replicated_now_ms: 1_200,
+            })? == RaftEntryApplyOutcome.Applied
+
+            // Replicate an atomic monitor poll result carrying both monitor state & incident_ctx.
+            assert store_a.apply_raft_entry_outcome(4u64, TxnPlan {
+                kind: "monitor_poll_result",
+                source_state: .Some(SourceStateRecord {
+                    source_type: "clickhouse",
+                    source_id: "analytics",
+                    state_key: "monitor:high-errors",
+                    state_json: "{\"last_match_count\":3}",
+                    updated_at_ms: 1_300,
+                }),
+                extra_source_states: [
+                    SourceStateRecord {
+                        source_type: "clickhouse",
+                        source_id: "analytics",
+                        state_key: "incident_ctx:inc-mon-1",
+                        state_json: "{\"rows\":[{\"cnt\":3}]}",
+                        updated_at_ms: 1_300,
+                    },
+                ],
+                replicated_now_ms: 1_300,
+            })? == RaftEntryApplyOutcome.Applied
+
+            assert store_a.list_source_monitors(.Some("clickhouse"), .Some("analytics"))?.len() == 2u64
+            assert store_a.get_source_state("clickhouse", "analytics", "monitor:high-errors")?.is_some()
+            assert store_a.get_source_state("clickhouse", "analytics", "incident_ctx:inc-mon-1")?.is_some()
+
+            // Snapshot export preserves source_monitors.
+            let exported = store_a.export_logical_snapshot(4u64, 1u64, 1_400)?
+
+            // Deleting a single monitor via Raft cleans up its monitor:<id> state while keeping incident_ctx.
+            assert store_a.apply_raft_entry_outcome(5u64, TxnPlan {
+                kind: "source_monitors_delete",
+                delete_entity: .Some("source_monitor"),
+                delete_id: .Some("clickhouse"),
+                delete_secondary_id: .Some("analytics"),
+                delete_tertiary_id: .Some("high-errors"),
+                replicated_now_ms: 1_500,
+            })? == RaftEntryApplyOutcome.Applied
+
+            assert store_a.get_source_monitor("clickhouse", "analytics", "high-errors")?.is_none()
+            assert store_a.get_source_state("clickhouse", "analytics", "monitor:high-errors")?.is_none()
+            assert store_a.get_source_state("clickhouse", "analytics", "incident_ctx:inc-mon-1")?.is_some()
+            assert store_a.get_source_monitor("clickhouse", "analytics", "lag-monitor")?.is_some()
+
+            // Deleting source_config via Raft cascades to remaining monitors and monitor:% states, preserving incident_ctx.
+            assert store_a.apply_raft_entry_outcome(6u64, TxnPlan {
+                kind: "sources_config_delete",
+                delete_entity: .Some("source_config"),
+                delete_id: .Some("clickhouse"),
+                delete_secondary_id: .Some("analytics"),
+                replicated_now_ms: 1_600,
+            })? == RaftEntryApplyOutcome.Applied
+
+            assert store_a.get_source_config("clickhouse", "analytics")?.is_none()
+            assert store_a.list_source_monitors(.Some("clickhouse"), .Some("analytics"))?.is_empty()
+            assert store_a.get_source_state("clickhouse", "analytics", "incident_ctx:inc-mon-1")?.is_some()
+
+            exported
+        }
+
+        // Installing the snapshot on node B restores both monitors and source states identically.
+        let store_b = Store.open(db_b)?
+        defer { Store.close(move store_b) }
+        store_b.install_logical_snapshot(snap)?
+        let restored = store_b.list_source_monitors(.Some("clickhouse"), .Some("analytics"))?
+        assert restored.len() == 2u64
+        assert restored[0].id == "high-errors"
+        assert restored[1].id == "lag-monitor"
+        assert store_b.get_source_state("clickhouse", "analytics", "monitor:high-errors")?.is_some()
+        assert store_b.get_source_state("clickhouse", "analytics", "incident_ctx:inc-mon-1")?.is_some()
+
+        // SharedIncidentContext expands one replicated payload into multiple incident_ctx rows.
+        assert store_b.apply_raft_entry_outcome(5u64, TxnPlan {
+            kind: "monitor_poll_result",
+            shared_incident_context: .Some(SharedIncidentContext {
+                source_type: "clickhouse",
+                source_id: "analytics",
+                incident_ids: ["inc-shared-1", "inc-shared-2"],
+                state_json: "{\"rows\":[{\"k\":\"v\"}]}",
+                updated_at_ms: 2_000,
+            }),
+            replicated_now_ms: 2_000,
+        })? == RaftEntryApplyOutcome.Applied
+        let .Some(ctx1) = store_b.get_source_state("clickhouse", "analytics", "incident_ctx:inc-shared-1")? else {
+            assert false
+            return
+        }
+        let .Some(ctx2) = store_b.get_source_state("clickhouse", "analytics", "incident_ctx:inc-shared-2")? else {
+            assert false
+            return
+        }
+        assert ctx1.state_json == "{\"rows\":[{\"k\":\"v\"}]}"
+        assert ctx2.state_json == "{\"rows\":[{\"k\":\"v\"}]}"
+    }
+}
+
+test "pre-rebase HA database missing source_monitors is rejected fail-closed" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-legacy-ha-v5-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("legacy.db")?
+
+        {
+            let store = Store.open(db_path)?
+            defer { Store.close(move store) }
+        }
+        // Simulate a pre-rebase HA database where version 5 was `v5_raft_ha` and `source_monitors` never existed.
+        {
+            let db = bsqlite.Database.open_rw(db_path)?
+            defer { bsqlite.Database.close(move db) }
+            let _ = db.exec("DROP TABLE source_monitors")?
+            let _ = db.exec("UPDATE schema_migrations SET name = 'v5_raft_ha' WHERE version = 5")?
+        }
+
+        let rejected = try {
+            let reopened = Store.open(db_path)?
+            Store.close(move reopened)
+            false
+        } catch {
+            Error.Db(msg) => msg.contains("pre-rebase HA database"),
+            Error.Decode(_) | Error.NotFound(_) | Error.Conflict(_) => false,
+        }
+        assert rejected
+    }
+}
+
+test "raft TxnPlan and logical snapshot preserve escalation ai_config and all AI tables" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-raft-ai-snap-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_src = dir.join("src.db")?
+        let db_dst = dir.join("dst.db")?
+
+        let store_src = Store.open(db_src)?
+        defer { Store.close(move store_src) }
+        let store_dst = Store.open(db_dst)?
+        defer { Store.close(move store_dst) }
+
+        let prof1 = triage.core.AiProfile {
+            id: "prof-a",
+            name: "Primary OpenCode",
+            is_default: true,
+            enabled: true,
+            base_url: "https://opencode.example.com",
+            auth_mode: .OAuth2AuthCode,
+            auth_status: .Ready,
+            default_agent: "sre-triage",
+            default_model: "anthropic/claude-sonnet-4",
+            location_directory: "/srv/runbooks",
+            allow_media_evidence: true,
+            permission_policy: .ApprovalRequired,
+            timeout_ms: 45_000u64,
+            credential_generation: 2,
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+        }
+        assert store_src.apply_raft_entry_outcome(1u64, TxnPlan {
+            kind: "ai_profiles_create",
+            ai_profile: .Some(prof1),
+            ai_profile_clear_other_defaults: true,
+            ai_profile_oauth_token: .Some(triage.core.AiProfileOAuthToken {
+                profile_id: "prof-a",
+                access_token: "at-123",
+                id_token: "it-123",
+                refresh_token: "rt-123",
+                token_type: "Bearer",
+                expires_at_ms: 9_000_000,
+                updated_at_ms: 1_000,
+            }),
+            ai_profile_oauth_state: .Some(triage.core.AiProfileOAuthState {
+                state: "st-keep",
+                profile_id: "prof-a",
+                code_verifier: "ver-1",
+                redirect_uri: "https://triage.example.com/api/ai/profiles/prof-a/oauth/callback",
+                created_by: "admin",
+                expires_at_ms: 9_000_000,
+            }),
+            replicated_now_ms: 1_000,
+            ..TxnPlan {}
+        })? == RaftEntryApplyOutcome.Applied
+
+        let path_ai = triage.core.EscalationPath {
+            id: "path-ai-raft",
+            name: "AI Path",
+            description: "Escalation with AI config",
+            steps: [],
+            ai_config: .Some(triage.core.EscalationAiConfig {
+                enabled: true,
+                auto_investigate: true,
+                ai_profile_id: .Some("prof-a"),
+                agent_override: "investigator",
+                model_override: "openai/gpt-5.4#high",
+                permission_policy_override: .Some(.ApprovalRequired),
+                allow_media_evidence_override: .Some(true),
+                prompt_instructions: "Verify database replication lag first.",
+            }),
+        }
+        let inc = triage.core.Incident {
+            id: "inc-ai-raft",
+            correlation_key: "dk-ai-raft",
+            source_type: "alertmanager",
+            source_id: "default",
+            status: .New,
+            activity_state: .Live,
+            severity: .Critical,
+            title: "High DB Lag",
+            summary: "Replica lag spiked",
+            routing_rule_id: .Some("rule-1"),
+            escalation_path_id: .Some("path-ai-raft"),
+            is_test: false,
+            created_at_ms: 1_100,
+            updated_at_ms: 1_100,
+            last_signal_at_ms: 1_100,
+        }
+        assert store_src.apply_raft_entry_outcome(2u64, TxnPlan {
+            kind: "ai_path_and_incident",
+            escalation_path: .Some(path_ai),
+            incident: .Some(inc),
+            incident_ai_generation: .Some(IncidentAiGenerationRecord {
+                incident_id: "inc-ai-raft",
+                generation: 3,
+                updated_at_ms: 1_200,
+            }),
+            incident_ai_session: .Some(triage.core.IncidentAiSession {
+                incident_id: "inc-ai-raft",
+                ai_profile_id: "prof-a",
+                opencode_session_id: "ses-raft-1",
+                status: .WaitingApproval,
+                last_error: "",
+                session_generation: 3,
+                security_fingerprint: "fp-1",
+                created_at_ms: 1_200,
+                updated_at_ms: 1_200,
+            }),
+            ai_artifacts: [
+                triage.core.AiArtifact {
+                    id: "art-raft-1",
+                    incident_id: "inc-ai-raft",
+                    kind: .Brief,
+                    status: .Ready,
+                    content_markdown: "## Summary\nReplica lag confirmed.",
+                    structured_json: "{}",
+                    opencode_session_id: "ses-raft-1",
+                    error: "",
+                    created_at_ms: 1_200,
+                    updated_at_ms: 1_250,
+                },
+            ],
+            ai_pending_approvals: [
+                triage.core.AiPendingApproval {
+                    id: "apr-raft-1",
+                    incident_id: "inc-ai-raft",
+                    opencode_session_id: "ses-raft-1",
+                    opencode_request_id: "req-raft-1",
+                    kind: .Permission,
+                    title: "Run diagnostic query",
+                    detail_json: "{\"command\":\"SELECT 1\"}",
+                    status: .Pending,
+                    resolved_by: "",
+                    resolution_json: "{}",
+                    created_at_ms: 1_250,
+                    updated_at_ms: 1_250,
+                },
+            ],
+            replicated_now_ms: 1_250,
+            ..TxnPlan {}
+        })? == RaftEntryApplyOutcome.Applied
+
+        // Export snapshot from source and install on a fresh follower database.
+        let snap = store_src.export_logical_snapshot(2u64, 1u64, 2_000)?
+        store_dst.install_logical_snapshot(snap)?
+
+        let .Some(restored_prof) = store_dst.get_ai_profile("prof-a")? else { assert false; return }
+        assert restored_prof.name == "Primary OpenCode"
+        assert restored_prof.credential_generation == 2
+        assert restored_prof.default_model == "anthropic/claude-sonnet-4"
+
+        let .Some(restored_tok) = store_dst.get_ai_profile_oauth_token("prof-a")? else { assert false; return }
+        assert restored_tok.access_token == "at-123"
+        assert restored_tok.refresh_token == "rt-123"
+
+        let .Some(restored_path) = store_dst.get_escalation_path("path-ai-raft")? else { assert false; return }
+        let .Some(restored_ai_cfg) = restored_path.ai_config else { assert false; return }
+        assert restored_ai_cfg.enabled
+        assert restored_ai_cfg.auto_investigate
+        assert restored_ai_cfg.ai_profile_id == .Some("prof-a")
+        assert restored_ai_cfg.model_override == "openai/gpt-5.4#high"
+        assert restored_ai_cfg.prompt_instructions == "Verify database replication lag first."
+
+        assert store_dst.get_incident_ai_generation("inc-ai-raft")? == 3
+        let .Some(restored_sess) = store_dst.get_incident_ai_session("inc-ai-raft")? else { assert false; return }
+        assert restored_sess.opencode_session_id == "ses-raft-1"
+        assert restored_sess.status == .WaitingApproval
+
+        let .Some(restored_art) = store_dst.get_ai_artifact("art-raft-1")? else { assert false; return }
+        assert restored_art.status == .Ready
+        assert restored_art.content_markdown.contains("Replica lag confirmed.")
+
+        let restored_aprs = store_dst.list_ai_pending_approvals("inc-ai-raft", .Some(.Pending))?
+        assert restored_aprs.len() == 1u64
+        assert restored_aprs[0].id == "apr-raft-1"
+
+        // Applying an AI profile update with session invalidation & OAuth reset replicates atomically.
+        let updated_prof = triage.core.AiProfile {
+            base_url: "https://opencode-v2.example.com",
+            credential_generation: 3,
+            updated_at_ms: 3_000,
+            ..restored_prof.clone()
+        }
+        assert store_dst.apply_raft_entry_outcome(3u64, TxnPlan {
+            kind: "ai_profiles_update",
+            ai_profile: .Some(updated_prof),
+            ai_profile_clear_oauth_tokens: true,
+            ai_profile_invalidate_sessions: true,
+            replicated_now_ms: 3_000,
+            ..TxnPlan {}
+        })? == RaftEntryApplyOutcome.Applied
+        assert store_dst.get_ai_profile_oauth_token("prof-a")?.is_none()
+        assert store_dst.get_incident_ai_session("inc-ai-raft")?.is_none()
+        assert store_dst.get_incident_ai_generation("inc-ai-raft")? == 4
+        assert store_dst.list_ai_pending_approvals("inc-ai-raft", .Some(.Pending))?.is_empty()
+    }
+}
+
+test "raft AI generation precondition fails closed and releases in-flight idempotency" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-raft-ai-precond-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let store = Store.open(dir.join("precond.db")?)?
+        defer { Store.close(move store) }
+
+        let lease = IdempotencyRecord {
+            key: "idem-ai-precond",
+            operation_id: "incidents_ai_prompt",
+            actor: "admin",
+            request_hash: "hash-1",
+            response_json: "lease-1",
+            status_code: 0,
+            created_at_ms: 1_000,
+        }
+        assert store.apply_raft_entry_outcome(1u64, TxnPlan {
+            kind: "ai_intent",
+            idempotency_reserve: .Some(lease.clone()),
+            replicated_now_ms: 1_000,
+            ..TxnPlan {}
+        })? == RaftEntryApplyOutcome.Applied
+        assert store.get_idempotency("admin", "incidents_ai_prompt", "idem-ai-precond")?.is_none()
+
+        let final_idem = IdempotencyRecord {
+            key: "idem-ai-precond",
+            operation_id: "incidents_ai_prompt",
+            actor: "admin",
+            request_hash: "hash-1",
+            response_json: "{\"stale\":true}",
+            status_code: 200,
+            created_at_ms: 2_000,
+        }
+        let stale_plan = TxnPlan {
+            kind: "incidents_ai_prompt",
+            incident_ai_generation_require_id: .Some("inc-precond"),
+            incident_ai_generation_expected: .Some(2),
+            incident_ai_generation: .Some(IncidentAiGenerationRecord {
+                incident_id: "inc-precond",
+                generation: 2,
+                updated_at_ms: 2_000,
+            }),
+            update_idempotency: .Some(final_idem.clone()),
+            idempotency_release: .Some(lease.clone()),
+            replicated_now_ms: 2_000,
+            ..TxnPlan {}
+        }
+        assert store.apply_raft_entry_outcome(2u64, stale_plan)? == RaftEntryApplyOutcome.PreconditionFailed
+        // Generation stayed at default 1 (not mutated) and the in-flight reservation was released.
+        assert store.get_incident_ai_generation("inc-precond")? == 1
+        assert store.get_idempotency("admin", "incidents_ai_prompt", "idem-ai-precond")?.is_none()
+
+        // Fresh reservation, then matching generation precondition succeeds and finalizes idempotency.
+        assert store.apply_raft_entry_outcome(3u64, TxnPlan {
+            kind: "ai_intent",
+            idempotency_reserve: .Some(lease.clone()),
+            replicated_now_ms: 3_000,
+            ..TxnPlan {}
+        })? == RaftEntryApplyOutcome.Applied
+        let inc_precond = triage.core.create_incident_from_signal(
+            "inc-precond",
+            triage.core.Signal {
+                source_type: "alertmanager",
+                source_id: "default",
+                correlation_key: "fp-precond",
+                kind: .Trigger,
+                severity: .High,
+                title: "Precondition incident",
+                summary: "HA AI precondition test",
+            },
+            2_500,
+            triage.core.CorrelatorConfig {},
+            false,
+            1u32,
+        )
+        let good_plan = TxnPlan {
+            kind: "incidents_ai_prompt",
+            incident: .Some(inc_precond),
+            incident_ai_generation_require_id: .Some("inc-precond"),
+            incident_ai_generation_expected: .Some(1),
+            incident_ai_generation: .Some(IncidentAiGenerationRecord {
+                incident_id: "inc-precond",
+                generation: 2,
+                updated_at_ms: 3_000,
+            }),
+            update_idempotency: .Some(final_idem.clone()),
+            idempotency_release: .Some(lease.clone()),
+            replicated_now_ms: 3_000,
+            ..TxnPlan {}
+        }
+        assert store.apply_raft_entry_outcome(4u64, good_plan)? == RaftEntryApplyOutcome.Applied
+        assert store.get_incident_ai_generation("inc-precond")? == 2
+        let .Some(final_rec) = store.get_idempotency("admin", "incidents_ai_prompt", "idem-ai-precond")? else { assert false; return }
+        assert final_rec.status_code == 200
+        assert final_rec.response_json == "{\"stale\":true}"
+
+        // A later stale write expecting old generation 1 is rejected deterministically.
+        assert store.apply_raft_entry_outcome(5u64, TxnPlan {
+            kind: "incidents_ai_prompt",
+            incident_ai_generation_require_id: .Some("inc-precond"),
+            incident_ai_generation_expected: .Some(1),
+            incident_ai_generation: .Some(IncidentAiGenerationRecord {
+                incident_id: "inc-precond",
+                generation: 99,
+                updated_at_ms: 5_000,
+            }),
+            replicated_now_ms: 5_000,
+            ..TxnPlan {}
+        })? == RaftEntryApplyOutcome.PreconditionFailed
+        assert store.get_incident_ai_generation("inc-precond")? == 2
+
+        // OAuth state consumption is atomic: second consume rejects via PreconditionFailed.
+        assert store.apply_raft_entry_outcome(6u64, TxnPlan {
+            kind: "ai_oauth_state_save",
+            ai_profile_require_exists_id: .Some("missing-prof"),
+            ai_profile_oauth_state: .Some(triage.core.AiProfileOAuthState {
+                state: "st-race",
+                profile_id: "missing-prof",
+                code_verifier: "v",
+                redirect_uri: "https://triage.example.com/cb",
+                created_by: "admin",
+                expires_at_ms: 9_000,
+            }),
+            replicated_now_ms: 6_000,
+            ..TxnPlan {}
+        })? == RaftEntryApplyOutcome.PreconditionFailed
+
+        let prof_race = triage.core.AiProfile {
+            id: "prof-race",
+            name: "OAuth Race",
+            base_url: "https://opencode.example.com",
+            auth_mode: .OAuth2AuthCode,
+            auth_status: .PendingOAuth,
+            created_at_ms: 6_000,
+            updated_at_ms: 6_000,
+        }
+        assert store.apply_raft_entry_outcome(7u64, TxnPlan {
+            kind: "ai_profiles_create",
+            ai_profile: .Some(prof_race),
+            replicated_now_ms: 7_000,
+            ..TxnPlan {}
+        })? == RaftEntryApplyOutcome.Applied
+        assert store.apply_raft_entry_outcome(8u64, TxnPlan {
+            kind: "ai_oauth_state_save",
+            ai_profile_require_exists_id: .Some("prof-race"),
+            ai_profile_oauth_state: .Some(triage.core.AiProfileOAuthState {
+                state: "st-race-2",
+                profile_id: "prof-race",
+                code_verifier: "v",
+                redirect_uri: "https://triage.example.com/cb",
+                created_by: "admin",
+                expires_at_ms: 12_000,
+            }),
+            replicated_now_ms: 8_000,
+            ..TxnPlan {}
+        })? == RaftEntryApplyOutcome.Applied
+        assert store.apply_raft_entry_outcome(9u64, TxnPlan {
+            kind: "ai_oauth_state_consume",
+            ai_profile_oauth_state_consume: .Some("st-race-2"),
+            ai_profile_oauth_state_require_present: true,
+            replicated_now_ms: 9_000,
+            ..TxnPlan {}
+        })? == RaftEntryApplyOutcome.Applied
+        assert store.apply_raft_entry_outcome(10u64, TxnPlan {
+            kind: "ai_oauth_state_consume",
+            ai_profile_oauth_state_consume: .Some("st-race-2"),
+            ai_profile_oauth_state_require_present: true,
+            replicated_now_ms: 10_000,
+            ..TxnPlan {}
+        })? == RaftEntryApplyOutcome.PreconditionFailed
+
+        // Worker outcome finalization requires ownership of the in-flight idempotency lease.
+        let lease_a = IdempotencyRecord {
+            key: "idem-lease",
+            operation_id: "incidents_ai_reset",
+            actor: "admin",
+            request_hash: "hash-lease",
+            response_json: "lease-A",
+            status_code: 0,
+            created_at_ms: 11_000,
+        }
+        assert store.apply_raft_entry_outcome(11u64, TxnPlan {
+            kind: "ai_intent",
+            idempotency_reserve: .Some(lease_a.clone()),
+            replicated_now_ms: 11_000,
+            ..TxnPlan {}
+        })? == RaftEntryApplyOutcome.Applied
+        let wrong_lease = IdempotencyRecord {
+            response_json: "lease-WRONG",
+            ..lease_a.clone()
+        }
+        let final_lease_idem = IdempotencyRecord {
+            key: "idem-lease",
+            operation_id: "incidents_ai_reset",
+            actor: "admin",
+            request_hash: "hash-lease",
+            response_json: "{\"reset\":true}",
+            status_code: 200,
+            created_at_ms: 12_000,
+        }
+        assert store.apply_raft_entry_outcome(12u64, TxnPlan {
+            kind: "incidents_ai_reset",
+            incident_ai_generation_require_id: .Some("inc-precond"),
+            incident_ai_generation_expected: .Some(2),
+            update_idempotency: .Some(final_lease_idem.clone()),
+            update_idempotency_require_lease: .Some("lease-WRONG"),
+            idempotency_release: .Some(wrong_lease),
+            replicated_now_ms: 12_000,
+            ..TxnPlan {}
+        })? == RaftEntryApplyOutcome.PreconditionFailed
+        assert store.get_idempotency("admin", "incidents_ai_reset", "idem-lease")?.is_none()
+        assert store.apply_raft_entry_outcome(13u64, TxnPlan {
+            kind: "incidents_ai_reset",
+            incident_ai_generation_require_id: .Some("inc-precond"),
+            incident_ai_generation_expected: .Some(2),
+            update_idempotency: .Some(final_lease_idem),
+            update_idempotency_require_lease: .Some("lease-A"),
+            idempotency_release: .Some(lease_a),
+            replicated_now_ms: 13_000,
+            ..TxnPlan {}
+        })? == RaftEntryApplyOutcome.Applied
+        let .Some(reset_rec) = store.get_idempotency("admin", "incidents_ai_reset", "idem-lease")? else { assert false; return }
+        assert reset_rec.status_code == 200
+        assert reset_rec.response_json == "{\"reset\":true}"
+
+        // OAuth token refresh apply enforces cached token revision CAS.
+        let tok_old = triage.core.AiProfileOAuthToken {
+            profile_id: "prof-race",
+            access_token: "at-old",
+            id_token: "",
+            refresh_token: "rt-old",
+            token_type: "Bearer",
+            expires_at_ms: 50_000,
+            updated_at_ms: 100,
+        }
+        assert store.apply_raft_entry_outcome(14u64, TxnPlan {
+            kind: "ai_oauth_refresh",
+            ai_profile_require_exists_id: .Some("prof-race"),
+            ai_profile_oauth_token: .Some(tok_old.clone()),
+            ai_profile_oauth_token_require_updated_at_ms: .Some(0),
+            ai_profile_oauth_token_require_refresh_token: .Some(""),
+            replicated_now_ms: 14_000,
+            ..TxnPlan {}
+        })? == RaftEntryApplyOutcome.Applied
+        let tok_new = triage.core.AiProfileOAuthToken {
+            access_token: "at-new",
+            refresh_token: "rt-new",
+            expires_at_ms: 90_000,
+            updated_at_ms: 200,
+            ..tok_old.clone()
+        }
+        assert store.apply_raft_entry_outcome(15u64, TxnPlan {
+            kind: "ai_oauth_refresh",
+            ai_profile_require_exists_id: .Some("prof-race"),
+            ai_profile_oauth_token: .Some(tok_new.clone()),
+            ai_profile_oauth_token_require_updated_at_ms: .Some(50),
+            ai_profile_oauth_token_require_refresh_token: .Some("rt-old"),
+            replicated_now_ms: 15_000,
+            ..TxnPlan {}
+        })? == RaftEntryApplyOutcome.PreconditionFailed
+        let .Some(still_old) = store.get_ai_profile_oauth_token("prof-race")? else { assert false; return }
+        assert still_old.access_token == "at-old"
+        assert store.apply_raft_entry_outcome(16u64, TxnPlan {
+            kind: "ai_oauth_refresh",
+            ai_profile_require_exists_id: .Some("prof-race"),
+            ai_profile_oauth_token: .Some(tok_new),
+            ai_profile_oauth_token_require_updated_at_ms: .Some(100),
+            ai_profile_oauth_token_require_refresh_token: .Some("rt-old"),
+            replicated_now_ms: 16_000,
+            ..TxnPlan {}
+        })? == RaftEntryApplyOutcome.Applied
+        let .Some(now_new) = store.get_ai_profile_oauth_token("prof-race")? else { assert false; return }
+        assert now_new.access_token == "at-new"
+        assert now_new.refresh_token == "rt-new"
+    }
+}
