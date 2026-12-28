@@ -6,6 +6,7 @@ import { Link } from "wouter";
 import { ACTOR_TOKEN, ActorMention, interpolateActor } from "@/components/actor";
 import { Countdown, EscalationLadder, escalationState, useStepSummary } from "@/components/escalation";
 import { ActivityIndicator, SeverityLabel, StatusBadge, TestBadge, TimeAgo } from "@/components/incident-badges";
+import { IncidentCameraMedia } from "@/components/incident-camera-media";
 import { CommandButton, CopyButton, EmptyState, Facts, Loaded, Page, Panel, Picker } from "@/components/kit";
 import { Timeline } from "@/components/timeline";
 import { Badge } from "@/components/ui/badge";
@@ -13,6 +14,7 @@ import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
 import { Field, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { Textarea } from "@/components/ui/textarea";
+import { hasCameraSurface, isCameraEvidenceRef } from "@/lib/camera";
 import { isClosed, planCancels } from "@/lib/domain";
 import { actorLabel, duration, formatNumber, fullTime, listOf, sourceLabel } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
@@ -29,6 +31,12 @@ function safeUrl(value: string | undefined): string | null {
   } catch {
     return null;
   }
+}
+
+/** A same-origin path shown as metadata only; relative media goes through the authenticated proxy. */
+function safeRelativePath(value: string | undefined): string | null {
+  const trimmed = (value ?? "").trim();
+  return trimmed.startsWith("/") && !trimmed.startsWith("//") && !/[\s\x00-\x1f\x7f]/.test(trimmed) ? trimmed : null;
 }
 
 /** Links an alert may carry itself, most specific first. */
@@ -419,6 +427,8 @@ function IncidentView({ detail }: { detail: IncidentDetail }) {
   const rule = useRules().data?.find((r) => r.id === incident.routing_rule_id);
   const path = paths.find((p) => p.id === (detail.escalation_run?.escalation_path_id ?? incident.escalation_path_id));
   const attributes = Object.entries(incident.attributes).sort(([a], [b]) => a.localeCompare(b));
+  const showCamera = hasCameraSurface(incident);
+  const otherEvidence = incident.evidence_refs.filter((ref) => !isCameraEvidenceRef(ref));
 
   return (
     <>
@@ -439,9 +449,12 @@ function IncidentView({ detail }: { detail: IncidentDetail }) {
       </header>
       <ResponsePanel detail={detail} />
       <div className="grid items-start gap-x-10 gap-y-8 lg:grid-cols-[minmax(0,1fr)_21rem]">
-        <Loaded query={timeline}>
-          {(events) => <Timeline events={events} attempts={detail.delivery_attempts} composer={<NoteComposer incidentId={incident.id} />} />}
-        </Loaded>
+        <div className="flex min-w-0 flex-col gap-8">
+          {showCamera && <IncidentCameraMedia incident={incident} />}
+          <Loaded query={timeline}>
+            {(events) => <Timeline events={events} attempts={detail.delivery_attempts} composer={<NoteComposer incidentId={incident.id} />} />}
+          </Loaded>
+        </div>
         <aside className="flex flex-col gap-4">
           <SideSection
             title={
@@ -460,17 +473,26 @@ function IncidentView({ detail }: { detail: IncidentDetail }) {
           >
             <EscalationLadder detail={detail} />
           </SideSection>
-          {incident.evidence_refs.length > 0 && (
+          {otherEvidence.length > 0 && (
             <SideSection title={t("incident.evidence")}>
               <ul className="flex flex-col gap-2 text-sm">
-                {incident.evidence_refs.map((e) => {
+                {otherEvidence.map((e, index) => {
                   const url = safeUrl(e.local_path);
+                  const relative = url ? null : safeRelativePath(e.local_path);
                   const Icon = url ? ExternalLinkIcon : FileVideoIcon;
                   return (
-                    <li key={`${e.kind}:${e.id}`} className="flex items-center gap-2.5">
+                    <li key={`${e.kind}:${e.id}:${index}`} className="flex items-center gap-2.5">
                       <Icon className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
-                      <span className="min-w-0 truncate">{url ? <a href={url} target="_blank" rel="noreferrer" className="underline underline-offset-4">{e.label || e.id}</a> : e.label || e.id}</span>
-                      <code className="ml-auto max-w-28 truncate font-mono text-xs text-muted-foreground" title={e.id}>{e.id}</code>
+                      <span className="min-w-0 truncate" title={relative ?? undefined}>
+                        {url ? (
+                          <a href={url} target="_blank" rel="noreferrer" className="underline underline-offset-4">
+                            {e.label || e.id}
+                          </a>
+                        ) : (
+                          e.label || e.id
+                        )}
+                      </span>
+                      <code className="ml-auto max-w-28 truncate font-mono text-xs text-muted-foreground" title={relative ?? e.id}>{e.id}</code>
                     </li>
                   );
                 })}

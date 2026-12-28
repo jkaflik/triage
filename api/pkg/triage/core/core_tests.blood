@@ -689,3 +689,95 @@ test "delivery error with AdvanceImmediately schedules next step right away" {
     assert next.next_step_due_at_ms == .Some(10_500)
     assert is_step_due(next, inc, 10_500)
 }
+
+test "CLEAR correlates past window, auto-resolves Acked when configured, and preserves NEW requires_ack invariant" {
+    let base_sig = Signal {
+        source_type: "alertmanager",
+        correlation_key: "fp-long",
+        kind: .Trigger,
+        severity: .Warning,
+        title: "HighLatency",
+    }
+    let clear_sig = Signal {
+        source_type: "alertmanager",
+        correlation_key: "fp-long",
+        kind: .Clear,
+        severity: .Warning,
+        title: "HighLatency",
+    }
+
+    // 1. CLEAR always correlates even well past correlation_window_ms
+    let cfg_no_ack = CorrelatorConfig { correlation_window_ms: 60_000, grace_window_ms: 0, requires_ack: false, auto_resolve_on_clear: false }
+    let inc_no_ack = create_incident_from_signal("inc-w1", base_sig, 1_000, cfg_no_ack, false, 1u32)
+    assert should_correlate(inc_no_ack, clear_sig, 3_600_000, cfg_no_ack)
+    // Non-ACK incident acked by human STILL auto-resolves on CLEAR
+    let acked_no_ack = ack_incident(inc_no_ack, "operator", 10_000)?.incident
+    let resolved_no_ack = apply_signal(acked_no_ack, clear_sig, 3_600_000)
+    assert resolved_no_ack.incident.status == .Resolved
+    assert resolved_no_ack.incident.closed_by == .Some("source:clear")
+
+    // 2. requires_ack + auto_resolve_on_clear: NEW never closes on CLEAR, Acked auto-resolves on CLEAR
+    let cfg_ack_auto = CorrelatorConfig { correlation_window_ms: 0, grace_window_ms: 0, requires_ack: true, auto_resolve_on_clear: true }
+    let inc_crit = create_incident_from_signal("inc-c1", base_sig, 1_000, cfg_ack_auto, false, 1u32)
+    // Unbounded correlation_window_ms == 0 correlates repeated Trigger after 2 hours
+    assert should_correlate(inc_crit, base_sig, 7_201_000, cfg_ack_auto)
+    let clear_before_ack = apply_signal(inc_crit, clear_sig, 7_202_000)
+    assert clear_before_ack.incident.status == .New
+    assert clear_before_ack.incident.activity_state == .Quiet
+
+    let acked_crit = ack_incident(inc_crit, "operator", 10_000)?.incident
+    let clear_after_ack = apply_signal(acked_crit, clear_sig, 7_202_000)
+    assert clear_after_ack.incident.status == .Resolved
+    assert clear_after_ack.incident.closed_by == .Some("source:clear")
+
+    // 3. requires_ack + auto_resolve_on_clear == false: Acked stays Acked (Quiet)
+    let cfg_ack_manual = CorrelatorConfig { correlation_window_ms: 60_000, grace_window_ms: 0, requires_ack: true, auto_resolve_on_clear: false }
+    let inc_manual = create_incident_from_signal("inc-m1", base_sig, 1_000, cfg_ack_manual, false, 1u32)
+    let acked_manual = ack_incident(inc_manual, "operator", 5_000)?.incident
+    let clear_manual = apply_signal(acked_manual, clear_sig, 120_000)
+    assert clear_manual.incident.status == .Acked
+    assert clear_manual.incident.activity_state == .Quiet
+}
+
+test "merge_attributes accumulates multi-camera list and zone union and render_attribute_template substitutes attrs" {
+    let a1: Map<str, str> = Map.new()
+    a1.insert("camera", "front_gate")
+    a1.insert("zones", "alert")
+    let sig1 = Signal {
+        source_type: "frigate",
+        correlation_key: "frigate:perimeter",
+        kind: .Trigger,
+        severity: .Critical,
+        title: "Detected",
+        attributes: a1,
+    }
+    let inc1 = create_incident_from_signal("inc-f1", sig1, 1_000, CorrelatorConfig {}, false, 1u32)
+
+    let a2: Map<str, str> = Map.new()
+    a2.insert("camera", "driveway")
+    a2.insert("zones", "alert,yard")
+    let sig2 = Signal {
+        source_type: "frigate",
+        correlation_key: "frigate:perimeter",
+        kind: .Trigger,
+        severity: .Critical,
+        title: "Detected",
+        attributes: a2,
+    }
+    let out2 = apply_signal(inc1, sig2, 5_000)
+    assert out2.incident.attributes.lookup("camera") == .Some("driveway")
+    assert out2.incident.attributes.lookup("cameras") == .Some("front_gate,driveway")
+    assert out2.incident.attributes.lookup("zones") == .Some("alert,yard")
+
+    let tpl_attrs: Map<str, str> = Map.new()
+    tpl_attrs.insert("label", "person")
+    tpl_attrs.insert("camera", "front_gate")
+    tpl_attrs.insert("score", "94%")
+    assert render_attribute_template("Wykryto {{attr.label}} — {{attr.camera}} ({{attr.score}})", tpl_attrs, 160u64) == "Wykryto person — front_gate (94%)"
+
+    // RFC 3339 instant ordering handles fractional seconds and differing UTC offsets accurately
+    assert compare_rfc3339("2026-12-29T14:00:00.05Z", "2026-12-29T14:00:00.5Z") == .Some(-1)
+    assert compare_rfc3339("2026-12-29T15:30:00+02:00", "2026-12-29T14:00:00Z") == .Some(-1)
+    assert compare_rfc3339("2026-12-29T16:00:00+02:00", "2026-12-29T14:00:00.000Z") == .Some(0)
+    assert compare_rfc3339("2026-12-29T14:00:00Z", "2026-12-29T13:00:00-02:00") == .Some(-1)
+}

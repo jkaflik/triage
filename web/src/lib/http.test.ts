@@ -48,6 +48,72 @@ describe("ApiClient", () => {
     expect(requests).toHaveLength(1);
     expect(expired).toHaveBeenCalledOnce();
   });
+  it("runs discovery probes single-shot without an idempotency key", async () => {
+    const { api, requests } = client([lost, () => ({ status: 200, body: "ok" })]);
+    await expect(api.probe("/api/sources/frigate/discover", {})).rejects.toMatchObject({ code: "unreachable" });
+    expect(requests).toHaveLength(1);
+    expect(requests[0]).toMatchObject({ method: "POST", path: "/api/sources/frigate/discover", body: {} });
+    expect(requests[0]!.idempotencyKey).toBeUndefined();
+  });
+});
+
+describe("raw media transport", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("sends bearer credentials in headers, never in the URL, with no-store and accept", async () => {
+    const fetched = vi.fn(async (_url: string, _init?: RequestInit) => new Response("jpeg", { status: 200 }));
+    vi.stubGlobal("fetch", fetched);
+    const transport = new HttpTransport("https://triage.example.com", async () => "secret-token");
+    const abort = new AbortController();
+    const response = await transport.fetchRaw("/sources/frigate/events/evt-1/snapshot.jpg", {
+      accept: "image/*",
+      signal: abort.signal,
+    });
+    expect(response.status).toBe(200);
+    expect(fetched).toHaveBeenCalledTimes(1);
+    const [url, init] = fetched.mock.calls[0]!;
+    expect(url).toBe("https://triage.example.com/sources/frigate/events/evt-1/snapshot.jpg");
+    expect(url).not.toContain("secret-token");
+    expect(init).toMatchObject({ cache: "no-store", redirect: "error", signal: abort.signal });
+    expect(init?.headers).toMatchObject({
+      Authorization: "Bearer secret-token",
+      Accept: "image/*",
+    });
+  });
+
+  it("refuses redirects on raw media fetches", async () => {
+    const fetched = vi.fn(async (_url: string, _init?: RequestInit) => new Response("jpeg", { status: 200 }));
+    vi.stubGlobal("fetch", fetched);
+    const transport = new HttpTransport("https://triage.example.com", async () => "secret-token");
+    await transport.fetchRaw("/sources/frigate/cameras/front_gate/stream");
+    expect(fetched.mock.calls[0]?.[1]).toMatchObject({ redirect: "error" });
+  });
+
+  it("ends the session on a 401 raw response and reports missing transports", async () => {
+    const denied = vi.fn();
+    const rawClient = new ApiClient(
+      {
+        mode: "live",
+        send: async () => ({ status: 200, body: null }),
+        fetchRaw: async () => new Response("", { status: 401 }),
+        subscribe: () => () => {},
+      },
+      denied,
+    );
+    const response = await rawClient.fetchRaw("/sources/frigate/cameras/front-entrance/snapshot.jpg");
+    expect(response.status).toBe(401);
+    expect(denied).toHaveBeenCalledWith(401);
+
+    const unsupported = new ApiClient(
+      { mode: "live", send: async () => ({ status: 200, body: null }), subscribe: () => () => {} },
+      denied,
+    );
+    await expect(unsupported.fetchRaw("/sources/frigate/cameras/front-entrance/stream")).rejects.toMatchObject({
+      status: 0,
+    });
+  });
 });
 
 describe("event stream", () => {

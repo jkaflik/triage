@@ -22,17 +22,17 @@ public struct CameraInfo: Codable, Hashable, Sendable, Identifiable {
 extension Incident {
     /// Cameras involved in this incident, in order of first appearance, without duplicates.
     ///
-    /// Read from `camera` / `cameras` attributes and from evidence of kind `camera_live`.
+    /// Read from `cameras` / `camera` attributes and from evidence of kind `camera_live`.
     public var cameras: [CameraInfo] {
         var seen = Set<String>()
         var result: [CameraInfo] = []
-        func add(_ rawID: String, name: String? = nil) {
+        func add(_ rawID: String) {
             let id = rawID.trimmingCharacters(in: .whitespacesAndNewlines)
             guard CameraMediaClient.isValidCameraID(id), seen.insert(id).inserted else { return }
-            result.append(CameraInfo(id: id, name: name))
+            result.append(CameraInfo(id: id))
         }
-        if let camera = attributes["camera"] { add(camera) }
         for camera in (attributes["cameras"] ?? "").split(separator: ",") { add(String(camera)) }
+        if let camera = attributes["camera"] { add(camera) }
         for ref in evidenceRefs where ref.kind == "camera_live" {
             add(ref.id)
         }
@@ -41,12 +41,20 @@ extension Incident {
 
     /// Still images attached to the incident and served by the local camera proxy.
     ///
-    /// Leaves out the current picture of a camera in ``cameras``, which is shown for the camera itself.
+    /// Event snapshots are always kept. Camera stills are left out when the camera tile in
+    /// ``cameras`` already shows that camera's current picture.
     public var snapshotEvidence: [EvidenceRef] {
         let shown = Set(cameras.map { "/sources/frigate/cameras/\($0.id)/snapshot.jpg" })
-        return evidenceRefs.filter {
-            $0.kind == "camera_snapshot" && !shown.contains($0.localPath)
-                && CameraMediaClient.proxyPath($0.localPath)?.resource == .snapshot
+        return evidenceRefs.filter { ref in
+            guard ref.kind == "camera_snapshot", let target = CameraMediaClient.proxyPath(ref.localPath) else {
+                return false
+            }
+            switch target {
+            case .eventSnapshot:
+                return true
+            case .camera(let id, let resource):
+                return resource == .snapshot && !shown.contains("/sources/frigate/cameras/\(id)/snapshot.jpg")
+            }
         }
     }
 }

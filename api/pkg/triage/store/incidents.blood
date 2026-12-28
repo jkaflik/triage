@@ -1,6 +1,6 @@
 namespace triage.store
 
-priv const INCIDENT_SELECT_COLS: str = "id, source_type, source_id, correlation_key, title, summary, severity, status, activity_state, requires_ack, is_test, dry_run, time_scale, escalation_path_id, routing_rule_id, grace_until_ms, attributes_json, evidence_refs_json, signal_count, created_at_ms, updated_at_ms, last_signal_at_ms, acked_at_ms, acked_by, closed_at_ms, closed_by"
+priv const INCIDENT_SELECT_COLS: str = "id, source_type, source_id, correlation_key, title, summary, severity, status, activity_state, requires_ack, is_test, dry_run, time_scale, escalation_path_id, routing_rule_id, grace_until_ms, attributes_json, evidence_refs_json, signal_count, created_at_ms, updated_at_ms, last_signal_at_ms, acked_at_ms, acked_by, closed_at_ms, closed_by, auto_resolve_on_clear"
 
 priv fn decode_incident_row(rows: bsqlite.RowSet, row: u64) -> triage.core.Incident fails { Error } {
     let sev_str = col_str(rows, row, 6u64)?
@@ -35,6 +35,7 @@ priv fn decode_incident_row(rows: bsqlite.RowSet, row: u64) -> triage.core.Incid
         status,
         activity_state,
         requires_ack: col_bool(rows, row, 9u64),
+        auto_resolve_on_clear: col_bool(rows, row, 26u64),
         is_test: col_bool(rows, row, 10u64),
         dry_run: col_bool(rows, row, 11u64),
         time_scale: col_i64_req(rows, row, 12u64)?.to_u32(),
@@ -64,8 +65,8 @@ priv fn upsert_incident_tx(mut tx: bsqlite.Database, inc: triage.core.Incident) 
             time_scale, escalation_path_id, routing_rule_id, grace_until_ms,
             attributes_json, evidence_refs_json, signal_count,
             created_at_ms, updated_at_ms, last_signal_at_ms,
-            acked_at_ms, acked_by, closed_at_ms, closed_by
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            acked_at_ms, acked_by, closed_at_ms, closed_by, auto_resolve_on_clear
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
             source_type = excluded.source_type,
             source_id = excluded.source_id,
@@ -91,7 +92,8 @@ priv fn upsert_incident_tx(mut tx: bsqlite.Database, inc: triage.core.Incident) 
             acked_at_ms = excluded.acked_at_ms,
             acked_by = excluded.acked_by,
             closed_at_ms = excluded.closed_at_ms,
-            closed_by = excluded.closed_by",
+            closed_by = excluded.closed_by,
+            auto_resolve_on_clear = excluded.auto_resolve_on_clear",
         [
             val_text(inc.id),
             val_text(inc.source_type),
@@ -119,6 +121,7 @@ priv fn upsert_incident_tx(mut tx: bsqlite.Database, inc: triage.core.Incident) 
             val_opt_text(inc.acked_by),
             val_opt_i64(inc.closed_at_ms),
             val_opt_text(inc.closed_by),
+            val_bool(inc.auto_resolve_on_clear),
         ],
     )?
 }

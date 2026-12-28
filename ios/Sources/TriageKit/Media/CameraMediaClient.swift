@@ -33,6 +33,13 @@ public struct CameraMediaClient: Sendable {
 
     /// Generous for a camera still, small enough that a broken camera cannot exhaust memory.
     public static let maximumSnapshotSize = 10 * 1024 * 1024
+    private static let maximumCamerasResponseSize = 512 * 1024
+
+    /// What an authenticated local media proxy path points at.
+    public enum ProxyTarget: Equatable, Sendable {
+        case camera(id: String, resource: Resource)
+        case eventSnapshot(eventID: String)
+    }
 
     private let api: TriageAPIClient
 
@@ -49,13 +56,33 @@ public struct CameraMediaClient: Sendable {
         }
     }
 
-    /// Parses `/sources/frigate/cameras/<id>/<resource>` and refuses everything else.
-    static func proxyPath(_ path: String) -> (camera: String, resource: Resource)? {
+    /// Mirrors the server's event allowlist: 1 to 128 ASCII characters from `[A-Za-z0-9._-]`.
+    ///
+    /// A lone `.` and any `..` are refused so an event ID can never climb out of its path segment.
+    public static func isValidEventID(_ id: String) -> Bool {
+        guard (1...128).contains(id.utf8.count), id != ".", !id.contains("..") else { return false }
+        return id.utf8.allSatisfy { byte in
+            switch byte {
+            case UInt8(ascii: "a")...UInt8(ascii: "z"), UInt8(ascii: "A")...UInt8(ascii: "Z"),
+                 UInt8(ascii: "0")...UInt8(ascii: "9"),
+                 UInt8(ascii: "."), UInt8(ascii: "-"), UInt8(ascii: "_"): true
+            default: false
+            }
+        }
+    }
+
+    /// Parses `/sources/frigate/cameras/<id>/<resource>` and
+    /// `/sources/frigate/events/<event_id>/snapshot.jpg`, and refuses everything else.
+    public static func proxyPath(_ path: String) -> ProxyTarget? {
         let parts = path.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
-        guard parts.count == 6, parts[..<4] == ["", "sources", "frigate", "cameras"], isValidCameraID(parts[4]),
-              let resource = Resource(rawValue: parts[5])
-        else { return nil }
-        return (parts[4], resource)
+        guard parts.count == 6, parts[0].isEmpty, parts[1] == "sources", parts[2] == "frigate" else { return nil }
+        if parts[3] == "cameras", isValidCameraID(parts[4]), let resource = Resource(rawValue: parts[5]) {
+            return .camera(id: parts[4], resource: resource)
+        }
+        if parts[3] == "events", isValidEventID(parts[4]), parts[5] == "snapshot.jpg" {
+            return .eventSnapshot(eventID: parts[4])
+        }
+        return nil
     }
 
     /// True when asking again cannot help: the sign-in, the permission, or the camera itself is missing.
@@ -72,10 +99,44 @@ public struct CameraMediaClient: Sendable {
         return api.server.url(path: ["sources", "frigate", "cameras", camera, resource.rawValue])
     }
 
-    /// Resolves `EvidenceRef.localPath`, which must be one of the camera proxy's own paths.
+    /// Resolves `EvidenceRef.localPath`, which must be one of the media proxy's own paths.
     public func evidenceURL(_ ref: EvidenceRef) throws -> URL {
-        guard let (camera, resource) = Self.proxyPath(ref.localPath) else { throw CameraMediaError.notLocal }
-        return try url(camera: camera, resource: resource)
+        guard let target = Self.proxyPath(ref.localPath) else { throw CameraMediaError.notLocal }
+        switch target {
+        case .camera(let camera, let resource):
+            return try url(camera: camera, resource: resource)
+        case .eventSnapshot(let eventID):
+            return api.server.url(path: ["sources", "frigate", "events", eventID, "snapshot.jpg"])
+        }
+    }
+
+    /// Lists every camera exposed by the Frigate source, in server order without duplicates.
+    ///
+    /// Invalid IDs from a misconfigured server are dropped before reaching the UI.
+    public func fetchCameras() async throws -> [CameraInfo] {
+        let url = api.server.url(path: ["sources", "frigate", "cameras"])
+        let data: Data, response: HTTPURLResponse
+        do {
+            (data, response) = try await api.rawData(
+                url, accept: "application/json", maximumBytes: Self.maximumCamerasResponseSize, redirects: .refuse
+            )
+        } catch is ResponseTooLargeError {
+            throw TriageAPIError.invalidResponse("cameras list too large")
+        }
+        guard response.statusCode == 200 else { throw CameraMediaError.unavailable(status: response.statusCode) }
+        let body: CamerasBody
+        do { body = try JSONDecoder().decode(CamerasBody.self, from: data) } catch {
+            throw TriageAPIError.invalidResponse(String(describing: error))
+        }
+        var seen = Set<String>()
+        return body.cameras.compactMap { id in
+            guard Self.isValidCameraID(id), seen.insert(id).inserted else { return nil }
+            return CameraInfo(id: id)
+        }
+    }
+
+    private struct CamerasBody: Decodable, Sendable {
+        let cameras: [String]
     }
 
     public func fetchSnapshot(camera: String) async throws -> Data {

@@ -42,6 +42,7 @@ public struct Incident: Codable, Hashable, Sendable, Identifiable {
     public var requiresAck: Bool
     public var isTest: Bool
     public var dryRun: Bool
+    public var autoResolveOnClear: Bool
     public var timeScale: Int
     public var escalationPathID: String?
     public var routingRuleID: String?
@@ -66,6 +67,7 @@ public struct Incident: Codable, Hashable, Sendable, Identifiable {
         case requiresAck = "requires_ack"
         case isTest = "is_test"
         case dryRun = "dry_run"
+        case autoResolveOnClear = "auto_resolve_on_clear"
         case timeScale = "time_scale"
         case escalationPathID = "escalation_path_id"
         case routingRuleID = "routing_rule_id"
@@ -94,6 +96,7 @@ public struct Incident: Codable, Hashable, Sendable, Identifiable {
         requiresAck: Bool = true,
         isTest: Bool = false,
         dryRun: Bool = false,
+        autoResolveOnClear: Bool = false,
         timeScale: Int = 1,
         escalationPathID: String? = nil,
         routingRuleID: String? = nil,
@@ -121,6 +124,7 @@ public struct Incident: Codable, Hashable, Sendable, Identifiable {
         self.requiresAck = requiresAck
         self.isTest = isTest
         self.dryRun = dryRun
+        self.autoResolveOnClear = autoResolveOnClear
         self.timeScale = timeScale
         self.escalationPathID = escalationPathID
         self.routingRuleID = routingRuleID
@@ -153,6 +157,7 @@ public struct Incident: Codable, Hashable, Sendable, Identifiable {
             requiresAck: try c.value(.requiresAck, default: true),
             isTest: try c.value(.isTest, default: false),
             dryRun: try c.value(.dryRun, default: false),
+            autoResolveOnClear: try c.value(.autoResolveOnClear, default: false),
             timeScale: try c.value(.timeScale, default: 1),
             escalationPathID: try c.decodeIfPresent(String.self, forKey: .escalationPathID),
             routingRuleID: try c.decodeIfPresent(String.self, forKey: .routingRuleID),

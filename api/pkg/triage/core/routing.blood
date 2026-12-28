@@ -102,6 +102,9 @@ pub struct RoutingRule {
     pub escalation_path_id: str,
     pub grace_window_sec: u64 = 0u64,
     pub requires_ack: bool = true,
+    /// When true, a CLEAR signal automatically resolves an already-acknowledged (`Acked`) incident.
+    /// Never overrides the hard invariant that unacknowledged (`New`) `requires_ack` incidents remain open.
+    pub auto_resolve_on_clear: bool = false,
 }
 
 @derive(Eq, Show, std.Json)
@@ -112,6 +115,7 @@ pub struct RoutingDecision {
     pub escalation_path_id: str,
     pub grace_window_sec: u64,
     pub requires_ack: bool,
+    pub auto_resolve_on_clear: bool = false,
 }
 
 pub fn matches_condition(attrs: Map<str, str>, cond: AttributeCondition) -> bool {
@@ -191,6 +195,7 @@ pub fn evaluate_routing(
             escalation_path_id: r.escalation_path_id,
             grace_window_sec: r.grace_window_sec,
             requires_ack: r.requires_ack,
+            auto_resolve_on_clear: r.auto_resolve_on_clear,
         }),
         .None => .None,
     }
@@ -249,6 +254,20 @@ pub fn sanitize_plain_text(input: str, max_length: u64) -> str {
     }
 }
 
+/// Renders a plain-text template using `{{attr.<key>}}` placeholders from a signal/incident attribute map.
+/// Shared by notification templates and source adapters (e.g. Frigate title/summary templates).
+pub fn render_attribute_template(template: str, attrs: Map<str, str>, max_length: u64) -> str {
+    let rendered = template.clone()
+    let keys = attrs.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        let .Some(v) = attrs.lookup(k) else { continue }
+        let placeholder = "{{attr.${k}}}"
+        rendered = rendered.replace(placeholder, v)
+    }
+    sanitize_plain_text(rendered, max_length)
+}
+
 /// Renders a text-only notification template against an incident.
 /// Privacy-by-design: never interpolates media bytes or camera stream URLs.
 pub fn render_template(template: str, inc: Incident, max_length: u64) -> str {
@@ -262,13 +281,5 @@ pub fn render_template(template: str, inc: Incident, max_length: u64) -> str {
     rendered = rendered.replace("{{activity_state}}", inc.activity_state.as_str())
     rendered = rendered.replace("{{correlation_key}}", inc.correlation_key)
 
-    let keys = inc.attributes.keys_view()
-    for i in 0..keys.len() {
-        let k = keys[i]
-        let .Some(v) = inc.attributes.lookup(k) else { continue }
-        let placeholder = "{{attr.${k}}}"
-        rendered = rendered.replace(placeholder, v)
-    }
-
-    sanitize_plain_text(rendered, max_length)
+    render_attribute_template(rendered, inc.attributes, max_length)
 }

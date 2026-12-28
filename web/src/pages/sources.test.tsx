@@ -1,17 +1,24 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
-import { emptyAlertmanagerDraft, emptyCustomDraft, emptyFrigateDraft } from "@/lib/source-config";
-import type { MqttDiscoverResult } from "@/lib/types";
+import { tagSuggestions } from "@/components/forms";
+import { renderAttributeTemplate } from "@/lib/domain";
+import { emptyAlertmanagerDraft, emptyCustomDraft, emptyFrigateDraft, isFrigateBaseUrlValue } from "@/lib/source-config";
+import type { FrigateDiscoverResult, MqttDiscoverResult } from "@/lib/types";
 import {
+  FRIGATE_DISCOVERY_INITIAL_STATE,
   FRIGATE_MQTT_INITIAL_STATE,
   SourceConfigFields,
   addDisarmedProfile,
+  frigateDiscoveryReducer,
   frigateMqttReducer,
+  frigateSampleIncident,
+  insertTemplateVariable,
   isDisarmedProfile,
   mqttPrefixSuggestions,
   mqttProfileValue,
   mqttSubscriptionPreview,
   mqttTopicPrefix,
+  runFrigateDiscovery,
   runFrigateMqttDiscovery,
   selectDiscoveredMqttTopic,
   selectMqttPrefix,
@@ -87,9 +94,18 @@ describe("structured source forms", () => {
     expect(html).toContain("frigate/profile/state");
     expect(html).toContain("Alarm cache staleness");
     expect(html).toContain("https://triage.example.com/webhooks/frigate");
+    expect(html).toContain("Fetch from Frigate");
+    expect(html).toContain("Incident message templates");
+    expect(html).toContain("Title template");
+    expect(html).toContain("Summary template");
+    expect(html).toContain("{{attr.camera}}");
+    expect(html).toContain("{{attr.label}}");
+    expect(html).toContain("{{attr.zones}}");
+    expect(html).toContain("{{attr.score}}");
+    expect(html).toContain("{{attr.sub_label}}");
+    expect(html).toContain("Enter a template to preview it.");
     expect(html).toContain("person");
     expect(html).toContain("car");
-    expect(html).not.toContain("<textarea");
     expect(html).not.toContain("config_json");
   });
 
@@ -360,6 +376,180 @@ describe("structured source forms", () => {
 
     const fresh = frigateMqttReducer(edited, { type: "scanSucceeded", scanId: 2, result: demoDiscovery });
     expect(fresh).toMatchObject({ scanId: 2, scanning: false, discovery: demoDiscovery });
+  });
+
+  it("renders Frigate incident templates and previews them with sample attributes", () => {
+    const draft = frigateDraft({
+      title_template: "{{attr.label}} at {{attr.camera}}",
+      summary_template: "Score {{attr.score}} in {{attr.zones}}",
+    });
+    const html = renderToStaticMarkup(
+      <SourceConfigFields draft={draft} onChange={() => {}} webhookBaseUrl="https://triage.example.com" />,
+    );
+    expect(html).toContain("Sample Frigate detection");
+    expect(html).toContain("person at front_gate");
+    expect(html).toContain("Score 92% in alert");
+
+    const sample = frigateSampleIncident(null);
+    expect(sample.attributes).toMatchObject({
+      camera: "front_gate",
+      label: "person",
+      zones: "alert",
+      score: "92%",
+      sub_label: "Alice",
+    });
+
+    const typed = insertTemplateVariable("Hello  world", "attr.camera", 6, 6);
+    expect(typed).toEqual({ value: "Hello {{attr.camera}} world", caret: 21 });
+    expect(insertTemplateVariable("A B", "attr.label", 0, 1)).toEqual({ value: "{{attr.label}} B", caret: 14 });
+  });
+
+  it("previews Frigate templates with attribute-only expansion and backend UTF-8 byte limits", () => {
+    const html = renderToStaticMarkup(
+      <SourceConfigFields
+        draft={frigateDraft({ title_template: "{{incident_id}} at {{attr.camera}}", summary_template: "" })}
+        onChange={() => {}}
+        webhookBaseUrl="https://triage.example.com"
+      />,
+    );
+    expect(html).toContain("{{incident_id}} at front_gate");
+    expect(html).not.toContain("inc_sample_frigate at front_gate");
+
+    const attrs = { label: "person", camera: "front_gate" };
+    expect(renderAttributeTemplate("{{title}} {{attr.label}} {{incident_id}}", attrs, 160)).toBe(
+      "{{title}} person {{incident_id}}",
+    );
+    expect(renderAttributeTemplate("🙂".repeat(50), attrs, 160)).toBe("🙂".repeat(40));
+    expect(renderAttributeTemplate("a".repeat(400), attrs, 320)).toBe("a".repeat(320));
+  });
+
+  it("renders discovered Frigate metadata, suggestions and MQTT prefix autocomplete", () => {
+    const discovery: FrigateDiscoverResult = {
+      ok: true,
+      base_url: "https://nvr.example.com",
+      cameras: ["front_gate", "driveway", "backyard"],
+      tracked_labels: ["person", "car", "dog"],
+      zones: ["alert", "driveway"],
+      sub_labels: ["Alice", "Bob"],
+      profiles: ["disarmed", "away", "night"],
+      mqtt_topic_prefix: "site/frigate",
+      error: "",
+    };
+    const draft = frigateDraft({
+      tracked_labels: ["person"],
+      known_sub_labels: ["Bob"],
+      mqtt_topic_prefix: "site",
+    });
+    const html = renderToStaticMarkup(
+      <SourceConfigFields
+        draft={draft}
+        onChange={() => {}}
+        webhookBaseUrl="https://triage.example.com"
+        discoverFrigate={vi.fn()}
+        frigateDiscoveryInitialState={{ discovery, scanId: 1 }}
+        mqttInitialState={{ open: true, activeIndex: 0 }}
+      />,
+    );
+    expect(html).toContain("Discovered from Frigate");
+    expect(html).toContain("Labels (3)");
+    expect(html).toContain("Cameras (3)");
+    expect(html).toContain("Zones (2)");
+    expect(html).toContain("Faces (2)");
+    expect(html).toContain("Profiles (3)");
+    expect(html).toContain("front_gate, driveway, backyard");
+    expect(html).toContain("Alice, Bob");
+    expect(html).toContain("disarmed, away, night");
+    // Quick-add chips exclude already selected tags and include discovered values.
+    expect(html).toContain('aria-label="Add car"');
+    expect(html).toContain('aria-label="Add dog"');
+    expect(html).toContain('aria-label="Add driveway"');
+    expect(html).toContain('aria-label="Add Alice"');
+    expect(html).not.toContain('aria-label="Add person"');
+    expect(html).not.toContain('aria-label="Add Bob"');
+    expect(html).toContain('aria-label="Add away"');
+    // Discovered MQTT prefix is suggested for the edited prefix.
+    expect(html).toContain("site/frigate");
+    expect(html).toContain('role="option"');
+    expect(mqttPrefixSuggestions("site", null, ["site/frigate/"])).toEqual(["site/frigate"]);
+    expect(mqttPrefixSuggestions("", null, ["site/frigate"])).toEqual(["site/frigate", "frigate"]);
+
+    const errorHtml = renderToStaticMarkup(
+      <SourceConfigFields
+        draft={draft}
+        onChange={() => {}}
+        webhookBaseUrl="https://triage.example.com"
+        discoverFrigate={vi.fn()}
+        frigateDiscoveryInitialState={{ error: "Could not reach Frigate API at /api/config", scanId: 1 }}
+      />,
+    );
+    expect(errorHtml).toContain("Could not fetch from Frigate");
+    expect(errorHtml).toContain("Could not reach Frigate API at /api/config");
+    expect(errorHtml).toContain('role="alert"');
+  });
+
+  it("filters tag suggestions case-insensitively and excludes selected values", () => {
+    expect(tagSuggestions(["Person", "car", "Dog", "person"], ["person"], "P")).toEqual([]);
+    expect(tagSuggestions(["Person", "car", "Dog"], ["CAR"], "")).toEqual(["Person", "Dog"]);
+    expect(tagSuggestions(["Alice", "Bob", "Charlie"], [], "li")).toEqual(["Alice", "Charlie"]);
+    expect(tagSuggestions(undefined, [], "x")).toEqual([]);
+  });
+
+  it("runs Frigate API discovery, maps errors and ignores stale responses", async () => {
+    const discovery: FrigateDiscoverResult = {
+      ok: true,
+      base_url: "https://nvr.example.com",
+      cameras: ["driveway"],
+      tracked_labels: ["person"],
+      zones: ["alert"],
+      sub_labels: ["Alice"],
+      profiles: ["disarmed"],
+      mqtt_topic_prefix: "frigate",
+      error: "",
+    };
+    const discover = vi.fn().mockResolvedValue(discovery);
+    let state = frigateDiscoveryReducer(FRIGATE_DISCOVERY_INITIAL_STATE, { type: "discoverStarted", scanId: 1 });
+    expect(state.discovering).toBe(true);
+    const action = await runFrigateDiscovery(discover, { base_url: "https://nvr.example.com" }, "Fallback", 1);
+    expect(discover).toHaveBeenCalledWith({ base_url: "https://nvr.example.com" });
+    state = frigateDiscoveryReducer(state, action);
+    expect(state).toMatchObject({ discovering: false, error: "", discovery });
+
+    const edited = frigateDiscoveryReducer(state, { type: "baseUrlEdited" });
+    expect(edited).toMatchObject({ discovering: false, error: "", discovery: null, scanId: 2 });
+    expect(frigateDiscoveryReducer(edited, { type: "discoverSucceeded", result: discovery, scanId: 1 })).toBe(edited);
+    expect(frigateDiscoveryReducer(edited, { type: "discoverFailed", message: "Old error", scanId: 1 })).toBe(edited);
+
+    expect(
+      await runFrigateDiscovery(
+        vi.fn().mockResolvedValue({ ...discovery, ok: false, error: "Invalid Frigate base URL" }),
+        { base_url: "bad" },
+        "Fallback",
+        2,
+      ),
+    ).toEqual({ type: "discoverFailed", message: "Invalid Frigate base URL", scanId: 2 });
+    expect(
+      await runFrigateDiscovery(
+        vi.fn().mockRejectedValue(new Error("Network down")),
+        { base_url: "https://nvr.example.com" },
+        "Fallback",
+        3,
+      ),
+    ).toEqual({ type: "discoverFailed", message: "Network down", scanId: 3 });
+    expect(
+      await runFrigateDiscovery(
+        vi.fn().mockResolvedValue({ ...discovery, ok: false, error: "" }),
+        { base_url: "https://nvr.example.com" },
+        "Fallback",
+        4,
+      ),
+    ).toEqual({ type: "discoverFailed", message: "Fallback", scanId: 4 });
+
+    expect(isFrigateBaseUrlValue("https://nvr.example.com:5000")).toBe(true);
+    expect(isFrigateBaseUrlValue("http://nvr.example.com")).toBe(true);
+    expect(isFrigateBaseUrlValue("ftp://nvr.example.com")).toBe(false);
+    expect(isFrigateBaseUrlValue("https://user:pass@nvr.example.com")).toBe(false);
+    expect(isFrigateBaseUrlValue("https://nvr.example.com?token=x")).toBe(false);
+    expect(isFrigateBaseUrlValue("")).toBe(false);
   });
 
   it("renders custom webhook key-value rows without raw JSON", () => {

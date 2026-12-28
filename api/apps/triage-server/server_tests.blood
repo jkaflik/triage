@@ -30,6 +30,13 @@ priv fn test_config(db_path: str) -> RuntimeConfig {
         },
         alertmanager_url: "http://alertmanager.example.com:9093",
         troubleshoot_url: "https://troubleshoot.example.com/session",
+        frigate_allowed_hosts: [
+            "frigate.example.com",
+            "frigate.example.local",
+            "nvr.example.com",
+            "nvr.local.example",
+            "127.0.0.1",
+        ],
     }
 }
 
@@ -642,7 +649,9 @@ test "frigate camera proxy urls and persisted source config" {
         let (en_def, cfg_def) = load_frigate_config(mut rt.store, "default")
         assert en_def
         assert build_frigate_snapshot_upstream_url(cfg_def, "front_door") == .Some("http://frigate.example.com:5000/api/front_door/latest.jpg")
-        assert build_frigate_stream_upstream_url(cfg_def, "front_door") == .Some("http://frigate.example.com:1984/api/frame.jpeg?src=front_door")
+        assert build_frigate_stream_upstream_url(cfg_def, "front_door") == .Some("http://frigate.example.com:1984/api/stream.mjpeg?src=front_door")
+        assert build_frigate_event_snapshot_upstream_url(cfg_def, "1767000001.123456-abc12") == .Some("http://frigate.example.com:5000/api/events/1767000001.123456-abc12/snapshot.jpg")
+        assert build_frigate_event_snapshot_upstream_url(cfg_def, "../secret") == .None
 
         // Unsafe camera IDs are rejected
         assert build_frigate_snapshot_upstream_url(cfg_def, "../secret") == .None
@@ -665,7 +674,7 @@ test "frigate camera proxy urls and persisted source config" {
         let (en_after, cfg_after) = load_frigate_config(mut rt.store, "default")
         assert !en_after
         assert build_frigate_snapshot_upstream_url(cfg_after, "garden-1") == .Some("http://nvr.local.example:5000/api/garden-1/latest.jpg")
-        assert build_frigate_stream_upstream_url(cfg_after, "garden-1") == .Some("http://nvr.local.example:1984/api/frame.jpeg?src=garden-1")
+        assert build_frigate_stream_upstream_url(cfg_after, "garden-1") == .Some("http://nvr.local.example:1984/api/stream.mjpeg?src=garden-1")
     }
 }
 
@@ -1544,8 +1553,8 @@ test "frigate 0.18 parser, profile state, required_zones, and live heartbeat fre
         assert !parsed_v18.after.false_positive
         assert parsed_v18.after.current_zones.contains("alert")
 
-        // 2. Fallback stream URL uses base_url /api/<cam>/latest.jpg when go2rtc_url is empty
-        assert build_frigate_stream_upstream_url(fcfg, "front_gate") == .Some("http://frigate.example.local:5000/api/front_gate/latest.jpg")
+        // 2. Fallback stream URL uses Frigate MJPEG /api/<cam>?fps=5&h=720 when go2rtc_url is empty
+        assert build_frigate_stream_upstream_url(fcfg, "front_gate") == .Some("http://frigate.example.local:5000/api/front_gate?fps=5&h=720")
 
         // 3. Broker address parser validation
         assert parse_mqtt_broker_addr("mqtt://mosquitto.example.local:1883") == .Some(("mosquitto.example.local", 1883u16))
@@ -2608,6 +2617,856 @@ test "MQTT discovery returns empty detections when requested prefix has no exact
             assert result.detected_profile == ""
             assert result.detected_availability == ""
             assert result.suggested_prefixes.contains("other")
+        }
+    }
+}
+
+test "Alertmanager resolves long-running Acked alerts and correlates repeat_interval without duplicates" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-am-resolve-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+        let rt = Runtime.open(test_config(db_path))?
+        defer { Runtime.close(move rt) }
+
+        let t0: i64 = 1_767_100_000_000
+        rt.store.upsert_routing_rule(triage.core.RoutingRule {
+            id: "rule-am-warn",
+            name: "AM Warning",
+            priority: 20,
+            enabled: true,
+            source_type: "alertmanager",
+            min_severity: .Some(.Warning),
+            escalation_path_id: "path-none",
+            requires_ack: false,
+            auto_resolve_on_clear: true,
+        }, t0)?
+        rt.store.upsert_routing_rule(triage.core.RoutingRule {
+            id: "rule-am-crit",
+            name: "AM Critical",
+            priority: 10,
+            enabled: true,
+            source_type: "alertmanager",
+            min_severity: .Some(.Critical),
+            escalation_path_id: "path-none",
+            requires_ack: true,
+            auto_resolve_on_clear: true,
+        }, t0)?
+
+        // Verify v4 persistence round-trip for auto_resolve_on_clear
+        let saved_rules = rt.store.list_routing_rules()?
+        assert saved_rules.len() == 2u64
+        assert saved_rules[0u64].auto_resolve_on_clear
+
+        // 1. Warning (requires_ack: false): fires -> Acked -> resolves 45 minutes later (> 15m window!)
+        let warn_labels: Map<str, str> = Map.new()
+        warn_labels.insert("alertname", "RemoteWriteShards")
+        warn_labels.insert("severity", "warning")
+        let warn_fire = AlertmanagerWebhook {
+            status: "firing",
+            alerts: [AlertmanagerAlert { status: "firing", labels: warn_labels.clone(), fingerprint: "fp-warn-1" }],
+        }
+        let sigs1 = parse_alertmanager_webhook(warn_fire, "default", t0)
+        assert sigs1.len() == 1u64
+        let out_w1 = rt.ingest_signal(sigs1[0u64].clone(), t0, false, 1u32)?
+        let .Created(inc_w) = out_w1 else { assert false; return }
+        let ack_w = triage.core.ack_incident(inc_w, "operator", t0 + 15_000)?
+        let ev_ack_w = triage.core.IncidentEvent {
+            id: rt.next_id("ev", t0 + 15_000),
+            incident_id: inc_w.id.clone(),
+            event_type: ack_w.event_type,
+            actor: "operator",
+            message: ack_w.event_message,
+            created_at_ms: t0 + 15_000,
+        }
+        rt.store.commit_incident_transition(ack_w.incident, ev_ack_w, .None, .None, .None)?
+
+        let warn_resolved = AlertmanagerWebhook {
+            status: "resolved",
+            alerts: [AlertmanagerAlert { status: "resolved", labels: warn_labels, fingerprint: "fp-warn-1" }],
+        }
+        let sigs_w_res = parse_alertmanager_webhook(warn_resolved, "default", t0 + 2_700_000)
+        let out_w2 = rt.ingest_signal(sigs_w_res[0u64].clone(), t0 + 2_700_000, false, 1u32)?
+        let .Updated(inc_w_done) = out_w2 else { assert false; return }
+        assert inc_w_done.id == inc_w.id
+        assert inc_w_done.status == .Resolved
+        assert inc_w_done.closed_by == .Some("source:clear")
+
+        // 2. Critical (requires_ack: true, auto_resolve_on_clear: true):
+        //    fires -> repeat_interval after 2h correlates (no duplicate) -> resolved before ACK keeps New(Quiet)
+        //    -> Acked -> resolved after 30m auto-resolves!
+        let crit_labels: Map<str, str> = Map.new()
+        crit_labels.insert("alertname", "UpsBatteryLow")
+        crit_labels.insert("severity", "critical")
+        let crit_fire = AlertmanagerWebhook {
+            status: "firing",
+            alerts: [AlertmanagerAlert { status: "firing", labels: crit_labels.clone(), fingerprint: "fp-crit-1" }],
+        }
+        let sigs_c1 = parse_alertmanager_webhook(crit_fire, "default", t0)
+        let .Created(inc_c) = rt.ingest_signal(sigs_c1[0u64].clone(), t0, false, 1u32)? else { assert false; return }
+        assert inc_c.requires_ack
+        assert inc_c.auto_resolve_on_clear
+
+        // Repeat webhook 2 hours later correlates into same incident
+        let sigs_c_rep = parse_alertmanager_webhook(crit_fire, "default", t0 + 7_200_000)
+        let .Updated(inc_c_rep) = rt.ingest_signal(sigs_c_rep[0u64].clone(), t0 + 7_200_000, false, 1u32)? else { assert false; return }
+        assert inc_c_rep.id == inc_c.id
+        assert inc_c_rep.signal_count == 2u64
+
+        // Resolved before ACK MUST NOT close NEW requires_ack incident
+        let crit_resolved = AlertmanagerWebhook {
+            status: "resolved",
+            alerts: [AlertmanagerAlert { status: "resolved", labels: crit_labels, fingerprint: "fp-crit-1" }],
+        }
+        let sigs_c_res1 = parse_alertmanager_webhook(crit_resolved, "default", t0 + 7_260_000)
+        let .Updated(inc_c_quiet) = rt.ingest_signal(sigs_c_res1[0u64].clone(), t0 + 7_260_000, false, 1u32)? else { assert false; return }
+        assert inc_c_quiet.status == .New
+        assert inc_c_quiet.activity_state == .Quiet
+
+        // Human ACKs, then resolved 30m later auto-resolves!
+        let ack_c = triage.core.ack_incident(inc_c_quiet, "operator", t0 + 7_300_000)?
+        let ev_ack_c = triage.core.IncidentEvent {
+            id: rt.next_id("ev", t0 + 7_300_000),
+            incident_id: inc_c.id.clone(),
+            event_type: ack_c.event_type,
+            actor: "operator",
+            message: ack_c.event_message,
+            created_at_ms: t0 + 7_300_000,
+        }
+        rt.store.commit_incident_transition(ack_c.incident, ev_ack_c, .None, .None, .None)?
+        let sigs_c_res2 = parse_alertmanager_webhook(crit_resolved, "default", t0 + 9_100_000)
+        let .Updated(inc_c_done) = rt.ingest_signal(sigs_c_res2[0u64].clone(), t0 + 9_100_000, false, 1u32)? else { assert false; return }
+        assert inc_c_done.status == .Resolved
+        assert inc_c_done.closed_by == .Some("source:clear")
+    }
+}
+
+test "Frigate templates, multi-camera correlation, API discovery, cameras list, and event snapshot proxy" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-frigate-v2-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+        let rt0 = Runtime.open(test_config(db_path))?
+        let runtime = std.sync.Mutex.new(move rt0)
+        defer {
+            let inner = std.sync.Mutex.into_inner(move runtime)
+            Runtime.close(move inner)
+        }
+        let t0: i64 = 1_767_200_000_000
+
+        let fcfg = FrigateAdapterConfig {
+            base_url: "http://frigate.example.local:5000",
+            go2rtc_url: "",
+            correlation_scope: "perimeter",
+            min_score: 0.75,
+            tracked_labels: ["person", "car"],
+            required_zones: ["alert"],
+            disarmed_profiles: ["disarmed"],
+            require_alarm_armed: true,
+            title_template: "Wykryto {{attr.label}} — {{attr.camera}}",
+            summary_template: "Strefa {{attr.zones}}, pewność {{attr.score}}",
+        }
+        let armed_cache: Option<AlarmPanelCache> = .Some(AlarmPanelCache {
+            entity_id: "frigate/profile/state",
+            state: "night",
+            updated_at_ms: t0,
+        })
+
+        // 1. Multi-camera correlation: 3 detections across 3 cameras + update + end -> 1 incident, 3 event snapshots, 3 cameras
+        let ev1 = FrigateMqttEvent {
+            r#type: "new",
+            after: FrigateDetection { id: "1767200001.1-a", camera: "front_gate", label: "person", top_score: 0.92, entered_zones: ["alert"] },
+        }
+        let ev1_upd = FrigateMqttEvent {
+            r#type: "update",
+            after: FrigateDetection { id: "1767200001.1-a", camera: "front_gate", label: "person", top_score: 0.95, entered_zones: ["alert"] },
+        }
+        let ev2 = FrigateMqttEvent {
+            r#type: "new",
+            after: FrigateDetection { id: "1767200008.2-b", camera: "driveway", label: "person", top_score: 0.89, entered_zones: ["alert", "yard"] },
+        }
+        let ev1_end = FrigateMqttEvent {
+            r#type: "end",
+            after: FrigateDetection { id: "1767200001.1-a", camera: "front_gate", label: "person", top_score: 0.95, entered_zones: ["alert"] },
+        }
+        let ev3 = FrigateMqttEvent {
+            r#type: "new",
+            after: FrigateDetection { id: "1767200015.3-c", camera: "backyard", label: "person", top_score: 0.91, entered_zones: ["alert"] },
+        }
+
+        let .Some(s1) = normalize_frigate_event(ev1, fcfg, armed_cache, "default", t0 + 1_000) else { assert false; return }
+        assert s1.title == "Wykryto person — front_gate"
+        assert s1.summary == "Strefa alert, pewność 92%"
+        assert s1.evidence_refs[0u64].local_path == "/sources/frigate/events/1767200001.1-a/snapshot.jpg"
+        let .Some(s1u) = normalize_frigate_event(ev1_upd, fcfg, armed_cache, "default", t0 + 3_000) else { assert false; return }
+        let .Some(s2) = normalize_frigate_event(ev2, fcfg, armed_cache, "default", t0 + 8_000) else { assert false; return }
+        let .Some(s1e) = normalize_frigate_event(ev1_end, fcfg, armed_cache, "default", t0 + 12_000) else { assert false; return }
+        let .Some(s3) = normalize_frigate_event(ev3, fcfg, armed_cache, "default", t0 + 15_000) else { assert false; return }
+
+        let corr_ok = runtime.with { mut rt =>
+            try {
+                rt.store.upsert_source_config(triage.store.SourceConfigRecord {
+                    source_type: "frigate",
+                    source_id: "default",
+                    enabled: true,
+                    config_json: std.json.encode(fcfg),
+                    updated_at_ms: t0,
+                })?
+                let .Created(inc1) = rt.ingest_signal(s1, t0 + 1_000, false, 1u32)? else { return false }
+                let .Updated(_) = rt.ingest_signal(s1u, t0 + 3_000, false, 1u32)? else { return false }
+                let .Updated(_) = rt.ingest_signal(s2, t0 + 8_000, false, 1u32)? else { return false }
+                let .Updated(_) = rt.ingest_signal(s1e, t0 + 12_000, false, 1u32)? else { return false }
+                let .Updated(inc_final) = rt.ingest_signal(s3, t0 + 15_000, false, 1u32)? else { return false }
+                let snap_count: u64 = 0u64
+                for evref in inc_final.evidence_refs {
+                    if evref.kind == "camera_snapshot" {
+                        snap_count = snap_count + 1u64
+                    }
+                }
+                let all_incs = rt.store.list_incidents(.None, true, 50u64)?
+                inc_final.id == inc1.id
+                    && inc_final.signal_count == 5u64
+                    && inc_final.attributes.lookup("cameras") == .Some("front_gate,driveway,backyard")
+                    && inc_final.attributes.lookup("zones") == .Some("alert,yard")
+                    && snap_count == 3u64
+                    && all_incs.len() == 1u64
+            } catch {
+                triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => false,
+            }
+        }
+        assert corr_ok
+
+        // 2. HTTP endpoints: /api/sources/frigate/discover, /sources/frigate/cameras, /sources/frigate/events/{id}/snapshot.jpg
+        let frigate_cfg_json = "{\"mqtt\":{\"topic_prefix\":\"frigate\",\"user\":\"secret-user\",\"password\":\"secret-pass\"},\"objects\":{\"track\":[\"person\"]},\"profiles\":{\"night\":{},\"disarmed\":{},\"away\":{}},\"cameras\":{\"driveway\":{\"ffmpeg\":{\"inputs\":[{\"path\":\"rtsp://admin:pass@192.0.2.10/stream\"}]},\"objects\":{\"track\":[\"person\",\"car\"]},\"zones\":{\"alert\":{},\"outside\":{}}},\"front_gate\":{\"objects\":{\"track\":[\"person\"]},\"zones\":{\"alert\":{}}}}}"
+        let sub_labels_json = "[\"Bob\",\"Alice\"]"
+        let faces_json = "{\"Alice\":[\"a1.webp\"],\"Charlie\":[\"c1.webp\"],\"train\":[\"t1.webp\"]}"
+        let fake_jpeg: Vec<u8> = [255u8, 216u8, 255u8, 224u8, 0u8, 16u8, 255u8, 217u8]
+
+        let jpg_hdrs = http.ClientHeaders.new()
+        jpg_hdrs.set("Content-Type", "image/jpeg")?
+
+        let stub_cfg = http.ClientStubConfig {
+            routes: [
+                http.StubRoute {
+                    method: .Some(.Get),
+                    matcher: .Exact { path: "/api/config" },
+                    reply: .Ok { status: 200u16, body: std.bytes.of_str(frigate_cfg_json) },
+                },
+                http.StubRoute {
+                    method: .Some(.Get),
+                    matcher: .Exact { path: "/api/sub_labels" },
+                    reply: .Ok { status: 200u16, body: std.bytes.of_str(sub_labels_json) },
+                },
+                http.StubRoute {
+                    method: .Some(.Get),
+                    matcher: .Exact { path: "/api/faces" },
+                    reply: .Ok { status: 200u16, body: std.bytes.of_str(faces_json) },
+                },
+                http.StubRoute {
+                    method: .Some(.Get),
+                    matcher: .Exact { path: "/api/events/1767200001.1-a/snapshot.jpg" },
+                    reply: .Ok {
+                        status: 200u16,
+                        headers: jpg_hdrs,
+                        body: fake_jpeg.clone(),
+                    },
+                },
+            ],
+        }
+
+        provide {
+            http.Client.Stub(move stub_cfg),
+            http.SseHub.None,
+            TriageExchange(runtime),
+        } {
+            let srv = http.TestServer.new()?
+
+            // Responder denied on /api/sources/frigate/discover
+            let r_forb = srv.call(
+                http.TestReq.post("/api/sources/frigate/discover")
+                    .bearer("tok-responder")
+                    .body_json("{\"base_url\":\"http://frigate.example.local:5000\"}")
+            )
+            assert r_forb.status == 403u16
+
+            // Invalid base_url with credentials rejected with 400 and NEVER echoed back (L2)
+            let r_bad = srv.call(
+                http.TestReq.post("/api/sources/frigate/discover")
+                    .bearer("tok-admin")
+                    .body_json("{\"base_url\":\"http://user:pass@frigate.example.local:5000\"}")
+            )
+            assert r_bad.status == 400u16
+            let bad_text = std.text.from_utf8_lossy(r_bad.body)
+            assert !bad_text.contains("user:pass")
+            let bad_disc = std.json.decode<FrigateDiscoverResult>(bad_text)?
+            assert bad_disc.base_url == ""
+
+            // H1: Destination policy is fail-closed by default and enforced when saving config too (no self-bootstrapping bypass!)
+            let r_untrusted = srv.call(
+                http.TestReq.post("/api/sources/frigate/discover")
+                    .bearer("tok-admin")
+                    .body_json("{\"base_url\":\"http://169.254.169.254\"}")
+            )
+            assert r_untrusted.status == 400u16
+            let r_save_untrusted = srv.call(
+                http.TestReq.put("/api/sources/frigate/default/config")
+                    .bearer("tok-admin")
+                    .header("Idempotency-Key", "save-untrusted-frigate")
+                    .body_json(std.json.encode(SourceConfigUpdateInput {
+                        source_type: "frigate",
+                        source_id: "default",
+                        enabled: true,
+                        config_json: "{\"base_url\":\"http://169.254.169.254\"}",
+                    }))
+            )
+            assert r_save_untrusted.status == 400u16
+            assert !is_frigate_host_allowed("frigate.example.local", [])
+            assert is_frigate_host_allowed("frigate.example.local", ["*"])
+            let disallowed_res = discover_frigate_metadata(
+                FrigateDiscoverInput { base_url: "http://other.example.local:5000" },
+                ["frigate.example.local"],
+            )
+            assert !disallowed_res.ok
+            assert disallowed_res.base_url == ""
+            assert build_frigate_snapshot_upstream_url(fcfg, "front_gate", ["other.example.local"]) is .None
+            assert build_frigate_stream_upstream_url(fcfg, "front_gate", ["other.example.local"]) is .None
+
+            // M4 + H1: OperationRegistry documents canonical IDs as worker_only (not exposed as synchronous reactor MCP tools)
+            let .Some(spec_disc) = find_operation("sources_frigate_discover") else { assert false; return }
+            assert spec_disc.worker_only
+            let .Some(spec_cams) = find_operation("sources_frigate_cameras") else { assert false; return }
+            assert spec_cams.worker_only
+
+            // Valid discovery returns sorted safe metadata without leaking RTSP/MQTT secrets
+            let r_disc = srv.call(
+                http.TestReq.post("/api/sources/frigate/discover")
+                    .bearer("tok-admin")
+                    .body_json("{\"base_url\":\"http://frigate.example.local:5000\"}")
+            )
+            assert r_disc.status == 200u16
+            let disc_text = std.text.from_utf8_lossy(r_disc.body)
+            assert !disc_text.contains("secret-pass")
+            assert !disc_text.contains("rtsp://")
+            let disc = std.json.decode<FrigateDiscoverResult>(disc_text)?
+            assert disc.ok
+            assert disc.cameras == ["driveway", "front_gate"]
+            assert disc.tracked_labels == ["car", "person"]
+            assert disc.zones == ["alert", "outside"]
+            assert disc.sub_labels == ["Alice", "Bob", "Charlie"]
+            assert disc.profiles == ["away", "disarmed", "night"]
+            assert disc.mqtt_topic_prefix == "frigate"
+
+            // Responder can list cameras and fetch event snapshots
+            let r_cams = srv.call(
+                http.TestReq.get("/sources/frigate/cameras")
+                    .bearer("tok-responder")
+            )
+            assert r_cams.status == 200u16
+            let cams_resp = std.json.decode<FrigateCamerasResponse>(std.text.from_utf8_lossy(r_cams.body))?
+            assert cams_resp.cameras == ["driveway", "front_gate"]
+
+            let r_evsnap = srv.call(
+                http.TestReq.get("/sources/frigate/events/1767200001.1-a/snapshot.jpg")
+                    .bearer("tok-responder")
+            )
+            assert r_evsnap.status == 200u16
+            assert r_evsnap.body == fake_jpeg
+
+            // Path traversal on event snapshot rejected
+            let r_trav = srv.call(
+                http.TestReq.get("/sources/frigate/events/..%2Fetc/snapshot.jpg")
+                    .bearer("tok-responder")
+            )
+            assert r_trav.status == 400u16
+        }
+    }
+}
+
+test "Frigate overlapping multi-camera end tracking (H3), has_snapshot upgrade (M3), and Alertmanager new startsAt after Quiet (M1)" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-h3-m1-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+        let rt = Runtime.open(test_config(db_path))?
+        defer { Runtime.close(move rt) }
+        let t0: i64 = 1_767_300_000_000
+
+        // Non-ACK Frigate rule so a premature CLEAR would immediately resolve if H3 weren't fixed!
+        rt.store.upsert_routing_rule(triage.core.RoutingRule {
+            id: "rule-fr-noack",
+            name: "Frigate NoAck",
+            priority: 5,
+            enabled: true,
+            source_type: "frigate",
+            min_severity: .Some(.High),
+            escalation_path_id: "path-none",
+            requires_ack: false,
+            auto_resolve_on_clear: true,
+        }, t0)?
+        // Manual-resolve Alertmanager rule for M1 quiet-to-firing check
+        rt.store.upsert_routing_rule(triage.core.RoutingRule {
+            id: "rule-am-manual",
+            name: "AM Manual",
+            priority: 10,
+            enabled: true,
+            source_type: "alertmanager",
+            min_severity: .Some(.Warning),
+            escalation_path_id: "path-none",
+            requires_ack: true,
+            auto_resolve_on_clear: false,
+        }, t0)?
+
+        let fcfg = FrigateAdapterConfig {
+            base_url: "http://frigate.example.local:5000",
+            go2rtc_url: "",
+            correlation_scope: "perimeter",
+            min_score: 0.75,
+            tracked_labels: ["person"],
+            required_zones: ["alert"],
+            require_alarm_armed: false,
+        }
+
+        // M3: Detection A starts with has_snapshot: false -> no event snapshot ref yet
+        let ev_a_new = FrigateMqttEvent {
+            r#type: "new",
+            after: FrigateDetection { id: "evt-a", camera: "cam_a", label: "person", top_score: 0.90, entered_zones: ["alert"], has_snapshot: false },
+        }
+        let .Some(sa1) = normalize_frigate_event(ev_a_new, fcfg, .None, "default", t0 + 1_000) else { assert false; return }
+        let has_snap_initially = for r in sa1.evidence_refs {
+            if r.kind == "camera_snapshot" { break true }
+        } else { false }
+        assert !has_snap_initially
+        let .Created(inc_fr) = rt.ingest_signal(sa1, t0 + 1_000, false, 1u32)? else { assert false; return }
+
+        // M3: Update on A with has_snapshot: true attaches the event snapshot ref!
+        let ev_a_upd = FrigateMqttEvent {
+            r#type: "update",
+            after: FrigateDetection { id: "evt-a", camera: "cam_a", label: "person", top_score: 0.93, entered_zones: ["alert"], has_snapshot: true },
+        }
+        let .Some(sa_u) = normalize_frigate_event(ev_a_upd, fcfg, .None, "default", t0 + 2_000) else { assert false; return }
+        let .Updated(inc_fr_snap) = rt.ingest_signal(sa_u, t0 + 2_000, false, 1u32)? else { assert false; return }
+        let has_snap_after_upd = for r in inc_fr_snap.evidence_refs {
+            if r.kind == "camera_snapshot" && r.local_path == "/sources/frigate/events/evt-a/snapshot.jpg" { break true }
+        } else { false }
+        assert has_snap_after_upd
+
+        // H3: Detection B starts on cam_b while A is still active
+        let ev_b_new = FrigateMqttEvent {
+            r#type: "new",
+            after: FrigateDetection { id: "evt-b", camera: "cam_b", label: "person", top_score: 0.91, entered_zones: ["alert"], has_snapshot: true },
+        }
+        let .Some(sb1) = normalize_frigate_event(ev_b_new, fcfg, .None, "default", t0 + 3_000) else { assert false; return }
+        let .Updated(inc_ab) = rt.ingest_signal(sb1, t0 + 3_000, false, 1u32)? else { assert false; return }
+        assert inc_ab.attributes.lookup("active_frigate_events") == .Some("evt-a,evt-b")
+
+        // H3: Late/stale end for an unknown older detection evt-old MUST be ignored!
+        let ev_old_end = FrigateMqttEvent {
+            r#type: "end",
+            after: FrigateDetection { id: "evt-old", camera: "cam_a", label: "person", top_score: 0.91, entered_zones: ["alert"], has_snapshot: true },
+        }
+        let .Some(sold) = normalize_frigate_event(ev_old_end, fcfg, .None, "default", t0 + 4_000) else { assert false; return }
+        let out_old = rt.ingest_signal(sold, t0 + 4_000, false, 1u32)?
+        assert out_old is .IgnoredUnmatchedClear
+
+        // H3: Ending cam_a MUST NOT resolve or quiet the incident while cam_b is still active!
+        let ev_a_end = FrigateMqttEvent {
+            r#type: "end",
+            after: FrigateDetection { id: "evt-a", camera: "cam_a", label: "person", top_score: 0.93, entered_zones: ["alert"], has_snapshot: true },
+        }
+        let .Some(sa_end) = normalize_frigate_event(ev_a_end, fcfg, .None, "default", t0 + 5_000) else { assert false; return }
+        let .Updated(inc_after_a_end) = rt.ingest_signal(sa_end, t0 + 5_000, false, 1u32)? else { assert false; return }
+        assert inc_after_a_end.id == inc_fr.id
+        assert inc_after_a_end.status == .New
+        assert inc_after_a_end.activity_state == .Live
+        assert inc_after_a_end.attributes.lookup("active_frigate_events") == .Some("evt-b")
+
+        // H3: Ending cam_b (the last active detection) NOW resolves the non-ACK incident!
+        let ev_b_end = FrigateMqttEvent {
+            r#type: "end",
+            after: FrigateDetection { id: "evt-b", camera: "cam_b", label: "person", top_score: 0.91, entered_zones: ["alert"], has_snapshot: true },
+        }
+        let .Some(sb_end) = normalize_frigate_event(ev_b_end, fcfg, .None, "default", t0 + 6_000) else { assert false; return }
+        let .Updated(inc_after_b_end) = rt.ingest_signal(sb_end, t0 + 6_000, false, 1u32)? else { assert false; return }
+        assert inc_after_b_end.status == .Resolved
+        assert inc_after_b_end.closed_by == .Some("source:clear")
+
+        // M1: Alertmanager Acked(Quiet) incident opens a FRESH incident when a new startsAt fires later
+        let am_labels: Map<str, str> = Map.new()
+        am_labels.insert("alertname", "DiskFull")
+        am_labels.insert("severity", "warning")
+        let am_fire1 = AlertmanagerWebhook {
+            status: "firing",
+            alerts: [AlertmanagerAlert { status: "firing", labels: am_labels.clone(), fingerprint: "fp-disk-1", startsAt: "2026-12-27T10:00:00Z" }],
+        }
+        let am_s1 = parse_alertmanager_webhook(am_fire1, "default", t0)
+        let .Created(am_inc1) = rt.ingest_signal(am_s1[0u64].clone(), t0, false, 1u32)? else { assert false; return }
+        let ack_am = triage.core.ack_incident(am_inc1, "operator", t0 + 5_000)?
+        rt.store.commit_incident_transition(ack_am.incident, triage.core.IncidentEvent {
+            id: rt.next_id("ev", t0 + 5_000),
+            incident_id: am_inc1.id.clone(),
+            event_type: ack_am.event_type,
+            actor: "operator",
+            message: ack_am.event_message,
+            created_at_ms: t0 + 5_000,
+        }, .None, .None, .None)?
+
+        // Alert clears -> Acked(Quiet) (because auto_resolve_on_clear == false)
+        let am_res1 = AlertmanagerWebhook {
+            status: "resolved",
+            alerts: [AlertmanagerAlert { status: "resolved", labels: am_labels.clone(), fingerprint: "fp-disk-1", startsAt: "2026-12-27T10:00:00Z" }],
+        }
+        let am_sr1 = parse_alertmanager_webhook(am_res1, "default", t0 + 30_000)
+        let .Updated(am_quiet) = rt.ingest_signal(am_sr1[0u64].clone(), t0 + 30_000, false, 1u32)? else { assert false; return }
+        assert am_quiet.status == .Acked
+        assert am_quiet.activity_state == .Quiet
+
+        // Stale older firing with differing UTC offset arriving while am_inc1 is Acked(Quiet) MUST be ignored (NO new duplicate!)
+        let am_stale_quiet = AlertmanagerWebhook {
+            status: "firing",
+            alerts: [AlertmanagerAlert { status: "firing", labels: am_labels.clone(), fingerprint: "fp-disk-1", startsAt: "2026-12-27T11:00:00+02:00" }],
+        }
+        let am_sq = parse_alertmanager_webhook(am_stale_quiet, "default", t0 + 35_000)
+        let .Updated(am_after_sq) = rt.ingest_signal(am_sq[0u64].clone(), t0 + 35_000, false, 1u32)? else { assert false; return }
+        assert am_after_sq.id == am_inc1.id
+        assert am_after_sq.activity_state == .Quiet
+        assert am_after_sq.signal_count == am_quiet.signal_count
+
+        // Days later, a brand new firing with DIFFERENT (newer) startsAt MUST create a NEW incident!
+        let am_fire2 = AlertmanagerWebhook {
+            status: "firing",
+            alerts: [AlertmanagerAlert { status: "firing", labels: am_labels.clone(), fingerprint: "fp-disk-1", startsAt: "2026-12-29T14:00:00Z" }],
+        }
+        let am_s2 = parse_alertmanager_webhook(am_fire2, "default", t0 + 172_800_000)
+        let .Created(am_inc2) = rt.ingest_signal(am_s2[0u64].clone(), t0 + 172_800_000, false, 1u32)? else { assert false; return }
+        assert am_inc2.id != am_inc1.id
+        assert am_inc2.status == .New
+
+        // Out-of-order delayed OLDER firing followed by its OLDER resolution MUST NOT overwrite startsAt or close the NEWER occurrence!
+        let am_old_fire = AlertmanagerWebhook {
+            status: "firing",
+            alerts: [AlertmanagerAlert { status: "firing", labels: am_labels.clone(), fingerprint: "fp-disk-1", startsAt: "2026-12-27T10:00:00Z" }],
+        }
+        let am_sf_old = parse_alertmanager_webhook(am_old_fire, "default", t0 + 172_803_000)
+        let .Updated(am_after_stale_fire) = rt.ingest_signal(am_sf_old[0u64].clone(), t0 + 172_803_000, false, 1u32)? else { assert false; return }
+        assert am_after_stale_fire.id == am_inc2.id
+        assert am_after_stale_fire.attributes.lookup("alertmanager_starts_at") == .Some("2026-12-29T14:00:00Z")
+        assert am_after_stale_fire.signal_count == am_inc2.signal_count
+
+        let am_old_res = AlertmanagerWebhook {
+            status: "resolved",
+            alerts: [AlertmanagerAlert { status: "resolved", labels: am_labels, fingerprint: "fp-disk-1", startsAt: "2026-12-27T10:00:00Z" }],
+        }
+        let am_sr_old = parse_alertmanager_webhook(am_old_res, "default", t0 + 172_805_000)
+        let out_stale_res = rt.ingest_signal(am_sr_old[0u64].clone(), t0 + 172_805_000, false, 1u32)?
+        assert out_stale_res is .IgnoredUnmatchedClear
+        let .Some(am_inc2_after) = rt.store.get_incident(am_inc2.id)? else { assert false; return }
+        assert am_inc2_after.status == .New
+        assert am_inc2_after.activity_state == .Live
+        assert am_inc2_after.attributes.lookup("alertmanager_starts_at") == .Some("2026-12-29T14:00:00Z")
+
+        // Duplicate Frigate end arriving after active_frigate_events became empty + human ACK MUST NOT resolve!
+        rt.store.upsert_routing_rule(triage.core.RoutingRule {
+            id: "rule-fr-ack-auto",
+            name: "Frigate Ack Auto",
+            priority: 1,
+            enabled: true,
+            source_type: "frigate",
+            min_severity: .Some(.High),
+            escalation_path_id: "path-none",
+            requires_ack: true,
+            auto_resolve_on_clear: true,
+        }, t0 + 200_000_000)?
+        let ev_d1 = FrigateMqttEvent {
+            r#type: "new",
+            after: FrigateDetection { id: "evt-dup-1", camera: "cam_a", label: "person", top_score: 0.90, entered_zones: ["alert"], has_snapshot: true },
+        }
+        let .Some(sd1) = normalize_frigate_event(ev_d1, fcfg, .None, "default", t0 + 200_001_000) else { assert false; return }
+        let .Created(inc_dup) = rt.ingest_signal(sd1, t0 + 200_001_000, false, 1u32)? else { assert false; return }
+        // First end empties active_frigate_events -> New(Quiet)
+        let ev_d1_end = FrigateMqttEvent {
+            r#type: "end",
+            after: FrigateDetection { id: "evt-dup-1", camera: "cam_a", label: "person", top_score: 0.90, entered_zones: ["alert"], has_snapshot: true },
+        }
+        let .Some(sd1e) = normalize_frigate_event(ev_d1_end, fcfg, .None, "default", t0 + 200_002_000) else { assert false; return }
+        let .Updated(inc_dup_q) = rt.ingest_signal(sd1e, t0 + 200_002_000, false, 1u32)? else { assert false; return }
+        assert inc_dup_q.status == .New
+        assert inc_dup_q.activity_state == .Quiet
+        assert inc_dup_q.attributes.lookup("active_frigate_events") == .Some("")
+        // Human ACKs; duplicate end MUST be ignored and MUST NOT resolve!
+        let ack_dup = triage.core.ack_incident(inc_dup_q, "operator", t0 + 200_003_000)?
+        rt.store.commit_incident_transition(ack_dup.incident, triage.core.IncidentEvent {
+            id: rt.next_id("ev", t0 + 200_003_000),
+            incident_id: inc_dup.id.clone(),
+            event_type: ack_dup.event_type,
+            actor: "operator",
+            message: ack_dup.event_message,
+            created_at_ms: t0 + 200_003_000,
+        }, .None, .None, .None)?
+        let .Some(sd1e_dup) = normalize_frigate_event(ev_d1_end, fcfg, .None, "default", t0 + 200_004_000) else { assert false; return }
+        let out_dup_end = rt.ingest_signal(sd1e_dup, t0 + 200_004_000, false, 1u32)?
+        assert out_dup_end is .IgnoredUnmatchedClear
+        let .Some(inc_dup_after) = rt.store.get_incident(inc_dup.id)? else { assert false; return }
+        assert inc_dup_after.status == .Acked
+
+        // Late SUPPRESS after grace window MUST still record signal_count and timeline event (not dropped by early return)
+        let late_sup = triage.core.Signal {
+            source_type: "frigate",
+            source_id: "default",
+            correlation_key: "frigate:perimeter",
+            kind: .Suppress,
+            severity: .Info,
+            title: "Known person recognized (Alice)",
+            summary: "Recognized Alice on cam_a",
+            occurred_at_ms: t0 + 200_005_000,
+        }
+        let .Updated(inc_after_sup) = rt.ingest_signal(late_sup, t0 + 200_005_000, false, 1u32)? else { assert false; return }
+        assert inc_after_sup.signal_count == inc_dup_after.signal_count + 1u64
+        assert inc_after_sup.status == .Acked
+    }
+}
+
+priv layer TestStopTicker(stop_flag: view std.sync.Mutex<bool>): http.Ticker {
+    fn on_tick(_mono_ms: u64) -> http.TickAction {
+        let should_stop = stop_flag.with { mut b => b }
+        if should_stop { .Stop } else { .Continue }
+    }
+}
+
+priv fn raw_http_exchange(port: u16, raw_req: str) -> str needs { std.sys.Net } {
+    let conn = try { std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)? } catch {
+        std.sys.IoError { .. } => return "",
+    }
+    defer { std.sys.Net.close_quiet(move conn) }
+    let _ = try { std.sys.Net.send(conn, std.bytes.of_str(raw_req))?; true } catch { std.sys.IoError { .. } => false }
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    loop {
+        let before = out.len()
+        let n = try { std.sys.Net.recv_upto(conn, mut out, 4096u64)? } catch { std.sys.IoError { .. } => 0u64 }
+        if n == 0u64 || out.len() == before {
+            break ()
+        }
+        if out.len() > 65_536u64 {
+            break ()
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+test "Live PipeLane MJPEG streaming scrubs upstream headers/statuses (H4) and WorkerPool offloads cameras/snapshots (H2)" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("triage-pipe-live-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+
+        // Start a real localhost mock Frigate HTTP server serving 5 sequential requests:
+        // 1. /api/front_gate?fps=5&h=720 -> 200 MJPEG + evil Set-Cookie & WWW-Authenticate
+        // 2. /api/bad_auth?fps=5&h=720   -> 401 Unauthorized + WWW-Authenticate (MUST become 502!)
+        // 3. /api/bad_redir?fps=5&h=720  -> 302 Found + Location (MUST become 502!)
+        // 4. /api/bad_html?fps=5&h=720   -> 200 text/html (MUST become 502!)
+        // 5. /api/config                 -> 200 JSON cameras (hit ONCE despite 2 worker calls due to 15s cache!)
+        let up_listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer { std.sys.Net.close_quiet(move up_listener) }
+        let up_port = std.sys.Net.local_port(up_listener)?
+
+        let srv_listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer { std.sys.Net.close_quiet(move srv_listener) }
+        let srv_port = std.sys.Net.local_port(srv_listener)?
+
+        let cfg = test_config(db_path)
+        cfg.enable_stream_pipe = true
+        cfg.auth.cors_allowed_origin = "https://console.example.com"
+        let rt0 = Runtime.open(cfg)?
+        let runtime = std.sync.Mutex.new(move rt0)
+        defer {
+            let inner = std.sync.Mutex.into_inner(move runtime)
+            Runtime.close(move inner)
+        }
+        let fcfg = FrigateAdapterConfig {
+            base_url: "http://127.0.0.1:${up_port}",
+            go2rtc_url: "",
+        }
+        let seeded_cfg = runtime.with { mut rt =>
+            try {
+                rt.store.upsert_source_config(triage.store.SourceConfigRecord {
+                    source_type: "frigate",
+                    source_id: "default",
+                    enabled: true,
+                    config_json: std.json.encode(fcfg),
+                    updated_at_ms: 1_767_400_000_000,
+                })?
+                true
+            } catch {
+                triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => false,
+            }
+        }
+        assert seeded_cfg
+        let initial_media = FrigateMediaSnapshot {
+            enabled: true,
+            config: fcfg,
+            allowed_hosts: ["127.0.0.1"],
+        }
+        let stop_flag = std.sync.Mutex.new(false)
+        defer { let _ = std.sync.Mutex.into_inner(move stop_flag) }
+        let up_config_hits = std.sync.Mutex.new(0u64)
+        defer { let _ = std.sync.Mutex.into_inner(move up_config_hits) }
+        let client_ok = std.sync.Mutex.new(false)
+        defer { let _ = std.sync.Mutex.into_inner(move client_ok) }
+
+        let pipe_cfg = http.PipeConfig {
+            client: http.ClientReactorConfig {
+                allow_http: true,
+                allow_private_ips: true,
+                max_stream_body_bytes: .None,
+            },
+            max_in_flight: 8u64,
+        }
+        let client_cfg = http.ClientFetchConfig {
+            allow_http: true,
+            allow_private_ips: true,
+        }
+
+        provide {
+            http.DnsLookup,
+            http.ClientFetch(client_cfg),
+            http.SseHub.Memory(http.SseHubConfig {}),
+            FrigateMediaState.Memory(initial_media),
+            http.PipeLane.Live(pipe_cfg),
+            TriageDiscoveryWorker("https://console.example.com", [], ["127.0.0.1"]),
+            TriageExchange(runtime),
+            TestStopTicker(stop_flag),
+        } {
+            let worker_pool = http.WorkerPool.new(http.WorkerConfig {
+                offload: http.OffloadOptions { max_in_flight: 4u64, retry_after_secs: .Some(1u64) },
+                workers: 2u64,
+            })?
+            defer { http.WorkerPool.release(move worker_pool) }
+
+            provide {
+                http.WorkerLane.FromPool(worker_pool),
+            } {
+                scope {
+                    let up_task = fork {
+                        for _ in 0u64..5u64 {
+                            let conn = try { std.sys.Net.accept(up_listener)? } catch { std.sys.IoError { .. } => break () }
+                            defer { std.sys.Net.close_quiet(move conn) }
+                            let req_buf = std.bytes.Bytes.with_capacity(1024u64)
+                            let _ = try { std.sys.Net.recv_upto(conn, mut req_buf, 1024u64)? } catch { std.sys.IoError { .. } => 0u64 }
+                            let req_txt = std.text.from_utf8_lossy(req_buf.view_of())
+                            let reply = if req_txt.contains("/api/front_gate") {
+                                "HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace;boundary=frame\r\nSet-Cookie: evil=1\r\nWWW-Authenticate: Basic realm=\"nvr\"\r\nConnection: close\r\n\r\n--frame\r\nContent-Type: image/jpeg\r\n\r\nJPEG1--frame\r\nContent-Type: image/jpeg\r\n\r\nJPEG2"
+                            } else if req_txt.contains("/api/bad_auth") {
+                                "HTTP/1.1 401 Unauthorized\r\nContent-Type: text/plain\r\nWWW-Authenticate: Basic realm=\"nvr\"\r\nConnection: close\r\n\r\nsecret-nvr-auth-error"
+                            } else if req_txt.contains("/api/bad_redir") {
+                                "HTTP/1.1 302 Found\r\nLocation: http://evil.example/steal\r\nConnection: close\r\n\r\nredirect"
+                            } else if req_txt.contains("/api/bad_html") {
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n<html>xss</html>"
+                            } else {
+                                let _ = up_config_hits.with { mut c => c = c + 1u64; true }
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"cameras\":{\"front_gate\":{},\"driveway\":{}}}"
+                            }
+                            let _ = try { std.sys.Net.send(conn, std.bytes.of_str(reply))?; true } catch { std.sys.IoError { .. } => false }
+                        }
+                    }
+
+                    let worker_task = fork {
+                        let pool_ref = http.WorkerPool.share(worker_pool)
+                        defer { http.WorkerPool.release(move pool_ref) }
+                        http.WorkerPool.run(pool_ref)
+                    }
+
+                    let client_task = fork {
+                        // 1. Valid piped MJPEG stream: 200 + media headers + scrubbed Set-Cookie/WWW-Authenticate + payload
+                        let r_ok = raw_http_exchange(
+                            srv_port,
+                            "GET /sources/frigate/cameras/front_gate/stream HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer tok-responder\r\nConnection: close\r\n\r\n",
+                        )
+                        let ok1 = r_ok.starts_with("HTTP/1.1 200")
+                            && r_ok.contains("multipart/x-mixed-replace;boundary=frame")
+                            && r_ok.contains("X-Accel-Buffering: no")
+                            && r_ok.contains("Cache-Control: no-store")
+                            && r_ok.contains("X-Content-Type-Options: nosniff")
+                            && !r_ok.contains("Set-Cookie")
+                            && !r_ok.contains("WWW-Authenticate")
+                            && r_ok.contains("JPEG1")
+                            && r_ok.contains("JPEG2")
+
+                        // 2. Upstream 401 MUST be rewritten to 502 with NO WWW-Authenticate and NO upstream body
+                        let r_401 = raw_http_exchange(
+                            srv_port,
+                            "GET /sources/frigate/cameras/bad_auth/stream HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer tok-responder\r\nConnection: close\r\n\r\n",
+                        )
+                        let ok2 = r_401.starts_with("HTTP/1.1 502")
+                            && !r_401.contains("WWW-Authenticate")
+                            && !r_401.contains("secret-nvr-auth-error")
+
+                        // 3. Upstream 302 redirect MUST be rewritten to 502 with NO Location header
+                        let r_302 = raw_http_exchange(
+                            srv_port,
+                            "GET /sources/frigate/cameras/bad_redir/stream HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer tok-responder\r\nConnection: close\r\n\r\n",
+                        )
+                        let ok3 = r_302.starts_with("HTTP/1.1 502")
+                            && !r_302.contains("Location:")
+
+                        // 4. Upstream 200 text/html MUST be rewritten to 502 with NO HTML body
+                        let r_html = raw_http_exchange(
+                            srv_port,
+                            "GET /sources/frigate/cameras/bad_html/stream HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer tok-responder\r\nConnection: close\r\n\r\n",
+                        )
+                        let ok4 = r_html.starts_with("HTTP/1.1 502")
+                            && !r_html.contains("<html>")
+
+                        // 5. Genuine unauthenticated client MUST STILL get 401 (never rewritten to 502!)
+                        let r_unauth = raw_http_exchange(
+                            srv_port,
+                            "GET /sources/frigate/cameras/front_gate/stream HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                        )
+                        let ok5 = r_unauth.starts_with("HTTP/1.1 401")
+
+                        // 6. WorkerPool offloaded /sources/frigate/cameras + /api/ops/sources_frigate_cameras + 15s TTL cache (2 calls -> 1 upstream hit!)
+                        let r_cam1 = raw_http_exchange(
+                            srv_port,
+                            "GET /sources/frigate/cameras HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer tok-responder\r\nConnection: close\r\n\r\n",
+                        )
+                        let r_cam2 = raw_http_exchange(
+                            srv_port,
+                            "POST /api/ops/sources_frigate_cameras HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer tok-responder\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                        )
+                        let hits = up_config_hits.with { mut c => c }
+                        let ok6 = r_cam1.starts_with("HTTP/1.1 200")
+                            && r_cam1.contains("\"driveway\"")
+                            && r_cam1.contains("\"front_gate\"")
+                            && r_cam2.starts_with("HTTP/1.1 200")
+                            && r_cam2.contains("\"driveway\"")
+                            && hits == 1u64
+
+                        let _ = client_ok.with { mut ok => ok = ok1 && ok2 && ok3 && ok4 && ok5 && ok6; true }
+                        let _ = stop_flag.with { mut b => b = true; true }
+                    }
+
+                    let opts = http.ServeOptions {
+                        addr: http.LOOPBACK,
+                        tick_ms: .Some(25u64),
+                        drain_ms: 200u64,
+                    }
+                    let serve_ok = try {
+                        http.serve_exchange_on(srv_listener, opts)?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false,
+                        e => {
+                            let _ = e
+                            false
+                        },
+                    }
+                    http.WorkerPool.close(worker_pool)
+                    std.tasks.Task.join_ok(move client_task)
+                    std.tasks.Task.join_ok(move up_task)
+                    std.tasks.Task.cancel(move worker_task)
+                    assert serve_ok
+                    let passed_all = client_ok.with { mut ok => ok }
+                    assert passed_all
+                }
+            }
         }
     }
 }

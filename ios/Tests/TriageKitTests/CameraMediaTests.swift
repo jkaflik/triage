@@ -23,6 +23,21 @@ import Testing
         #expect(throws: CameraMediaError.invalidCamera) { try client().url(camera: id, resource: .snapshot) }
     }
 
+    @Test func validatesEventIDs() {
+        #expect(CameraMediaClient.isValidEventID("1798417759.920268-vel5tb"))
+        #expect(CameraMediaClient.isValidEventID("a"))
+        #expect(CameraMediaClient.isValidEventID(".hidden"))
+        #expect(CameraMediaClient.isValidEventID("event_1.2-3"))
+        #expect(CameraMediaClient.isValidEventID("a.b."))
+        #expect(CameraMediaClient.isValidEventID(String(repeating: "a", count: 128)))
+        for id in [
+            "", ".", "..", "a..b", "...", "a/b", "a\\b", "a?b", "a#b", "%2e%2e", "a\nb", "front door", " a",
+            "wejście", "\u{FF41}", String(repeating: "a", count: 129),
+        ] {
+            #expect(!CameraMediaClient.isValidEventID(id), "\(id)")
+        }
+    }
+
     @Test func evidenceStaysOnTheServer() throws {
         let media = try client()
         func url(_ path: String) throws -> String { try media.evidenceURL(EvidenceRef(kind: "camera_snapshot", id: "1", label: "", localPath: path)).absoluteString }
@@ -30,13 +45,58 @@ import Testing
             let path = "/sources/frigate/cameras/garage/\(resource)"
             #expect(try url(path) == "https://triage.example.com\(path)")
         }
+        for eventID in ["1", "1798417759.920268-vel5tb"] {
+            let path = "/sources/frigate/events/\(eventID)/snapshot.jpg"
+            #expect(try url(path) == "https://triage.example.com\(path)")
+        }
         for path in [
-            "/sources/frigate/events/1/snapshot.jpg", "/sources/frigate/cameras/garage/config", "/sources/frigate/cameras/garage",
+            "/sources/frigate/cameras/garage/config", "/sources/frigate/cameras/garage",
             "/sources/frigate/cameras/garage/snapshot.jpg/", "/sources/frigate/cameras/../snapshot.jpg", "/sources/frigate/cameras//snapshot.jpg",
             "/sources/frigate/cameras/garage/snapshot.jpg?h=1", "/sources/other/cameras/garage/snapshot.jpg",
+            "/sources/frigate/events/1/snapshot.jpg/", "/sources/frigate/events/../snapshot.jpg", "/sources/frigate/events/a..b/snapshot.jpg",
+            "/sources/frigate/events/./snapshot.jpg", "/sources/frigate/events//snapshot.jpg", "/sources/frigate/events/1/stream",
+            "/sources/frigate/events/1/config", "/sources/frigate/events/1/snapshot.jpg?h=1", "/sources/frigate/events/a/b/snapshot.jpg",
+            "/sources/frigate/events/%2e%2e/snapshot.jpg", "/sources/frigate/events/\(String(repeating: "a", count: 129))/snapshot.jpg",
             "https://cdn.example.net/a.jpg", "//cdn.example.net/a.jpg", "/api/incidents", "/sources/../api/me", "/sources/%2e%2e/api", "/sources/a?token=1", "",
         ] {
             #expect(throws: CameraMediaError.notLocal) { try url(path) }
+        }
+    }
+
+    @Test func fetchesEventSnapshotEvidence() async throws {
+        let jpeg = Data([0xFF, 0xD8, 0xFF, 0xD9])
+        let transport = MockTransport([.body(200, jpeg, contentType: "image/jpeg")])
+        let media = try client(transport)
+        let eventID = "1798417759.920268-vel5tb"
+        let ref = EvidenceRef(
+            kind: "camera_snapshot", id: eventID, label: "Person detected",
+            localPath: "/sources/frigate/events/\(eventID)/snapshot.jpg"
+        )
+        #expect(try await media.fetchEvidence(ref) == jpeg)
+        #expect(transport.requests[0].url?.path == "/sources/frigate/events/\(eventID)/snapshot.jpg")
+        #expect(transport.requests[0].value(forHTTPHeaderField: "Authorization") == "Bearer test-token")
+    }
+
+    @Test func listsCamerasFilteredAndDeduplicated() async throws {
+        let transport = MockTransport([
+            .json(200, #"{"cameras":["front-entrance","driveway","../etc","front-entrance","backyard","front door","back-yard","backyard"]}"#),
+        ])
+        let media = try client(transport)
+        let cameras = try await media.fetchCameras()
+        #expect(cameras.map(\.id) == ["front-entrance", "driveway", "backyard", "back-yard"])
+        #expect(cameras.map(\.name) == ["Front entrance", "Driveway", "Backyard", "Back yard"])
+        #expect(transport.requests.count == 1)
+        #expect(transport.requests[0].url?.path == "/sources/frigate/cameras")
+        #expect(transport.requests[0].value(forHTTPHeaderField: "Authorization") == "Bearer test-token")
+        #expect(transport.requests[0].value(forHTTPHeaderField: "Accept") == "application/json")
+    }
+
+    @Test func cameraListFailuresAreReported() async throws {
+        await #expect(throws: CameraMediaError.unavailable(status: 404)) {
+            try await client(MockTransport([.json(404, "{}")])).fetchCameras()
+        }
+        await #expect(throws: TriageAPIError.self) {
+            try await client(MockTransport([.json(200, "not json")])).fetchCameras()
         }
     }
 

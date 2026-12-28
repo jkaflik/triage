@@ -6,6 +6,7 @@ import {
   Loader2Icon,
   PlusIcon,
   RadarIcon,
+  RefreshCwIcon,
   Trash2Icon,
   WebhookIcon,
   XIcon,
@@ -15,19 +16,22 @@ import { useReducer, useRef, useState, type KeyboardEvent } from "react";
 import { DurationInput, EditSheet, SwitchField, TagListField, TextField } from "@/components/forms";
 import { TimeAgo } from "@/components/incident-badges";
 import { CommandButton, ConfirmButton, CopyButton, EmptyState, Loaded, Page, PageHeader, Panel, Picker, Section } from "@/components/kit";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Field, FieldDescription, FieldError, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
-import { SEVERITIES } from "@/lib/domain";
+import { Textarea } from "@/components/ui/textarea";
+import { renderAttributeTemplate, SEVERITIES } from "@/lib/domain";
 import { sentence, slugify, sourceLabel } from "@/lib/format";
 import { useI18n, type TranslationKey } from "@/lib/i18n";
-import { useCommand, useFrigateMqttDiscovery, useSourceHealth, useSources, type FrigateMqttDiscoverInput } from "@/lib/queries";
+import { useCommand, useDiscoverFrigate, useFrigateMqttDiscovery, useSourceHealth, useSources, type FrigateDiscoverInput, type FrigateMqttDiscoverInput } from "@/lib/queries";
 import { useSession } from "@/lib/session";
 import {
   FRIGATE_DEFAULTS,
   emptyDraftFor,
+  isFrigateBaseUrlValue,
   mqttBrokerIssue,
   parseSourceConfig,
   serializeSourceConfig,
@@ -40,7 +44,7 @@ import {
   type SourceConfigIssues,
   type SourceKind,
 } from "@/lib/source-config";
-import type { MqttDiscoverResult, MqttDiscoverTopic, Severity, SourceConfig } from "@/lib/types";
+import type { FrigateDiscoverResult, Incident, MqttDiscoverResult, MqttDiscoverTopic, Severity, SourceConfig } from "@/lib/types";
 
 const SOURCE_CHOICES: { kind: SourceKind; icon: LucideIcon; titleKey: TranslationKey; descriptionKey: TranslationKey }[] = [
   { kind: "alertmanager", icon: BellRingIcon, titleKey: "sources.choiceAlertmanager", descriptionKey: "sources.choiceAlertmanagerDesc" },
@@ -154,8 +158,12 @@ export function mqttTopicPrefix(topic: string, discovery: MqttDiscoverResult | n
   return slash > 0 ? clean.slice(0, slash) : clean;
 }
 
-/** Combines live discovered prefixes, prefixes parsed from topics, and the default frigate prefix. */
-export function mqttPrefixSuggestions(query: string, discovery: MqttDiscoverResult | null): string[] {
+/** Combines live discovered prefixes, prefixes parsed from topics, API discovery and the default prefix. */
+export function mqttPrefixSuggestions(
+  query: string,
+  discovery: MqttDiscoverResult | null,
+  extraPrefixes: readonly string[] = [],
+): string[] {
   const candidates: string[] = [];
   const add = (value: string) => {
     const prefix = cleanMqttPrefix(value);
@@ -166,6 +174,7 @@ export function mqttPrefixSuggestions(query: string, discovery: MqttDiscoverResu
     for (const prefix of discovery.suggested_prefixes) add(prefix);
     for (const topic of discovery.topics) add(mqttTopicPrefix(topic.topic, discovery));
   }
+  for (const prefix of extraPrefixes) add(prefix);
   add(FRIGATE_DEFAULTS.mqtt_topic_prefix);
   const needle = query.trim().toLowerCase();
   if (!needle) return candidates;
@@ -310,6 +319,151 @@ export async function runFrigateMqttDiscovery(
   }
 }
 
+export interface FrigateDiscoveryState {
+  discovery: FrigateDiscoverResult | null;
+  discovering: boolean;
+  error: string;
+  scanId: number;
+}
+
+export const FRIGATE_DISCOVERY_INITIAL_STATE: FrigateDiscoveryState = {
+  discovery: null,
+  discovering: false,
+  error: "",
+  scanId: 0,
+};
+
+export type FrigateDiscoveryAction =
+  | { type: "baseUrlEdited" }
+  | { type: "discoverStarted"; scanId: number }
+  | { type: "discoverSucceeded"; result: FrigateDiscoverResult; scanId: number }
+  | { type: "discoverFailed"; message: string; scanId: number };
+
+export function frigateDiscoveryReducer(state: FrigateDiscoveryState, action: FrigateDiscoveryAction): FrigateDiscoveryState {
+  switch (action.type) {
+    case "baseUrlEdited":
+      return {
+        ...state,
+        scanId: state.scanId + 1,
+        discovery: null,
+        discovering: false,
+        error: "",
+      };
+    case "discoverStarted":
+      return { ...state, scanId: action.scanId, discovering: true, error: "" };
+    case "discoverSucceeded":
+      if (action.scanId !== state.scanId) return state;
+      return { ...state, discovering: false, error: "", discovery: action.result };
+    case "discoverFailed":
+      if (action.scanId !== state.scanId) return state;
+      return { ...state, discovering: false, error: action.message, discovery: null };
+  }
+}
+
+/** Runs the API discovery request and maps both HTTP errors and `{ ok: false }` answers to inline errors. */
+export async function runFrigateDiscovery(
+  discover: (input: FrigateDiscoverInput) => Promise<FrigateDiscoverResult>,
+  input: FrigateDiscoverInput,
+  fallbackError: string,
+  scanId: number,
+): Promise<FrigateDiscoveryAction> {
+  try {
+    const result = await discover(input);
+    if (!result.ok) return { type: "discoverFailed", message: result.error.trim() || fallbackError, scanId };
+    return { type: "discoverSucceeded", result, scanId };
+  } catch (error) {
+    const message = error instanceof Error ? error.message.trim() : "";
+    return { type: "discoverFailed", message: message || fallbackError, scanId };
+  }
+}
+
+export const FRIGATE_TEMPLATE_VARIABLES = [
+  "attr.camera",
+  "attr.label",
+  "attr.zones",
+  "attr.score",
+  "attr.sub_label",
+] as const;
+
+export function insertTemplateVariable(
+  value: string,
+  variable: string,
+  start: number,
+  end: number,
+): { value: string; caret: number } {
+  const token = `{{${variable}}}`;
+  const from = Math.max(0, Math.min(start, value.length));
+  const to = Math.max(from, Math.min(end, value.length));
+  return { value: value.slice(0, from) + token + value.slice(to), caret: from + token.length };
+}
+
+/** Sample Frigate detection used by the live template preview; prefers discovered values. */
+export function frigateSampleIncident(discovery: FrigateDiscoverResult | null): Incident {
+  const attributes = {
+    camera: discovery?.cameras[0]?.trim() || "front_gate",
+    label: discovery?.tracked_labels[0]?.trim() || "person",
+    zones: discovery?.zones[0]?.trim() || "alert",
+    score: "92%",
+    sub_label: discovery?.sub_labels[0]?.trim() || "Alice",
+  };
+  return {
+    id: "inc_sample_frigate",
+    source_type: "frigate",
+    source_id: "default",
+    correlation_key: attributes.camera,
+    title: `${attributes.label} detected on ${attributes.camera}`,
+    summary: `Frigate detected ${attributes.label} on camera ${attributes.camera}`,
+    severity: "High",
+    status: "New",
+    activity_state: "Live",
+    requires_ack: true,
+    auto_resolve_on_clear: false,
+    is_test: false,
+    dry_run: false,
+    time_scale: 1,
+    attributes,
+    evidence_refs: [],
+    signal_count: 1,
+    created_at_ms: 0,
+    updated_at_ms: 0,
+    last_signal_at_ms: 0,
+  };
+}
+
+function FrigateDiscoverySummary({ result }: { result: FrigateDiscoverResult }) {
+  const { t } = useI18n();
+  const rows = [
+    { key: "labels", label: t("sources.frigateSummaryLabels", { count: result.tracked_labels.length }), values: result.tracked_labels },
+    { key: "cameras", label: t("sources.frigateSummaryCameras", { count: result.cameras.length }), values: result.cameras },
+    { key: "zones", label: t("sources.frigateSummaryZones", { count: result.zones.length }), values: result.zones },
+    { key: "faces", label: t("sources.frigateSummaryFaces", { count: result.sub_labels.length }), values: result.sub_labels },
+    { key: "profiles", label: t("sources.frigateSummaryProfiles", { count: result.profiles.length }), values: result.profiles },
+  ];
+  return (
+    <div role="status" className="flex flex-col gap-2.5 rounded-lg border bg-muted/25 p-3.5">
+      <div className="flex flex-wrap items-center gap-2">
+        <CheckIcon className="size-4 shrink-0 text-ok" aria-hidden="true" />
+        <p className="text-sm font-medium">{t("sources.frigateDiscoverSuccess")}</p>
+        {result.mqtt_topic_prefix.trim() && (
+          <code className="ml-auto max-w-40 truncate rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground">
+            {result.mqtt_topic_prefix.trim()}
+          </code>
+        )}
+      </div>
+      <dl className="grid gap-x-5 gap-y-1.5 text-xs sm:grid-cols-2">
+        {rows.map((row) => (
+          <div key={row.key} className="min-w-0">
+            <dt className="text-muted-foreground">{row.label}</dt>
+            <dd className="truncate font-mono text-foreground/90" title={row.values.join(", ")}>
+              {row.values.length ? row.values.join(", ") : t("common.noneLower")}
+            </dd>
+          </div>
+        ))}
+      </dl>
+    </div>
+  );
+}
+
 function previewLabel(t: ReturnType<typeof useI18n>["t"], key: MqttSubscriptionPreview["key"]): string {
   if (key === "events") return t("sources.mqttPreviewEvents");
   if (key === "profile") return t("sources.mqttPreviewProfile");
@@ -336,6 +490,7 @@ export function FrigateMqttFields({
   prefixError,
   discover,
   initialState = {},
+  extraPrefixes = [],
 }: {
   draft: FrigateDraft;
   onChange: (draft: FrigateDraft) => void;
@@ -343,6 +498,7 @@ export function FrigateMqttFields({
   prefixError?: string;
   discover?: (input: FrigateMqttDiscoverInput) => Promise<MqttDiscoverResult>;
   initialState?: Partial<FrigateMqttState>;
+  extraPrefixes?: string[];
 }) {
   const { t } = useI18n();
   const [state, dispatch] = useReducer(frigateMqttReducer, initialState, (partial) => ({
@@ -352,7 +508,7 @@ export function FrigateMqttFields({
   const scanIdRef = useRef(initialState.scanId ?? FRIGATE_MQTT_INITIAL_STATE.scanId);
   const broker = draft.mqtt_broker.trim();
   const discovery = state.discovery;
-  const suggestions = mqttPrefixSuggestions(draft.mqtt_topic_prefix, discovery);
+  const suggestions = mqttPrefixSuggestions(draft.mqtt_topic_prefix, discovery, extraPrefixes);
   const preview = mqttSubscriptionPreview(draft.mqtt_topic_prefix, discovery);
   const showPanel = Boolean(broker || discovery);
   const liveBrokerIssue = mqttBrokerIssue(draft.mqtt_broker);
@@ -466,7 +622,7 @@ export function FrigateMqttFields({
               onChange({ ...draft, mqtt_topic_prefix: value });
               dispatch({
                 type: "prefixEdited",
-                suggestionCount: mqttPrefixSuggestions(value, discovery).length,
+                suggestionCount: mqttPrefixSuggestions(value, discovery, extraPrefixes).length,
               });
             }}
             onKeyDown={handlePrefixKeyDown}
@@ -612,6 +768,317 @@ export function FrigateMqttFields({
   );
 }
 
+export function FrigateConfigFields({
+  draft,
+  onChange,
+  webhookBaseUrl,
+  errors = {},
+  discoverMqtt,
+  mqttInitialState,
+  discoverFrigate,
+  discoveryInitialState,
+}: {
+  draft: FrigateDraft;
+  onChange: (draft: FrigateDraft) => void;
+  webhookBaseUrl: string;
+  errors?: SourceConfigIssues;
+  discoverMqtt?: (input: FrigateMqttDiscoverInput) => Promise<MqttDiscoverResult>;
+  mqttInitialState?: Partial<FrigateMqttState>;
+  discoverFrigate?: (input: FrigateDiscoverInput) => Promise<FrigateDiscoverResult>;
+  discoveryInitialState?: Partial<FrigateDiscoveryState>;
+}) {
+  const { t } = useI18n();
+  const [discoveryState, dispatch] = useReducer(frigateDiscoveryReducer, discoveryInitialState ?? {}, (partial) => ({
+    ...FRIGATE_DISCOVERY_INITIAL_STATE,
+    ...partial,
+  }));
+  const discoveryScanIdRef = useRef(discoveryInitialState?.scanId ?? FRIGATE_DISCOVERY_INITIAL_STATE.scanId);
+  const activeTemplateField = useRef<"title" | "summary">("summary");
+  const titleRef = useRef<HTMLInputElement>(null);
+  const summaryRef = useRef<HTMLTextAreaElement>(null);
+  const origin = webhookBaseUrl.replace(/\/+$/, "");
+  const err = (code?: SourceConfigIssueCode) => issueText(t, code);
+  const webhookUrl = `${origin}/webhooks/frigate`;
+  const staleSeconds = Math.round(draft.alarm_cache_max_stale_ms / 1000);
+  const discovery = discoveryState.discovery;
+  const canDiscover = Boolean(discoverFrigate && isFrigateBaseUrlValue(draft.base_url) && !discoveryState.discovering);
+  const sample = frigateSampleIncident(discovery);
+  const previewTitle = draft.title_template.trim()
+    ? renderAttributeTemplate(draft.title_template, sample.attributes, 160)
+    : "";
+  const previewSummary = draft.summary_template.trim()
+    ? renderAttributeTemplate(draft.summary_template, sample.attributes, 320)
+    : "";
+  const extraPrefixes = discovery?.mqtt_topic_prefix.trim() ? [discovery.mqtt_topic_prefix.trim()] : [];
+
+  const runDiscover = () => {
+    if (!canDiscover || !discoverFrigate) return;
+    discoveryScanIdRef.current += 1;
+    const scanId = discoveryScanIdRef.current;
+    dispatch({ type: "discoverStarted", scanId });
+    void runFrigateDiscovery(
+      discoverFrigate,
+      { base_url: draft.base_url.trim() },
+      t("sources.frigateDiscoverFailed"),
+      scanId,
+    ).then(dispatch);
+  };
+
+  const insertVariable = (name: string) => {
+    const fieldKey = activeTemplateField.current;
+    if (fieldKey === "title") {
+      const field = titleRef.current;
+      const start = field?.selectionStart ?? draft.title_template.length;
+      const end = field?.selectionEnd ?? start;
+      const next = insertTemplateVariable(draft.title_template, name, start, end);
+      onChange({ ...draft, title_template: next.value });
+      if (typeof requestAnimationFrame === "function") {
+        requestAnimationFrame(() => {
+          titleRef.current?.focus();
+          titleRef.current?.setSelectionRange(next.caret, next.caret);
+        });
+      }
+    } else {
+      const field = summaryRef.current;
+      const start = field?.selectionStart ?? draft.summary_template.length;
+      const end = field?.selectionEnd ?? start;
+      const next = insertTemplateVariable(draft.summary_template, name, start, end);
+      onChange({ ...draft, summary_template: next.value });
+      if (typeof requestAnimationFrame === "function") {
+        requestAnimationFrame(() => {
+          summaryRef.current?.focus();
+          summaryRef.current?.setSelectionRange(next.caret, next.caret);
+        });
+      }
+    }
+  };
+
+  return (
+    <div className="flex flex-col gap-5">
+      <Field data-invalid={Boolean(errors.base_url)}>
+        <FieldLabel htmlFor="frigate-base-url">{t("sources.frigateUrl")}</FieldLabel>
+        <div className="flex gap-2">
+          <Input
+            id="frigate-base-url"
+            type="url"
+            inputMode="url"
+            placeholder="https://nvr.example.com"
+            autoComplete="off"
+            spellCheck={false}
+            value={draft.base_url}
+            aria-invalid={Boolean(errors.base_url)}
+            className="bg-card"
+            onChange={(e) => {
+              const base_url = e.target.value;
+              onChange({ ...draft, base_url });
+              discoveryScanIdRef.current += 1;
+              dispatch({ type: "baseUrlEdited" });
+            }}
+          />
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            className="h-9 shrink-0"
+            disabled={!canDiscover}
+            aria-busy={discoveryState.discovering}
+            onClick={runDiscover}
+          >
+            {discoveryState.discovering ? (
+              <Loader2Icon className="size-4 animate-spin" aria-hidden="true" />
+            ) : (
+              <RefreshCwIcon className="size-4" aria-hidden="true" />
+            )}
+            {t("sources.frigateDiscover")}
+          </Button>
+        </div>
+        {err(errors.base_url) ? <FieldError>{err(errors.base_url)}</FieldError> : <FieldDescription>{t("sources.frigateUrlDesc")}</FieldDescription>}
+      </Field>
+      {discoveryState.error && (
+        <Alert variant="destructive">
+          <AlertTitle>{t("sources.frigateDiscoverFailed")}</AlertTitle>
+          <AlertDescription>{discoveryState.error}</AlertDescription>
+        </Alert>
+      )}
+      {discovery && <FrigateDiscoverySummary result={discovery} />}
+      <TextField
+        id="frigate-go2rtc-url"
+        label={t("sources.go2rtcUrl")}
+        type="url"
+        inputMode="url"
+        placeholder="https://nvr.example.com:1984"
+        value={draft.go2rtc_url}
+        onChange={(go2rtc_url) => onChange({ ...draft, go2rtc_url })}
+        error={err(errors.go2rtc_url)}
+        description={t("sources.go2rtcUrlDesc")}
+      />
+      <FrigateMqttFields
+        draft={draft}
+        onChange={onChange}
+        brokerError={err(errors.mqtt_broker)}
+        prefixError={err(errors.mqtt_topic_prefix)}
+        discover={discoverMqtt}
+        initialState={mqttInitialState}
+        extraPrefixes={extraPrefixes}
+      />
+      <div className="grid gap-5 sm:grid-cols-2">
+        <TextField
+          id="frigate-correlation-scope"
+          label={t("sources.correlationScope")}
+          placeholder="camera"
+          value={draft.correlation_scope}
+          onChange={(correlation_scope) => onChange({ ...draft, correlation_scope })}
+          error={err(errors.correlation_scope)}
+          description={t("sources.correlationScopeDesc")}
+        />
+        <Field data-invalid={Boolean(errors.min_score)}>
+          <FieldLabel htmlFor="frigate-min-score">{t("sources.minScore")}</FieldLabel>
+          <Input
+            id="frigate-min-score"
+            type="number"
+            inputMode="decimal"
+            min={0}
+            max={1}
+            step={0.01}
+            className="bg-card tabular-nums"
+            aria-invalid={Boolean(errors.min_score)}
+            value={Number.isFinite(draft.min_score) ? draft.min_score : ""}
+            onChange={(e) => onChange({ ...draft, min_score: e.target.value === "" ? Number.NaN : Number(e.target.value) })}
+          />
+          {err(errors.min_score) ? <FieldError>{err(errors.min_score)}</FieldError> : <FieldDescription>{t("sources.minScoreDesc")}</FieldDescription>}
+        </Field>
+      </div>
+      <TagListField
+        id="frigate-tracked-labels"
+        label={t("sources.trackedLabels")}
+        description={t("sources.trackedLabelsDesc")}
+        values={draft.tracked_labels}
+        onChange={(tracked_labels) => onChange({ ...draft, tracked_labels })}
+        placeholder="person"
+        suggestions={discovery?.tracked_labels}
+      />
+      <TagListField
+        id="frigate-required-zones"
+        label={t("sources.requiredZones")}
+        description={t("sources.requiredZonesDesc")}
+        values={draft.required_zones}
+        onChange={(required_zones) => onChange({ ...draft, required_zones })}
+        placeholder="alert"
+        suggestions={discovery?.zones}
+      />
+      <TagListField
+        id="frigate-known-sub-labels"
+        label={t("sources.knownSubLabels")}
+        description={t("sources.knownSubLabelsDesc")}
+        values={draft.known_sub_labels}
+        onChange={(known_sub_labels) => onChange({ ...draft, known_sub_labels })}
+        placeholder={t("sources.knownSubLabelsPlaceholder")}
+        suggestions={discovery?.sub_labels}
+      />
+      <TagListField
+        id="frigate-disarmed-profiles"
+        label={t("sources.disarmedProfiles")}
+        description={t("sources.disarmedProfilesDesc")}
+        values={draft.disarmed_profiles}
+        onChange={(disarmed_profiles) => onChange({ ...draft, disarmed_profiles })}
+        placeholder="disarmed"
+        suggestions={discovery?.profiles}
+      />
+      <div className="flex flex-col gap-4 rounded-lg border bg-muted/25 p-4">
+        <div className="flex flex-col gap-1">
+          <h3 className="text-sm font-medium">{t("sources.messageTemplatesTitle")}</h3>
+          <p className="text-sm text-muted-foreground">{t("sources.messageTemplatesDesc")}</p>
+        </div>
+        <Field>
+          <FieldLabel htmlFor="frigate-title-template">{t("sources.messageTitleLabel")}</FieldLabel>
+          <Input
+            ref={titleRef}
+            id="frigate-title-template"
+            value={draft.title_template}
+            placeholder={t("sources.messageTitlePlaceholder")}
+            className="bg-card font-mono text-[0.8125rem]"
+            spellCheck={false}
+            onFocus={() => {
+              activeTemplateField.current = "title";
+            }}
+            onChange={(e) => onChange({ ...draft, title_template: e.target.value })}
+          />
+        </Field>
+        <Field>
+          <FieldLabel htmlFor="frigate-summary-template">{t("sources.messageSummaryLabel")}</FieldLabel>
+          <Textarea
+            ref={summaryRef}
+            id="frigate-summary-template"
+            rows={2}
+            value={draft.summary_template}
+            placeholder={t("sources.messageSummaryPlaceholder")}
+            className="bg-card font-mono text-[0.8125rem]"
+            spellCheck={false}
+            onFocus={() => {
+              activeTemplateField.current = "summary";
+            }}
+            onChange={(e) => onChange({ ...draft, summary_template: e.target.value })}
+          />
+        </Field>
+        <div className="flex flex-wrap gap-1.5">
+          {FRIGATE_TEMPLATE_VARIABLES.map((name) => (
+            <Button
+              key={name}
+              type="button"
+              variant="secondary"
+              size="xs"
+              className="font-mono font-normal"
+              onClick={() => insertVariable(name)}
+            >
+              {`{{${name}}}`}
+            </Button>
+          ))}
+        </div>
+        <FieldDescription>{t("sources.messageVariablesHint")}</FieldDescription>
+        <div className="flex flex-col gap-2 border-t pt-3.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <p className="text-xs font-medium text-muted-foreground">{t("sources.messagePreviewTitle")}</p>
+            <span className="text-[11px] text-muted-foreground">{t("sources.messagePreviewCaption")}</span>
+          </div>
+          <div className="flex flex-col gap-1 rounded-lg border bg-card p-3.5 shadow-xs">
+            {previewTitle || previewSummary ? (
+              <>
+                <p className="text-sm font-semibold">
+                  {previewTitle || <span className="font-normal text-muted-foreground">{t("sources.messagePreviewEmpty")}</span>}
+                </p>
+                <p className="text-sm text-muted-foreground">{previewSummary || t("sources.messagePreviewEmpty")}</p>
+              </>
+            ) : (
+              <p className="text-sm text-muted-foreground">{t("sources.messagePreviewEmpty")}</p>
+            )}
+          </div>
+        </div>
+      </div>
+      <SwitchField
+        id="frigate-require-armed"
+        label={t("sources.requireAlarmArmed")}
+        description={t("sources.requireAlarmArmedDesc")}
+        checked={draft.require_alarm_armed}
+        onChange={(require_alarm_armed) => onChange({ ...draft, require_alarm_armed })}
+      />
+      <Field data-invalid={Boolean(errors.alarm_cache_max_stale_ms)}>
+        <FieldLabel htmlFor="frigate-alarm-cache-stale">{t("sources.alarmCacheStale")}</FieldLabel>
+        <DurationInput
+          id="frigate-alarm-cache-stale"
+          seconds={Number.isFinite(staleSeconds) ? Math.max(0, staleSeconds) : 0}
+          onChange={(seconds) => onChange({ ...draft, alarm_cache_max_stale_ms: Math.max(0, seconds) * 1000 })}
+        />
+        {err(errors.alarm_cache_max_stale_ms) ? (
+          <FieldError>{err(errors.alarm_cache_max_stale_ms)}</FieldError>
+        ) : (
+          <FieldDescription>{t("sources.alarmCacheStaleDesc")}</FieldDescription>
+        )}
+      </Field>
+      <WebhookBox title={t("sources.frigateWebhookTitle")} url={webhookUrl} copyLabel={t("sources.copyWebhookUrl")} />
+    </div>
+  );
+}
+
 /** Structured fields for each source schema. Exported so tests can assert there is no raw JSON editor. */
 export function SourceConfigFields({
   draft,
@@ -620,6 +1087,8 @@ export function SourceConfigFields({
   errors = {},
   discoverMqtt,
   mqttInitialState,
+  discoverFrigate,
+  frigateDiscoveryInitialState,
 }: {
   draft: SourceConfigDraft;
   onChange: (draft: SourceConfigDraft) => void;
@@ -627,6 +1096,8 @@ export function SourceConfigFields({
   errors?: SourceConfigIssues;
   discoverMqtt?: (input: FrigateMqttDiscoverInput) => Promise<MqttDiscoverResult>;
   mqttInitialState?: Partial<FrigateMqttState>;
+  discoverFrigate?: (input: FrigateDiscoverInput) => Promise<FrigateDiscoverResult>;
+  frigateDiscoveryInitialState?: Partial<FrigateDiscoveryState>;
 }) {
   const { t } = useI18n();
   const origin = webhookBaseUrl.replace(/\/+$/, "");
@@ -681,122 +1152,17 @@ export function SourceConfigFields({
   }
 
   if (draft.kind === "frigate") {
-    const webhookUrl = `${origin}/webhooks/frigate`;
-    const staleSeconds = Math.round(draft.alarm_cache_max_stale_ms / 1000);
     return (
-      <div className="flex flex-col gap-5">
-        <div className="grid gap-5 sm:grid-cols-2">
-          <TextField
-            id="frigate-base-url"
-            label={t("sources.frigateUrl")}
-            type="url"
-            inputMode="url"
-            placeholder="https://nvr.example.com"
-            value={draft.base_url}
-            onChange={(base_url) => onChange({ ...draft, base_url })}
-            error={err(errors.base_url)}
-          />
-          <TextField
-            id="frigate-go2rtc-url"
-            label={t("sources.go2rtcUrl")}
-            type="url"
-            inputMode="url"
-            placeholder="https://nvr.example.com:1984"
-            value={draft.go2rtc_url}
-            onChange={(go2rtc_url) => onChange({ ...draft, go2rtc_url })}
-            error={err(errors.go2rtc_url)}
-            description={t("sources.go2rtcUrlDesc")}
-          />
-        </div>
-        <FrigateMqttFields
-          draft={draft}
-          onChange={onChange}
-          brokerError={err(errors.mqtt_broker)}
-          prefixError={err(errors.mqtt_topic_prefix)}
-          discover={discoverMqtt}
-          initialState={mqttInitialState}
-        />
-        <div className="grid gap-5 sm:grid-cols-2">
-          <TextField
-            id="frigate-correlation-scope"
-            label={t("sources.correlationScope")}
-            placeholder="camera"
-            value={draft.correlation_scope}
-            onChange={(correlation_scope) => onChange({ ...draft, correlation_scope })}
-            error={err(errors.correlation_scope)}
-            description={t("sources.correlationScopeDesc")}
-          />
-          <Field data-invalid={Boolean(errors.min_score)}>
-            <FieldLabel htmlFor="frigate-min-score">{t("sources.minScore")}</FieldLabel>
-            <Input
-              id="frigate-min-score"
-              type="number"
-              inputMode="decimal"
-              min={0}
-              max={1}
-              step={0.01}
-              className="bg-card tabular-nums"
-              aria-invalid={Boolean(errors.min_score)}
-              value={Number.isFinite(draft.min_score) ? draft.min_score : ""}
-              onChange={(e) => onChange({ ...draft, min_score: e.target.value === "" ? Number.NaN : Number(e.target.value) })}
-            />
-            {err(errors.min_score) ? <FieldError>{err(errors.min_score)}</FieldError> : <FieldDescription>{t("sources.minScoreDesc")}</FieldDescription>}
-          </Field>
-        </div>
-        <TagListField
-          id="frigate-tracked-labels"
-          label={t("sources.trackedLabels")}
-          description={t("sources.trackedLabelsDesc")}
-          values={draft.tracked_labels}
-          onChange={(tracked_labels) => onChange({ ...draft, tracked_labels })}
-          placeholder="person"
-        />
-        <TagListField
-          id="frigate-required-zones"
-          label={t("sources.requiredZones")}
-          description={t("sources.requiredZonesDesc")}
-          values={draft.required_zones}
-          onChange={(required_zones) => onChange({ ...draft, required_zones })}
-          placeholder="alert"
-        />
-        <TagListField
-          id="frigate-known-sub-labels"
-          label={t("sources.knownSubLabels")}
-          description={t("sources.knownSubLabelsDesc")}
-          values={draft.known_sub_labels}
-          onChange={(known_sub_labels) => onChange({ ...draft, known_sub_labels })}
-          placeholder={t("sources.knownSubLabelsPlaceholder")}
-        />
-        <TagListField
-          id="frigate-disarmed-profiles"
-          label={t("sources.disarmedProfiles")}
-          description={t("sources.disarmedProfilesDesc")}
-          values={draft.disarmed_profiles}
-          onChange={(disarmed_profiles) => onChange({ ...draft, disarmed_profiles })}
-          placeholder="disarmed"
-        />
-        <SwitchField
-          id="frigate-require-armed"
-          label={t("sources.requireAlarmArmed")}
-          description={t("sources.requireAlarmArmedDesc")}
-          checked={draft.require_alarm_armed}
-          onChange={(require_alarm_armed) => onChange({ ...draft, require_alarm_armed })}
-        />
-        <Field data-invalid={Boolean(errors.alarm_cache_max_stale_ms)}>
-          <FieldLabel htmlFor="frigate-alarm-cache-stale">{t("sources.alarmCacheStale")}</FieldLabel>
-          <DurationInput
-            id="frigate-alarm-cache-stale"
-            seconds={Number.isFinite(staleSeconds) ? Math.max(0, staleSeconds) : 0}
-            onChange={(seconds) => onChange({ ...draft, alarm_cache_max_stale_ms: Math.max(0, seconds) * 1000 })}
-          />
-          {err(errors.alarm_cache_max_stale_ms) ? (
-            <FieldError>{err(errors.alarm_cache_max_stale_ms)}</FieldError>
-          ) : (
-            <FieldDescription>{t("sources.alarmCacheStaleDesc")}</FieldDescription>
-          )}
-        </Field>
-        <WebhookBox title={t("sources.frigateWebhookTitle")} url={webhookUrl} copyLabel={t("sources.copyWebhookUrl")} />
-      </div>
+      <FrigateConfigFields
+        draft={draft}
+        onChange={onChange}
+        webhookBaseUrl={webhookBaseUrl}
+        errors={errors}
+        discoverMqtt={discoverMqtt}
+        mqttInitialState={mqttInitialState}
+        discoverFrigate={discoverFrigate}
+        discoveryInitialState={frigateDiscoveryInitialState}
+      />
     );
   }
 
@@ -909,6 +1275,7 @@ function SourceSheet({ initial, existing, onClose }: { initial: SourceConfig; ex
   const typeError = typeMissing ? t("sources.typeRequired") : duplicate ? t("sources.existsError") : undefined;
   const issues = sourceConfigIssues(draft);
   const discoverMqtt = useFrigateMqttDiscovery();
+  const discoverFrigate = useDiscoverFrigate();
 
   const save = useCommand(saveSource, {
     success: () => t("sources.savedToast"),
@@ -1045,6 +1412,7 @@ function SourceSheet({ initial, existing, onClose }: { initial: SourceConfig; ex
           webhookBaseUrl={origin}
           errors={submitted ? issues : {}}
           discoverMqtt={(input) => discoverMqtt.mutateAsync(input)}
+          discoverFrigate={(input) => discoverFrigate.mutateAsync(input)}
         />
       </FieldGroup>
     </EditSheet>

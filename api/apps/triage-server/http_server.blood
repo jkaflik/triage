@@ -89,6 +89,11 @@ priv const R_DESTINATIONS_UPDATE: u32 = 116u32
 priv const R_DESTINATIONS_DELETE: u32 = 117u32
 priv const R_DESTINATIONS_TEST: u32 = 118u32
 priv const R_FRIGATE_MQTT_DISCOVER: u32 = 119u32
+priv const R_FRIGATE_DISCOVER: u32 = 120u32
+priv const R_FRIGATE_CAMERAS: u32 = 121u32
+priv const R_FRIGATE_EVENT_SNAPSHOT: u32 = 122u32
+priv const R_OPS_FRIGATE_DISCOVER: u32 = 123u32
+priv const R_OPS_FRIGATE_CAMERAS: u32 = 124u32
 
 priv fn json_response(status: u16, body: str, cors_origin: str = "") -> http.Response {
     let r = http.Response.text(status, body.clone())
@@ -279,6 +284,18 @@ pub fn register_triage_routes(mut b: http.RouterBuilder) fails { http.RouteConfl
     b.add(.Get, "/api/auth/me", R_AUTH_ME)?
     b.add(.Post, "/api/auth/oidc/exchange", R_AUTH_OIDC_EXCHANGE)?
     b.add(.Post, "/api/auth/oidc/refresh", R_AUTH_OIDC_REFRESH)?
+    b.add_with_plan(
+        .Post,
+        "/api/ops/sources_frigate_discover",
+        R_OPS_FRIGATE_DISCOVER,
+        http.BodyPlan.Worker { max_bytes: .Some(8192u64) },
+    )?
+    b.add_with_plan(
+        .Post,
+        "/api/ops/sources_frigate_cameras",
+        R_OPS_FRIGATE_CAMERAS,
+        http.BodyPlan.Worker { max_bytes: .Some(256u64) },
+    )?
     b.add(.Post, "/api/ops/{operation_id}", R_GENERIC_OP)?
     b.add(.Get, "/api/profile", R_PROFILE_GET)?
     b.add(.Put, "/api/profile", R_PROFILE_UPDATE)?
@@ -328,6 +345,12 @@ pub fn register_triage_routes(mut b: http.RouterBuilder) fails { http.RouteConfl
         R_FRIGATE_MQTT_DISCOVER,
         http.BodyPlan.Worker { max_bytes: .Some(8192u64) },
     )?
+    b.add_with_plan(
+        .Post,
+        "/api/sources/frigate/discover",
+        R_FRIGATE_DISCOVER,
+        http.BodyPlan.Worker { max_bytes: .Some(8192u64) },
+    )?
     b.add(.Get, "/api/sources/{type}/{id}/config", R_SOURCES_CFG_GET)?
     b.add(.Put, "/api/sources/{type}/{id}/config", R_SOURCES_CFG_PUT)?
     b.add(.Delete, "/api/sources/{type}/{id}/config", R_SOURCES_CFG_DELETE)?
@@ -356,9 +379,26 @@ pub fn register_triage_routes(mut b: http.RouterBuilder) fails { http.RouteConfl
     b.add(.Post, "/webhooks/frigate", R_WH_FRIGATE)?
     b.add(.Post, "/webhooks/sms-inbound", R_WH_SMS_INBOUND)?
     b.add(.Post, "/webhooks/mqtt-frame", R_WH_MQTT_FRAME)?
+    b.add_with_plan(
+        .Get,
+        "/sources/frigate/cameras",
+        R_FRIGATE_CAMERAS,
+        http.BodyPlan.Worker { max_bytes: .Some(0u64) },
+    )?
     b.add(.Get, "/sources/frigate/cameras/{camera}/info", R_FRIGATE_CAM_INFO)?
-    b.add(.Get, "/sources/frigate/cameras/{camera}/snapshot.jpg", R_FRIGATE_CAM_SNAPSHOT)?
+    b.add_with_plan(
+        .Get,
+        "/sources/frigate/cameras/{camera}/snapshot.jpg",
+        R_FRIGATE_CAM_SNAPSHOT,
+        http.BodyPlan.Worker { max_bytes: .Some(0u64) },
+    )?
     b.add(.Get, "/sources/frigate/cameras/{camera}/stream", R_FRIGATE_CAM_STREAM)?
+    b.add_with_plan(
+        .Get,
+        "/sources/frigate/events/{event_id}/snapshot.jpg",
+        R_FRIGATE_EVENT_SNAPSHOT,
+        http.BodyPlan.Worker { max_bytes: .Some(0u64) },
+    )?
 
     b.add(.Options, "/sources/*rest", R_OPTIONS_SOURCES)?
     b.add(.Options, "/events", R_OPTIONS_EVENTS)?
@@ -457,16 +497,130 @@ pub fn handle_frigate_mqtt_discover_body(
     execute_frigate_mqtt_discover_body(body, cors, allowed_hosts)
 }
 
-/// Bounded off-reactor worker handler for blocking network probe routes (`BodyPlan.Worker`).
-/// Authentication and `ConfigWrite` authorization are enforced up front in `TriageExchange.check_head`,
-/// and `http.WorkerPool` (`workers: 1, max_in_flight: 1`) enforces bounded single-flight concurrency.
+pub fn execute_frigate_discover_body(
+    body: str,
+    cors: str,
+    allowed_hosts: [str],
+) -> http.Outcome needs { http.Client } {
+    let input = try { std.json.decode<FrigateDiscoverInput>(body)? } catch {
+        std.json.Bad { .. } => return .Reply(
+            json_response(400u16, "{\"error\":\"invalid_input\",\"message\":\"Invalid JSON for Frigate API discovery\"}", cors)
+                .with_header("Cache-Control", "no-store")
+        ),
+    }
+    let result = discover_frigate_metadata(input, allowed_hosts)
+    let status: u16 = if !result.ok
+        && (result.error.starts_with("Invalid Frigate base URL")
+            || result.error.starts_with("Frigate host is not allowed"))
+    {
+        400u16
+    } else {
+        200u16
+    }
+    .Reply(
+        json_response(status, std.json.encode(result), cors)
+            .with_header("Cache-Control", "no-store")
+    )
+}
+
+priv fn is_allowed_media_content_type(ct: str) -> bool {
+    let lower = std.text.ascii_lower_str(ct.trim())
+    lower.starts_with("multipart/x-mixed-replace") || lower.starts_with("image/")
+}
+
+priv fn execute_frigate_cameras_worker(cors: str) -> http.Outcome needs { http.Client, FrigateMediaState, std.sys.Clock } {
+    let snap = FrigateMediaState.snapshot()
+    if !snap.enabled {
+        return .Reply(json_response(403u16, "{\"error\":\"source_disabled\",\"message\":\"Frigate source is disabled\"}", cors))
+    }
+    let .Some(base) = validate_frigate_base_url(snap.config.base_url, snap.allowed_hosts) else {
+        return .Reply(
+            json_response(200u16, std.json.encode(FrigateCamerasResponse { cameras: [] }), cors)
+                .with_header("Cache-Control", "no-store")
+        )
+    }
+    let now_ms = current_wall_ms()
+    if FrigateMediaState.cached_cameras(base, now_ms) is .Some(cached) {
+        return .Reply(
+            json_response(200u16, std.json.encode(FrigateCamerasResponse { cameras: cached }), cors)
+                .with_header("Cache-Control", "no-store")
+        )
+    }
+    let cameras = fetch_frigate_camera_ids(snap.config, snap.allowed_hosts)
+    FrigateMediaState.put_cached_cameras(base, cameras, now_ms)
+    .Reply(
+        json_response(200u16, std.json.encode(FrigateCamerasResponse { cameras }), cors)
+            .with_header("Cache-Control", "no-store")
+    )
+}
+
+priv fn execute_frigate_snapshot_worker(
+    route_id: u32,
+    param0: str,
+    cors: str,
+) -> http.Outcome needs { http.Client, FrigateMediaState } {
+    let snap = FrigateMediaState.snapshot()
+    if !snap.enabled {
+        return .Reply(json_response(403u16, "{\"error\":\"source_disabled\",\"message\":\"Frigate source is disabled\"}", cors))
+    }
+    let upstream_url = if route_id == R_FRIGATE_EVENT_SNAPSHOT {
+        if !is_safe_event_id(param0) {
+            return .Reply(json_response(400u16, "{\"error\":\"invalid_event\",\"message\":\"Invalid Frigate event identifier\"}", cors))
+        }
+        let .Some(u) = build_frigate_event_snapshot_upstream_url(snap.config, param0, snap.allowed_hosts) else {
+            return .Reply(json_response(503u16, "{\"error\":\"media_unconfigured\",\"message\":\"Frigate upstream URL not configured\"}", cors))
+        }
+        u
+    } else {
+        if !is_safe_camera_id(param0) {
+            return .Reply(json_response(400u16, "{\"error\":\"invalid_camera\",\"message\":\"Invalid camera identifier\"}", cors))
+        }
+        let .Some(u) = build_frigate_snapshot_upstream_url(snap.config, param0, snap.allowed_hosts) else {
+            return .Reply(json_response(503u16, "{\"error\":\"media_unconfigured\",\"message\":\"Camera upstream URL not configured\"}", cors))
+        }
+        u
+    }
+    let .Some((media_bytes, content_type)) = fetch_camera_media(upstream_url) else {
+        let (st, msg): (u16, str) = if route_id == R_FRIGATE_EVENT_SNAPSHOT {
+            (404u16, "Event snapshot not available")
+        } else {
+            (502u16, "Failed fetching local camera media")
+        }
+        return .Reply(json_response(st, "{\"error\":\"media_unavailable\",\"message\":\"${msg}\"}", cors))
+    }
+    if !is_allowed_media_content_type(content_type) {
+        return .Reply(json_response(502u16, "{\"error\":\"media_unavailable\",\"message\":\"Upstream returned unsupported media type\"}", cors))
+    }
+    let base_resp = http.Response.bytes(200u16, media_bytes)
+        .with_content_type(content_type)
+        .with_header("Cache-Control", "no-store")
+        .with_header("X-Content-Type-Options", "nosniff")
+    if !cors.trim().is_empty() {
+        return .Reply(base_resp.with_header("Access-Control-Allow-Origin", cors.trim()))
+    }
+    .Reply(base_resp)
+}
+
+/// Bounded off-reactor worker handler for blocking network probe and snapshot routes (`BodyPlan.Worker`).
+/// Authentication and RBAC scope authorization are enforced up front in `TriageExchange.check_head`.
 pub layer TriageDiscoveryWorker(
     cors: str,
-    allowed_hosts: Vec<str>,
-): http.WorkerHandler needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } {
+    mqtt_allowed_hosts: Vec<str>,
+    frigate_allowed_hosts: Vec<str>,
+): http.WorkerHandler needs { http.Client, FrigateMediaState, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } {
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         if meta.route_id == R_FRIGATE_MQTT_DISCOVER {
-            return execute_frigate_mqtt_discover_body(req_body_str(req), cors, allowed_hosts)
+            return execute_frigate_mqtt_discover_body(req_body_str(req), cors, mqtt_allowed_hosts)
+        }
+        if meta.route_id == R_FRIGATE_DISCOVER || meta.route_id == R_OPS_FRIGATE_DISCOVER {
+            return execute_frigate_discover_body(req_body_str(req), cors, frigate_allowed_hosts)
+        }
+        if meta.route_id == R_FRIGATE_CAMERAS || meta.route_id == R_OPS_FRIGATE_CAMERAS {
+            return execute_frigate_cameras_worker(cors)
+        }
+        if meta.route_id == R_FRIGATE_CAM_SNAPSHOT || meta.route_id == R_FRIGATE_EVENT_SNAPSHOT {
+            let p0 = req.param(0u64) ?? ""
+            return execute_frigate_snapshot_worker(meta.route_id, p0, cors)
         }
         .Reply(json_response(404u16, "{\"error\":\"not_found\",\"message\":\"Route not found\"}", cors))
     }
@@ -478,7 +632,14 @@ pub layer TriageExchange(runtime: view std.sync.Mutex<Runtime>): http.Exchange n
     }
 
     fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
-        if meta.route_id == R_FRIGATE_MQTT_DISCOVER {
+        let is_worker_config = meta.route_id == R_FRIGATE_MQTT_DISCOVER
+            || meta.route_id == R_FRIGATE_DISCOVER
+            || meta.route_id == R_OPS_FRIGATE_DISCOVER
+        let is_worker_media = meta.route_id == R_FRIGATE_CAMERAS
+            || meta.route_id == R_OPS_FRIGATE_CAMERAS
+            || meta.route_id == R_FRIGATE_CAM_SNAPSHOT
+            || meta.route_id == R_FRIGATE_EVENT_SNAPSHOT
+        if is_worker_config || is_worker_media {
             let now_ms = current_wall_ms()
             let cors = runtime.with { mut rt => rt.config.auth.cors_allowed_origin.clone() }
             let principal = try { auth_request_with_runtime(runtime, req, now_ms)? } catch {
@@ -491,14 +652,82 @@ pub layer TriageExchange(runtime: view std.sync.Mutex<Runtime>): http.Exchange n
                         .with_header("Cache-Control", "no-store")
                 ),
             }
-            if !principal.has_scope(.ConfigWrite) {
+            if is_worker_config && !principal.has_scope(.ConfigWrite) {
                 return .Reply(
                     json_response(403u16, "{\"error\":\"forbidden\",\"message\":\"Missing config:write scope\"}", cors)
                         .with_header("Cache-Control", "no-store")
                 )
             }
+            if is_worker_media && !principal.has_scope(.IncidentsRead) {
+                return .Reply(
+                    json_response(403u16, "{\"error\":\"forbidden\",\"message\":\"Missing incidents:read scope\"}", cors)
+                        .with_header("Cache-Control", "no-store")
+                )
+            }
         }
         .Proceed
+    }
+
+    fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) {
+        if meta.route_id == R_FRIGATE_CAM_STREAM {
+            let (cors, is_piped) = runtime.with { mut rt =>
+                let c = rt.config.auth.cors_allowed_origin.clone()
+                let p = rt.piped_conns.contains(meta.conn_id)
+                if p {
+                    rt.piped_conns.remove(meta.conn_id)
+                }
+                (c, p)
+            }
+            if !is_piped {
+                // Local Triage reply (401/403/400/503 or non-pipe test fallback): preserve genuine status.
+                let _ = try { head.headers.set("Cache-Control", "no-store")?; true } catch { http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => false }
+                let _ = try { head.headers.set("X-Accel-Buffering", "no")?; true } catch { http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => false }
+                let _ = try { head.headers.set("X-Content-Type-Options", "nosniff")?; true } catch { http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => false }
+                return
+            }
+
+            // H4: Piped upstream stream response — enforce strict header allowlist and status/content-type scrubbing.
+            // Never forward upstream 401/403 (which would sign out Triage clients), 3xx redirects, Set-Cookie,
+            // Location, WWW-Authenticate, or arbitrary non-media content types under the Triage origin.
+            let upstream_ct = head.headers.get("content-type") ?? ""
+            let valid_media = head.status == 200u16 && is_allowed_media_content_type(upstream_ct)
+            let clean = http.ClientHeaders.new()
+            if valid_media {
+                let _ = try { clean.set("Content-Type", upstream_ct)?; true } catch { http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => false }
+            } else {
+                head.status = 502u16
+                let _ = runtime.with { mut rt =>
+                    rt.blocked_pipe_conns.insert(meta.conn_id)
+                    true
+                }
+                let _ = try { clean.set("Content-Type", "application/json; charset=utf-8")?; true } catch { http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => false }
+            }
+            let _ = try { clean.set("Cache-Control", "no-store")?; true } catch { http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => false }
+            let _ = try { clean.set("X-Accel-Buffering", "no")?; true } catch { http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => false }
+            let _ = try { clean.set("X-Content-Type-Options", "nosniff")?; true } catch { http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => false }
+            if !cors.trim().is_empty() {
+                let _ = try { clean.set("Access-Control-Allow-Origin", cors.trim())?; true } catch { http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => false }
+            }
+            head.headers = clean
+        }
+    }
+
+    fn pipe_chunk(meta: http.RequestMeta, _flight: http.FlightId, chunk: [u8], done: bool, mut out: std.bytes.Bytes) -> http.PullStep {
+        let is_blocked = runtime.with { mut rt =>
+            let b = rt.blocked_pipe_conns.contains(meta.conn_id)
+            if b {
+                rt.blocked_pipe_conns.remove(meta.conn_id)
+            }
+            b
+        }
+        if is_blocked {
+            out.push_bytes(std.bytes.of_str("{\"error\":\"media_unavailable\",\"message\":\"Camera upstream returned an unsupported response\"}"))
+            return .Done
+        }
+        if chunk.len() > 0u64 {
+            out.push_bytes(chunk)
+        }
+        if done { .Done } else { .More }
     }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
@@ -809,6 +1038,69 @@ pub layer TriageExchange(runtime: view std.sync.Mutex<Runtime>): http.Exchange n
             return .Reply(json_response(200u16, std.json.encode(ep), cors))
         }
 
+        if meta.route_id == R_FRIGATE_DISCOVER || meta.route_id == R_OPS_FRIGATE_DISCOVER {
+            if !principal.has_scope(.ConfigWrite) {
+                return .Reply(
+                    json_response(403u16, "{\"error\":\"forbidden\",\"message\":\"Missing config:write scope\"}", cors)
+                        .with_header("Cache-Control", "no-store")
+                )
+            }
+            let allowed = runtime.with { mut rt => rt.config.frigate_allowed_hosts.clone() }
+            return execute_frigate_discover_body(req_body_str(req), cors, allowed)
+        }
+
+        if meta.route_id == R_FRIGATE_CAMERAS || meta.route_id == R_OPS_FRIGATE_CAMERAS {
+            if !principal.has_scope(.IncidentsRead) {
+                return .Reply(json_response(403u16, "{\"error\":\"forbidden\",\"message\":\"Missing incidents:read scope\"}", cors))
+            }
+            let (enabled, fcfg, allowed) = runtime.with { mut rt =>
+                let (en, cfg) = load_frigate_config(mut rt.store, "default")
+                (en, cfg, rt.config.frigate_allowed_hosts.clone())
+            }
+            if !enabled {
+                return .Reply(json_response(403u16, "{\"error\":\"source_disabled\",\"message\":\"Frigate source is disabled\"}", cors))
+            }
+            let cameras = fetch_frigate_camera_ids(fcfg, allowed)
+            return .Reply(
+                json_response(200u16, std.json.encode(FrigateCamerasResponse { cameras }), cors)
+                    .with_header("Cache-Control", "no-store")
+            )
+        }
+
+        if meta.route_id == R_FRIGATE_EVENT_SNAPSHOT {
+            if !principal.has_scope(.IncidentsRead) {
+                return .Reply(json_response(403u16, "{\"error\":\"forbidden\",\"message\":\"Missing incidents:read scope\"}", cors))
+            }
+            let event_id = req.param(0u64) ?? ""
+            if !is_safe_event_id(event_id) {
+                return .Reply(json_response(400u16, "{\"error\":\"invalid_event\",\"message\":\"Invalid Frigate event identifier\"}", cors))
+            }
+            let (enabled, fcfg, allowed) = runtime.with { mut rt =>
+                let (en, cfg) = load_frigate_config(mut rt.store, "default")
+                (en, cfg, rt.config.frigate_allowed_hosts.clone())
+            }
+            if !enabled {
+                return .Reply(json_response(403u16, "{\"error\":\"source_disabled\",\"message\":\"Frigate source is disabled\"}", cors))
+            }
+            let .Some(upstream_url) = build_frigate_event_snapshot_upstream_url(fcfg, event_id, allowed) else {
+                return .Reply(json_response(503u16, "{\"error\":\"media_unconfigured\",\"message\":\"Frigate upstream URL not configured\"}", cors))
+            }
+            let .Some((media_bytes, content_type)) = fetch_camera_media(upstream_url) else {
+                return .Reply(json_response(404u16, "{\"error\":\"media_unavailable\",\"message\":\"Event snapshot not available\"}", cors))
+            }
+            if !is_allowed_media_content_type(content_type) {
+                return .Reply(json_response(502u16, "{\"error\":\"media_unavailable\",\"message\":\"Upstream returned unsupported media type\"}", cors))
+            }
+            let base_resp = http.Response.bytes(200u16, media_bytes)
+                .with_content_type(content_type)
+                .with_header("Cache-Control", "no-store")
+                .with_header("X-Content-Type-Options", "nosniff")
+            if !cors.trim().is_empty() {
+                return .Reply(base_resp.with_header("Access-Control-Allow-Origin", cors.trim()))
+            }
+            return .Reply(base_resp)
+        }
+
         if meta.route_id == R_FRIGATE_CAM_SNAPSHOT || meta.route_id == R_FRIGATE_CAM_STREAM {
             if !principal.has_scope(.IncidentsRead) {
                 return .Reply(json_response(403u16, "{\"error\":\"forbidden\",\"message\":\"Missing incidents:read scope\"}", cors))
@@ -817,24 +1109,59 @@ pub layer TriageExchange(runtime: view std.sync.Mutex<Runtime>): http.Exchange n
             if !is_safe_camera_id(cam) {
                 return .Reply(json_response(400u16, "{\"error\":\"invalid_camera\",\"message\":\"Invalid camera identifier\"}", cors))
             }
-            let (enabled, fcfg) = runtime.with { mut rt => load_frigate_config(mut rt.store, "default") }
+            let (enabled, fcfg, use_pipe, allowed) = runtime.with { mut rt =>
+                let (en, cfg) = load_frigate_config(mut rt.store, "default")
+                (en, cfg, rt.config.enable_stream_pipe, rt.config.frigate_allowed_hosts.clone())
+            }
             if !enabled {
                 return .Reply(json_response(403u16, "{\"error\":\"source_disabled\",\"message\":\"Frigate source is disabled\"}", cors))
             }
-            let url_opt = if meta.route_id == R_FRIGATE_CAM_SNAPSHOT {
-                build_frigate_snapshot_upstream_url(fcfg, cam)
-            } else {
-                build_frigate_stream_upstream_url(fcfg, cam)
+            if meta.route_id == R_FRIGATE_CAM_STREAM {
+                let .Some(upstream_url) = build_frigate_stream_upstream_url(fcfg, cam, allowed) else {
+                    return .Reply(json_response(503u16, "{\"error\":\"media_unconfigured\",\"message\":\"Camera upstream URL not configured\"}", cors))
+                }
+                if use_pipe {
+                    let req_up = http.ClientRequest.get(upstream_url)
+                        .with_timeout(http.ClientTimeout {
+                            connect_ms: 5_000u64,
+                            headers_ms: 8_000u64,
+                            total_ms: 0u64,
+                            idle_ms: 15_000u64,
+                        })
+                    let _ = runtime.with { mut rt =>
+                        rt.piped_conns.insert(meta.conn_id)
+                        true
+                    }
+                    return .Pipe { upstream: req_up }
+                }
+                let .Some((media_bytes, content_type)) = fetch_camera_media(upstream_url) else {
+                    return .Reply(json_response(502u16, "{\"error\":\"media_unavailable\",\"message\":\"Failed fetching local camera media\"}", cors))
+                }
+                if !is_allowed_media_content_type(content_type) {
+                    return .Reply(json_response(502u16, "{\"error\":\"media_unavailable\",\"message\":\"Upstream returned unsupported media type\"}", cors))
+                }
+                let base_resp = http.Response.bytes(200u16, media_bytes)
+                    .with_content_type(content_type)
+                    .with_header("Cache-Control", "no-store")
+                    .with_header("X-Content-Type-Options", "nosniff")
+                if !cors.trim().is_empty() {
+                    return .Reply(base_resp.with_header("Access-Control-Allow-Origin", cors.trim()))
+                }
+                return .Reply(base_resp)
             }
-            let .Some(upstream_url) = url_opt else {
+            let .Some(upstream_url) = build_frigate_snapshot_upstream_url(fcfg, cam, allowed) else {
                 return .Reply(json_response(503u16, "{\"error\":\"media_unconfigured\",\"message\":\"Camera upstream URL not configured\"}", cors))
             }
             let .Some((media_bytes, content_type)) = fetch_camera_media(upstream_url) else {
                 return .Reply(json_response(502u16, "{\"error\":\"media_unavailable\",\"message\":\"Failed fetching local camera media\"}", cors))
             }
+            if !is_allowed_media_content_type(content_type) {
+                return .Reply(json_response(502u16, "{\"error\":\"media_unavailable\",\"message\":\"Upstream returned unsupported media type\"}", cors))
+            }
             let base_resp = http.Response.bytes(200u16, media_bytes)
                 .with_content_type(content_type)
                 .with_header("Cache-Control", "no-store")
+                .with_header("X-Content-Type-Options", "nosniff")
             if !cors.trim().is_empty() {
                 return .Reply(base_resp.with_header("Access-Control-Allow-Origin", cors.trim()))
             }
@@ -1039,6 +1366,11 @@ pub layer TriageExchange(runtime: view std.sync.Mutex<Runtime>): http.Exchange n
     }
 
     fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        let _ = runtime.with { mut rt =>
+            rt.piped_conns.remove(meta.conn_id)
+            rt.blocked_pipe_conns.remove(meta.conn_id)
+            true
+        }
         if meta.route_id == R_EVENTS {
             http.SseHub.unsubscribe_all(meta.conn_id)
         }
@@ -1116,19 +1448,20 @@ pub layer TriageTicker(
     mqtt_rx: view std.sync.Channel<MqttWorkerMsg>,
     mqtt_ack_tx: view std.sync.Channel<MqttAck>,
     mqtt_cfg_box: view std.sync.Mutex<MqttClientConfig>,
-): http.Ticker needs { http.SseHub, http.Client, std.sys.Fs, std.sys.Clock } {
+): http.Ticker needs { http.SseHub, http.Client, FrigateMediaState, std.sys.Fs, std.sys.Clock } {
     fn on_tick(_mono_ms: u64) -> http.TickAction {
         let now_ms = current_wall_ms()
         let inbound_mqtt: Vec<MqttWorkerMsg> = []
         let _ = std.sync.Channel.drain(mqtt_rx, mut inbound_mqtt)
-        let (events, send_keepalive, hb_info, acks_to_send, mqtt_update) = runtime.with { mut rt =>
+        let (events, send_keepalive, hb_info, acks_to_send, mqtt_update, media_update) = runtime.with { mut rt =>
             // Process pending config reloads FIRST so any broker/prefix change bumps `mqtt_config_gen`
             // and invalidates the previous session BEFORE queued frames are evaluated!
-            let mqtt_update: Option<MqttClientConfig> = if rt.mqtt_config_dirty {
+            let (mqtt_update, media_update): (Option<MqttClientConfig>, Option<(bool, FrigateAdapterConfig)>) = if rt.mqtt_config_dirty {
                 rt.mqtt_config_dirty = false
-                refresh_mqtt_runtime_config(mut rt, now_ms)
+                let f_state = load_frigate_config(mut rt.store, "default")
+                (refresh_mqtt_runtime_config(mut rt, now_ms), .Some(f_state))
             } else {
-                .None
+                (.None, .None)
             }
             for msg in inbound_mqtt {
                 handle_mqtt_worker_msg(mut rt, msg, now_ms)
@@ -1166,7 +1499,10 @@ pub layer TriageTicker(
             } else {
                 .None
             }
-            (rt.drain_sse(), should_keepalive, hb, acks_out, mqtt_update)
+            (rt.drain_sse(), should_keepalive, hb, acks_out, mqtt_update, media_update)
+        }
+        if media_update is .Some((f_en, f_cfg)) {
+            FrigateMediaState.update(f_en, f_cfg)
         }
         if mqtt_update is .Some(desired_mqtt) {
             let _ = mqtt_cfg_box.with { mut c =>

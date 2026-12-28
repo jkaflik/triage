@@ -10,6 +10,7 @@ pub struct OperationSpec {
     pub required_scope: Scope,
     pub is_command: bool,
     pub input_schema_json: str,
+    pub worker_only: bool = false,
 }
 
 @derive(Eq, Show, std.Json)
@@ -501,6 +502,26 @@ pub fn list_operations() -> Vec<OperationSpec> {
             input_schema_json: "{\"type\":\"object\",\"properties\":{}}",
         },
         OperationSpec {
+            operation_id: "sources_frigate_discover",
+            description: "Discover safe Frigate metadata (cameras, tracked labels, zones, sub-labels, profiles) from a Frigate HTTP API.",
+            http_method: "POST",
+            http_path: "/api/sources/frigate/discover",
+            required_scope: .ConfigWrite,
+            is_command: false,
+            input_schema_json: "{\"type\":\"object\",\"required\":[\"base_url\"],\"properties\":{\"base_url\":{\"type\":\"string\"}}}",
+            worker_only: true,
+        },
+        OperationSpec {
+            operation_id: "sources_frigate_cameras",
+            description: "List validated camera identifiers exposed by the configured Frigate source.",
+            http_method: "GET",
+            http_path: "/sources/frigate/cameras",
+            required_scope: .IncidentsRead,
+            is_command: false,
+            input_schema_json: "{\"type\":\"object\",\"properties\":{}}",
+            worker_only: true,
+        },
+        OperationSpec {
             operation_id: "sources_config_get",
             description: "Get configuration for a specific alert source.",
             http_method: "GET",
@@ -696,7 +717,7 @@ priv fn ok_json<T: std.Json>(status: u16, value: T) -> OperationResult {
 
 /// Validates a source configuration payload. Returns an empty string when valid,
 /// otherwise a client-facing validation error message.
-priv fn validate_source_config(source_type: str, source_id: str, config_json: str) -> str {
+priv fn validate_source_config(source_type: str, source_id: str, config_json: str, frigate_allowed_hosts: [str] = []) -> str {
     if !is_safe_slug(source_type) || !is_safe_slug(source_id) {
         return "source_type and source_id must match [a-z0-9_-] and be at most 64 characters"
     }
@@ -740,11 +761,21 @@ priv fn validate_source_config(source_type: str, source_id: str, config_json: st
         } catch {
             std.json.Bad { .. } => return "config_json is not a valid frigate configuration",
         }
-        if !cfg.base_url.trim().is_empty() && !is_valid_http_url(cfg.base_url, true) {
-            return "base_url must be a valid http:// or https:// URL without credentials or control characters"
+        if !cfg.base_url.trim().is_empty() {
+            let .Some(host) = extract_frigate_url_host(cfg.base_url) else {
+                return "base_url must be a valid http:// or https:// URL without credentials, query parameters, or control characters"
+            }
+            if !is_frigate_host_allowed(host, frigate_allowed_hosts) {
+                return "base_url host is not allowed by TRIAGE_FRIGATE_ALLOWED_HOSTS"
+            }
         }
-        if !cfg.go2rtc_url.trim().is_empty() && !is_valid_http_url(cfg.go2rtc_url, true) {
-            return "go2rtc_url must be a valid http:// or https:// URL without credentials or control characters"
+        if !cfg.go2rtc_url.trim().is_empty() {
+            let .Some(host) = extract_frigate_url_host(cfg.go2rtc_url) else {
+                return "go2rtc_url must be a valid http:// or https:// URL without credentials, query parameters, or control characters"
+            }
+            if !is_frigate_host_allowed(host, frigate_allowed_hosts) {
+                return "go2rtc_url host is not allowed by TRIAGE_FRIGATE_ALLOWED_HOSTS"
+            }
         }
         if !cfg.mqtt_broker.trim().is_empty() && parse_mqtt_broker_addr(cfg.mqtt_broker) is .None {
             return "mqtt_broker must be a valid host:port or mqtt://host:port address without credentials"
@@ -1446,6 +1477,12 @@ priv fn dispatch_op_inner(
             }
             (ok_json(200u16, healths), "")
         },
+        "sources_frigate_discover" | "sources_frigate_cameras" => {
+            // Never execute blocking Frigate HTTP probes synchronously under the runtime mutex;
+            // HTTP `/api/sources/frigate/discover`, `/sources/frigate/cameras`, and `/api/ops/sources_frigate_*`
+            // are routed directly through the bounded off-reactor `WorkerPool`.
+            (err_result(400u16, "worker_only_operation", "This Frigate network operation must be invoked via its dedicated off-reactor HTTP route"), "frigate:default")
+        },
         "sources_config_get" => {
             let input = try { std.json.decode<SourceKeyInput>(params_json)? } catch {
                 std.json.Bad { .. } => return (err_result(400u16, "invalid_input", "Invalid JSON for sources_config_get"), ""),
@@ -1459,7 +1496,7 @@ priv fn dispatch_op_inner(
             let input = try { std.json.decode<SourceConfigUpdateInput>(params_json)? } catch {
                 std.json.Bad { .. } => return (err_result(400u16, "invalid_input", "Invalid JSON for sources_config_update"), ""),
             }
-            let validation_err = validate_source_config(input.source_type, input.source_id, input.config_json)
+            let validation_err = validate_source_config(input.source_type, input.source_id, input.config_json, rt.config.frigate_allowed_hosts)
             if !validation_err.is_empty() {
                 return (err_result(400u16, "invalid_input", validation_err), "${input.source_type}:${input.source_id}")
             }

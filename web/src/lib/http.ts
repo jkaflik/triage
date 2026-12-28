@@ -17,10 +17,16 @@ export interface StreamHandlers {
   onDenied: (status: number) => void;
 }
 
+export interface RawRequestInit {
+  accept?: string;
+  signal?: AbortSignal;
+}
+
 /** Anything that can answer API requests: the real server over HTTP, or the in-browser demo. */
 export interface Transport {
   mode: "live" | "demo";
   send: (req: ApiRequest) => Promise<{ status: number; body: unknown }>;
+  fetchRaw?: (path: string, init?: RawRequestInit) => Promise<Response>;
   subscribe: (handlers: StreamHandlers) => () => void;
 }
 
@@ -97,6 +103,21 @@ export class HttpTransport implements Transport {
     }
   }
 
+  /**
+   * Fetches a proxied media asset directly. The bearer token always travels in the Authorization
+   * header, never in the URL, and no browser cache is shared between camera views.
+   */
+  async fetchRaw(path: string, init?: RawRequestInit): Promise<Response> {
+    const headers = await this.headers();
+    if (init?.accept) headers.Accept = init.accept;
+    return fetch(this.baseUrl + path, {
+      headers,
+      cache: "no-store",
+      redirect: "error",
+      signal: init?.signal,
+    });
+  }
+
   /** Reads `/events` with fetch because `EventSource` cannot send an Authorization header. */
   subscribe({ onEvent, onState, onDenied }: StreamHandlers) {
     const abort = new AbortController();
@@ -153,6 +174,14 @@ export class ApiClient {
     return this.transport.subscribe({ ...handlers, onDenied: this.onDenied });
   }
 
+  /** Fetches a local media proxy path with credentials attached in headers. */
+  async fetchRaw(path: string, init?: RawRequestInit): Promise<Response> {
+    if (!this.transport.fetchRaw) throw new ApiError(0, "unreachable", tStatic("http.unreachable"));
+    const res = await this.transport.fetchRaw(path, init);
+    if (res.status === 401) this.onDenied(401);
+    return res;
+  }
+
   async query<T>(path: string): Promise<T> {
     return this.unwrap<T>(await this.transport.send({ method: "GET", path }));
   }
@@ -160,6 +189,11 @@ export class ApiClient {
   /** Runs a read-only operation that takes its input as a POST body. */
   async read<T>(operationId: string, body: unknown): Promise<T> {
     return this.unwrap<T>(await this.transport.send({ method: "POST", path: `/api/ops/${operationId}`, body }));
+  }
+
+  /** Runs a one-shot read-only discovery probe with no idempotency key and no automatic retry. */
+  async probe<T>(path: string, body: unknown): Promise<T> {
+    return this.unwrap<T>(await this.transport.send({ method: "POST", path, body }));
   }
 
   /**

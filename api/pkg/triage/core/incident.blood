@@ -13,6 +13,7 @@ pub struct Incident {
     pub status: IncidentStatus,
     pub activity_state: ActivityState,
     pub requires_ack: bool = true,
+    pub auto_resolve_on_clear: bool = false,
     pub is_test: bool = false,
     pub dry_run: bool = false,
     pub time_scale: u32 = 1u32,
@@ -54,12 +55,15 @@ pub enum TransitionError {
 @derive(Copy, Eq, Show, std.Json)
 pub struct CorrelatorConfig {
     /// Window in milliseconds during which signals with the same correlation_key
-    /// attach to an active (non-terminal) incident.
+    /// attach to an active (non-terminal) incident. `<= 0` disables the window cap
+    /// for open incidents (used by stateful fingerprint sources such as Alertmanager).
     pub correlation_window_ms: i64 = 900_000,
     /// Optional grace delay before escalation begins (e.g. 60_000 ms for known-person/disarm window).
     pub grace_window_ms: i64 = 0,
     /// When true, CLEAR signals never auto-close a NEW incident.
     pub requires_ack: bool = true,
+    /// When true, CLEAR signals auto-resolve an already-acknowledged (`Acked`) incident.
+    pub auto_resolve_on_clear: bool = false,
 }
 
 /// Pure result of applying a signal or user command to an incident.
@@ -73,7 +77,125 @@ pub struct TransitionOutcome {
     pub cancel_notifications: bool = false,
 }
 
+priv fn parse_ascii_digits(s: str, start: u64, count: u64) -> Option<i64> {
+    if start + count > s.len() || count == 0u64 {
+        return .None
+    }
+    let acc: i64 = 0
+    for i in 0u64..count {
+        let b = s.byte(start + i)
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        acc = acc * 10 + (b - 48u8).to_i64()
+    }
+    .Some(acc)
+}
+
+/// Converts a proleptic Gregorian civil date to days since 1970-01-01 (Howard Hinnant algorithm).
+priv fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = if y >= 0 { y / 400 } else { (y - 399) / 400 }
+    let yoe = y - era * 400
+    let m_adj = if month > 2 { month - 3 } else { month + 9 }
+    let doy = (153 * m_adj + 2) / 5 + day - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146_097 + doe - 719_468
+}
+
+/// Parses an RFC 3339 timestamp (`YYYY-MM-DDTHH:MM:SS[.frac](Z|+HH:MM|-HH:MM)`) into UTC epoch nanoseconds.
+pub fn parse_rfc3339_ns(raw: str) -> Option<i64> {
+    let s = raw.trim()
+    if s.len() < 20u64 {
+        return .None
+    }
+    if s.byte(4u64) != 45u8 || s.byte(7u64) != 45u8 || s.byte(13u64) != 58u8 || s.byte(16u64) != 58u8 {
+        return .None
+    }
+    let sep = s.byte(10u64)
+    if sep != 84u8 && sep != 116u8 && sep != 32u8 {
+        return .None
+    }
+    let .Some(year) = parse_ascii_digits(s, 0u64, 4u64) else { return .None }
+    let .Some(month) = parse_ascii_digits(s, 5u64, 2u64) else { return .None }
+    let .Some(day) = parse_ascii_digits(s, 8u64, 2u64) else { return .None }
+    let .Some(hour) = parse_ascii_digits(s, 11u64, 2u64) else { return .None }
+    let .Some(minute) = parse_ascii_digits(s, 14u64, 2u64) else { return .None }
+    let .Some(sec) = parse_ascii_digits(s, 17u64, 2u64) else { return .None }
+    if month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || sec > 60 {
+        return .None
+    }
+
+    let pos: u64 = 19u64
+    let nanos: i64 = 0
+    if pos < s.len() && s.byte(pos) == 46u8 {
+        pos = pos + 1u64
+        let frac_digits: u64 = 0u64
+        let scale: i64 = 100_000_000
+        while pos < s.len() {
+            let b = s.byte(pos)
+            if b < 48u8 || b > 57u8 {
+                break
+            }
+            if scale > 0 {
+                nanos = nanos + (b - 48u8).to_i64() * scale
+                scale = scale / 10
+            }
+            frac_digits = frac_digits + 1u64
+            pos = pos + 1u64
+        }
+        if frac_digits == 0u64 {
+            return .None
+        }
+    }
+
+    if pos >= s.len() {
+        return .None
+    }
+    let tz_byte = s.byte(pos)
+    let offset_sec: i64 = if tz_byte == 90u8 || tz_byte == 122u8 {
+        if pos + 1u64 != s.len() {
+            return .None
+        }
+        0
+    } else if tz_byte == 43u8 || tz_byte == 45u8 {
+        if pos + 6u64 != s.len() || s.byte(pos + 3u64) != 58u8 {
+            return .None
+        }
+        let .Some(tz_h) = parse_ascii_digits(s, pos + 1u64, 2u64) else { return .None }
+        let .Some(tz_m) = parse_ascii_digits(s, pos + 4u64, 2u64) else { return .None }
+        if tz_h > 23 || tz_m > 59 {
+            return .None
+        }
+        let mag = tz_h * 3_600 + tz_m * 60
+        if tz_byte == 43u8 { mag } else { -mag }
+    } else {
+        return .None
+    }
+
+    let days = days_from_civil(year, month, day)
+    let utc_secs = days * 86_400 + hour * 3_600 + minute * 60 + sec - offset_sec
+    .Some(utc_secs * 1_000_000_000 + nanos)
+}
+
+/// Compares two RFC 3339 timestamps chronologically: `-1` if `a < b`, `0` if equal, `1` if `a > b`.
+/// Returns `.None` if either timestamp cannot be parsed.
+pub fn compare_rfc3339(a: str, b: str) -> Option<i32> {
+    let .Some(na) = parse_rfc3339_ns(a) else { return .None }
+    let .Some(nb) = parse_rfc3339_ns(b) else { return .None }
+    if na < nb {
+        .Some(-1)
+    } else if na > nb {
+        .Some(1)
+    } else {
+        .Some(0)
+    }
+}
+
 /// Returns true if an existing incident should correlate an incoming signal.
+///
+/// `CLEAR` signals always correlate to a matching open (non-terminal) incident regardless
+/// of how long the alert was firing, so long-lived alerts can always be resolved/quieted.
 pub fn should_correlate(existing: Incident, sig: Signal, now_ms: i64, config: CorrelatorConfig) -> bool {
     if existing.status.is_terminal() {
         return false
@@ -86,6 +208,42 @@ pub fn should_correlate(existing: Incident, sig: Signal, now_ms: i64, config: Co
     }
     if existing.is_test != sig.is_test {
         return false
+    }
+    // For stateful Alertmanager alerts, compare parsed RFC 3339 `startsAt` instants when available:
+    // - A `.Clear` only matches the exact same firing instant (`cmp == 0`).
+    // - A stale/older `.Trigger`/`.Update` (`cmp < 0`) correlates even when `existing` is Quiet so
+    //   `apply_signal` rejects it as `signal_ignored_stale_occurrence` instead of creating a duplicate!
+    // - A strictly newer `.Trigger`/`.Update` (`cmp > 0`) after `Quiet` returns `false` to open a fresh incident.
+    if existing.source_type == "alertmanager" {
+        if existing.attributes.lookup("alertmanager_starts_at") is .Some(prev_starts) {
+            if sig.attributes.lookup("alertmanager_starts_at") is .Some(next_starts) {
+                let ps = prev_starts.trim()
+                let ns = next_starts.trim()
+                if !ps.is_empty() && !ns.is_empty() {
+                    if compare_rfc3339(ns, ps) is .Some(cmp) {
+                        if sig.kind == .Clear {
+                            return cmp == 0
+                        }
+                        if cmp < 0 {
+                            return true
+                        }
+                        if cmp > 0 && existing.activity_state == .Quiet {
+                            return false
+                        }
+                    } else if ps != ns {
+                        if sig.kind == .Clear || existing.activity_state == .Quiet {
+                            return false
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if sig.kind == .Clear {
+        return true
+    }
+    if config.correlation_window_ms <= 0 {
+        return true
     }
     let elapsed = now_ms - existing.last_signal_at_ms
     elapsed >= 0 && elapsed <= config.correlation_window_ms
@@ -125,6 +283,15 @@ pub fn create_incident_from_signal(
         .AutoSuppressed => .Some(now_ms),
         _ => .None,
     }
+    let init_attrs = sig.attributes.clone()
+    if sig.source_type == "frigate" && sig.kind != .Clear {
+        if sig.attributes.lookup("frigate_event_id") is .Some(eid) {
+            let clean_eid = eid.trim()
+            if !clean_eid.is_empty() {
+                init_attrs.insert("active_frigate_events", clean_eid)
+            }
+        }
+    }
     Incident {
         id: id.clone(),
         source_type: sig.source_type.clone(),
@@ -136,13 +303,14 @@ pub fn create_incident_from_signal(
         status: initial_status,
         activity_state: initial_activity,
         requires_ack: config.requires_ack,
+        auto_resolve_on_clear: config.auto_resolve_on_clear,
         is_test: sig.is_test,
         dry_run,
         time_scale: scale,
         escalation_path_id: .None,
         routing_rule_id: .None,
         grace_until_ms: grace_until,
-        attributes: sig.attributes.clone(),
+        attributes: init_attrs,
         evidence_refs: sig.evidence_refs.clone(),
         signal_count: 1u64,
         created_at_ms: ts,
@@ -155,6 +323,25 @@ pub fn create_incident_from_signal(
     }
 }
 
+priv fn append_csv_unique(mut out: Vec<str>, raw: str) {
+    for part in raw.split(",") {
+        let item = part.trim()
+        if item.is_empty() {
+            continue
+        }
+        let exists = for cur in out {
+            if cur == item {
+                break true
+            }
+        } else {
+            false
+        }
+        if !exists {
+            out.push(item)
+        }
+    }
+}
+
 priv fn merge_attributes(base: Map<str, str>, incoming: Map<str, str>) -> Map<str, str> {
     let merged = base.clone()
     let keys = incoming.keys_view()
@@ -163,20 +350,60 @@ priv fn merge_attributes(base: Map<str, str>, incoming: Map<str, str>) -> Map<st
         let .Some(v) = incoming.lookup(k) else { continue }
         merged.insert(move k, move v)
     }
+
+    // Preserve multi-camera history across correlated detections (e.g. Frigate perimeter correlation).
+    let cams: Vec<str> = []
+    if base.lookup("cameras") is .Some(v) { append_csv_unique(mut cams, v) }
+    if base.lookup("camera") is .Some(v) { append_csv_unique(mut cams, v) }
+    if incoming.lookup("cameras") is .Some(v) { append_csv_unique(mut cams, v) }
+    if incoming.lookup("camera") is .Some(v) { append_csv_unique(mut cams, v) }
+    if !cams.is_empty() {
+        merged.insert("cameras", std.text.join(cams, ","))
+    }
+
+    // Preserve union of triggered zones across correlated detections.
+    if base.lookup("zones") is .Some(bz) {
+        if incoming.lookup("zones") is .Some(iz) {
+            let zones: Vec<str> = []
+            append_csv_unique(mut zones, bz)
+            append_csv_unique(mut zones, iz)
+            if !zones.is_empty() {
+                merged.insert("zones", std.text.join(zones, ","))
+            }
+        }
+    }
+
+    // Never overwrite a newer Alertmanager firing lifecycle timestamp with an older one.
+    if base.lookup("alertmanager_starts_at") is .Some(prev_s) {
+        if incoming.lookup("alertmanager_starts_at") is .Some(next_s) {
+            let ps = prev_s.trim()
+            let ns = next_s.trim()
+            if !ps.is_empty() && !ns.is_empty() {
+                if compare_rfc3339(ns, ps) == .Some(-1) {
+                    merged.insert("alertmanager_starts_at", ps)
+                }
+            }
+        }
+    }
+
     merged
 }
 
 priv fn merge_evidence(base: Vec<EvidenceRef>, incoming: Vec<EvidenceRef>) -> Vec<EvidenceRef> {
     let out = base.clone()
     for item in incoming {
-        let seen = for existing in out {
-            if existing.kind == item.kind && existing.id == item.id {
+        let updated = for i in 0..out.len() {
+            if out[i].kind == item.kind && out[i].id == item.id {
+                // Allow later UPDATE signals to upgrade an evidence path (e.g. once Frigate has_snapshot becomes true)
+                if out[i].local_path != item.local_path && !item.local_path.is_empty() && item.local_path.contains("/events/") {
+                    out[i] = item.clone()
+                }
                 break true
             }
         } else {
             false
         }
-        if !seen {
+        if !updated {
             out.push(item.clone())
         }
     }
@@ -211,6 +438,39 @@ pub fn apply_signal(inc: Incident, sig: Signal, now_ms: i64) -> TransitionOutcom
 
     match sig.kind {
         .Trigger | .Update => {
+            // Reject stale/out-of-order Alertmanager firing from an older `startsAt` lifecycle
+            // before mutating state or attributes so a delayed older firing + resolution can never
+            // hijack or close a newer live occurrence.
+            if inc.source_type == "alertmanager" {
+                if inc.attributes.lookup("alertmanager_starts_at") is .Some(prev_starts) {
+                    if sig.attributes.lookup("alertmanager_starts_at") is .Some(next_starts) {
+                        let ps = prev_starts.trim()
+                        let ns = next_starts.trim()
+                        if !ps.is_empty() && !ns.is_empty() && compare_rfc3339(ns, ps) == .Some(-1) {
+                            return TransitionOutcome {
+                                incident: inc.clone(),
+                                changed: false,
+                                event_type: "signal_ignored_stale_occurrence",
+                                event_message: "Ignored stale Alertmanager firing with older startsAt (${ns} < ${ps})",
+                            }
+                        }
+                    }
+                }
+            }
+            // Track active Frigate detection IDs so ending one camera never clears/resolves
+            // an incident while another correlated detection is still active (H3).
+            if inc.source_type == "frigate" {
+                let active_ids: Vec<str> = []
+                if inc.attributes.lookup("active_frigate_events") is .Some(cur) {
+                    append_csv_unique(mut active_ids, cur)
+                }
+                if sig.attributes.lookup("frigate_event_id") is .Some(eid) {
+                    append_csv_unique(mut active_ids, eid)
+                }
+                if !active_ids.is_empty() {
+                    merged_attrs.insert("active_frigate_events", std.text.join(active_ids, ","))
+                }
+            }
             let ev_type = if sig.kind == .Trigger { "signal_trigger" } else { "signal_update" }
             let next = Incident {
                 summary: next_summary,
@@ -231,6 +491,56 @@ pub fn apply_signal(inc: Incident, sig: Signal, now_ms: i64) -> TransitionOutcom
             }
         },
         .Clear => {
+            // Multi-camera / multi-detection Frigate guard (H3):
+            // Distinguish explicitly tracked incidents (key `active_frigate_events` present, even when empty `""`)
+            // from legacy incidents without tracking metadata so duplicate ends after ACK are ignored.
+            if inc.source_type == "frigate" {
+                if sig.attributes.lookup("frigate_event_id") is .Some(raw_eid) {
+                    let eid = raw_eid.trim()
+                    if !eid.is_empty() {
+                        if inc.attributes.lookup("active_frigate_events") is .Some(cur) {
+                            let active_ids: Vec<str> = []
+                            append_csv_unique(mut active_ids, cur)
+                            let matched = false
+                            let remaining: Vec<str> = []
+                            for cur_id in active_ids {
+                                if cur_id == eid {
+                                    matched = true
+                                } else {
+                                    remaining.push(cur_id.clone())
+                                }
+                            }
+                            if !matched {
+                                return TransitionOutcome {
+                                    incident: inc.clone(),
+                                    changed: false,
+                                    event_type: "signal_clear_unmatched_event",
+                                    event_message: "Ignored late or duplicate Frigate end for inactive detection ${eid}",
+                                }
+                            }
+                            if !remaining.is_empty() {
+                                merged_attrs.insert("active_frigate_events", std.text.join(remaining, ","))
+                                let next_partial = Incident {
+                                    activity_state: .Live,
+                                    attributes: merged_attrs,
+                                    evidence_refs: merged_ev,
+                                    signal_count: inc.signal_count + 1u64,
+                                    updated_at_ms: now_ms,
+                                    last_signal_at_ms: now_ms,
+                                    ..inc.clone()
+                                }
+                                return TransitionOutcome {
+                                    incident: next_partial,
+                                    changed: true,
+                                    event_type: "signal_clear_partial",
+                                    event_message: "Detection ${eid} ended; other correlated detections remain active",
+                                }
+                            }
+                            merged_attrs.insert("active_frigate_events", "")
+                        }
+                    }
+                }
+            }
             // Hard invariant: CLEAR NEVER closes an unacknowledged incident when requires_ack == true.
             if inc.status == .New && inc.requires_ack {
                 let next = Incident {
@@ -248,7 +558,12 @@ pub fn apply_signal(inc: Incident, sig: Signal, now_ms: i64) -> TransitionOutcom
                     event_type: "signal_clear_quiet",
                     event_message: "Source cleared; incident remains NEW (QUIET) awaiting acknowledgement",
                 }
-            } else if inc.status == .New && !inc.requires_ack {
+            } else if !inc.requires_ack || (inc.status == .Acked && inc.auto_resolve_on_clear) {
+                let msg = if !inc.requires_ack {
+                    "Source cleared and auto-resolved non-ACK incident"
+                } else {
+                    "Source cleared and auto-resolved acknowledged incident"
+                }
                 let next = Incident {
                     status: .Resolved,
                     activity_state: .Quiet,
@@ -265,11 +580,11 @@ pub fn apply_signal(inc: Incident, sig: Signal, now_ms: i64) -> TransitionOutcom
                     incident: next,
                     changed: true,
                     event_type: "signal_clear_resolved",
-                    event_message: "Source cleared and auto-resolved non-ACK incident",
+                    event_message: msg,
                     callback: .Some(.Resolve),
                 }
             } else {
-                // Acked incident becomes Quiet on CLEAR; human still decides when to Resolve.
+                // Acked incident without auto_resolve_on_clear becomes Quiet on CLEAR; human still decides when to Resolve.
                 let next = Incident {
                     activity_state: .Quiet,
                     attributes: merged_attrs,

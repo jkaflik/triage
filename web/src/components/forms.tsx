@@ -1,6 +1,6 @@
 import { cn } from "cn";
 import { CheckIcon, PlusIcon, UsersIcon, XIcon } from "lucide-react";
-import { useState, type ReactNode } from "react";
+import { useState, type KeyboardEvent, type ReactNode } from "react";
 import { Button } from "@/components/ui/button";
 import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList } from "@/components/ui/command";
 import { Field, FieldContent, FieldDescription, FieldError, FieldLabel } from "@/components/ui/field";
@@ -77,8 +77,31 @@ export function SwitchField({ id, label, description, checked, onChange, disable
   );
 }
 
-/** Editable list of tags shown as removable chips with an inline add input. */
-export function TagListField({ id, label, description, values, onChange, error, placeholder }: {
+/** Case-insensitive autocomplete options that are not already in the tag list. */
+export function tagSuggestions(
+  suggestions: readonly string[] | undefined,
+  values: readonly string[],
+  query: string,
+): string[] {
+  if (!suggestions?.length) return [];
+  const selected = new Set(values.map((value) => value.trim().toLowerCase()));
+  const needle = query.trim().toLowerCase();
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of suggestions) {
+    const value = raw.trim();
+    if (!value) continue;
+    const lower = value.toLowerCase();
+    if (selected.has(lower) || seen.has(lower)) continue;
+    if (needle && !lower.includes(needle)) continue;
+    seen.add(lower);
+    out.push(value);
+  }
+  return out;
+}
+
+/** Editable list of tags shown as removable chips with an inline add input and optional autocomplete. */
+export function TagListField({ id, label, description, values, onChange, error, placeholder, suggestions }: {
   id: string;
   label: string;
   description?: ReactNode;
@@ -86,15 +109,54 @@ export function TagListField({ id, label, description, values, onChange, error, 
   onChange: (next: string[]) => void;
   error?: string;
   placeholder?: string;
+  suggestions?: string[];
 }) {
   const { t } = useI18n();
   const [draft, setDraft] = useState("");
-  const add = () => {
-    const tag = draft.trim();
+  const [open, setOpen] = useState(false);
+  const [activeIndex, setActiveIndex] = useState(-1);
+  const options = tagSuggestions(suggestions, values, draft);
+  const quickAdd = tagSuggestions(suggestions, values, "");
+  const listboxId = `${id}-suggestions`;
+
+  const addValue = (raw: string) => {
+    const tag = raw.trim();
     if (!tag) return;
-    if (!values.includes(tag)) onChange([...values, tag]);
+    const lower = tag.toLowerCase();
+    if (!values.some((value) => value.trim().toLowerCase() === lower)) onChange([...values, tag]);
     setDraft("");
+    setOpen(false);
+    setActiveIndex(-1);
   };
+
+  const choose = (suggestion: string) => {
+    addValue(suggestion);
+  };
+
+  const handleKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      if (options.length === 0) return;
+      e.preventDefault();
+      setOpen(true);
+      setActiveIndex((current) => {
+        if (current < 0 || current >= options.length) return e.key === "ArrowDown" ? 0 : options.length - 1;
+        return (current + (e.key === "ArrowDown" ? 1 : -1) + options.length) % options.length;
+      });
+      return;
+    }
+    if (e.key === "Enter") {
+      e.preventDefault();
+      if (open && activeIndex >= 0 && options[activeIndex]) choose(options[activeIndex]);
+      else if (draft.trim()) addValue(draft);
+      return;
+    }
+    if (e.key === "Escape" && open) {
+      e.preventDefault();
+      setOpen(false);
+      setActiveIndex(-1);
+    }
+  };
+
   return (
     <Field data-invalid={Boolean(error)}>
       <FieldLabel htmlFor={id}>{label}</FieldLabel>
@@ -115,26 +177,89 @@ export function TagListField({ id, label, description, values, onChange, error, 
           ))}
         </div>
       )}
-      <div className="flex gap-2">
+      <div className="relative flex gap-2">
         <Input
           id={id}
+          role={suggestions?.length ? "combobox" : undefined}
+          aria-expanded={suggestions?.length ? open : undefined}
+          aria-controls={suggestions?.length ? listboxId : undefined}
+          aria-autocomplete={suggestions?.length ? "list" : undefined}
+          aria-activedescendant={open && activeIndex >= 0 && options[activeIndex] ? `${listboxId}-${activeIndex}` : undefined}
+          autoComplete="off"
+          spellCheck={false}
           value={draft}
           placeholder={placeholder}
           aria-invalid={Boolean(error)}
           className="bg-card"
-          onChange={(e) => setDraft(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === "Enter") {
-              e.preventDefault();
-              add();
-            }
+          onFocus={() => {
+            if (suggestions?.length && tagSuggestions(suggestions, values, draft).length > 0) setOpen(true);
           }}
+          onBlur={() => {
+            setOpen(false);
+            setActiveIndex(-1);
+          }}
+          onChange={(e) => {
+            const value = e.target.value;
+            setDraft(value);
+            const next = tagSuggestions(suggestions, values, value);
+            setOpen(Boolean(suggestions?.length && next.length > 0));
+            setActiveIndex(next.length > 0 ? 0 : -1);
+          }}
+          onKeyDown={handleKeyDown}
         />
-        <Button type="button" variant="outline" size="sm" className="h-9 shrink-0" onClick={add} disabled={!draft.trim()}>
+        <Button type="button" variant="outline" size="sm" className="h-9 shrink-0" onClick={() => addValue(draft)} disabled={!draft.trim()}>
           <PlusIcon data-icon="inline-start" />
           {t("forms.addTag")}
         </Button>
+        {open && options.length > 0 && (
+          <div className="absolute top-full right-0 left-0 z-30 mt-1 overflow-hidden rounded-md border bg-popover p-1 shadow-md">
+            <div
+              id={listboxId}
+              role="listbox"
+              aria-label={t("forms.tagSuggestionsAria", { label })}
+              className="flex max-h-56 flex-col gap-0.5 overflow-y-auto"
+            >
+              {options.map((option, index) => (
+                <button
+                  key={option}
+                  id={`${listboxId}-${index}`}
+                  type="button"
+                  role="option"
+                  aria-selected={index === activeIndex}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => choose(option)}
+                  className={cn(
+                    "flex w-full items-center justify-between gap-2 rounded-sm px-2.5 py-1.5 text-left text-sm outline-none",
+                    index === activeIndex ? "bg-accent text-accent-foreground" : "hover:bg-muted/60 focus-visible:bg-muted/60",
+                  )}
+                >
+                  <span className="min-w-0 truncate font-mono text-[0.8125rem]">{option}</span>
+                  <PlusIcon className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
       </div>
+      {quickAdd.length > 0 && (
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span className="text-xs text-muted-foreground">{t("forms.suggestions")}</span>
+          {quickAdd.map((suggestion) => (
+            <Button
+              key={suggestion}
+              type="button"
+              variant="outline"
+              size="xs"
+              className="font-mono font-normal"
+              aria-label={t("forms.addSuggestedTag", { tag: suggestion })}
+              onClick={() => addValue(suggestion)}
+            >
+              <PlusIcon data-icon="inline-start" />
+              {suggestion}
+            </Button>
+          ))}
+        </div>
+      )}
       {error ? <FieldError>{error}</FieldError> : description && <FieldDescription>{description}</FieldDescription>}
     </Field>
   );

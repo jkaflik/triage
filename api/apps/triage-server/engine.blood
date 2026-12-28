@@ -19,7 +19,9 @@ pub struct RuntimeConfig {
     pub watchdog_instance_id: str = "primary",
     pub mqtt: MqttClientConfig = MqttClientConfig {},
     pub mqtt_allowed_hosts: Vec<str> = [],
+    pub frigate_allowed_hosts: Vec<str> = [],
     pub default_correlation_window_ms: i64 = 900_000,
+    pub enable_stream_pipe: bool = false,
     pub simulate_push_failure: bool = false,
 }
 
@@ -87,6 +89,8 @@ pub linear struct Runtime {
     pub frigate_available: str,
     pub frigate_session_profile: Option<str>,
     pub pending_mqtt_acks: Vec<MqttAck>,
+    pub piped_conns: Set<http.ConnId>,
+    pub blocked_pipe_conns: Set<http.ConnId>,
     pub pending_sse: Vec<LiveEvent>,
     pub recent_dispatches: Vec<DispatchedNotification>,
     pub callback_log: Vec<triage.core.SourceCallback>,
@@ -111,6 +115,8 @@ pub fn Runtime.open(config: RuntimeConfig) -> Runtime needs { std.sys.Fs } fails
         frigate_available: "unknown",
         frigate_session_profile: .None,
         pending_mqtt_acks: [],
+        piped_conns: Set.new(),
+        blocked_pipe_conns: Set.new(),
         pending_sse: [],
         recent_dispatches: [],
         callback_log: [],
@@ -119,7 +125,7 @@ pub fn Runtime.open(config: RuntimeConfig) -> Runtime needs { std.sys.Fs } fails
 }
 
 pub fn Runtime.close(move rt: Runtime) needs { std.sys.Fs } {
-    let Runtime { store, config: _, metrics: m, seq: _, last_heartbeat_ms: _, last_sse_keepalive_ms: _, mqtt_connected: _, mqtt_session_id: _, mqtt_config_gen: _, mqtt_config_dirty: _, active_mqtt_broker: _, active_mqtt_topic_prefix: _, discover_in_flight: _, frigate_available: _, frigate_session_profile: _, pending_mqtt_acks: _, pending_sse: _, recent_dispatches: _, callback_log: _ } = rt
+    let Runtime { store, config: _, metrics: m, seq: _, last_heartbeat_ms: _, last_sse_keepalive_ms: _, mqtt_connected: _, mqtt_session_id: _, mqtt_config_gen: _, mqtt_config_dirty: _, active_mqtt_broker: _, active_mqtt_topic_prefix: _, discover_in_flight: _, frigate_available: _, frigate_session_profile: _, pending_mqtt_acks: _, piped_conns: _, blocked_pipe_conns: _, pending_sse: _, recent_dispatches: _, callback_log: _ } = rt
     triage.store.Store.close(move store)
     ServerMetrics.close(move m)
 }
@@ -174,16 +180,26 @@ pub fn Runtime.ingest_signal(
     let min_of_day = minute_of_day_utc(now_ms)
     let decision = triage.core.evaluate_routing(rules, sig.source_type, sig.severity, sig.attributes, min_of_day)
 
+    // Stateful fingerprint sources (e.g. Alertmanager) correlate open alerts for their entire lifetime
+    // (including repeat_interval resend cycles and resolved notifications).
+    let effective_window_ms = if sig.source_type == "alertmanager" {
+        0
+    } else {
+        rt.config.default_correlation_window_ms
+    }
+
     let corr_cfg = match decision {
         .Some(d) => triage.core.CorrelatorConfig {
-            correlation_window_ms: rt.config.default_correlation_window_ms,
+            correlation_window_ms: effective_window_ms,
             grace_window_ms: (d.grace_window_sec * 1_000u64).to_i64(),
             requires_ack: d.requires_ack,
+            auto_resolve_on_clear: d.auto_resolve_on_clear,
         },
         .None => triage.core.CorrelatorConfig {
-            correlation_window_ms: rt.config.default_correlation_window_ms,
+            correlation_window_ms: effective_window_ms,
             grace_window_ms: 0,
             requires_ack: true,
+            auto_resolve_on_clear: false,
         },
     }
 
@@ -191,6 +207,15 @@ pub fn Runtime.ingest_signal(
     if existing_opt is .Some(existing) {
         if triage.core.should_correlate(existing, sig, now_ms, corr_cfg) {
             let outcome = triage.core.apply_signal(existing, sig, now_ms)
+            if outcome.event_type == "signal_clear_unmatched_event"
+                || outcome.event_type == "signal_ignored_terminal"
+                || outcome.event_type == "signal_ignored_stale_occurrence"
+            {
+                if sig.kind == .Clear {
+                    return .IgnoredUnmatchedClear
+                }
+                return .Updated(existing)
+            }
             let updated_inc = outcome.incident.clone()
             let updated_run: Option<triage.core.EscalationRun> = .None
 
@@ -222,6 +247,7 @@ pub fn Runtime.ingest_signal(
                             routing_rule_id: .Some(next_d.rule_id.clone()),
                             escalation_path_id: .Some(next_d.escalation_path_id.clone()),
                             requires_ack: updated_inc.requires_ack || next_d.requires_ack,
+                            auto_resolve_on_clear: next_d.auto_resolve_on_clear,
                             ..updated_inc
                         }
                         if rt.store.get_escalation_path(next_d.escalation_path_id)? is .Some(path) {

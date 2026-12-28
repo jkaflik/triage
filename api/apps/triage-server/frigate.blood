@@ -41,6 +41,31 @@ pub struct FrigateAdapterConfig {
     pub disarmed_profiles: Vec<str> = ["disarmed"],
     pub require_alarm_armed: bool = true,
     pub alarm_cache_max_stale_ms: i64 = 300_000,
+    pub title_template: str = "",
+    pub summary_template: str = "",
+}
+
+@derive(Eq, Show, std.Json)
+pub struct FrigateDiscoverInput {
+    pub base_url: str = "",
+}
+
+@derive(Eq, Show, std.Json)
+pub struct FrigateDiscoverResult {
+    pub ok: bool,
+    pub base_url: str = "",
+    pub cameras: Vec<str> = [],
+    pub tracked_labels: Vec<str> = [],
+    pub zones: Vec<str> = [],
+    pub sub_labels: Vec<str> = [],
+    pub profiles: Vec<str> = [],
+    pub mqtt_topic_prefix: str = "",
+    pub error: str = "",
+}
+
+@derive(Eq, Show, std.Json)
+pub struct FrigateCamerasResponse {
+    pub cameras: Vec<str> = [],
 }
 
 @derive(Eq, Show, std.Json)
@@ -70,6 +95,26 @@ pub fn is_safe_camera_id(camera: str) -> bool {
     true
 }
 
+/// Strict allowlist (`[A-Za-z0-9._-]`, no `".."`) for Frigate event identifiers
+/// (e.g. `1798417759.920268-vel5tb`) to prevent path traversal and query injection.
+pub fn is_safe_event_id(event_id: str) -> bool {
+    let eid = event_id.trim()
+    if eid.is_empty() || eid.len() > 128u64 || eid == "." || eid.contains("..") {
+        return false
+    }
+    for i in 0..eid.len() {
+        let b = eid.byte(i)
+        let is_digit = b >= 48u8 && b <= 57u8
+        let is_upper = b >= 65u8 && b <= 90u8
+        let is_lower = b >= 97u8 && b <= 122u8
+        let is_sep = b == 45u8 || b == 46u8 || b == 95u8 // '-', '.', '_'
+        if !(is_digit || is_upper || is_lower || is_sep) {
+            return false
+        }
+    }
+    true
+}
+
 pub fn build_camera_media_endpoints(_config: FrigateAdapterConfig, camera: str) -> Option<CameraMediaEndpoints> {
     if !is_safe_camera_id(camera) {
         return .None
@@ -82,29 +127,48 @@ pub fn build_camera_media_endpoints(_config: FrigateAdapterConfig, camera: str) 
     })
 }
 
-/// Builds the local upstream Frigate snapshot URL for a validated camera ID.
-pub fn build_frigate_snapshot_upstream_url(config: FrigateAdapterConfig, camera: str) -> Option<str> {
-    if !is_safe_camera_id(camera) || config.base_url.trim().is_empty() {
+/// Builds the local upstream Frigate snapshot URL for a validated camera ID and destination allowlist.
+pub fn build_frigate_snapshot_upstream_url(config: FrigateAdapterConfig, camera: str, allowed_hosts: [str] = ["*"]) -> Option<str> {
+    if !is_safe_camera_id(camera) {
+        return .None
+    }
+    let .Some(base) = validate_frigate_base_url(config.base_url, allowed_hosts) else {
         return .None
     }
     let c = camera.trim()
-    .Some("${trim_trailing_slash(config.base_url)}/api/${c}/latest.jpg")
+    .Some("${base}/api/${c}/latest.jpg")
 }
 
-/// Builds the local upstream go2rtc live frame URL for a validated camera ID
-/// (falls back to Frigate's `/api/<camera>/latest.jpg` when `go2rtc_url` is unset).
-pub fn build_frigate_stream_upstream_url(config: FrigateAdapterConfig, camera: str) -> Option<str> {
+/// Builds the local upstream Frigate event snapshot URL for a validated Frigate event ID and destination allowlist.
+pub fn build_frigate_event_snapshot_upstream_url(config: FrigateAdapterConfig, event_id: str, allowed_hosts: [str] = ["*"]) -> Option<str> {
+    if !is_safe_event_id(event_id) {
+        return .None
+    }
+    let .Some(base) = validate_frigate_base_url(config.base_url, allowed_hosts) else {
+        return .None
+    }
+    let eid = event_id.trim()
+    .Some("${base}/api/events/${eid}/snapshot.jpg")
+}
+
+/// Builds the local upstream live MJPEG stream URL for a validated camera ID and destination allowlist.
+/// Uses go2rtc `/api/stream.mjpeg?src=<camera>` when `go2rtc_url` is configured,
+/// otherwise falls back to Frigate's built-in MJPEG endpoint `/api/<camera>?fps=5&h=720`.
+pub fn build_frigate_stream_upstream_url(config: FrigateAdapterConfig, camera: str, allowed_hosts: [str] = ["*"]) -> Option<str> {
     if !is_safe_camera_id(camera) {
         return .None
     }
     let c = camera.trim()
     if !config.go2rtc_url.trim().is_empty() {
-        return .Some("${trim_trailing_slash(config.go2rtc_url)}/api/frame.jpeg?src=${c}")
+        let .Some(go2) = validate_frigate_base_url(config.go2rtc_url, allowed_hosts) else {
+            return .None
+        }
+        return .Some("${go2}/api/stream.mjpeg?src=${c}")
     }
-    if !config.base_url.trim().is_empty() {
-        return .Some("${trim_trailing_slash(config.base_url)}/api/${c}/latest.jpg")
+    let .Some(base) = validate_frigate_base_url(config.base_url, allowed_hosts) else {
+        return .None
     }
-    .None
+    .Some("${base}/api/${c}?fps=5&h=720")
 }
 
 /// Checks whether a source is enabled in persistent configuration (enabled by default when unconfigured).
@@ -307,9 +371,15 @@ pub fn normalize_frigate_event(
         "frigate:${config.correlation_scope}"
     }
 
+    let best_score = if det.top_score >= det.score { det.top_score } else { det.score }
+    let score_pct: i64 = ((best_score * 100.0) + 0.5).to_i64()
+    let clamped_pct: i64 = if score_pct < 0 { 0 } else if score_pct > 100 { 100 } else { score_pct }
+
     let attrs: Map<str, str> = Map.new()
     attrs.insert("camera", det.camera.clone())
+    attrs.insert("cameras", det.camera.clone())
     attrs.insert("label", det.label.clone())
+    attrs.insert("score", "${clamped_pct}%")
     attrs.insert("frigate_event_id", det.id.clone())
     if !det.entered_zones.is_empty() {
         attrs.insert("zones", std.text.join(det.entered_zones, ","))
@@ -322,17 +392,21 @@ pub fn normalize_frigate_event(
 
     let refs: Vec<triage.core.EvidenceRef> = []
     if is_safe_camera_id(det.camera) {
-        refs.push(triage.core.EvidenceRef {
-            kind: "camera_snapshot",
-            id: det.id.clone(),
-            label: "Camera ${det.camera} snapshot",
-            local_path: "/sources/frigate/cameras/${det.camera}/snapshot.jpg",
-        })
+        // Respect Frigate `has_snapshot` (M3): only attach an event snapshot reference when Frigate
+        // reports a saved snapshot for this event. Later UPDATE events can attach/upgrade it once ready.
+        if det.has_snapshot && is_safe_event_id(det.id) {
+            refs.push(triage.core.EvidenceRef {
+                kind: "camera_snapshot",
+                id: det.id.clone(),
+                label: "Camera ${det.camera} snapshot",
+                local_path: "/sources/frigate/events/${det.id.trim()}/snapshot.jpg",
+            })
+        }
         refs.push(triage.core.EvidenceRef {
             kind: "camera_live",
             id: det.camera.clone(),
             label: "Camera ${det.camera} LIVE",
-            local_path: "/sources/frigate/cameras/${det.camera}/stream",
+            local_path: "/sources/frigate/cameras/${det.camera.trim()}/stream",
         })
     }
 
@@ -385,7 +459,6 @@ pub fn normalize_frigate_event(
         }
     }
 
-    let best_score = if det.top_score >= det.score { det.top_score } else { det.score }
     if best_score < config.min_score && event.r#type != "end" {
         return .None
     }
@@ -397,17 +470,515 @@ pub fn normalize_frigate_event(
     }
     let sev: triage.core.Severity = if best_score >= 0.85 { .Critical } else { .High }
 
+    let rendered_title = if !config.title_template.trim().is_empty() {
+        let t = triage.core.render_attribute_template(config.title_template, attrs, 160u64)
+        if !t.is_empty() { t } else { "${capitalize_ascii_first(det.label)} detected on ${det.camera}" }
+    } else {
+        "${capitalize_ascii_first(det.label)} detected on ${det.camera}"
+    }
+    let rendered_summary = if !config.summary_template.trim().is_empty() {
+        let s = triage.core.render_attribute_template(config.summary_template, attrs, 320u64)
+        if !s.is_empty() { s } else { "Frigate detected ${det.label} on camera ${det.camera}" }
+    } else {
+        "Frigate detected ${det.label} on camera ${det.camera}"
+    }
+
     .Some(triage.core.Signal {
         source_type: "frigate",
         source_id: source_id.clone(),
         correlation_key: corr_key,
         kind,
         severity: sev,
-        title: "Person detected on ${det.camera}",
-        summary: "Frigate detected ${det.label} on camera ${det.camera}",
+        title: rendered_title,
+        summary: rendered_summary,
         attributes: attrs,
         evidence_refs: refs,
         occurred_at_ms: now_ms,
         is_test: false,
     })
+}
+
+priv fn capitalize_ascii_first(s: str) -> str {
+    let t = s.trim()
+    if t.is_empty() {
+        return "Object"
+    }
+    let b0 = t.byte(0u64)
+    if b0 >= 97u8 && b0 <= 122u8 {
+        let out = ""
+        std.text.push_scalar(mut out, (b0 - 32u8).to_u32())
+        if t.len() > 1u64 {
+            out.push(t[1u64..t.len()])
+        }
+        out
+    } else {
+        t
+    }
+}
+
+priv const MAX_DISCOVERY_ITEMS: u64 = 256u64
+priv const MAX_DISCOVERY_ITEM_LEN: u64 = 128u64
+priv const CAMERA_CACHE_TTL_MS: i64 = 15_000
+
+priv fn insert_bounded_unique(mut set: Set<str>, mut list: Vec<str>, item: str) {
+    if list.len() >= MAX_DISCOVERY_ITEMS {
+        return
+    }
+    let v = item.trim()
+    if v.is_empty() || v.len() > MAX_DISCOVERY_ITEM_LEN {
+        return
+    }
+    if set.contains(v) {
+        return
+    }
+    set.insert(v.clone())
+    list.push(v)
+}
+
+priv fn sort_strings_lex(mut items: Vec<str>) {
+    // List length is strictly capped at MAX_DISCOVERY_ITEMS (256), keeping insertion sort fast and allocation-free.
+    let n = items.len()
+    if n < 2u64 {
+        return
+    }
+    for i in 1u64..n {
+        let key = items[i].clone()
+        let j = i
+        while j > 0u64 && items[j - 1u64] > key {
+            items[j] = items[j - 1u64].clone()
+            j = j - 1u64
+        }
+        items[j] = key
+    }
+}
+
+priv fn is_valid_port_str(port_str: str) -> bool {
+    if port_str.is_empty() || port_str.len() > 5u64 {
+        return false
+    }
+    let port: u64 = 0u64
+    for i in 0..port_str.len() {
+        let b = port_str.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return false
+        }
+        port = port * 10u64 + (b - 48u8).to_u64()
+    }
+    port >= 1u64 && port <= 65535u64
+}
+
+/// Extracts hostname from an authority (`host`, `host:port`, `[::1]`, `[::1]:port`), returning `.None` if malformed.
+priv fn extract_authority_host(authority: str) -> Option<str> {
+    let a = authority.trim()
+    if a.is_empty() || a.starts_with(":") {
+        return .None
+    }
+    if a.starts_with("[") {
+        let inner = a[1u64..a.len()].clone()
+        let parts = inner.split("]")
+        if parts.len() < 2u64 {
+            return .None
+        }
+        let host = parts[0u64].trim().clone()
+        if host.is_empty() {
+            return .None
+        }
+        let rest = parts[1u64].clone()
+        if !rest.is_empty() {
+            if !rest.starts_with(":") {
+                return .None
+            }
+            if !is_valid_port_str(rest[1u64..rest.len()].clone()) {
+                return .None
+            }
+        }
+        return .Some(host)
+    }
+    let parts = a.split(":")
+    if parts.len() > 2u64 {
+        return .None
+    }
+    let host = parts[0u64].trim().clone()
+    if host.is_empty() {
+        return .None
+    }
+    if parts.len() == 2u64 {
+        if !is_valid_port_str(parts[1u64].clone()) {
+            return .None
+        }
+    }
+    .Some(host)
+}
+
+/// Checks operator-configured Frigate HTTP destination policy (fail-closed by default):
+/// - If `allowed_hosts` is empty, denies all hosts (never self-trusts user-saved config URLs).
+/// - If `allowed_hosts` contains `"*"`, explicit unrestricted opt-in is enabled.
+/// - Otherwise requires a case-insensitive exact match against `allowed_hosts`.
+pub fn is_frigate_host_allowed(host: str, allowed_hosts: [str]) -> bool {
+    let target = std.text.ascii_lower_str(host.trim())
+    if target.is_empty() || allowed_hosts.is_empty() {
+        return false
+    }
+    for entry in allowed_hosts {
+        let allowed = std.text.ascii_lower_str(entry.trim())
+        if allowed == "*" || (!allowed.is_empty() && target == allowed) {
+            return true
+        }
+    }
+    false
+}
+
+/// Extracts the validated host from a Frigate HTTP URL if syntactically valid.
+pub fn extract_frigate_url_host(raw: str) -> Option<str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || trimmed.len() > 512u64 {
+        return .None
+    }
+    let after_scheme = if trimmed.starts_with("http://") {
+        trimmed[7u64..trimmed.len()].clone()
+    } else if trimmed.starts_with("https://") {
+        trimmed[8u64..trimmed.len()].clone()
+    } else {
+        return .None
+    }
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b <= 32u8 || b == 127u8 || b == 63u8 || b == 35u8 || b == 64u8 {
+            return .None
+        }
+    }
+    let parts = after_scheme.split("/")
+    if parts.is_empty() {
+        return .None
+    }
+    extract_authority_host(parts[0u64].clone())
+}
+
+/// Canonical Frigate HTTP base URL validator (H1):
+/// - Requires `http://` or `https://`
+/// - Rejects credentials (`@`), query strings (`?`), fragments (`#`), whitespace and control bytes
+/// - Enforces fail-closed operator destination policy (`allowed_hosts` must name the host or `"*"`).
+pub fn validate_frigate_base_url(
+    raw: str,
+    allowed_hosts: [str],
+) -> Option<str> {
+    let .Some(host) = extract_frigate_url_host(raw) else {
+        return .None
+    }
+    if !is_frigate_host_allowed(host, allowed_hosts) {
+        return .None
+    }
+    .Some(trim_trailing_slash(raw.trim()))
+}
+
+/// Extracts ONLY validated camera IDs from a Frigate `/api/config` payload (M6: skips labels/zones/profiles).
+pub fn parse_frigate_camera_ids(raw_json: str) -> Vec<str> {
+    let cameras: Vec<str> = []
+    let cam_set: Set<str> = Set.new()
+    let root = try { std.json.decode<std.json.Value>(raw_json)? } catch {
+        std.json.Bad { .. } => return cameras,
+    }
+    let .Object { keys: rkeys, values: rvals } = root else {
+        return cameras
+    }
+    if json_obj_get(rkeys, rvals, "cameras") is .Some(.Object { keys: ckeys, values: _ }) {
+        for i in 0..ckeys.len() {
+            let cam = ckeys[i].trim()
+            if is_safe_camera_id(cam) {
+                insert_bounded_unique(mut cam_set, mut cameras, cam)
+            }
+        }
+    }
+    sort_strings_lex(mut cameras)
+    cameras
+}
+
+/// Extracts strictly safe, non-secret metadata from a Frigate `/api/config` JSON payload.
+/// Never reads or returns RTSP URLs, credentials, or raw camera inputs.
+pub fn parse_frigate_config_metadata(raw_json: str) -> Option<(Vec<str>, Vec<str>, Vec<str>, Vec<str>, str)> {
+    let root = try { std.json.decode<std.json.Value>(raw_json)? } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    let .Object { keys: rkeys, values: rvals } = root else {
+        return .None
+    }
+
+    let cameras: Vec<str> = []
+    let cam_set: Set<str> = Set.new()
+    let tracked_labels: Vec<str> = []
+    let lbl_set: Set<str> = Set.new()
+    let zones: Vec<str> = []
+    let zone_set: Set<str> = Set.new()
+    let profiles: Vec<str> = []
+    let prof_set: Set<str> = Set.new()
+    let mqtt_prefix = ""
+
+    // Global objects.track
+    if json_obj_get(rkeys, rvals, "objects") is .Some(.Object { keys: okeys, values: ovals }) {
+        for lbl in json_val_str_list(json_obj_get(okeys, ovals, "track")) {
+            insert_bounded_unique(mut lbl_set, mut tracked_labels, lbl)
+        }
+    }
+
+    // Cameras, per-camera objects.track, and per-camera zones
+    if json_obj_get(rkeys, rvals, "cameras") is .Some(.Object { keys: ckeys, values: cvals }) {
+        for i in 0..ckeys.len() {
+            let cam = ckeys[i].trim()
+            if is_safe_camera_id(cam) {
+                insert_bounded_unique(mut cam_set, mut cameras, cam)
+            }
+            if cvals[i] is .Object { keys: cam_keys, values: cam_vals } {
+                if json_obj_get(cam_keys, cam_vals, "objects") is .Some(.Object { keys: cok, values: cov }) {
+                    for lbl in json_val_str_list(json_obj_get(cok, cov, "track")) {
+                        insert_bounded_unique(mut lbl_set, mut tracked_labels, lbl)
+                    }
+                }
+                if json_obj_get(cam_keys, cam_vals, "zones") is .Some(.Object { keys: zkeys, values: _ }) {
+                    for j in 0..zkeys.len() {
+                        insert_bounded_unique(mut zone_set, mut zones, zkeys[j])
+                    }
+                }
+            }
+        }
+    }
+
+    // Profiles
+    if json_obj_get(rkeys, rvals, "profiles") is .Some(.Object { keys: pkeys, values: _ }) {
+        for i in 0..pkeys.len() {
+            insert_bounded_unique(mut prof_set, mut profiles, pkeys[i])
+        }
+    }
+
+    // MQTT topic prefix (never read mqtt.user / mqtt.password)
+    if json_obj_get(rkeys, rvals, "mqtt") is .Some(.Object { keys: mkeys, values: mvals }) {
+        if json_val_str(json_obj_get(mkeys, mvals, "topic_prefix")) is .Some(pref) {
+            mqtt_prefix = pref.trim()
+        }
+    }
+
+    sort_strings_lex(mut cameras)
+    sort_strings_lex(mut tracked_labels)
+    sort_strings_lex(mut zones)
+    sort_strings_lex(mut profiles)
+    .Some((cameras, tracked_labels, zones, profiles, mqtt_prefix))
+}
+
+/// Parses Frigate `/api/sub_labels` (JSON array of strings) into deduplicated bounded names.
+pub fn parse_frigate_sub_labels_json(raw_json: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    let parsed = try { std.json.decode<std.json.Value>(raw_json)? } catch {
+        std.json.Bad { .. } => return out,
+    }
+    for s in json_val_str_list(.Some(parsed)) {
+        insert_bounded_unique(mut seen, mut out, s)
+    }
+    out
+}
+
+/// Parses Frigate `/api/faces` (JSON object keyed by person name) into deduplicated bounded names.
+pub fn parse_frigate_faces_json(raw_json: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    let parsed = try { std.json.decode<std.json.Value>(raw_json)? } catch {
+        std.json.Bad { .. } => return out,
+    }
+    if parsed is .Object { keys, values: _ } {
+        for i in 0..keys.len() {
+            let name = keys[i].trim()
+            if !name.is_empty() && name != "train" {
+                insert_bounded_unique(mut seen, mut out, name)
+            }
+        }
+    }
+    out
+}
+
+priv fn make_frigate_json_request(url: str) -> http.ClientRequest {
+    let req = http.ClientRequest.get(url)
+        .with_timeout(http.ClientTimeout { connect_ms: 1_500u64, headers_ms: 2_500u64, idle_ms: 2_500u64, total_ms: 3_500u64 })
+    http.ClientRequest {
+        max_response_bytes: 2_097_152u64,
+        ..req
+    }
+}
+
+priv fn fetch_frigate_json_text(url: str) -> Option<str> needs { http.Client } {
+    let resp = try { http.Client.execute(make_frigate_json_request(url))? } catch {
+        err => {
+            let _ = err.describe()
+            return .None
+        },
+    }
+    if !resp.is_ok() {
+        return .None
+    }
+    .Some(std.text.from_utf8_lossy(resp.body))
+}
+
+/// Probes a Frigate HTTP API (`GET /api/config`, plus parallel `/api/sub_labels` and `/api/faces`)
+/// within a strict deadline well below client timeouts, enforcing fail-closed operator destination policy (H1/M5/M6/L2).
+pub fn discover_frigate_metadata(
+    input: FrigateDiscoverInput,
+    allowed_hosts: [str],
+) -> FrigateDiscoverResult needs { http.Client } {
+    let .Some(base) = validate_frigate_base_url(input.base_url, allowed_hosts) else {
+        // L2: never echo back rejected URL (may contain credentials)
+        let err_msg = if extract_frigate_url_host(input.base_url) is .Some(_) {
+            "Frigate host is not allowed by TRIAGE_FRIGATE_ALLOWED_HOSTS"
+        } else {
+            "Invalid Frigate base URL: expected http:// or https:// without credentials or query parameters"
+        }
+        return FrigateDiscoverResult {
+            ok: false,
+            base_url: "",
+            error: err_msg,
+        }
+    }
+    let .Some(cfg_text) = fetch_frigate_json_text("${base}/api/config") else {
+        return FrigateDiscoverResult {
+            ok: false,
+            base_url: base,
+            error: "Could not reach Frigate API at /api/config",
+        }
+    }
+    let .Some((cameras, tracked_labels, zones, profiles, mqtt_topic_prefix)) = parse_frigate_config_metadata(cfg_text) else {
+        return FrigateDiscoverResult {
+            ok: false,
+            base_url: base,
+            error: "Frigate returned invalid JSON from /api/config",
+        }
+    }
+
+    // M5: fetch optional sub_labels and faces in parallel so total worst-case stays <= 7s (< 15s web timeout)
+    let opt_results = http.Client.execute_all(
+        [
+            make_frigate_json_request("${base}/api/sub_labels"),
+            make_frigate_json_request("${base}/api/faces"),
+        ],
+        2u64,
+    )
+    let sub_labels: Vec<str> = []
+    let sl_set: Set<str> = Set.new()
+    if opt_results.len() > 0u64 {
+        if opt_results[0u64] is .Ok(resp) {
+            if resp.is_ok() {
+                for s in parse_frigate_sub_labels_json(std.text.from_utf8_lossy(resp.body)) {
+                    insert_bounded_unique(mut sl_set, mut sub_labels, s)
+                }
+            }
+        }
+    }
+    if opt_results.len() > 1u64 {
+        if opt_results[1u64] is .Ok(resp) {
+            if resp.is_ok() {
+                for s in parse_frigate_faces_json(std.text.from_utf8_lossy(resp.body)) {
+                    insert_bounded_unique(mut sl_set, mut sub_labels, s)
+                }
+            }
+        }
+    }
+    sort_strings_lex(mut sub_labels)
+
+    FrigateDiscoverResult {
+        ok: true,
+        base_url: base,
+        cameras,
+        tracked_labels,
+        zones,
+        sub_labels,
+        profiles,
+        mqtt_topic_prefix,
+        error: "",
+    }
+}
+
+/// Fetches the sorted list of validated camera IDs from the configured Frigate instance (M6: camera-only parse).
+pub fn fetch_frigate_camera_ids(config: FrigateAdapterConfig, allowed_hosts: [str]) -> Vec<str> needs { http.Client } {
+    let .Some(base) = validate_frigate_base_url(config.base_url, allowed_hosts) else {
+        return []
+    }
+    let .Some(cfg_text) = fetch_frigate_json_text("${base}/api/config") else {
+        return []
+    }
+    parse_frigate_camera_ids(cfg_text)
+}
+
+/// Shareable Frigate media config & short-TTL camera-list cache accessed by off-reactor workers (H2).
+@derive(Eq, Show)
+pub struct FrigateMediaSnapshot {
+    pub enabled: bool = true,
+    pub config: FrigateAdapterConfig = FrigateAdapterConfig {},
+    pub allowed_hosts: Vec<str> = [],
+}
+
+priv struct FrigateMediaBox {
+    pub snap: FrigateMediaSnapshot,
+    pub cached_base_url: str = "",
+    pub cached_cameras: Vec<str> = [],
+    pub cached_at_ms: i64 = 0,
+}
+
+pub shareable service FrigateMediaState default FrigateMediaState.Empty {
+    fn snapshot() -> FrigateMediaSnapshot;
+    fn update(enabled: bool, config: FrigateAdapterConfig);
+    fn cached_cameras(base_url: str, now_ms: i64) -> Option<Vec<str>>;
+    fn put_cached_cameras(base_url: str, cameras: Vec<str>, now_ms: i64);
+}
+
+pub layer FrigateMediaState.Empty: FrigateMediaState {
+    fn snapshot() -> FrigateMediaSnapshot { FrigateMediaSnapshot {} }
+    fn update(_enabled: bool, _config: FrigateAdapterConfig) {}
+    fn cached_cameras(_base_url: str, _now_ms: i64) -> Option<Vec<str>> { .None }
+    fn put_cached_cameras(_base_url: str, _cameras: Vec<str>, _now_ms: i64) {}
+}
+
+priv fn frigate_media_box_new(initial: FrigateMediaSnapshot) -> std.sync.Mutex<FrigateMediaBox> {
+    std.sync.Mutex.new(FrigateMediaBox { snap: initial.clone() })
+}
+
+priv fn frigate_media_box_drop(move box_state: std.sync.Mutex<FrigateMediaBox>) {
+    let _ = std.sync.Mutex.into_inner(move box_state)
+}
+
+pub layer FrigateMediaState.Memory(initial: FrigateMediaSnapshot): FrigateMediaState {
+    let box_state: std.sync.Mutex<FrigateMediaBox> = frigate_media_box_new(initial)
+    defer frigate_media_box_drop(move box_state)
+
+    fn snapshot() -> FrigateMediaSnapshot {
+        box_state.with { mut b => b.snap.clone() }
+    }
+
+    fn update(enabled: bool, config: FrigateAdapterConfig) {
+        let _ = box_state.with { mut b =>
+            b.snap = FrigateMediaSnapshot {
+                enabled,
+                config: config.clone(),
+                allowed_hosts: b.snap.allowed_hosts.clone(),
+            }
+            b.cached_base_url = ""
+            b.cached_cameras = []
+            b.cached_at_ms = 0
+            true
+        }
+    }
+
+    fn cached_cameras(base_url: str, now_ms: i64) -> Option<Vec<str>> {
+        box_state.with { mut b =>
+            if b.cached_base_url == base_url && b.cached_at_ms > 0 && (now_ms - b.cached_at_ms) >= 0 && (now_ms - b.cached_at_ms) <= CAMERA_CACHE_TTL_MS {
+                .Some(b.cached_cameras.clone())
+            } else {
+                .None
+            }
+        }
+    }
+
+    fn put_cached_cameras(base_url: str, cameras: Vec<str>, now_ms: i64) {
+        let _ = box_state.with { mut b =>
+            b.cached_base_url = base_url.clone()
+            b.cached_cameras = cameras.clone()
+            b.cached_at_ms = now_ms
+            true
+        }
+    }
 }

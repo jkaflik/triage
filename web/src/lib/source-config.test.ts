@@ -43,6 +43,8 @@ describe("structured source config", () => {
       disarmed_profiles: ["disarmed"],
       require_alarm_armed: true,
       alarm_cache_max_stale_ms: 300_000,
+      title_template: "",
+      summary_template: "",
     });
     expect(emptyFrigateDraft()).toMatchObject({
       mqtt_broker: "",
@@ -52,6 +54,8 @@ describe("structured source config", () => {
       disarmed_profiles: ["disarmed"],
       min_score: 0.65,
       require_alarm_armed: true,
+      title_template: "",
+      summary_template: "",
     });
     const draft = parseSourceConfig(
       "frigate",
@@ -111,6 +115,40 @@ describe("structured source config", () => {
     expect(parseSourceConfig("frigate", JSON.stringify({ disarmed_profiles: [] }))).toMatchObject({
       disarmed_profiles: [],
       required_zones: [],
+    });
+  });
+
+  it("parses and serializes Frigate incident message templates", () => {
+    const draft = parseSourceConfig(
+      "frigate",
+      JSON.stringify({
+        base_url: "https://nvr.example.com",
+        title_template: " {{attr.label}} at {{attr.camera}} ",
+        summary_template: "Frigate detected {{attr.label}} on {{attr.camera}}",
+        extra_setting: "kept",
+      }),
+    );
+    expect(draft).toMatchObject({
+      kind: "frigate",
+      title_template: " {{attr.label}} at {{attr.camera}} ",
+      summary_template: "Frigate detected {{attr.label}} on {{attr.camera}}",
+    });
+    const serialized = JSON.parse(serializeSourceConfig(draft)) as Record<string, unknown>;
+    expect(serialized).toMatchObject({
+      base_url: "https://nvr.example.com",
+      title_template: "{{attr.label}} at {{attr.camera}}",
+      summary_template: "Frigate detected {{attr.label}} on {{attr.camera}}",
+      extra_setting: "kept",
+    });
+
+    const blank = JSON.parse(
+      serializeSourceConfig({ ...emptyFrigateDraft(), base_url: "https://nvr.example.com", title_template: "   ", summary_template: "" }),
+    ) as Record<string, unknown>;
+    expect(blank).not.toHaveProperty("title_template");
+    expect(blank).not.toHaveProperty("summary_template");
+    expect(parseSourceConfig("frigate", JSON.stringify({ title_template: 42, summary_template: null }))).toMatchObject({
+      title_template: "",
+      summary_template: "",
     });
   });
 

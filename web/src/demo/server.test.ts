@@ -4,12 +4,16 @@ import type {
   Destination,
   DestinationTestResult,
   EscalationPath,
+  FrigateCamerasResult,
+  FrigateDiscoverResult,
+  Incident,
   MqttDiscoverResult,
   Principal,
+  RoutingRule,
   SourceConfig,
   UserProfile,
 } from "@/lib/types";
-import { DemoTransport } from "./server";
+import { DemoServer, DemoTransport } from "./server";
 
 const api = new ApiClient(new DemoTransport(), () => {});
 const png = "data:image/png;base64,AAAA";
@@ -181,5 +185,228 @@ describe("demo server profile and destination support", () => {
     ]);
     const empty = await api.command<MqttDiscoverResult>("POST", "/api/sources/frigate/mqtt/discover", { broker: "" });
     expect(empty.ok).toBe(false);
+  });
+
+  it("discovers Frigate metadata, lists cameras and serves demo media only on safe proxy paths", async () => {
+    const discovery = await api.command<FrigateDiscoverResult>("POST", "/api/sources/frigate/discover", {
+      base_url: "https://nvr.example.com",
+    });
+    expect(discovery).toEqual({
+      ok: true,
+      base_url: "https://nvr.example.com",
+      cameras: ["front-entrance", "driveway", "backyard"],
+      tracked_labels: ["person", "car", "dog"],
+      zones: ["front-entrance", "alert", "driveway"],
+      sub_labels: ["Alice", "Bob"],
+      profiles: ["away", "disarmed", "home", "night"],
+      mqtt_topic_prefix: "frigate",
+      error: "",
+    });
+    const empty = await api.command<FrigateDiscoverResult>("POST", "/api/sources/frigate/discover", { base_url: "" });
+    expect(empty.ok).toBe(false);
+
+    const cameras = await api.query<FrigateCamerasResult>("/sources/frigate/cameras");
+    expect(cameras.cameras).toEqual(["front-entrance", "driveway", "backyard"]);
+
+    const snapshot = await api.fetchRaw("/sources/frigate/events/evt-20417/snapshot.jpg", { accept: "image/*" });
+    expect(snapshot.status).toBe(200);
+    expect(snapshot.headers.get("Content-Type")).toContain("image/svg+xml");
+    expect(await snapshot.text()).toContain("<svg");
+    const stream = await api.fetchRaw("/sources/frigate/cameras/driveway/stream", {
+      accept: "multipart/x-mixed-replace",
+    });
+    expect(stream.status).toBe(200);
+    expect(stream.headers.get("Content-Type")).toContain("image/");
+    expect((await api.fetchRaw("/sources/frigate/events/../snapshot.jpg")).status).toBe(404);
+    expect((await api.fetchRaw("https://example.com/private.jpg")).status).toBe(404);
+  });
+
+  it("mirrors auto_resolve_on_clear for acknowledged and non-acknowledged incidents", async () => {
+    const rule = (id: string, requiresAck: boolean, autoResolve: boolean) =>
+      api.command<RoutingRule>("POST", "/api/routing-rules", {
+        id,
+        name: id,
+        priority: 1,
+        enabled: true,
+        source_type: id,
+        conditions: [],
+        escalation_path_id: "site-security",
+        grace_window_sec: 0,
+        requires_ack: requiresAck,
+        auto_resolve_on_clear: autoResolve,
+      });
+    const start = (sourceType: string) =>
+      api.command<Incident>("POST", "/api/test-incidents/start", {
+        source_type: sourceType,
+        correlation_key: `key-${Math.random()}`,
+        severity: "High",
+        title: "Clear behaviour",
+        dry_run: true,
+        time_scale: 1,
+      });
+    const clear = (id: string) =>
+      api.command<Incident>("POST", `/api/test-incidents/${id}/signals`, {
+        kind: "Clear",
+        severity: "High",
+        title: "Source cleared",
+      });
+
+    await rule("sim-clear-auto", true, true);
+    const auto = await start("sim-clear-auto");
+    expect(auto.auto_resolve_on_clear).toBe(true);
+    await api.command("POST", `/api/incidents/${auto.id}/ack`, {});
+    const autoCleared = await clear(auto.id);
+    expect(autoCleared).toMatchObject({ status: "Resolved", closed_by: "source:clear", activity_state: "Quiet" });
+
+    await rule("sim-clear-manual", true, false);
+    const manual = await start("sim-clear-manual");
+    await api.command("POST", `/api/incidents/${manual.id}/ack`, {});
+    const manualCleared = await clear(manual.id);
+    expect(manualCleared).toMatchObject({ status: "Acked", activity_state: "Quiet" });
+
+    await rule("sim-clear-noack", false, false);
+    const noAck = await start("sim-clear-noack");
+    const noAckCleared = await clear(noAck.id);
+    expect(noAckCleared).toMatchObject({ status: "Resolved", closed_by: "source:clear" });
+  });
+
+  it("correlates long-running Alertmanager clears and starts a new occurrence after Quiet", () => {
+    const server = new DemoServer();
+    const t0 = Date.now();
+    const correlationKey = `fp-long-${Math.random()}`;
+    const startsAt = "2026-01-01T00:00:00Z";
+    const inc = server.ingest(
+      {
+        source_type: "alertmanager",
+        correlation_key: correlationKey,
+        kind: "Trigger",
+        severity: "Warning",
+        title: "HighLatency",
+        attributes: { alertname: "HighLatency" },
+        startsAt,
+      },
+      t0,
+      true,
+    );
+
+    // Repeat webhook after 20 minutes still correlates while the alert is live.
+    const repeated = server.ingest(
+      {
+        source_type: "alertmanager",
+        correlation_key: correlationKey,
+        kind: "Trigger",
+        severity: "Warning",
+        title: "HighLatency",
+        attributes: { alertname: "HighLatency" },
+        startsAt,
+      },
+      t0 + 20 * 60_000,
+      true,
+    );
+    expect(repeated.id).toBe(inc.id);
+    expect(repeated.signal_count).toBe(2);
+
+    // Resolved webhook 45 minutes later (past the 15-minute window) still correlates.
+    const cleared = server.ingest(
+      {
+        source_type: "alertmanager",
+        correlation_key: correlationKey,
+        kind: "Clear",
+        severity: "Warning",
+        title: "HighLatency",
+        attributes: { alertname: "HighLatency" },
+        startsAt,
+      },
+      t0 + 45 * 60_000,
+      true,
+    );
+    expect(cleared.id).toBe(inc.id);
+    expect(cleared.activity_state).toBe("Quiet");
+    expect(cleared.status).toBe("New");
+
+    // A new firing occurrence with a new startsAt opens a fresh incident after Quiet.
+    const nextOccurrence = server.ingest(
+      {
+        source_type: "alertmanager",
+        correlation_key: correlationKey,
+        kind: "Trigger",
+        severity: "Warning",
+        title: "HighLatency",
+        attributes: { alertname: "HighLatency" },
+        startsAt: "2026-01-01T01:00:00Z",
+      },
+      t0 + 46 * 60_000,
+      true,
+    );
+    expect(nextOccurrence.id).not.toBe(inc.id);
+    expect(nextOccurrence.activity_state).toBe("Live");
+  });
+
+  it("accumulates overlapping Frigate detections and clears only when the last detection ends", () => {
+    const server = new DemoServer();
+    const t0 = Date.now();
+    const correlationKey = `frigate-${Math.random()}`;
+    const first = server.ingest(
+      {
+        source_type: "frigate",
+        correlation_key: correlationKey,
+        kind: "Trigger",
+        severity: "Critical",
+        title: "Person at front gate",
+        attributes: { camera: "front_gate", cameras: "front_gate", zones: "alert", frigate_event_id: "evt-1" },
+      },
+      t0,
+      true,
+    );
+    const second = server.ingest(
+      {
+        source_type: "frigate",
+        correlation_key: correlationKey,
+        kind: "Trigger",
+        severity: "Critical",
+        title: "Person in driveway",
+        attributes: {
+          camera: "driveway",
+          cameras: "driveway",
+          zones: "alert,yard",
+          frigate_event_id: "evt-2",
+        },
+      },
+      t0 + 5_000,
+      true,
+    );
+    expect(second.id).toBe(first.id);
+    expect(second.attributes.cameras).toBe("front_gate,driveway");
+    expect(second.attributes.zones).toBe("alert,yard");
+
+    const firstEnded = server.ingest(
+      {
+        source_type: "frigate",
+        correlation_key: correlationKey,
+        kind: "Clear",
+        severity: "Critical",
+        title: "Person at front gate ended",
+        attributes: { camera: "front_gate", frigate_event_id: "evt-1" },
+      },
+      t0 + 20 * 60_000,
+      true,
+    );
+    expect(firstEnded.id).toBe(first.id);
+    expect(firstEnded.activity_state).toBe("Live");
+
+    const lastEnded = server.ingest(
+      {
+        source_type: "frigate",
+        correlation_key: correlationKey,
+        kind: "Clear",
+        severity: "Critical",
+        title: "Person in driveway ended",
+        attributes: { camera: "driveway", frigate_event_id: "evt-2" },
+      },
+      t0 + 21 * 60_000,
+      true,
+    );
+    expect(lastEnded.id).toBe(first.id);
+    expect(lastEnded.activity_state).toBe("Quiet");
   });
 });

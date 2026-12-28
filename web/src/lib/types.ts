@@ -29,6 +29,7 @@ export interface Incident {
   status: IncidentStatus;
   activity_state: ActivityState;
   requires_ack: boolean;
+  auto_resolve_on_clear?: boolean;
   is_test: boolean;
   dry_run: boolean;
   time_scale: number;
@@ -165,6 +166,7 @@ export interface RoutingRule {
   escalation_path_id: string;
   grace_window_sec: number;
   requires_ack: boolean;
+  auto_resolve_on_clear?: boolean;
 }
 
 export interface SourceConfig {
@@ -197,6 +199,22 @@ export interface MqttDiscoverResult {
   detected_profile: string;
   detected_availability: string;
   error: string;
+}
+
+export interface FrigateDiscoverResult {
+  ok: boolean;
+  base_url: string;
+  cameras: string[];
+  tracked_labels: string[];
+  zones: string[];
+  sub_labels: string[];
+  profiles: string[];
+  mqtt_topic_prefix: string;
+  error: string;
+}
+
+export interface FrigateCamerasResult {
+  cameras: string[];
 }
 
 export interface Device {

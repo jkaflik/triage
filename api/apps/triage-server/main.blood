@@ -62,6 +62,7 @@ pub fn load_config_from_env() -> (u16, RuntimeConfig) needs { std.sys.Env } {
     let mqtt_topic_prefix = env_or("TRIAGE_MQTT_TOPIC_PREFIX", "")
     let mqtt_client_id = env_or("TRIAGE_MQTT_CLIENT_ID", "triage-server")
     let mqtt_allowed_hosts = parse_csv_list(env_or("TRIAGE_MQTT_ALLOWED_HOSTS", ""))
+    let frigate_allowed_hosts = parse_csv_list(env_or("TRIAGE_FRIGATE_ALLOWED_HOSTS", ""))
 
     let cfg = RuntimeConfig {
         db_path,
@@ -107,6 +108,8 @@ pub fn load_config_from_env() -> (u16, RuntimeConfig) needs { std.sys.Env } {
             keep_alive_sec: 30u16,
         },
         mqtt_allowed_hosts,
+        frigate_allowed_hosts,
+        enable_stream_pipe: true,
     }
     (port, cfg)
 }
@@ -136,6 +139,12 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net,
     rt.active_mqtt_topic_prefix = initial_mqtt_cfg.topic_prefix.clone()
     let discover_cors = rt.config.auth.cors_allowed_origin.clone()
     let discover_allowed_hosts = rt.config.mqtt_allowed_hosts.clone()
+    let discover_frigate_allowed_hosts = rt.config.frigate_allowed_hosts.clone()
+    let initial_media_snap = FrigateMediaSnapshot {
+        enabled: f_en,
+        config: f_cfg.clone(),
+        allowed_hosts: discover_frigate_allowed_hosts.clone(),
+    }
     let runtime = std.sync.Mutex.new(move rt)
     defer {
         let inner = std.sync.Mutex.into_inner(move runtime)
@@ -167,6 +176,14 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net,
         allow_http: true,
         allow_private_ips: true,
     }
+    let pipe_cfg = http.PipeConfig {
+        client: http.ClientReactorConfig {
+            allow_http: true,
+            allow_private_ips: true,
+            max_stream_body_bytes: .None,
+        },
+        max_in_flight: 16u64,
+    }
 
     try {
         provide {
@@ -174,18 +191,19 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net,
             http.DnsLookup,
             http.ClientFetch(client_cfg),
             http.SseHub.Memory(http.SseHubConfig {}),
-            http.PipeLane.None,
-            TriageDiscoveryWorker(discover_cors, discover_allowed_hosts),
+            FrigateMediaState.Memory(initial_media_snap),
+            http.PipeLane.Live(pipe_cfg),
+            TriageDiscoveryWorker(discover_cors, discover_allowed_hosts, discover_frigate_allowed_hosts),
             TriageExchange(runtime),
             TriageTicker(runtime, mqtt_ch, mqtt_ack_ch, mqtt_cfg_box),
         } {
             let discover_pool = try {
                 http.WorkerPool.new(http.WorkerConfig {
                     offload: http.OffloadOptions {
-                        max_in_flight: 1u64,
+                        max_in_flight: 16u64,
                         retry_after_secs: .Some(1u64),
                     },
-                    workers: 1u64,
+                    workers: 4u64,
                 })?
             } catch {
                 http.WorkerLimitExceeded { .. } => {
@@ -251,5 +269,5 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net,
 }
 
 test "banner formats core and schema versions" {
-    assert banner() == "triage-server v0.1.0 (schema v3)\n"
+    assert banner() == "triage-server v0.1.0 (schema v4)\n"
 }

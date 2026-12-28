@@ -19,6 +19,8 @@ import type {
   DispatchedNotification,
   EscalationPath,
   EscalationRun,
+  FrigateCamerasResult,
+  FrigateDiscoverResult,
   Incident,
   IncidentEvent,
   MessageTemplate,
@@ -40,6 +42,42 @@ import catalog from "./operations.json";
 const ACTOR = "demo-operator";
 const REDIRECT_PHONE = "+15550199";
 const CORRELATION_WINDOW_MS = 900_000;
+const DEMO_FRIGATE_CAMERAS = ["front-entrance", "driveway", "backyard"] as const;
+const DEMO_FRIGATE_DISCOVERY = {
+  cameras: [...DEMO_FRIGATE_CAMERAS],
+  tracked_labels: ["person", "car", "dog"],
+  zones: ["front-entrance", "alert", "driveway"],
+  sub_labels: ["Alice", "Bob"],
+  profiles: ["away", "disarmed", "home", "night"],
+  mqtt_topic_prefix: "frigate",
+} as const;
+
+function escapeXml(value: string): string {
+  return value.replace(/[<>&'"]/g, (char) => ({ "<": "&lt;", ">": "&gt;", "&": "&amp;", "'": "&apos;", '"': "&quot;" })[char] ?? char);
+}
+
+/** Self-contained placeholder SVG used only by the in-browser demo for Frigate media paths. */
+function demoCameraImage(label: string, detail: string): string {
+  const safeLabel = escapeXml(label);
+  const safeDetail = escapeXml(detail);
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 540" width="960" height="540">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#1d1a1b"/><stop offset="1" stop-color="#302326"/>
+    </linearGradient>
+    <radialGradient id="lens" cx="50%" cy="45%" r="35%">
+      <stop offset="0" stop-color="#4b3035"/><stop offset="1" stop-color="#20181a"/>
+    </radialGradient>
+  </defs>
+  <rect width="960" height="540" fill="url(#bg)"/>
+  <circle cx="480" cy="240" r="120" fill="url(#lens)" stroke="#5a3a40" stroke-width="3"/>
+  <circle cx="480" cy="240" r="66" fill="#151013" stroke="#6b454c" stroke-width="2"/>
+  <circle cx="480" cy="240" r="20" fill="#2c2024"/>
+  <text x="480" y="430" text-anchor="middle" fill="#f1e4e6" font-family="system-ui, sans-serif" font-size="30" font-weight="600">${safeLabel}</text>
+  <text x="480" y="468" text-anchor="middle" fill="#b99da2" font-family="ui-monospace, monospace" font-size="18">${safeDetail}</text>
+  <text x="480" y="508" text-anchor="middle" fill="#8c7076" font-family="ui-monospace, monospace" font-size="14">OFFLINE DEMO</text>
+</svg>`;
+}
 
 interface Signal {
   source_type: string;
@@ -52,6 +90,7 @@ interface Signal {
   attributes?: Record<string, string>;
   evidence_refs?: Incident["evidence_refs"];
   is_test?: boolean;
+  startsAt?: string;
 }
 
 type Body = Record<string, unknown>;
@@ -60,15 +99,62 @@ type Answer = { status: number; body: unknown };
 const ok = (body: unknown, status = 200): Answer => ({ status, body });
 const fail = (status: number, error: string, message: string): Answer => ({ status, body: { error, message } });
 
+function appendCsvUnique(out: string[], raw: string | undefined) {
+  for (const part of (raw ?? "").split(",")) {
+    const item = part.trim();
+    if (item && !out.includes(item)) out.push(item);
+  }
+}
+
+/** Mirrors `merge_attributes` in the core state machine. */
+export function mergeAttributes(
+  base: Record<string, string>,
+  incoming: Record<string, string> | undefined,
+): Record<string, string> {
+  const merged: Record<string, string> = { ...base, ...(incoming ?? {}) };
+  const cameras: string[] = [];
+  appendCsvUnique(cameras, base.cameras);
+  appendCsvUnique(cameras, base.camera);
+  appendCsvUnique(cameras, incoming?.cameras);
+  appendCsvUnique(cameras, incoming?.camera);
+  if (cameras.length > 0) merged.cameras = cameras.join(",");
+  if (base.zones !== undefined && incoming?.zones !== undefined) {
+    const zones: string[] = [];
+    appendCsvUnique(zones, base.zones);
+    appendCsvUnique(zones, incoming.zones);
+    if (zones.length > 0) merged.zones = zones.join(",");
+  }
+  return merged;
+}
+
+function mergeEvidenceRefs(
+  base: Incident["evidence_refs"],
+  incoming: Incident["evidence_refs"] | undefined,
+): Incident["evidence_refs"] {
+  const out = [...base];
+  for (const item of incoming ?? []) {
+    if (!out.some((existing) => existing.kind === item.kind && existing.id === item.id)) out.push(item);
+  }
+  return out;
+}
+
+function signalAttributes(sig: Signal): Record<string, string> {
+  const attrs = { ...(sig.attributes ?? {}) };
+  const startsAt = sig.startsAt?.trim() || attrs.startsAt?.trim() || attrs.starts_at?.trim() || "";
+  if (sig.source_type === "alertmanager" && startsAt && !attrs.startsAt) attrs.startsAt = startsAt;
+  return attrs;
+}
+
 const operations: OperationSpec[] = catalog;
 
-class DemoServer {
+export class DemoServer {
   private seq = 0;
   private incidents = new Map<string, Incident>();
   private runs = new Map<string, EscalationRun>();
   private events: IncidentEvent[] = [];
   private attempts: DeliveryAttempt[] = [];
   private audit: AuditEntry[] = [];
+  private activeFrigateEvents = new Map<string, Set<string>>();
   private replies = new Map<string, { fingerprint: string; answer: Answer }>();
   private dispatches: DispatchedNotification[] = [];
   private contacts = new Map(fixtures.contacts.map((c) => [c.id, c]));
@@ -112,6 +198,8 @@ class DemoServer {
           disarmed_profiles: ["disarmed"],
           require_alarm_armed: false,
           alarm_cache_max_stale_ms: 300_000,
+          title_template: "{{attr.label}} at {{attr.camera}}",
+          summary_template: "Frigate detected {{attr.label}} on camera {{attr.camera}}",
         }),
         updated_at_ms: now - 9 * 86_400_000,
       },
@@ -189,18 +277,23 @@ class DemoServer {
 
   ingest(sig: Signal, now: number, dryRun = false, timeScale = 1): Incident {
     const rules = [...this.rules.values()];
-    const attributes = sig.attributes ?? {};
+    const attributes = signalAttributes(sig);
     const route = (severity: Severity, attrs: Record<string, string>) =>
       evaluateRouting(rules, { source_type: sig.source_type, severity, attributes: attrs, minute: minuteOfDayUtc(now) });
 
-    const existing = [...this.incidents.values()].find(
-      (i) =>
-        !isClosed(i.status) &&
-        i.source_type === sig.source_type &&
-        i.correlation_key === sig.correlation_key &&
-        i.is_test === Boolean(sig.is_test) &&
-        now - i.last_signal_at_ms <= CORRELATION_WINDOW_MS,
-    );
+    const existing = [...this.incidents.values()].find((i) => {
+      if (isClosed(i.status)) return false;
+      if (i.source_type !== sig.source_type) return false;
+      if (i.correlation_key !== sig.correlation_key) return false;
+      if (i.is_test !== Boolean(sig.is_test)) return false;
+      if (sig.kind !== "Clear") {
+        if (sig.source_type !== "alertmanager" && now - i.last_signal_at_ms > CORRELATION_WINDOW_MS) return false;
+        if (sig.source_type === "alertmanager" && !this.matchesAlertmanagerOccurrence(i, sig, attributes.startsAt)) {
+          return false;
+        }
+      }
+      return true;
+    });
     if (existing) return this.applySignal(existing, sig, now, route);
 
     const rule = route(sig.severity, attributes);
@@ -217,6 +310,7 @@ class DemoServer {
       status: suppressed ? "AutoSuppressed" : "New",
       activity_state: suppressed || sig.kind === "Clear" ? "Quiet" : "Live",
       requires_ack: rule?.requires_ack ?? true,
+      auto_resolve_on_clear: rule?.auto_resolve_on_clear ?? false,
       is_test: Boolean(sig.is_test),
       dry_run: dryRun,
       time_scale: scale,
@@ -232,11 +326,49 @@ class DemoServer {
       closed_at_ms: suppressed ? now : null,
     };
     this.incidents.set(inc.id, inc);
+    if (!suppressed) this.markFrigateEventActive(inc.id, sig);
     const path = rule && this.paths.get(rule.escalation_path_id);
     if (path && !suppressed) this.startRun(inc, path, now);
     this.record(inc.id, "incident_created", `source:${sig.source_type}`, inc.title, now, sig);
     this.emit("incident.created", inc);
     return inc;
+  }
+
+  private matchesAlertmanagerOccurrence(inc: Incident, sig: Signal, incomingStartsAt: string | undefined): boolean {
+    const incoming = sig.startsAt?.trim() || incomingStartsAt || "";
+    const existing = inc.attributes.startsAt?.trim() || inc.attributes.starts_at?.trim() || "";
+    if (incoming && existing && incoming !== existing) return false;
+    // A firing alert arriving after the previous occurrence went Quiet is a new occurrence unless
+    // Alertmanager identifies it with the same startsAt timestamp.
+    if (inc.activity_state === "Quiet" && sig.kind === "Trigger") {
+      return Boolean(incoming && existing && incoming === existing);
+    }
+    return true;
+  }
+
+  private markFrigateEventActive(incidentId: string, sig: Signal) {
+    if (sig.source_type !== "frigate" || (sig.kind !== "Trigger" && sig.kind !== "Update")) return;
+    const eventId = sig.attributes?.frigate_event_id?.trim();
+    if (!eventId) return;
+    let events = this.activeFrigateEvents.get(incidentId);
+    if (!events) {
+      events = new Set();
+      this.activeFrigateEvents.set(incidentId, events);
+    }
+    events.add(eventId);
+  }
+
+  /** Removes the cleared detection and reports whether other detections remain active. */
+  private clearFrigateEvent(incidentId: string, sig: Signal): boolean {
+    if (sig.source_type !== "frigate") return false;
+    const events = this.activeFrigateEvents.get(incidentId);
+    if (!events) return false;
+    const eventId = sig.attributes?.frigate_event_id?.trim();
+    if (eventId) events.delete(eventId);
+    else events.clear();
+    if (events.size > 0) return true;
+    this.activeFrigateEvents.delete(incidentId);
+    return false;
   }
 
   private applySignal(
@@ -247,7 +379,8 @@ class DemoServer {
   ): Incident {
     const next: Incident = {
       ...inc,
-      attributes: { ...inc.attributes, ...sig.attributes },
+      attributes: mergeAttributes(inc.attributes, signalAttributes(sig)),
+      evidence_refs: mergeEvidenceRefs(inc.evidence_refs, sig.evidence_refs),
       signal_count: inc.signal_count + 1,
       updated_at_ms: now,
       last_signal_at_ms: now,
@@ -260,6 +393,7 @@ class DemoServer {
       next.activity_state = "Live";
       next.summary = sig.summary || inc.summary;
       if (severityRank(sig.severity) > severityRank(inc.severity)) next.severity = sig.severity;
+      this.markFrigateEventActive(inc.id, sig);
       const upgrade = route(next.severity, next.attributes);
       const current = inc.routing_rule_id ? this.rules.get(inc.routing_rule_id) : undefined;
       if (
@@ -269,17 +403,32 @@ class DemoServer {
       ) {
         next.routing_rule_id = upgrade.id;
         next.escalation_path_id = upgrade.escalation_path_id;
+        next.requires_ack = next.requires_ack || Boolean(upgrade.requires_ack);
+        next.auto_resolve_on_clear = Boolean(upgrade.auto_resolve_on_clear);
         const path = this.paths.get(upgrade.escalation_path_id);
         if (path) this.startRun(next, path, now);
       }
     } else if (sig.kind === "Clear") {
-      next.activity_state = "Quiet";
-      type = "signal_clear_quiet";
-      message = "Source cleared; incident stays open";
-      if (inc.status === "New" && !inc.requires_ack) {
-        type = "signal_clear_resolved";
-        message = "Source cleared and auto-resolved non-ACK incident";
-        Object.assign(next, { status: "Resolved", closed_at_ms: now, closed_by: "source:clear" });
+      const otherActive = this.clearFrigateEvent(inc.id, sig);
+      if (otherActive) {
+        next.activity_state = "Live";
+        type = "signal_clear_partial";
+        message = "Detection ended; another detection remains active";
+      } else {
+        next.activity_state = "Quiet";
+        type = "signal_clear_quiet";
+        message = "Source cleared; incident stays open";
+        const open = inc.status === "New" || inc.status === "Acked";
+        const autoResolve =
+          open &&
+          (!inc.requires_ack || (inc.status === "Acked" && Boolean(inc.auto_resolve_on_clear)));
+        if (autoResolve) {
+          type = "signal_clear_resolved";
+          message = inc.requires_ack
+            ? "Source cleared and auto-resolved acknowledged incident"
+            : "Source cleared and auto-resolved non-ACK incident";
+          Object.assign(next, { status: "Resolved", closed_at_ms: now, closed_by: "source:clear" });
+        }
       }
     } else if (inc.status === "New" && inc.grace_until_ms && now <= inc.grace_until_ms) {
       type = "auto_suppressed";
@@ -290,7 +439,10 @@ class DemoServer {
       message = "Suppression arrived outside grace window; incident stays open";
     }
     this.incidents.set(inc.id, next);
-    if (isClosed(next.status)) this.stopRun(inc.id, "Cancelled", now);
+    if (isClosed(next.status)) {
+      this.stopRun(inc.id, "Cancelled", now);
+      this.activeFrigateEvents.delete(inc.id);
+    }
     this.record(inc.id, type, `source:${sig.source_type}`, message, now, sig);
     this.emit("incident.updated", next);
     return next;
@@ -421,6 +573,7 @@ class DemoServer {
       if (kind === "ack") Object.assign(next, { acked_at_ms: now, acked_by: actor });
       else Object.assign(next, { activity_state: "Quiet", closed_at_ms: now, closed_by: actor });
       this.incidents.set(inc.id, next);
+      if (isClosed(target)) this.activeFrigateEvents.delete(inc.id);
       this.stopRun(inc.id, kind === "ack" ? "Acked" : "Cancelled", now);
       const [type, verb] = {
         ack: ["incident_acked", "Incident acknowledged by"],
@@ -530,7 +683,20 @@ class DemoServer {
     open("cooling", 14 * min, { source_type: "alertmanager", severity: "High", title: "Server room at 31 °C", summary: "Cooling unit 2 stopped reporting.", attributes: { alertname: "RoomTemperatureHigh", room: "server-room", sensor: "temp-2", severity: "high" } });
     signal("cooling", 5 * min, "Clear", "Temperature back under 28 °C");
 
-    open("front-person", 2.1 * min, { source_type: "frigate", severity: "Critical", title: "Person at front entrance", summary: "Someone has been at the door for over a minute.", attributes: { camera: "front-entrance", label: "person", zones: "front-entrance", score: "0.94" }, evidence_refs: [{ kind: "clip", id: "evt-20417", label: "Front entrance, 38 s clip" }, { kind: "snapshot", id: "evt-20417-s", label: "Best frame" }] });
+    open("front-person", 2.1 * min, {
+      source_type: "frigate",
+      severity: "Critical",
+      title: "Person at front entrance",
+      summary: "Someone has been at the door for over a minute.",
+      attributes: { camera: "front-entrance", cameras: "front-entrance, driveway", label: "person", zones: "front-entrance", score: "0.94" },
+      evidence_refs: [
+        { kind: "camera_snapshot", id: "evt-20417", label: "Front entrance", local_path: "/sources/frigate/events/evt-20417/snapshot.jpg" },
+        { kind: "camera_snapshot", id: "evt-20418", label: "Driveway", local_path: "/sources/frigate/events/evt-20418/snapshot.jpg" },
+        { kind: "camera_live", id: "front-entrance", label: "Front entrance LIVE", local_path: "/sources/frigate/cameras/front-entrance/stream" },
+        { kind: "clip", id: "clip-20417", label: "Front entrance, 38 s clip" },
+        { kind: "snapshot", id: "best-frame-20417", label: "Best frame" },
+      ],
+    });
     signal("front-person", 1.2 * min, "Update", "Person still at front entrance", { severity: "Critical" });
 
     script.sort((a, b) => a[0] - b[0]);
@@ -660,6 +826,39 @@ class DemoServer {
         error: "",
       } satisfies MqttDiscoverResult);
     }
+    if (url.pathname === "/api/sources/frigate/discover") {
+      if (req.method !== "POST") return fail(404, "not_found", tStatic("demo.errRouteNotFound"));
+      const body = (req.body ?? {}) as Body;
+      const baseUrl = typeof body.base_url === "string" ? body.base_url.trim() : "";
+      if (!baseUrl) {
+        return ok({
+          ok: false,
+          base_url: "",
+          cameras: [],
+          tracked_labels: [],
+          zones: [],
+          sub_labels: [],
+          profiles: [],
+          mqtt_topic_prefix: "",
+          error: "Frigate URL is required.",
+        } satisfies FrigateDiscoverResult);
+      }
+      return ok({
+        ok: true,
+        base_url: baseUrl,
+        cameras: [...DEMO_FRIGATE_DISCOVERY.cameras],
+        tracked_labels: [...DEMO_FRIGATE_DISCOVERY.tracked_labels],
+        zones: [...DEMO_FRIGATE_DISCOVERY.zones],
+        sub_labels: [...DEMO_FRIGATE_DISCOVERY.sub_labels],
+        profiles: [...DEMO_FRIGATE_DISCOVERY.profiles],
+        mqtt_topic_prefix: DEMO_FRIGATE_DISCOVERY.mqtt_topic_prefix,
+        error: "",
+      } satisfies FrigateDiscoverResult);
+    }
+    if (url.pathname === "/sources/frigate/cameras") {
+      if (req.method !== "GET") return fail(404, "not_found", tStatic("demo.errRouteNotFound"));
+      return ok({ cameras: [...DEMO_FRIGATE_CAMERAS] } satisfies FrigateCamerasResult);
+    }
     if (url.pathname === "/api/auth/me") {
       return ok({
         actor: ACTOR,
@@ -705,6 +904,30 @@ class DemoServer {
       escalation_run: this.runs.get(id) ?? null,
       delivery_attempts: this.attempts.filter((a) => a.incident_id === id),
     };
+  }
+
+  /** Demo media proxy: only the safe local Frigate snapshot/stream paths answer, with placeholder SVG. */
+  raw(path: string): Response {
+    const url = new URL(path, "http://demo.invalid");
+    const now = Date.now();
+    const event = /^\/sources\/frigate\/events\/([A-Za-z0-9._-]{1,128})\/snapshot\.jpg$/.exec(url.pathname);
+    const camera = /^\/sources\/frigate\/cameras\/([A-Za-z0-9_-]{1,64})\/(snapshot\.jpg|stream)$/.exec(url.pathname);
+    if ((event && (event[1] === "." || event[1]!.includes(".."))) || (!event && !camera)) {
+      return new Response(JSON.stringify({ error: "not_found" }), {
+        status: 404,
+        headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
+      });
+    }
+    const body = event
+      ? demoCameraImage("Event snapshot", `${event[1]} · ${new Date(now).toISOString()}`)
+      : demoCameraImage(
+          camera![1]!,
+          `${camera![2] === "stream" ? "LIVE stream" : "Latest snapshot"} · ${new Date(now).toISOString()}`,
+        );
+    return new Response(body, {
+      status: 200,
+      headers: { "Content-Type": "image/svg+xml; charset=utf-8", "Cache-Control": "no-store" },
+    });
   }
 
   private run(op: string, params: string[], body: Body, query: URLSearchParams, now: number): Answer {
@@ -980,6 +1203,15 @@ export class DemoTransport implements Transport {
     const answer = server.handle(structuredClone(req));
     if (!answer) throw new ApiError(500, "demo_error", tStatic("http.demoError"));
     return structuredClone(answer);
+  }
+
+  async fetchRaw(path: string, init?: { accept?: string; signal?: AbortSignal }): Promise<Response> {
+    server ??= new DemoServer();
+    if (init?.signal?.aborted) throw new DOMException("Aborted", "AbortError");
+    const response = server.raw(path);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    if (init?.signal?.aborted) throw new DOMException("Aborted", "AbortError");
+    return response;
   }
 
   subscribe(handlers: StreamHandlers) {

@@ -23,8 +23,14 @@ const OP_KEYS: { value: MatchOp; key: TranslationKey }[] = [
 ];
 
 /** Unset optional fields are left out: the server reads a missing key as "not set". */
-function wire({ min_severity, time_window, ...rule }: RoutingRule): RoutingRule {
-  return { ...rule, ...(min_severity ? { min_severity } : {}), ...(time_window ? { time_window } : {}) };
+function wire({ min_severity, time_window, auto_resolve_on_clear, requires_ack, ...rule }: RoutingRule): RoutingRule {
+  return {
+    ...rule,
+    requires_ack,
+    ...(min_severity ? { min_severity } : {}),
+    ...(time_window ? { time_window } : {}),
+    ...(requires_ack && auto_resolve_on_clear ? { auto_resolve_on_clear: true } : {}),
+  };
 }
 const saveRule = (client: ApiClient, rule: RoutingRule, isNew = false) => saveRecord(client, "/api/routing-rules", wire(rule), isNew);
 
@@ -222,7 +228,17 @@ function RuleSheet({ initial, rules, onClose }: { initial: RoutingRule; rules: R
           label={t("routing.requiresAck")}
           description={draft.requires_ack ? t("routing.requiresAckTrue") : t("routing.requiresAckFalse")}
           checked={draft.requires_ack}
-          onChange={(requires_ack) => patch({ requires_ack })}
+          onChange={(requires_ack) =>
+            patch(requires_ack ? { requires_ack } : { requires_ack, auto_resolve_on_clear: false })
+          }
+        />
+        <SwitchField
+          id="rule-auto-resolve"
+          label={t("routing.autoResolveOnClear")}
+          description={draft.requires_ack ? t("routing.autoResolveOnClearDesc") : t("routing.autoResolveOnClearDisabled")}
+          checked={draft.requires_ack ? Boolean(draft.auto_resolve_on_clear) : true}
+          disabled={!draft.requires_ack}
+          onChange={(auto_resolve_on_clear) => patch({ auto_resolve_on_clear })}
         />
         <Field>
           <FieldLabel htmlFor="rule-priority">{t("routing.priority")}</FieldLabel>
@@ -274,7 +290,7 @@ export function RoutingPage() {
           scope="config:write"
           onClick={() => {
             const highest = Math.max(0, ...(query.data ?? []).map((r) => r.priority));
-            setEditing({ id: "", name: "", priority: highest + 10, enabled: true, source_type: "", conditions: [], escalation_path_id: "", grace_window_sec: 0, requires_ack: true });
+            setEditing({ id: "", name: "", priority: highest + 10, enabled: true, source_type: "", conditions: [], escalation_path_id: "", grace_window_sec: 0, requires_ack: true, auto_resolve_on_clear: false });
           }}
         >
           <PlusIcon data-icon="inline-start" />
@@ -352,7 +368,11 @@ export function RoutingPage() {
                               {listOf(
                                 [
                                   rule.grace_window_sec ? t("routing.afterGrace", { duration: duration(rule.grace_window_sec * 1000, locale) }) : "",
-                                  rule.requires_ack ? "" : t("routing.resolvesWhenClear"),
+                                  rule.requires_ack
+                                    ? rule.auto_resolve_on_clear
+                                      ? t("routing.autoResolvesAfterAck")
+                                      : ""
+                                    : t("routing.resolvesWhenClear"),
                                 ].filter(Boolean),
                                 locale,
                               )}

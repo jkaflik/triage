@@ -95,6 +95,18 @@ export function fillTemplate(template: string, inc: Incident): string {
 export const renderTemplate = (template: string, inc: Incident, maxLength: number) =>
   sanitizePlainText(fillTemplate(template, inc), maxLength);
 
+/** Fills only `{{attr.<key>}}` placeholders, leaving incident variables literal (source adapter behavior). */
+export function fillAttributeTemplate(template: string, attributes: Record<string, string>): string {
+  let rendered = template;
+  for (const [key, value] of Object.entries(attributes)) {
+    rendered = rendered.replaceAll(`{{attr.${key}}}`, () => value);
+  }
+  return rendered;
+}
+
+export const renderAttributeTemplate = (template: string, attributes: Record<string, string>, maxLength: number) =>
+  sanitizePlainText(fillAttributeTemplate(template, attributes), maxLength);
+
 /** Placeholders the server would leave in the message as literal text. */
 export const unresolvedPlaceholders = (rendered: string) => [...new Set(rendered.match(/\{\{[^{}]*\}\}/g) ?? [])];
 

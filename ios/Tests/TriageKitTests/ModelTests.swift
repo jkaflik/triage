@@ -131,7 +131,39 @@ import Testing
         )
         #expect(incident.cameras.map(\.id) == ["front-entrance", "side_gate", "back-door"])
         #expect(incident.cameras.map(\.name) == ["Front entrance", "Side gate", "Back door"])
-        #expect(incident.snapshotEvidence.map(\.id) == ["2"]) // 1 repeats the back door tile, 3 is not a camera path
+        #expect(incident.snapshotEvidence.map(\.id) == ["2", "3"]) // 1 repeats the back door tile; 3 is an event snapshot
+    }
+
+    @Test func keepsEventSnapshotsBesideLiveCameras() {
+        let incident = Incident(
+            id: "i", sourceType: "frigate", title: "t", severity: .high,
+            attributes: ["camera": "backyard", "cameras": "front-entrance, driveway,backyard, front-entrance,not valid"],
+            evidenceRefs: [
+                EvidenceRef(kind: "camera_live", id: "front-entrance", label: "Front live"),
+                EvidenceRef(kind: "camera_snapshot", id: "camera-still", label: "Current", localPath: "/sources/frigate/cameras/front-entrance/snapshot.jpg"),
+                EvidenceRef(kind: "camera_snapshot", id: "other-still", label: "Other", localPath: "/sources/frigate/cameras/garage/snapshot.jpg"),
+                EvidenceRef(
+                    kind: "camera_snapshot", id: "1798417759.920268-vel5tb", label: "Person detected",
+                    localPath: "/sources/frigate/events/1798417759.920268-vel5tb/snapshot.jpg"
+                ),
+                EvidenceRef(kind: "camera_snapshot", id: "unsafe", label: "Nope", localPath: "/sources/frigate/events/../snapshot.jpg"),
+            ],
+            createdAtMs: 0
+        )
+        #expect(incident.cameras.map(\.id) == ["front-entrance", "driveway", "backyard"])
+        #expect(incident.snapshotEvidence.map(\.id) == ["other-still", "1798417759.920268-vel5tb"])
+    }
+
+    @Test func decodesAutoResolveOnClearWithLegacyDefault() throws {
+        #expect(try decode(Fixtures.ackedIncident, as: Incident.self).autoResolveOnClear == false)
+        let enabled = Fixtures.ackedIncident.replacingOccurrences(
+            of: #""dry_run":false"#, with: #""dry_run":false,"auto_resolve_on_clear":true"#
+        )
+        #expect(try decode(enabled, as: Incident.self).autoResolveOnClear)
+        let nullValue = Fixtures.ackedIncident.replacingOccurrences(
+            of: #""dry_run":false"#, with: #""dry_run":false,"auto_resolve_on_clear":null"#
+        )
+        #expect(try decode(nullValue, as: Incident.self).autoResolveOnClear == false)
     }
 
     @Test func hexEncodesDeviceToken() {

@@ -70,8 +70,8 @@ export const paths: EscalationPath[] = [
 ];
 
 export const rules: RoutingRule[] = [
-  { id: "person-at-night", name: "Person on site at night", priority: 10, enabled: true, source_type: "frigate", min_severity: "High", conditions: [{ key: "label", op: "Equals", value: "person", values: [] }, { key: "camera", op: "InList", value: "", values: ["front-entrance", "loading-dock"] }], time_window: { start_minute: 1260, end_minute: 360 }, escalation_path_id: "site-security", grace_window_sec: 30, requires_ack: true },
-  { id: "critical-anything", name: "Any critical signal", priority: 20, enabled: true, source_type: "", min_severity: "Critical", conditions: [], escalation_path_id: "site-security", grace_window_sec: 0, requires_ack: true },
+  { id: "person-at-night", name: "Person on site at night", priority: 10, enabled: true, source_type: "frigate", min_severity: "High", conditions: [{ key: "label", op: "Equals", value: "person", values: [] }, { key: "camera", op: "InList", value: "", values: ["front-entrance", "loading-dock"] }], time_window: { start_minute: 1260, end_minute: 360 }, escalation_path_id: "site-security", grace_window_sec: 30, requires_ack: true, auto_resolve_on_clear: true },
+  { id: "critical-anything", name: "Any critical signal", priority: 20, enabled: true, source_type: "", min_severity: "Critical", conditions: [], escalation_path_id: "site-security", grace_window_sec: 0, requires_ack: true, auto_resolve_on_clear: true },
   { id: "monitoring", name: "Monitoring alerts", priority: 50, enabled: true, source_type: "alertmanager", min_severity: "Warning", conditions: [], escalation_path_id: "infrastructure", grace_window_sec: 0, requires_ack: true },
   { id: "camera-daytime", name: "Camera activity by day", priority: 80, enabled: true, source_type: "frigate", conditions: [], escalation_path_id: "daytime-notice", grace_window_sec: 60, requires_ack: false },
   { id: "staging-noise", name: "Staging alerts", priority: 90, enabled: false, source_type: "alertmanager", conditions: [{ key: "env", op: "Prefix", value: "staging", values: [] }], escalation_path_id: "daytime-notice", grace_window_sec: 0, requires_ack: false },

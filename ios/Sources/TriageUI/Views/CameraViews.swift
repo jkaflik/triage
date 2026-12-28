@@ -16,39 +16,353 @@ func decodeImage(_ data: Data, maxPixels: Int) async -> CGImage? {
     }.value
 }
 
+private struct CameraChoice: Identifiable, Equatable {
+    let camera: CameraInfo
+    let isIncident: Bool
+    var id: String { camera.id }
+}
+
+private struct PlaybackID: Hashable {
+    let camera: CameraInfo
+    let isActive: Bool
+}
+
+/// Incident cameras first in incident order, then every other Frigate camera without duplicates.
+private func mergeCameras(
+    incident: [CameraInfo], available: [CameraInfo], including current: CameraInfo? = nil
+) -> [CameraChoice] {
+    var seen = Set<String>()
+    var result: [CameraChoice] = []
+    for camera in incident where seen.insert(camera.id).inserted {
+        result.append(CameraChoice(camera: camera, isIncident: true))
+    }
+    for camera in available where seen.insert(camera.id).inserted {
+        result.append(CameraChoice(camera: camera, isIncident: false))
+    }
+    if let current, seen.insert(current.id).inserted {
+        result.append(CameraChoice(camera: current, isIncident: false))
+    }
+    return result
+}
+
 /// Cameras and stills attached to an incident, loaded straight from the Triage server.
 struct EvidenceSection: View {
+    enum MediaMode: Hashable {
+        case snapshot
+        case live
+    }
+
     let incident: Incident
     let media: CameraMediaClient
     let open: (CameraInfo) -> Void
 
+    @ViewState private var mode: MediaMode = .snapshot
+    @ViewState private var selectedCameraID: String?
+    @ViewState private var selectedSnapshotID: String?
+    @ViewState private var showingLatestImage = false
+    @ViewState private var extraCameras: [CameraInfo] = []
+    @ViewState private var feed: CameraFeed
+    @Environment(\.scenePhase) private var scenePhase
+
+    init(incident: Incident, media: CameraMediaClient, open: @escaping (CameraInfo) -> Void) {
+        self.incident = incident
+        self.media = media
+        self.open = open
+        _feed = ViewState(initialValue: CameraFeed(media: media))
+    }
+
     var body: some View {
-        let cameras = incident.cameras
-        let stills = incident.snapshotEvidence
-        if !cameras.isEmpty || !stills.isEmpty {
+        if !cameraChoices.isEmpty || !incident.snapshotEvidence.isEmpty {
             VStack(alignment: .leading, spacing: 10) {
-                SectionTitle(cameras.count > 1 ? L("Cameras") : L("Camera"))
-                ForEach(cameras) { camera in
-                    Button { open(camera) } label: {
-                        EvidenceImage(caption: camera.name, badge: L("Watch Live")) { try await media.fetchSnapshot(camera: camera.id) }
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(L("Watch \(camera.name) live"))
-                }
-                ForEach(stills) { still in
-                    EvidenceImage(caption: still.label.isEmpty ? L("Snapshot") : still.label, badge: nil) { try await media.fetchEvidence(still) }
-                }
+                SectionTitle(cameraChoices.count > 1 ? L("Cameras") : L("Camera"))
+                stage
                 Label(L("Loaded directly from your server. Never sent through push notifications."), systemImage: "lock.fill")
                     .font(.caption).foregroundStyle(TriageTheme.textSecondary)
             }
+            .task(id: incident.id) {
+                showingLatestImage = false
+                await loadAvailableCameras()
+            }
         }
+    }
+
+    private var cameraChoices: [CameraChoice] {
+        mergeCameras(incident: incident.cameras, available: extraCameras)
+    }
+
+    private var selectedCamera: CameraInfo? {
+        let choices = cameraChoices
+        if let selectedCameraID, let match = choices.first(where: { $0.camera.id == selectedCameraID }) {
+            return match.camera
+        }
+        return choices.first?.camera
+    }
+
+    private var eventSnapshots: [EvidenceRef] {
+        incident.snapshotEvidence.filter(Self.isEventSnapshot)
+    }
+
+    private var cameraStills: [EvidenceRef] {
+        incident.snapshotEvidence.filter { !Self.isEventSnapshot($0) }
+    }
+
+    /// Correlated event snapshots win; camera snapshots are the fallback when no event frame exists.
+    private var snapshotOptions: [EvidenceRef] {
+        eventSnapshots.isEmpty ? cameraStills : eventSnapshots
+    }
+
+    private var selectedStill: EvidenceRef? {
+        let options = snapshotOptions
+        if let selectedSnapshotID, let match = options.first(where: { $0.id == selectedSnapshotID }) {
+            return match
+        }
+        return options.first
+    }
+
+    private var displayedMode: MediaMode {
+        cameraChoices.isEmpty ? .snapshot : mode
+    }
+
+    /// Only shown after the person explicitly asks for the current picture instead of a missing event frame.
+    private var isShowingLatestImage: Bool {
+        showingLatestImage && displayedMode == .snapshot && selectedCamera != nil
+    }
+
+    private var isFeedUnavailable: Bool {
+        if case .unavailable = feed.state { true } else { false }
+    }
+
+    private var captionTitle: String {
+        if displayedMode == .live { return selectedCamera?.name ?? L("Camera") }
+        if isShowingLatestImage { return L("Latest camera image") }
+        if let selectedStill {
+            return selectedStill.label.isEmpty ? L("Snapshot") : selectedStill.label
+        }
+        return selectedCamera?.name ?? L("Snapshot")
+    }
+
+    private static func isEventSnapshot(_ ref: EvidenceRef) -> Bool {
+        guard let target = CameraMediaClient.proxyPath(ref.localPath) else { return false }
+        if case .eventSnapshot = target { return true }
+        return false
+    }
+
+    private static func stillLabel(_ still: EvidenceRef) -> String {
+        still.label.isEmpty ? L("Snapshot") : still.label
+    }
+
+    @MainActor
+    private func loadAvailableCameras() async {
+        guard let listed = try? await media.fetchCameras() else { return }
+        guard !Task.isCancelled else { return }
+        extraCameras = listed
+    }
+
+    // MARK: Media card
+
+    private var stage: some View {
+        VStack(spacing: 0) {
+            mediaStage
+                .overlay(alignment: .top) { topControls }
+                .overlay(alignment: .bottom) { captionOverlay }
+            if displayedMode == .live {
+                if cameraChoices.count > 1 { cameraPicker }
+            } else if snapshotOptions.count > 1 {
+                snapshotPicker
+            }
+        }
+        .background(Color.black)
+        .clipShape(.rect(cornerRadius: TriageTheme.cardRadius, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: TriageTheme.cardRadius, style: .continuous)
+                .strokeBorder(TriageTheme.border, lineWidth: 1)
+        )
+        .environment(\.colorScheme, .dark)
+    }
+
+    @ViewBuilder
+    private var mediaStage: some View {
+        if displayedMode == .live, let camera = selectedCamera {
+            liveStage(camera)
+        } else if isShowingLatestImage, let camera = selectedCamera {
+            SnapshotStage(key: "latest:\(camera.id)") { try await media.fetchSnapshot(camera: camera.id) }
+        } else if let still = selectedStill {
+            let canShowLatest = Self.isEventSnapshot(still) && selectedCamera != nil
+            SnapshotStage(
+                key: still.localPath,
+                load: { try await media.fetchEvidence(still) },
+                fallbackTitle: canShowLatest ? L("Latest camera image") : nil,
+                onFallback: canShowLatest ? {
+                    withAnimation(.snappy(duration: 0.2)) { showingLatestImage = true }
+                } : nil
+            )
+        } else if let camera = selectedCamera {
+            SnapshotStage(key: "camera:\(camera.id)") { try await media.fetchSnapshot(camera: camera.id) }
+        } else {
+            Color.black.aspectRatio(16 / 9, contentMode: .fit)
+        }
+    }
+
+    private func liveStage(_ camera: CameraInfo) -> some View {
+        ZStack {
+            Color.black
+            if let image = feed.image {
+                Image(decorative: image, scale: 1).resizable().scaledToFill()
+                    .opacity(isFeedUnavailable ? 0.35 : 1)
+            }
+            switch feed.state {
+            case .connecting:
+                ProgressView().tint(.white)
+            case .unavailable(let message):
+                VStack(spacing: 8) {
+                    Image(systemName: "video.slash").font(.title2)
+                    Text(message).font(.footnote).multilineTextAlignment(.center).lineLimit(4)
+                }
+                .foregroundStyle(.white.opacity(0.8))
+                .padding(.horizontal, 24)
+            case .live, .snapshots:
+                EmptyView()
+            }
+        }
+        .aspectRatio(16 / 9, contentMode: .fit)
+        .clipped()
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(L("\(camera.name) camera picture"))
+        .task(id: PlaybackID(camera: camera, isActive: scenePhase == .active && displayedMode == .live)) {
+            if scenePhase == .active, displayedMode == .live { await feed.play(camera) }
+        }
+    }
+
+    private var topControls: some View {
+        HStack(spacing: 8) {
+            modePicker
+            Spacer(minLength: 8)
+            if let camera = selectedCamera {
+                Button { open(camera) } label: {
+                    Label(L("Watch Live"), systemImage: "arrow.up.left.and.arrow.down.right")
+                        .font(.caption.weight(.semibold))
+                        .lineLimit(1)
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 38)
+                        .foregroundStyle(.white)
+                        .background(.black.opacity(0.55), in: .capsule)
+                        .overlay(Capsule().strokeBorder(.white.opacity(0.16), lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(L("Watch \(camera.name) live"))
+            }
+        }
+        .padding(12)
+    }
+
+    private var modePicker: some View {
+        HStack(spacing: 2) {
+            modeButton(L("Snapshot [toggle]"), mode: .snapshot)
+            modeButton(L("Live [toggle]"), mode: .live)
+        }
+        .padding(3)
+        .background(.black.opacity(0.55), in: .capsule)
+        .overlay(Capsule().strokeBorder(.white.opacity(0.16), lineWidth: 1))
+    }
+
+    private func modeButton(_ title: String, mode target: MediaMode) -> some View {
+        let isSelected = displayedMode == target
+        let isEnabled = target == .snapshot || !cameraChoices.isEmpty
+        return Button {
+            withAnimation(.snappy(duration: 0.2)) {
+                mode = target
+                showingLatestImage = false
+            }
+        } label: {
+            Text(title)
+                .font(.caption.weight(.semibold))
+                .padding(.horizontal, 12)
+                .frame(minHeight: 32)
+                .foregroundStyle(isSelected ? Color.black : Color.white.opacity(0.85))
+                .background(isSelected ? Color.white : Color.clear, in: .capsule)
+                .contentShape(.capsule)
+        }
+        .buttonStyle(.plain)
+        .disabled(!isEnabled)
+        .opacity(isEnabled ? 1 : 0.4)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
+
+    private var captionOverlay: some View {
+        HStack(alignment: .bottom, spacing: 8) {
+            Text(captionTitle)
+                .font(.subheadline.weight(.semibold))
+                .lineLimit(1)
+            Spacer(minLength: 8)
+            captionStatus
+        }
+        .foregroundStyle(.white)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(LinearGradient(colors: [.clear, .black.opacity(0.7)], startPoint: .top, endPoint: .bottom))
+    }
+
+    @ViewBuilder
+    private var captionStatus: some View {
+        if isShowingLatestImage {
+            Text(selectedCamera?.name ?? L("Camera"))
+                .font(.caption)
+                .foregroundStyle(.white.opacity(0.7))
+        } else if displayedMode == .live {
+            switch feed.state {
+            case .connecting:
+                Text(L("Connecting…")).font(.caption).foregroundStyle(.white.opacity(0.7))
+            case .live:
+                ActivityPill(state: .live, label: L("LIVE [camera]"))
+            case .snapshots:
+                Text(L("Stills, every 2 seconds")).font(.caption).foregroundStyle(.white.opacity(0.7))
+            case .unavailable:
+                Text(L("No picture")).font(.caption).foregroundStyle(.white.opacity(0.7))
+            }
+        }
+    }
+
+    private var cameraPicker: some View {
+        CameraPickerStrip(choices: cameraChoices, selectedID: selectedCamera?.id, horizontalPadding: 12) { camera in
+            selectedCameraID = camera.id
+            showingLatestImage = false
+        }
+        .padding(.vertical, 10)
+    }
+
+    private var snapshotPicker: some View {
+        ScrollView(.horizontal) {
+            HStack(spacing: 8) {
+                ForEach(snapshotOptions) { still in
+                    let isSelected = selectedStill?.id == still.id
+                    Button {
+                        selectedSnapshotID = still.id
+                        showingLatestImage = false
+                    } label: {
+                        Text(Self.stillLabel(still))
+                            .font(.subheadline.weight(.semibold))
+                            .lineLimit(1)
+                            .padding(.horizontal, 14)
+                            .frame(minHeight: 40)
+                            .foregroundStyle(isSelected ? Color.black : Color.white)
+                            .background(isSelected ? Color.white : Color.white.opacity(0.14), in: .capsule)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(isSelected ? .isSelected : [])
+                }
+            }
+            .padding(.horizontal, 12)
+        }
+        .scrollIndicators(.hidden)
+        .padding(.vertical, 10)
     }
 }
 
-private struct EvidenceImage: View {
-    let caption: String
-    let badge: String?
+private struct SnapshotStage: View {
+    let key: String
     let load: @Sendable () async throws -> Data
+    var fallbackTitle: String? = nil
+    var onFallback: (() -> Void)? = nil
     @ViewState private var image: CGImage?
     @ViewState private var didFail = false
 
@@ -58,32 +372,78 @@ private struct EvidenceImage: View {
             if let image {
                 Image(decorative: image, scale: 1).resizable().scaledToFill()
             } else if didFail {
-                VStack(spacing: 8) {
+                VStack(spacing: 10) {
                     Image(systemName: "video.slash").font(.title2)
-                    Text(L("Can’t load a preview from here")).font(.footnote)
+                    Text(L("Can’t load a preview from here")).font(.footnote).multilineTextAlignment(.center)
+                    if let fallbackTitle, let onFallback {
+                        Button(action: onFallback) {
+                            Label(fallbackTitle, systemImage: "camera.fill")
+                                .font(.caption.weight(.semibold))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.85)
+                                .padding(.horizontal, 14)
+                                .frame(minHeight: 38)
+                                .foregroundStyle(Color.black)
+                                .background(Color.white, in: .capsule)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(fallbackTitle)
+                    }
                 }
                 .foregroundStyle(.white.opacity(0.75))
+                .padding(.horizontal, 24)
             } else {
                 ProgressView().tint(.white)
             }
         }
         .aspectRatio(16 / 9, contentMode: .fit)
-        .overlay(alignment: .bottom) {
-            HStack {
-                Text(caption).font(.subheadline.weight(.semibold))
-                Spacer()
-                if let badge { Label(badge, systemImage: "play.fill").font(.caption.weight(.semibold)) }
+        .clipped()
+        .task(id: key) {
+            image = nil
+            didFail = false
+            let loaded: CGImage?
+            do { loaded = await decodeImage(try await load(), maxPixels: 1400) } catch { loaded = nil }
+            guard !Task.isCancelled else { return }
+            image = loaded
+            didFail = loaded == nil
+        }
+    }
+}
+
+private struct CameraPickerStrip: View {
+    let choices: [CameraChoice]
+    let selectedID: String?
+    var horizontalPadding: CGFloat = 12
+    let select: (CameraInfo) -> Void
+
+    var body: some View {
+        ScrollView(.horizontal) {
+            HStack(spacing: 8) {
+                ForEach(choices) { choice in
+                    let isSelected = choice.camera.id == selectedID
+                    Button { select(choice.camera) } label: {
+                        HStack(spacing: 6) {
+                            if choice.isIncident {
+                                Circle()
+                                    .fill(isSelected ? TriageTheme.accent : TriageTheme.accentText)
+                                    .frame(width: 6, height: 6)
+                                    .accessibilityHidden(true)
+                            }
+                            Text(choice.camera.name).font(.subheadline.weight(.semibold)).lineLimit(1)
+                        }
+                        .padding(.horizontal, 14)
+                        .frame(minHeight: 40)
+                        .foregroundStyle(isSelected ? Color.black : Color.white)
+                        .background(isSelected ? Color.white : Color.white.opacity(0.14), in: .capsule)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(choice.isIncident ? L("\(choice.camera.name), incident camera") : choice.camera.name)
+                    .accessibilityAddTraits(isSelected ? .isSelected : [])
+                }
             }
-            .foregroundStyle(.white)
-            .padding(12)
-            .background(LinearGradient(colors: [.clear, .black.opacity(0.7)], startPoint: .top, endPoint: .bottom))
+            .padding(.horizontal, horizontalPadding)
         }
-        .clipShape(.rect(cornerRadius: TriageTheme.cardRadius, style: .continuous))
-        .contentShape(.rect)
-        .task {
-            do { image = await decodeImage(try await load(), maxPixels: 1000) } catch {}
-            didFail = image == nil && !Task.isCancelled
-        }
+        .scrollIndicators(.hidden)
     }
 }
 
@@ -166,6 +526,7 @@ public struct CameraLiveView: View {
     private let store: IncidentStore
     @ViewState private var camera: CameraInfo
     @ViewState private var feed: CameraFeed
+    @ViewState private var extraCameras: [CameraInfo] = []
     @ViewState private var confirmingFalseAlarm: Incident?
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
@@ -177,17 +538,12 @@ public struct CameraLiveView: View {
         _feed = ViewState(initialValue: CameraFeed(media: store.media))
     }
 
-    private struct PlaybackID: Hashable {
-        let camera: CameraInfo
-        let isActive: Bool
-    }
-
     public var body: some View {
         VStack(spacing: 0) {
             topBar
             Spacer(minLength: 0)
             picture
-            cameraPicker.padding(.top, 14)
+            cameraPicker
             Spacer(minLength: 0)
             if let incident = store.incidents[incidentID] { response(incident) }
         }
@@ -197,10 +553,24 @@ public struct CameraLiveView: View {
         .task(id: PlaybackID(camera: camera, isActive: scenePhase == .active)) {
             if scenePhase == .active { await feed.play(camera) }
         }
+        .task { await loadAvailableCameras() }
         .sensoryFeedback(.success, trigger: store.completedActions)
         .falseAlarmConfirmation($confirmingFalseAlarm) { _ in
             Task { await store.perform(.falseAlarm, on: incidentID) }
         }
+    }
+
+    private var availableCameras: [CameraChoice] {
+        mergeCameras(
+            incident: store.incidents[incidentID]?.cameras ?? [], available: extraCameras, including: camera
+        )
+    }
+
+    @MainActor
+    private func loadAvailableCameras() async {
+        guard let listed = try? await store.media.fetchCameras() else { return }
+        guard !Task.isCancelled else { return }
+        extraCameras = listed
     }
 
     private var topBar: some View {
@@ -261,25 +631,10 @@ public struct CameraLiveView: View {
 
     @ViewBuilder
     private var cameraPicker: some View {
-        let cameras = store.incidents[incidentID]?.cameras ?? []
-        if cameras.count > 1 {
-            ScrollView(.horizontal) {
-                HStack(spacing: 8) {
-                    ForEach(cameras) { option in
-                        let isSelected = option == camera
-                        Button { camera = option } label: {
-                            Text(option.name).font(.subheadline.weight(.semibold))
-                                .padding(.horizontal, 16).frame(minHeight: 44)
-                                .foregroundStyle(isSelected ? .black : .white)
-                                .background(isSelected ? .white : .white.opacity(0.14), in: .capsule)
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityAddTraits(isSelected ? .isSelected : [])
-                    }
-                }
-                .padding(.horizontal, TriageTheme.gutter)
-            }
-            .scrollIndicators(.hidden)
+        let choices = availableCameras
+        if choices.count > 1 {
+            CameraPickerStrip(choices: choices, selectedID: camera.id, horizontalPadding: TriageTheme.gutter) { camera = $0 }
+                .padding(.top, 14)
         }
     }
 

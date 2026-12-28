@@ -35,6 +35,8 @@ export interface FrigateDraft {
   disarmed_profiles: string[];
   require_alarm_armed: boolean;
   alarm_cache_max_stale_ms: number;
+  title_template: string;
+  summary_template: string;
   extra: Record<string, unknown>;
 }
 
@@ -65,6 +67,8 @@ export const FRIGATE_DEFAULTS = {
   disarmed_profiles: ["disarmed"],
   require_alarm_armed: true,
   alarm_cache_max_stale_ms: 300_000,
+  title_template: "",
+  summary_template: "",
 } as const;
 
 const ALERTMANAGER_KEYS = new Set(["alertmanager_url", "troubleshoot_url", "webhook_path", "base_url"]);
@@ -81,6 +85,8 @@ const FRIGATE_KEYS = new Set([
   "disarmed_profiles",
   "require_alarm_armed",
   "alarm_cache_max_stale_ms",
+  "title_template",
+  "summary_template",
 ]);
 const CUSTOM_KEYS = new Set(["display_name", "default_severity", "correlation_key_field", "attributes"]);
 
@@ -138,6 +144,8 @@ export function emptyFrigateDraft(): FrigateDraft {
     disarmed_profiles: [...FRIGATE_DEFAULTS.disarmed_profiles],
     require_alarm_armed: FRIGATE_DEFAULTS.require_alarm_armed,
     alarm_cache_max_stale_ms: FRIGATE_DEFAULTS.alarm_cache_max_stale_ms,
+    title_template: FRIGATE_DEFAULTS.title_template,
+    summary_template: FRIGATE_DEFAULTS.summary_template,
     extra: {},
   };
 }
@@ -188,6 +196,8 @@ export function parseSourceConfig(sourceType: string, configJson: string): Sourc
           : [...FRIGATE_DEFAULTS.disarmed_profiles],
         require_alarm_armed: bool(object.require_alarm_armed, FRIGATE_DEFAULTS.require_alarm_armed),
         alarm_cache_max_stale_ms: Math.max(0, Math.round(num(object.alarm_cache_max_stale_ms, FRIGATE_DEFAULTS.alarm_cache_max_stale_ms))),
+        title_template: str(object.title_template),
+        summary_template: str(object.summary_template),
         extra: extrasOf(object, FRIGATE_KEYS),
       };
     }
@@ -254,6 +264,8 @@ export function serializeSourceConfig(draft: SourceConfigDraft): string {
       require_alarm_armed: draft.require_alarm_armed,
       alarm_cache_max_stale_ms: Math.max(0, Math.round(draft.alarm_cache_max_stale_ms)),
     };
+    if (draft.title_template.trim()) out.title_template = draft.title_template.trim();
+    if (draft.summary_template.trim()) out.summary_template = draft.summary_template.trim();
     return JSON.stringify(out);
   }
   const out: Record<string, unknown> = { ...draft.extra };
@@ -307,6 +319,12 @@ function parseHttpUrl(value: string): URL | null {
 
 export function isHttpUrlValue(value: string): boolean {
   return parseHttpUrl(value) !== null;
+}
+
+/** Frigate API discovery accepts only a bare http(s) base URL without credentials, query or hash. */
+export function isFrigateBaseUrlValue(value: string): boolean {
+  const url = parseHttpUrl(value);
+  return url !== null && !url.username && !url.password && !url.search && !url.hash;
 }
 
 function urlIssue(value: string, options?: { requireHttp?: boolean }): SourceConfigIssueCode | undefined {

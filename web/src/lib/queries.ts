@@ -12,6 +12,8 @@ import type {
   Destination,
   Device,
   EscalationPath,
+  FrigateCamerasResult,
+  FrigateDiscoverResult,
   HardwareSmsStatus,
   Incident,
   IncidentDetail,
@@ -140,13 +142,42 @@ export interface FrigateMqttDiscoverInput {
 
 /** Runs the Frigate MQTT discovery probe against the configured broker. */
 export function discoverFrigateMqtt(client: ApiClient, input: FrigateMqttDiscoverInput): Promise<MqttDiscoverResult> {
-  return client.command<MqttDiscoverResult>("POST", "/api/sources/frigate/mqtt/discover", input);
+  return client.probe<MqttDiscoverResult>("/api/sources/frigate/mqtt/discover", input);
 }
 
 export function useFrigateMqttDiscovery() {
   const { client } = useApi();
   return useMutation({
     mutationFn: (input: FrigateMqttDiscoverInput) => discoverFrigateMqtt(client, input),
+  });
+}
+
+export interface FrigateDiscoverInput {
+  base_url: string;
+}
+
+/** Reads cameras, labels, zones, faces and profiles from the Frigate API. */
+export function discoverFrigate(client: ApiClient, input: FrigateDiscoverInput): Promise<FrigateDiscoverResult> {
+  return client.probe<FrigateDiscoverResult>("/api/sources/frigate/discover", input);
+}
+
+export function useDiscoverFrigate() {
+  const { client } = useApi();
+  return useMutation({
+    mutationFn: (input: FrigateDiscoverInput) => discoverFrigate(client, input),
+  });
+}
+
+/** Lists all cameras known to the configured Frigate source; readable by responders. */
+export function useFrigateCameras(enabled: boolean) {
+  const { client } = useApi();
+  const canRead = useCan("incidents:read");
+  return useQuery({
+    queryKey: ["frigate-cameras"],
+    queryFn: () => client.query<FrigateCamerasResult>("/sources/frigate/cameras"),
+    enabled: enabled && canRead,
+    staleTime: 60_000,
+    retry: false,
   });
 }
 export const useDevices = () => useList<Device[]>("devices", "/api/devices", "config:read");
