@@ -112,6 +112,36 @@ public struct NotificationSnapshotEnricher: Sendable {
         maxBytes: Int = maximumAttachmentBytes,
         now: @escaping @Sendable () -> Date = Date.init
     ) async -> Result {
+        // Gate 1: Explicit session-bound opt-in checked BEFORE parsing or touching Keychain/network.
+        guard let initialState = stateProvider(), initialState.snapshotsEnabled else {
+            return .skippedOptOut
+        }
+        guard !initialState.sessionID.isEmpty, !initialState.deviceID.isEmpty else {
+            return .skippedOtherAccount
+        }
+        guard let payload = TriageNotificationPayload(userInfo: userInfo) else {
+            return .skippedNotEligible
+        }
+        return await fetchSnapshot(
+            payload: payload,
+            stateProvider: stateProvider,
+            credentials: credentials,
+            transport: transport,
+            timeout: timeout,
+            maxBytes: maxBytes,
+            now: now
+        )
+    }
+
+    public static func fetchSnapshot(
+        payload: TriageNotificationPayload,
+        stateProvider: @escaping @Sendable () -> SharedExtensionState?,
+        credentials: any CredentialStore,
+        transport: any HTTPTransport = URLSessionTransport(),
+        timeout: Duration = .seconds(6),
+        maxBytes: Int = maximumAttachmentBytes,
+        now: @escaping @Sendable () -> Date = Date.init
+    ) async -> Result {
         // Gate 1: Explicit session-bound opt-in checked BEFORE touching Keychain or network.
         guard let initialState = stateProvider(), initialState.snapshotsEnabled else {
             return .skippedOptOut
@@ -121,8 +151,7 @@ public struct NotificationSnapshotEnricher: Sendable {
         }
 
         // Gate 2: Only enrich Frigate pushes with a non-empty incident ID.
-        guard let payload = TriageNotificationPayload(userInfo: userInfo),
-              payload.sourceType?.lowercased() == "frigate",
+        guard payload.sourceType?.lowercased() == "frigate",
               !payload.incidentID.isEmpty else {
             return .skippedNotEligible
         }

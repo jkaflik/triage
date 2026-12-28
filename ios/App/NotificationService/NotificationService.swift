@@ -34,6 +34,13 @@ final class NotificationService: UNNotificationServiceExtension, @unchecked Send
             return
         }
 
+        guard let payload = TriageNotificationPayload(userInfo: userInfo),
+              payload.sourceType?.lowercased() == "frigate",
+              !payload.incidentID.isEmpty else {
+            contentHandler(mutable)
+            return
+        }
+
         Self.sweepStaleTempFiles()
         let accessGroup = TriageSharedConfig.keychainAccessGroup(in: bundle)
 
@@ -45,7 +52,7 @@ final class NotificationService: UNNotificationServiceExtension, @unchecked Send
         let task = Task { [weak self] in
             let credentials = KeychainCredentialStore(accessGroup: accessGroup)
             let result = await NotificationSnapshotEnricher.fetchSnapshot(
-                userInfo: userInfo,
+                payload: payload,
                 stateProvider: readState,
                 credentials: credentials,
                 timeout: .seconds(6)
