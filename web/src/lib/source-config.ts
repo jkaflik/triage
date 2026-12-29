@@ -36,6 +36,7 @@ export interface FrigateDraft {
   known_sub_labels: string[];
   disarmed_profiles: string[];
   require_alarm_armed: boolean;
+  require_position_change: boolean;
   alarm_cache_max_stale_ms: number;
   title_template: string;
   summary_template: string;
@@ -89,6 +90,7 @@ export const FRIGATE_DEFAULTS = {
   known_sub_labels: [],
   disarmed_profiles: ["disarmed"],
   require_alarm_armed: true,
+  require_position_change: true,
   alarm_cache_max_stale_ms: 300_000,
   title_template: "",
   summary_template: "",
@@ -107,6 +109,7 @@ const FRIGATE_KEYS = new Set([
   "known_sub_labels",
   "disarmed_profiles",
   "require_alarm_armed",
+  "require_position_change",
   "alarm_cache_max_stale_ms",
   "title_template",
   "summary_template",
@@ -176,6 +179,7 @@ export function emptyFrigateDraft(): FrigateDraft {
     known_sub_labels: [...FRIGATE_DEFAULTS.known_sub_labels],
     disarmed_profiles: [...FRIGATE_DEFAULTS.disarmed_profiles],
     require_alarm_armed: FRIGATE_DEFAULTS.require_alarm_armed,
+    require_position_change: FRIGATE_DEFAULTS.require_position_change,
     alarm_cache_max_stale_ms: FRIGATE_DEFAULTS.alarm_cache_max_stale_ms,
     title_template: FRIGATE_DEFAULTS.title_template,
     summary_template: FRIGATE_DEFAULTS.summary_template,
@@ -245,6 +249,7 @@ export function parseSourceConfig(sourceType: string, configJson: string): Sourc
           ? stringList(object.disarmed_profiles)
           : [...FRIGATE_DEFAULTS.disarmed_profiles],
         require_alarm_armed: bool(object.require_alarm_armed, FRIGATE_DEFAULTS.require_alarm_armed),
+        require_position_change: bool(object.require_position_change, FRIGATE_DEFAULTS.require_position_change),
         alarm_cache_max_stale_ms: Math.max(0, Math.round(num(object.alarm_cache_max_stale_ms, FRIGATE_DEFAULTS.alarm_cache_max_stale_ms))),
         title_template: str(object.title_template),
         summary_template: str(object.summary_template),
@@ -328,6 +333,7 @@ export function serializeSourceConfig(draft: SourceConfigDraft): string {
       known_sub_labels: cleanTags(draft.known_sub_labels),
       disarmed_profiles: cleanTags(draft.disarmed_profiles),
       require_alarm_armed: draft.require_alarm_armed,
+      require_position_change: draft.require_position_change,
       alarm_cache_max_stale_ms: Math.max(0, Math.round(draft.alarm_cache_max_stale_ms)),
     };
     if (draft.title_template.trim()) out.title_template = draft.title_template.trim();

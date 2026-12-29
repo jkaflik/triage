@@ -236,6 +236,7 @@ describe("structured source config", () => {
       known_sub_labels: [],
       disarmed_profiles: ["disarmed"],
       require_alarm_armed: true,
+      require_position_change: true,
       alarm_cache_max_stale_ms: 300_000,
       title_template: "",
       summary_template: "",
@@ -270,7 +271,7 @@ describe("structured source config", () => {
       correlation_scope: "perimeter",
     });
     const serialized = JSON.parse(serializeSourceConfig(draft)) as Record<string, unknown>;
-    expect(serialized).toMatchObject({ extra_setting: "kept", base_url: "https://nvr.example.com", min_score: 1, require_alarm_armed: true });
+    expect(serialized).toMatchObject({ extra_setting: "kept", base_url: "https://nvr.example.com", min_score: 1, require_alarm_armed: true, require_position_change: true });
     expect(serialized.tracked_labels).toEqual(["person"]);
     expect(serialized.known_sub_labels).toEqual([]);
     expect(serialized.mqtt_broker).toBe("");

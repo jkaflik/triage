@@ -1254,6 +1254,13 @@ export function FrigateConfigFields({
         checked={draft.require_alarm_armed}
         onChange={(require_alarm_armed) => onChange({ ...draft, require_alarm_armed })}
       />
+      <SwitchField
+        id="frigate-require-position-change"
+        label={t("sources.requirePositionChange")}
+        description={t("sources.requirePositionChangeDesc")}
+        checked={draft.require_position_change}
+        onChange={(require_position_change) => onChange({ ...draft, require_position_change })}
+      />
       <Field data-invalid={Boolean(errors.alarm_cache_max_stale_ms)}>
         <FieldLabel htmlFor="frigate-alarm-cache-stale">{t("sources.alarmCacheStale")}</FieldLabel>
         <DurationInput

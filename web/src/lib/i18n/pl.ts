@@ -1077,6 +1077,8 @@ export const pl: TranslationDict = {
   "sources.disarmedProfilesDesc": "Stany profilu z profile/state uznawane za rozbrojenie, gdy włączono wymaganie uzbrojenia alarmu.",
   "sources.requireAlarmArmed": "Wymagaj uzbrojenia alarmu",
   "sources.requireAlarmArmedDesc": "Ignoruj wykrycia, dopóki profil Frigate (frigate/profile/state) nie jest uzbrojony. Profile z listy profili rozbrojenia są uznawane za rozbrojone.",
+  "sources.requirePositionChange": "Ignoruj nieruchome widmowe detekcje",
+  "sources.requirePositionChangeDesc": "Odrzucaj zdarzenia Frigate MQTT z position_changes == 0 (wykrycia, które sam Frigate odrzuca bez zapisu snapshotu i klipu).",
   "sources.alarmCacheStale": "Aktualność pamięci alarmu",
   "sources.alarmCacheStaleDesc": "Jak stary może być stan alarmu z pamięci podręcznej, zanim przestanie być ufny.",
   "sources.frigateWebhookTitle": "Webhook Frigate",

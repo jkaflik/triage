@@ -1075,6 +1075,8 @@ export const en = {
   "sources.disarmedProfilesDesc": "Frigate profile states from profile/state that count as disarmed while Require armed alarm is on.",
   "sources.requireAlarmArmed": "Require armed alarm",
   "sources.requireAlarmArmedDesc": "Ignore detections unless the Frigate profile (frigate/profile/state) is armed. Disarmed profiles below count as disarmed.",
+  "sources.requirePositionChange": "Ignore stationary phantom detections",
+  "sources.requirePositionChangeDesc": "Drop Frigate MQTT events with position_changes == 0 (detections Frigate itself discards without saving a snapshot or clip).",
   "sources.alarmCacheStale": "Alarm cache staleness",
   "sources.alarmCacheStaleDesc": "How old a cached alarm state may be before it is not trusted.",
   "sources.frigateWebhookTitle": "Frigate webhook",

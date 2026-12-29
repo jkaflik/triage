@@ -22,6 +22,100 @@ priv fn encode_rpc_err(id_raw: str, code: i32, message: str) -> str {
     "{\"jsonrpc\":\"2.0\",\"id\":${id_raw},\"error\":{\"code\":${code},\"message\":${json_escape_str(message)}}}"
 }
 
+priv fn inject_idempotency_key_schema(schema_json: str) -> str {
+    let parsed: std.json.Value = try { std.json.decode<std.json.Value>(schema_json)? } catch {
+        std.json.Bad { .. } => return schema_json.clone(),
+    }
+    let .Object { keys, values } = parsed else {
+        return schema_json.clone()
+    }
+    let idem_prop_json = "\"idempotency_key\":{\"type\":\"string\",\"description\":\"Unique idempotency key for safe retries of this command.\"}"
+    let out = "{"
+    let field_count = 0u64
+    let saw_props = false
+    let saw_req = false
+    for i in 0..keys.len() {
+        let k = keys[i].clone()
+        let v = values[i].clone()
+        if field_count > 0u64 {
+            out.push(",")
+        }
+        field_count += 1u64
+        if k == "properties" {
+            saw_props = true
+            if v is .Object { keys: pkeys, values: pvals } {
+                out.push("\"properties\":{")
+                let has_idem = false
+                for pi in 0..pkeys.len() {
+                    if pi > 0u64 {
+                        out.push(",")
+                    }
+                    if pkeys[pi] == "idempotency_key" {
+                        has_idem = true
+                    }
+                    out.push(std.json.encode(pkeys[pi]))
+                    out.push(":")
+                    out.push(std.json.encode(pvals[pi]))
+                }
+                if !has_idem {
+                    if pkeys.len() > 0u64 {
+                        out.push(",")
+                    }
+                    out.push(idem_prop_json)
+                }
+                out.push("}")
+            } else {
+                out.push("\"properties\":{${idem_prop_json}}")
+            }
+        } else if k == "required" {
+            saw_req = true
+            if v is .List { items } {
+                out.push("\"required\":[")
+                let has_idem = false
+                for ri in 0..items.len() {
+                    if ri > 0u64 {
+                        out.push(",")
+                    }
+                    if items[ri] is .Str { value } {
+                        if value == "idempotency_key" {
+                            has_idem = true
+                        }
+                    }
+                    out.push(std.json.encode(items[ri]))
+                }
+                if !has_idem {
+                    if items.len() > 0u64 {
+                        out.push(",")
+                    }
+                    out.push("\"idempotency_key\"")
+                }
+                out.push("]")
+            } else {
+                out.push("\"required\":[\"idempotency_key\"]")
+            }
+        } else {
+            out.push(std.json.encode(k))
+            out.push(":")
+            out.push(std.json.encode(v))
+        }
+    }
+    if !saw_props {
+        if field_count > 0u64 {
+            out.push(",")
+        }
+        field_count += 1u64
+        out.push("\"properties\":{${idem_prop_json}}")
+    }
+    if !saw_req {
+        if field_count > 0u64 {
+            out.push(",")
+        }
+        out.push("\"required\":[\"idempotency_key\"]")
+    }
+    out.push("}")
+    out
+}
+
 priv fn build_tools_list_json(principal: Principal) -> str {
     let ops = list_operations()
     let out = "{\"tools\":["
@@ -34,12 +128,17 @@ priv fn build_tools_list_json(principal: Principal) -> str {
         if count > 0u64 {
             out.push(",")
         }
+        let schema_json = if op.is_command {
+            inject_idempotency_key_schema(op.input_schema_json)
+        } else {
+            op.input_schema_json.clone()
+        }
         out.push("{\"name\":")
         out.push(json_escape_str(op.operation_id))
         out.push(",\"description\":")
         out.push(json_escape_str(op.description))
         out.push(",\"inputSchema\":")
-        out.push(op.input_schema_json)
+        out.push(schema_json)
         out.push("}")
         count += 1u64
     }

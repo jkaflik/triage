@@ -47,6 +47,7 @@ Pass `config_json` as a **JSON-encoded string** (max 32 KiB). Always call `sourc
   "known_sub_labels": ["resident_a"],
   "disarmed_profiles": ["disarmed"],
   "require_alarm_armed": true,
+  "require_position_change": true,
   "alarm_cache_max_stale_ms": 300000,
   "title_template": "",
   "summary_template": ""

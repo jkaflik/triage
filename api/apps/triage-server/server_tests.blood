@@ -3784,6 +3784,104 @@ test "Timeline records meaningful multi-camera milestones, per-camera quiet, and
     }
 }
 
+test "Frigate adapter ignores stationary phantom detections with position_changes == 0" {
+    let t0 = 1_710_120_000_000i64
+    let fcfg = FrigateAdapterConfig {
+        base_url: "http://frigate.example.local:5000",
+        go2rtc_url: "",
+        correlation_scope: "perimeter",
+        min_score: 0.75,
+        tracked_labels: ["person"],
+        required_zones: ["alert"],
+        require_alarm_armed: false,
+    }
+    assert fcfg.require_position_change
+
+    // 1. MQTT payload with position_changes: 0 and has_snapshot: false is parsed & dropped on new/update
+    let phantom_json = "{\"type\":\"new\",\"after\":{\"id\":\"evt-phantom-1\",\"camera\":\"front\",\"label\":\"person\",\"top_score\":0.84,\"entered_zones\":[\"alert\"],\"has_snapshot\":false,\"has_clip\":false,\"position_changes\":0,\"stationary\":true}}"
+    let .Some(ev_phantom) = parse_frigate_mqtt_event(phantom_json) else { assert false; return }
+    assert ev_phantom.after.position_changes == .Some(0i64)
+    assert ev_phantom.after.stationary
+    assert normalize_frigate_event(ev_phantom, fcfg, .None, "default", t0) is .None
+
+    let ev_phantom_upd = FrigateMqttEvent { r#type: "update", after: ev_phantom.after.clone() }
+    assert normalize_frigate_event(ev_phantom_upd, fcfg, .None, "default", t0 + 1_000) is .None
+
+    // 2. End events always normalize to Clear even if position_changes == 0
+    let ev_phantom_end = FrigateMqttEvent { r#type: "end", after: ev_phantom.after.clone() }
+    let .Some(sig_end) = normalize_frigate_event(ev_phantom_end, fcfg, .None, "default", t0 + 2_000) else { assert false; return }
+    assert sig_end.kind == .Clear
+
+    // 3. Moving detection (position_changes > 0) still triggers even before snapshot is ready
+    let moving_json = "{\"type\":\"new\",\"after\":{\"id\":\"evt-moving-1\",\"camera\":\"front\",\"label\":\"person\",\"top_score\":0.84,\"entered_zones\":[\"alert\"],\"has_snapshot\":false,\"position_changes\":2,\"stationary\":false}}"
+    let .Some(ev_moving) = parse_frigate_mqtt_event(moving_json) else { assert false; return }
+    assert ev_moving.after.position_changes == .Some(2i64)
+    let .Some(sig_moving) = normalize_frigate_event(ev_moving, fcfg, .None, "default", t0 + 3_000) else { assert false; return }
+    assert sig_moving.kind == .Trigger
+
+    // 4. Legacy payload without position_changes stays backward-compatible
+    let legacy_json = "{\"type\":\"new\",\"after\":{\"id\":\"evt-legacy-1\",\"camera\":\"front\",\"label\":\"person\",\"top_score\":0.84,\"entered_zones\":[\"alert\"],\"has_snapshot\":true}}"
+    let .Some(ev_legacy) = parse_frigate_mqtt_event(legacy_json) else { assert false; return }
+    assert ev_legacy.after.position_changes is .None
+    let .Some(sig_legacy) = normalize_frigate_event(ev_legacy, fcfg, .None, "default", t0 + 4_000) else { assert false; return }
+    assert sig_legacy.kind == .Trigger
+
+    // 5. Disabling require_position_change lets position_changes == 0 through
+    let fcfg_allow = FrigateAdapterConfig {
+        base_url: "http://frigate.example.local:5000",
+        go2rtc_url: "",
+        correlation_scope: "perimeter",
+        min_score: 0.75,
+        tracked_labels: ["person"],
+        required_zones: ["alert"],
+        require_alarm_armed: false,
+        require_position_change: false,
+    }
+    let .Some(sig_allowed) = normalize_frigate_event(ev_phantom, fcfg_allow, .None, "default", t0 + 5_000) else { assert false; return }
+    assert sig_allowed.kind == .Trigger
+}
+
+test "MCP tools/list declares idempotency_key in inputSchema for command operations only" {
+    let admin = Principal { actor: "owner", scopes: [.Admin], auth_method: "bearer" }
+    let json_text = build_tools_list_json(admin)
+    let parsed = std.json.decode<std.json.Value>(json_text)?
+    let .Object { keys: rkeys, values: rvals } = parsed else { assert false; return }
+    let tools_val: Option<std.json.Value> = .None
+    for i in 0..rkeys.len() {
+        if rkeys[i] == "tools" {
+            tools_val = .Some(rvals[i].clone())
+        }
+    }
+    let .Some(.List { items }) = tools_val else { assert false; return }
+
+    let checked_cmd = false
+    let checked_query = false
+    for i in 0..items.len() {
+        let .Object { keys: tkeys, values: tvals } = items[i].clone() else { continue }
+        let name = ""
+        let schema_str = ""
+        for j in 0..tkeys.len() {
+            if tkeys[j] == "name" {
+                if tvals[j] is .Str { value } {
+                    name = value.clone()
+                }
+            } else if tkeys[j] == "inputSchema" {
+                schema_str = std.json.encode(tvals[j])
+            }
+        }
+        if name == "incidents_mark_false_alarm" {
+            checked_cmd = true
+            assert schema_str.contains("\"idempotency_key\":{\"type\":\"string\"")
+            assert schema_str.contains("\"required\":[\"incident_id\",\"idempotency_key\"]")
+        } else if name == "incidents_get" {
+            checked_query = true
+            assert !schema_str.contains("idempotency_key")
+        }
+    }
+    assert checked_cmd
+    assert checked_query
+}
+
 priv layer TestStopTicker(stop_flag: view std.sync.Mutex<bool>): http.Ticker {
     fn on_tick(_mono_ms: u64) -> http.TickAction {
         let should_stop = stop_flag.with { mut b => b }

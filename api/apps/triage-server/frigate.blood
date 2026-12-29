@@ -19,6 +19,8 @@ pub struct FrigateDetection {
     pub entered_zones: Vec<str> = [],
     pub has_snapshot: bool = true,
     pub has_clip: bool = false,
+    pub position_changes: Option<i64> = .None,
+    pub stationary: bool = false,
 }
 
 @derive(Eq, Show, std.Json)
@@ -40,6 +42,7 @@ pub struct FrigateAdapterConfig {
     pub known_sub_labels: Vec<str> = [],
     pub disarmed_profiles: Vec<str> = ["disarmed"],
     pub require_alarm_armed: bool = true,
+    pub require_position_change: bool = true,
     pub alarm_cache_max_stale_ms: i64 = 300_000,
     pub title_template: str = "",
     pub summary_template: str = "",
@@ -228,6 +231,21 @@ priv fn json_val_f64(val: Option<std.json.Value>) -> f64 {
     }
 }
 
+priv fn json_val_opt_i64(val: Option<std.json.Value>) -> Option<i64> {
+    match val {
+        .Some(.Number { value }) => {
+            let parsed_i: Option<i64> = try { .Some(std.num.parse_i64(value.text)?) } catch {
+                std.Malformed { .. } | std.Overflow { .. } => .None,
+            }
+            if parsed_i is .Some(_) {
+                return parsed_i
+            }
+            try { .Some(std.num.parse_f64(value.text)?.to_i64()) } catch { std.Malformed { .. } => .None }
+        },
+        _ => .None,
+    }
+}
+
 priv fn json_val_str_list(val: Option<std.json.Value>) -> Vec<str> {
     let out: Vec<str> = []
     if val is .Some(.List { items }) {
@@ -292,6 +310,8 @@ pub fn parse_frigate_mqtt_event(text: str) -> Option<FrigateMqttEvent> {
     let false_positive = json_val_bool(json_obj_get(akeys, avals, "false_positive"), false)
     let has_snapshot = json_val_bool(json_obj_get(akeys, avals, "has_snapshot"), true)
     let has_clip = json_val_bool(json_obj_get(akeys, avals, "has_clip"), false)
+    let position_changes = json_val_opt_i64(json_obj_get(akeys, avals, "position_changes"))
+    let stationary = json_val_bool(json_obj_get(akeys, avals, "stationary"), false)
 
     let top_score = json_val_f64(json_obj_get(akeys, avals, "top_score"))
     let score = json_val_f64(json_obj_get(akeys, avals, "score"))
@@ -326,6 +346,8 @@ pub fn parse_frigate_mqtt_event(text: str) -> Option<FrigateMqttEvent> {
             entered_zones,
             has_snapshot,
             has_clip,
+            position_changes,
+            stationary,
         },
     })
 }
@@ -360,6 +382,16 @@ pub fn normalize_frigate_event(
     let det = event.after.clone()
     if det.false_positive {
         return .None
+    }
+    // Frigate itself refuses to save snapshots/clips/events when `position_changes == 0`
+    // (e.g. stationary false detections right after startup). Ignore such phantom events
+    // on `new`/`update` so Triage does not page on detections Frigate discarded.
+    if config.require_position_change && event.r#type != "end" {
+        if det.position_changes is .Some(pc) {
+            if pc <= 0i64 {
+                return .None
+            }
+        }
     }
     if !config.tracked_labels.is_empty() && !config.tracked_labels.contains(det.label) {
         return .None
