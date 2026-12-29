@@ -11,7 +11,7 @@ This repository is **public and open-source**. Never commit or mention any priva
 
 ## Repository Layout
 
-- `api/` — Core incident & escalation platform written in **Blood** (`0.0.25`):
+- `api/` — Core incident & escalation platform written in **Blood** (`0.0.26`):
   - `pkg/triage/core` — Pure domain models, normalized `Signal`, `SourceAdapter` traits, incident state machine, routing/escalation engine.
   - `pkg/triage/store` — Embedded SQLite (`bsqlite` WAL) persistence, migrations, audit log.
   - `pkg/triage/raft` — Pure sans-I/O Blood Raft consensus engine, leader lease, `DEGRADED-MINORITY` detection, deterministic 3-node simulator.

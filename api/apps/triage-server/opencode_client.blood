@@ -663,6 +663,24 @@ priv fn oc_extract_error_text(v: std.json.Value) -> str {
     }
 }
 
+priv fn oc_bytes_match_ascii_ci(buf: [u8], pos: u64, lower_needle: str) -> bool {
+    let nb = std.bytes.of_str(lower_needle)
+    let nl = nb.len()
+    if pos + nl > buf.len() {
+        return false
+    }
+    let idx = 0u64
+    while idx < nl {
+        let c = buf[pos + idx]
+        let lc = if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+        if lc != nb[idx] {
+            return false
+        }
+        idx = idx + 1u64
+    }
+    true
+}
+
 /// Redacts credentials, bearer tokens, private keys, and sensitive KV fields from
 /// tool inputs/outputs/errors before returning them in transcripts or SSE deltas.
 pub fn oc_redact_tool_payload(raw: str) -> str {
@@ -677,23 +695,21 @@ pub fn oc_redact_tool_payload(raw: str) -> str {
     let b = std.bytes.of_str(s.clone())
     let n = b.len()
     let i = 0u64
-    let lower = ascii_lower(s.clone())
-    let lb = std.bytes.of_str(lower.clone())
     while i < n {
         // Redact "Bearer <token>" or "Basic <token>"
-        let is_bearer = i + 7u64 <= n && lower[i..i + 7u64] == "bearer "
-        let is_basic = !is_bearer && i + 6u64 <= n && lower[i..i + 6u64] == "basic "
+        let is_bearer = oc_bytes_match_ascii_ci(b, i, "bearer ")
+        let is_basic = !is_bearer && oc_bytes_match_ascii_ci(b, i, "basic ")
         if is_bearer || is_basic {
             let prefix_len = if is_bearer { 7u64 } else { 6u64 }
             out.push(s[i..i + prefix_len].clone())
             let j = i + prefix_len
-            while j < n && lb[j] == 32u8 {
+            while j < n && b[j] == 32u8 {
                 out.push(" ")
                 j = j + 1u64
             }
             let k = j
             while k < n {
-                let c = lb[k]
+                let c = b[k]
                 if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 || c == 34u8 || c == 39u8 || c == 44u8 || c == 125u8 || c == 93u8 || c == 59u8 {
                     break
                 }
@@ -704,15 +720,15 @@ pub fn oc_redact_tool_payload(raw: str) -> str {
             continue
         }
         // Redact known token prefixes: tr_mcp_, triage_at_, ghp_, gho_, sk-
-        let tok_prefix = (i + 7u64 <= n && lower[i..i + 7u64] == "tr_mcp_")
-            || (i + 10u64 <= n && lower[i..i + 10u64] == "triage_at_")
-            || (i + 4u64 <= n && lower[i..i + 4u64] == "ghp_")
-            || (i + 4u64 <= n && lower[i..i + 4u64] == "gho_")
-            || (i + 3u64 <= n && lower[i..i + 3u64] == "sk-" && (i == 0u64 || lb[i - 1u64] == 32u8 || lb[i - 1u64] == 34u8 || lb[i - 1u64] == 39u8 || lb[i - 1u64] == 61u8 || lb[i - 1u64] == 58u8))
+        let tok_prefix = oc_bytes_match_ascii_ci(b, i, "tr_mcp_")
+            || oc_bytes_match_ascii_ci(b, i, "triage_at_")
+            || oc_bytes_match_ascii_ci(b, i, "ghp_")
+            || oc_bytes_match_ascii_ci(b, i, "gho_")
+            || (oc_bytes_match_ascii_ci(b, i, "sk-") && (i == 0u64 || b[i - 1u64] == 32u8 || b[i - 1u64] == 34u8 || b[i - 1u64] == 39u8 || b[i - 1u64] == 61u8 || b[i - 1u64] == 58u8))
         if tok_prefix {
             let k = i
             while k < n {
-                let c = lb[k]
+                let c = b[k]
                 if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 || c == 34u8 || c == 39u8 || c == 44u8 || c == 125u8 || c == 93u8 || c == 59u8 {
                     break
                 }
@@ -740,9 +756,8 @@ pub fn oc_redact_tool_payload(raw: str) -> str {
                 "\"token\"",
             ]
             for kw in keys {
-                let kl = kw.len()
-                if i + kl <= n && lower[i..i + kl] == kw {
-                    matched_key = kl
+                if oc_bytes_match_ascii_ci(b, i, kw) {
+                    matched_key = kw.len()
                     break
                 }
             }
