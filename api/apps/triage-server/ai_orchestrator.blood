@@ -2317,6 +2317,120 @@ pub fn build_incident_session_instruction(
 // Session & OpenCode invocation helpers
 // ---------------------------------------------------------------------------
 
+priv fn aio_last_user_message_id(messages: [OpenCodeMessage]) -> str {
+    let found = ""
+    for msg in messages {
+        if ascii_lower(msg.role.trim()) == "user" && !msg.id.trim().is_empty() {
+            found = msg.id.trim().clone()
+        }
+    }
+    found
+}
+
+priv fn aio_attach_message_authors(
+    mut rt: Runtime,
+    incident_id: str,
+    session_id: str,
+    messages: [OpenCodeMessage],
+) -> Vec<OpenCodeMessage> needs { std.sys.Fs } {
+    if messages.is_empty() {
+        return []
+    }
+    let events = aio_list_timeline(mut rt.store, incident_id.clone())
+    for staged in rt.ai_commit_events {
+        if staged.incident_id == incident_id {
+            events.push(staged.clone())
+        }
+    }
+    let p_actors: Vec<str> = []
+    let p_mids: Vec<str> = []
+    let p_times: Vec<i64> = []
+    let p_used: Vec<bool> = []
+    let clean_sid = session_id.trim().clone()
+    for ev in events {
+        if ev.event_type != "ai_prompt_sent" {
+            continue
+        }
+        let actor = ev.actor.trim().clone()
+        if actor.is_empty() || actor == "operator" || actor.starts_with("system:") {
+            continue
+        }
+        let ev_sid = ""
+        let ev_mid = ""
+        let parsed_opt: Option<std.json.Value> = try { .Some(std.json.decode<std.json.Value>(ev.payload_json)?) } catch {
+            std.json.Bad { .. } => .None,
+        }
+        if parsed_opt is .Some(pv) {
+            ev_sid = oc_json_str(pv, "session_id").trim().clone()
+            ev_mid = oc_json_str(pv, "user_message_id").trim().clone()
+            if ev_mid.is_empty() {
+                ev_mid = oc_json_str(pv, "message_id").trim().clone()
+            }
+        }
+        if !clean_sid.is_empty() && !ev_sid.is_empty() && ev_sid != clean_sid {
+            continue
+        }
+        p_actors.push(actor)
+        p_mids.push(ev_mid)
+        p_times.push(ev.created_at_ms)
+        p_used.push(false)
+    }
+    let out: Vec<OpenCodeMessage> = []
+    if p_actors.is_empty() {
+        for msg in messages {
+            out.push(msg.clone())
+        }
+        return out
+    }
+    for msg in messages {
+        if ascii_lower(msg.role.trim()) != "user" || !msg.author.trim().is_empty() {
+            out.push(msg.clone())
+            continue
+        }
+        let matched = ""
+        let mid = msg.id.trim().clone()
+        if !mid.is_empty() {
+            let j = 0u64
+            while j < p_actors.len() {
+                if !p_used[j] && !p_mids[j].is_empty() && p_mids[j] == mid {
+                    p_used[j] = true
+                    matched = p_actors[j].clone()
+                    break
+                }
+                j = j + 1u64
+            }
+        }
+        if matched.is_empty() && msg.created_at_ms > 0 {
+            let best_idx: Option<u64> = .None
+            let best_diff: i64 = 600_001
+            let j = 0u64
+            while j < p_actors.len() {
+                if !p_used[j] && p_mids[j].is_empty() {
+                    let delta = p_times[j] - msg.created_at_ms
+                    if delta >= -15_000 && delta <= 600_000 {
+                        let abs_delta = if delta < 0 { -delta } else { delta }
+                        if abs_delta < best_diff {
+                            best_diff = abs_delta
+                            best_idx = .Some(j)
+                        }
+                    }
+                }
+                j = j + 1u64
+            }
+            if best_idx is .Some(bi) {
+                p_used[bi] = true
+                matched = p_actors[bi].clone()
+            }
+        }
+        if !matched.is_empty() {
+            out.push(OpenCodeMessage { author: matched, ..msg.clone() })
+        } else {
+            out.push(msg.clone())
+        }
+    }
+    out
+}
+
 priv fn aio_fetch_session_messages(cfg: OpenCodeClientConfig, session_id: str) -> Vec<OpenCodeMessage> needs { http.Client } {
     let listed: Result<Vec<OpenCodeMessage>, OpenCodeError> = try { opencode_list_messages(cfg.clone(), session_id)? }
     match listed {
@@ -3666,8 +3780,14 @@ pub fn ai_get_incident_session_view(
                     }
                 }
             }
-            let fetched = aio_fetch_session_messages(cfg, session.opencode_session_id)
-            for msg in fetched {
+            let fetched = aio_fetch_session_messages(cfg, session.opencode_session_id.clone())
+            let enriched = aio_attach_message_authors(
+                mut rt,
+                incident_id.clone(),
+                session.opencode_session_id.clone(),
+                fetched,
+            )
+            for msg in enriched {
                 messages.push(msg.clone())
             }
         }
@@ -3884,6 +4004,15 @@ pub fn ai_send_incident_prompt(
     let meta: Map<str, str> = Map.new()
     meta.insert("profile_id", eff.profile.id.clone())
     meta.insert("status", final_status.as_str().clone())
+    if !final_session.opencode_session_id.trim().is_empty() {
+        meta.insert("session_id", final_session.opencode_session_id.trim().clone())
+    }
+    let user_mid = aio_last_user_message_id(messages)
+    if !user_mid.is_empty() {
+        meta.insert("user_message_id", user_mid)
+    } else if !ack.message_id.trim().is_empty() {
+        meta.insert("message_id", ack.message_id.trim().clone())
+    }
     aio_emit_timeline_event(
         mut rt,
         inc.id.clone(),
@@ -3893,10 +4022,16 @@ pub fn ai_send_incident_prompt(
         std.json.encode(meta),
         now_ms,
     )
+    let enriched_messages = aio_attach_message_authors(
+        mut rt,
+        inc.id.clone(),
+        final_session.opencode_session_id.clone(),
+        messages,
+    )
     IncidentAiPromptResult {
         session: final_session,
         ack,
-        messages,
+        messages: enriched_messages,
         pending_approvals,
     }
 }
@@ -8487,6 +8622,15 @@ priv fn aio_commit_prompt_chat(
     let meta: Map<str, str> = Map.new()
     meta.insert("profile_id", profile_id.clone())
     meta.insert("status", final_status.as_str().clone())
+    if !final_session.opencode_session_id.trim().is_empty() {
+        meta.insert("session_id", final_session.opencode_session_id.trim().clone())
+    }
+    let user_mid = aio_last_user_message_id(outcome.messages)
+    if !user_mid.is_empty() {
+        meta.insert("user_message_id", user_mid)
+    } else if !ack.message_id.trim().is_empty() {
+        meta.insert("message_id", ack.message_id.trim().clone())
+    }
     aio_emit_timeline_event(
         mut rt,
         incident_id.clone(),
@@ -8496,10 +8640,16 @@ priv fn aio_commit_prompt_chat(
         std.json.encode(meta),
         now_ms,
     )
+    let enriched_messages = aio_attach_message_authors(
+        mut rt,
+        incident_id.clone(),
+        final_session.opencode_session_id.clone(),
+        outcome.messages,
+    )
     ok_json(200u16, IncidentAiPromptResult {
         session: final_session,
         ack,
-        messages: outcome.messages.clone(),
+        messages: enriched_messages,
         pending_approvals,
     })
 }
@@ -8578,7 +8728,16 @@ priv fn aio_commit_session_get(
             }
         }
     }
-    let out_messages: Vec<OpenCodeMessage> = if cfg_ok && same_session { messages } else { [] }
+    let out_messages: Vec<OpenCodeMessage> = if cfg_ok && same_session {
+        aio_attach_message_authors(
+            mut rt,
+            work.incident_id.clone(),
+            session0.opencode_session_id.clone(),
+            messages,
+        )
+    } else {
+        []
+    }
     let view = IncidentAiSessionView {
         enabled: work.enabled,
         profile_id: work.profile_id.clone(),

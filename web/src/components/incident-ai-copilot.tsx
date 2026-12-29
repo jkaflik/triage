@@ -14,6 +14,7 @@ import {
   XIcon,
 } from "lucide-react";
 import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
+import { ActorMention } from "@/components/actor";
 import { AiMarkdown } from "@/components/incident-ai-brief";
 import { CopyButton } from "@/components/kit";
 import { Badge } from "@/components/ui/badge";
@@ -871,6 +872,8 @@ function MessageBlock({
   const role = (message.role ?? "").trim().toLowerCase();
   if (role === "user") {
     const promptText = displayUserPrompt(message.text ?? "");
+    const author = (message.author ?? "").trim();
+    const showAuthor = author.length > 0 && author !== "operator";
     return (
       <div
         data-ai-message={message.id}
@@ -879,7 +882,11 @@ function MessageBlock({
       >
         {!continued && (
           <p className="flex items-center gap-2 text-xs text-muted-foreground">
-            <span className="font-medium text-foreground">{t("ai.copilot.roleResponder")}</span>
+            {showAuthor ? (
+              <ActorMention actor={author} className="font-medium text-foreground" />
+            ) : (
+              <span className="font-medium text-foreground">{t("ai.copilot.roleResponder")}</span>
+            )}
             <MessageTime at={message.created_at_ms} />
           </p>
         )}
@@ -1499,8 +1506,10 @@ export function IncidentAiCopilot({ incident }: { incident: Incident }) {
     });
   }, [incident.id]);
 
-  // Drop local streaming shadows when the server transcript updates or the session resets/changes.
-  const sessionKey = `${data?.session?.opencode_session_id ?? ""}:${data?.session?.session_generation ?? 0}:${data?.session?.status ?? ""}`;
+  // Drop local streaming shadows when the session resets/closes or the server transcript updates.
+  // Do not clear on Running -> Idle status transitions before serverMessages arrives, or the
+  // transcript briefly collapses and jumps the viewport.
+  const sessionKey = `${data?.session?.opencode_session_id ?? ""}:${data?.session?.session_generation ?? 0}:${data?.session?.status === "Closed" ? "Closed" : "Open"}`;
   useEffect(() => {
     setStreamed([]);
   }, [sessionKey]);
@@ -1653,12 +1662,15 @@ export function IncidentAiCopilot({ incident }: { incident: Incident }) {
         ) : (
           messages.map((message, index) => {
             const role = (message.role ?? "").trim().toLowerCase();
-            const previousRole = index > 0 ? (messages[index - 1]?.role ?? "").trim().toLowerCase() : "";
+            const previous = index > 0 ? messages[index - 1] : undefined;
+            const previousRole = (previous?.role ?? "").trim().toLowerCase();
+            const sameAuthor =
+              role !== "user" || (previous?.author ?? "").trim() === (message.author ?? "").trim();
             return (
               <MessageBlock
                 key={`${message.id}:${index}`}
                 message={message}
-                continued={index > 0 && previousRole === role}
+                continued={index > 0 && previousRole === role && sameAuthor}
                 isStreaming={running && role === "assistant" && index === messages.length - 1}
               />
             );

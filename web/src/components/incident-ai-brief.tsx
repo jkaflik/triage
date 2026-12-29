@@ -1017,7 +1017,7 @@ export function IncidentAiBrief({ incident }: { incident: Incident }) {
   const noPermission = t("kit.noPermission", { scope: "incidents:write" });
 
   // AI is optional: unconfigured or offline servers degrade to nothing without error chrome.
-  if (query.error || query.isError) return null;
+  // Keep stale data visible on transient background refetch errors so the page does not jump.
   const data = query.data;
   if (!data) return null;
 

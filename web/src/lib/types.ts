@@ -753,6 +753,7 @@ export interface OpenCodeMessagePart {
 export interface OpenCodeMessage {
   id: string;
   role: string;
+  author?: string;
   text: string;
   parts?: OpenCodeMessagePart[];
   created_at_ms: number;
