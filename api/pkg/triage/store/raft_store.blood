@@ -153,6 +153,9 @@ pub struct TxnPlan {
     pub ai_profile_oauth_state_require_present: bool = false,
     pub ai_profile_disconnect_oauth_id: Option<str> = .None,
     pub ai_profile_mark_reauth_id: Option<str> = .None,
+    pub upsert_ai_mcp_key: Option<triage.core.AiProfileMcpKey> = .None,
+    pub delete_ai_mcp_key_profile_id: Option<str> = .None,
+    pub delete_ai_mcp_key_expected_id: Option<str> = .None,
     pub incident_require_exists_id: Option<str> = .None,
     pub incident_ai_session: Option<triage.core.IncidentAiSession> = .None,
     pub incident_ai_generation: Option<IncidentAiGenerationRecord> = .None,
@@ -202,6 +205,7 @@ pub struct LogicalSnapshotPayload {
     pub destinations: Vec<DestinationRecord> = [],
     pub user_profiles: Vec<UserProfileRecord> = [],
     pub ai_profiles: Vec<triage.core.AiProfile> = [],
+    pub ai_profile_mcp_keys: Vec<triage.core.AiProfileMcpKey> = [],
     pub ai_profile_oauth_tokens: Vec<triage.core.AiProfileOAuthToken> = [],
     pub ai_profile_oauth_states: Vec<triage.core.AiProfileOAuthState> = [],
     pub incident_ai_sessions: Vec<triage.core.IncidentAiSession> = [],
@@ -786,6 +790,28 @@ priv fn upsert_ai_profile_tx(mut tx: bsqlite.Database, p: triage.core.AiProfile)
     )?
 }
 
+priv fn upsert_ai_profile_mcp_key_tx(mut tx: bsqlite.Database, key: triage.core.AiProfileMcpKey) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let scopes_json = std.json.encode(key.scopes)
+    let _ = tx.exec_params(
+        "DELETE FROM ai_profile_mcp_keys WHERE ai_profile_id = ?",
+        [val_text(key.ai_profile_id)],
+    )?
+    let _ = tx.exec_params(
+        "INSERT INTO ai_profile_mcp_keys (id, ai_profile_id, key_prefix, key_hash, scopes_json, mcp_server_name, triage_mcp_url, created_at_ms, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            val_text(key.id),
+            val_text(key.ai_profile_id),
+            val_text(key.key_prefix),
+            val_text(key.key_hash),
+            val_text(scopes_json),
+            val_text(key.mcp_server_name),
+            val_text(key.triage_mcp_url),
+            val_i64(key.created_at_ms),
+            val_i64(key.updated_at_ms),
+        ],
+    )?
+}
+
 priv fn upsert_ai_profile_oauth_token_tx(mut tx: bsqlite.Database, tok: triage.core.AiProfileOAuthToken) needs { std.sys.Fs } fails { bsqlite.Error } {
     let _ = tx.exec_params(
         "INSERT INTO ai_profile_oauth_tokens (profile_id, access_token, id_token, refresh_token, token_type, expires_at_ms, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -1162,19 +1188,48 @@ priv fn apply_plan_in_tx(mut tx: bsqlite.Database, idx: u64, plan: TxnPlan) -> A
     }
     if plan.ai_profile_require_exists_id.clone() is .Some(req_pid) {
         let p_rows = tx.query_params(
-            "SELECT credential_generation FROM ai_profiles WHERE id = ?",
+            "SELECT credential_generation, enabled FROM ai_profiles WHERE id = ?",
             [val_text(req_pid)],
         )?
         let ok = if p_rows.is_empty() {
             false
         } else {
-            match plan.ai_profile_expected_generation {
+            let gen_ok = match plan.ai_profile_expected_generation {
                 .Some(exp_gen) => cell_i64(p_rows, 0u64, 0u64) == exp_gen,
                 .None => true,
             }
+            let enabled_ok = if plan.upsert_ai_mcp_key.is_some() {
+                cell_i64(p_rows, 0u64, 1u64) != 0
+            } else {
+                true
+            }
+            gen_ok && enabled_ok
         }
         if !ok {
             return finish_precondition_failed(mut tx, idx, plan.idempotency_release.clone())?
+        }
+    }
+    if plan.delete_ai_mcp_key_expected_id.clone() is .Some(exp_kid) {
+        let req_pid = match plan.delete_ai_mcp_key_profile_id.clone() {
+            .Some(p) => p,
+            .None => match plan.upsert_ai_mcp_key.clone() {
+                .Some(k) => k.ai_profile_id.clone(),
+                .None => "",
+            },
+        }
+        if !req_pid.is_empty() {
+            let cur_rows = tx.query_params(
+                "SELECT id FROM ai_profile_mcp_keys WHERE ai_profile_id = ?",
+                [val_text(req_pid)],
+            )?
+            let matches_key = if cur_rows.is_empty() {
+                false
+            } else {
+                cell_str(cur_rows, 0u64, 0u64) == exp_kid
+            }
+            if !matches_key {
+                return finish_precondition_failed(mut tx, idx, plan.idempotency_release.clone())?
+            }
         }
     }
     if plan.ai_profile_oauth_token_require_updated_at_ms.clone() is .Some(exp_updated_at) {
@@ -1436,6 +1491,15 @@ priv fn apply_plan_in_tx(mut tx: bsqlite.Database, idx: u64, plan: TxnPlan) -> A
             [val_text("reauth_required"), val_i64(now_ms), val_text(pid)],
         )?
     }
+    if plan.upsert_ai_mcp_key.clone() is .Some(key) {
+        upsert_ai_profile_mcp_key_tx(mut tx, key)?
+    }
+    if plan.delete_ai_mcp_key_profile_id.clone() is .Some(pid) {
+        let _ = tx.exec_params(
+            "DELETE FROM ai_profile_mcp_keys WHERE ai_profile_id = ?",
+            [val_text(pid)],
+        )?
+    }
     if plan.ai_profile_oauth_token.clone() is .Some(tok) {
         let has_prof = !tx.query_params(
             "SELECT 1 FROM ai_profiles WHERE id = ?",
@@ -1572,6 +1636,7 @@ priv fn apply_plan_in_tx(mut tx: bsqlite.Database, idx: u64, plan: TxnPlan) -> A
                 let _ = tx.exec_params("DELETE FROM destinations WHERE id = ?", [val_text(id)])?
             } else if entity == "ai_profile" {
                 invalidate_ai_sessions_for_profile_tx(mut tx, id.clone(), now_ms)?
+                let _ = tx.exec_params("DELETE FROM ai_profile_mcp_keys WHERE ai_profile_id = ?", [val_text(id.clone())])?
                 let _ = tx.exec_params("DELETE FROM ai_profiles WHERE id = ?", [val_text(id)])?
             } else if entity == "incident_ai_session" {
                 let _ = tx.exec_params("DELETE FROM incident_ai_sessions WHERE incident_id = ?", [val_text(id)])?
@@ -2289,6 +2354,19 @@ priv fn load_ai_profiles_for_snapshot(mut db: bsqlite.Database) -> Vec<triage.co
     out
 }
 
+priv fn load_ai_profile_mcp_keys_for_snapshot(mut db: bsqlite.Database) -> Vec<triage.core.AiProfileMcpKey> needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(
+        mut db,
+        "SELECT ${AI_PROFILE_MCP_KEY_COLS} FROM ai_profile_mcp_keys ORDER BY ai_profile_id ASC, id ASC",
+        [],
+    )?
+    let out: Vec<triage.core.AiProfileMcpKey> = []
+    for i in 0..rows.len() {
+        out.push(decode_ai_profile_mcp_key_row(rows, i)?)
+    }
+    out
+}
+
 priv fn load_ai_profile_oauth_tokens_for_snapshot(mut db: bsqlite.Database) -> Vec<triage.core.AiProfileOAuthToken> needs { std.sys.Fs } fails { Error } {
     let rows = query_sql(
         mut db,
@@ -2419,6 +2497,7 @@ pub fn Store.export_logical_snapshot(
     let destinations = load_destinations_for_snapshot(mut store.db)?
     let user_profiles = load_profiles_for_snapshot(mut store.db)?
     let ai_profiles = load_ai_profiles_for_snapshot(mut store.db)?
+    let ai_profile_mcp_keys = load_ai_profile_mcp_keys_for_snapshot(mut store.db)?
     let ai_profile_oauth_tokens = load_ai_profile_oauth_tokens_for_snapshot(mut store.db)?
     let ai_profile_oauth_states = load_ai_profile_oauth_states_for_snapshot(mut store.db)?
     let incident_ai_sessions = load_incident_ai_sessions_for_snapshot(mut store.db)?
@@ -2451,6 +2530,7 @@ pub fn Store.export_logical_snapshot(
         destinations,
         user_profiles,
         ai_profiles,
+        ai_profile_mcp_keys,
         ai_profile_oauth_tokens,
         ai_profile_oauth_states,
         incident_ai_sessions,
@@ -2524,6 +2604,7 @@ pub fn Store.install_logical_snapshot_checked(
             let _ = tx.exec("DELETE FROM incident_ai_sessions")?
             let _ = tx.exec("DELETE FROM ai_profile_oauth_states")?
             let _ = tx.exec("DELETE FROM ai_profile_oauth_tokens")?
+            let _ = tx.exec("DELETE FROM ai_profile_mcp_keys")?
             let _ = tx.exec("DELETE FROM ai_profiles")?
             let _ = tx.exec("DELETE FROM delivery_attempts")?
             let _ = tx.exec("DELETE FROM escalation_runs")?
@@ -2616,6 +2697,10 @@ pub fn Store.install_logical_snapshot_checked(
             for i in 0..payload.ai_profiles.len() {
                 let prof = payload.ai_profiles[i].clone()
                 upsert_ai_profile_tx(mut tx, prof)?
+            }
+            for i in 0..payload.ai_profile_mcp_keys.len() {
+                let key = payload.ai_profile_mcp_keys[i].clone()
+                upsert_ai_profile_mcp_key_tx(mut tx, key)?
             }
             for i in 0..payload.ai_profile_oauth_tokens.len() {
                 let tok = payload.ai_profile_oauth_tokens[i].clone()

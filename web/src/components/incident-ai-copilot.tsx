@@ -2,6 +2,7 @@ import { cn } from "cn";
 import {
   AlertTriangleIcon,
   BotIcon,
+  BrainIcon,
   CheckIcon,
   ChevronRightIcon,
   Loader2Icon,
@@ -20,7 +21,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { fullTime, time } from "@/lib/format";
-import { useI18n } from "@/lib/i18n";
+import { useI18n, type TranslationKey } from "@/lib/i18n";
 import {
   aiDeltaMatchesSession,
   subscribeAiMessageDelta,
@@ -33,7 +34,13 @@ import {
   type IncidentAiApprovalRespondInput,
 } from "@/lib/queries";
 import { useCan } from "@/lib/session";
-import type { AiPendingApproval, AiSessionStatus, Incident, OpenCodeMessage } from "@/lib/types";
+import type {
+  AiPendingApproval,
+  AiSessionStatus,
+  Incident,
+  OpenCodeMessage,
+  OpenCodeMessagePart,
+} from "@/lib/types";
 
 const EMPTY_MESSAGES: OpenCodeMessage[] = [];
 
@@ -181,6 +188,7 @@ function buildInitialFormValues(fields: ParsedQuestionField[]): FormAnswerMap {
 function buildQuestionAnswer(
   fields: ParsedQuestionField[],
   values: FormAnswerMap,
+  t: (key: TranslationKey) => string,
 ): { valid: boolean; answer: Record<string, unknown>; fieldErrors: Record<string, string> } {
   const answer: Record<string, unknown> = {};
   const fieldErrors: Record<string, string> = {};
@@ -201,7 +209,7 @@ function buildQuestionAnswer(
               .filter(Boolean)
           : [];
       if (list.length === 0) {
-        if (field.required) fieldErrors[field.key] = "Select at least one option";
+        if (field.required) fieldErrors[field.key] = t("ai.copilot.validationSelectOne");
       } else {
         answer[field.key] = list;
       }
@@ -209,13 +217,13 @@ function buildQuestionAnswer(
     }
     const text = typeof raw === "string" ? raw.trim() : "";
     if (!text) {
-      if (field.required) fieldErrors[field.key] = "Required";
+      if (field.required) fieldErrors[field.key] = t("ai.copilot.validationRequired");
       continue;
     }
     if (field.type === "number") {
       const num = Number(text);
       if (!Number.isFinite(num)) {
-        fieldErrors[field.key] = "Enter a valid number";
+        fieldErrors[field.key] = t("ai.copilot.validationNumber");
       } else {
         answer[field.key] = num;
       }
@@ -224,7 +232,7 @@ function buildQuestionAnswer(
     if (field.type === "integer") {
       const num = Number(text);
       if (!Number.isFinite(num) || !Number.isInteger(num)) {
-        fieldErrors[field.key] = "Enter a whole number";
+        fieldErrors[field.key] = t("ai.copilot.validationInteger");
       } else {
         answer[field.key] = num;
       }
@@ -392,16 +400,102 @@ function hasUnshownApprovalFields(
   return false;
 }
 
-function mergeStreamedMessages(server: OpenCodeMessage[], streamed: OpenCodeMessage[]): OpenCodeMessage[] {
-  if (streamed.length === 0) return server;
-  const merged = [...server];
-  for (const item of streamed) {
-    const index = merged.findIndex((message) => message.id === item.id);
-    if (index >= 0) {
-      const existing = merged[index]!;
-      if (item.text.length > existing.text.length) {
-        merged[index] = { ...existing, role: existing.role || item.role, text: item.text };
+function displayUserPrompt(text: string): string {
+  if (text.startsWith("[TEST INCIDENT / DRILL") || text.startsWith("# Incident Context")) {
+    const match = /\r?\n## Task\r?\n/.exec(text);
+    if (match) {
+      return text.slice(match.index + match[0].length).trim();
+    }
+  }
+  return text;
+}
+
+function hasVisiblePart(part: OpenCodeMessagePart): boolean {
+  if (part.kind === "tool") return true;
+  if (part.kind === "reasoning" || part.kind === "text") {
+    return typeof part.text === "string" && part.text.trim().length > 0;
+  }
+  return Boolean(
+    (typeof part.text === "string" && part.text.trim().length > 0) ||
+      part.tool_name ||
+      part.tool_output ||
+      part.tool_error ||
+      part.tool_input,
+  );
+}
+
+function isVisibleMessage(message: OpenCodeMessage): boolean {
+  const role = (message.role ?? "").trim().toLowerCase();
+  if (role !== "user" && role !== "assistant" && role !== "system") return false;
+  const parts = Array.isArray(message.parts) ? message.parts.filter(hasVisiblePart) : [];
+  if (role === "user") {
+    return displayUserPrompt(message.text ?? "").trim().length > 0 || parts.length > 0;
+  }
+  const hasText = typeof message.text === "string" && message.text.trim().length > 0;
+  return hasText || parts.length > 0;
+}
+
+function sortMessagesChronologically(messages: OpenCodeMessage[]): OpenCodeMessage[] {
+  return messages
+    .map((message, index) => ({ message, index }))
+    .sort((a, b) => {
+      const ta = a.message.created_at_ms;
+      const tb = b.message.created_at_ms;
+      if (ta > 0 && tb > 0 && ta !== tb) {
+        return ta - tb;
       }
+      return a.index - b.index;
+    })
+    .map((entry) => entry.message);
+}
+
+function isTerminalToolStatus(status?: string): boolean {
+  return status === "completed" || status === "error";
+}
+
+function mergeMessagePart(base: OpenCodeMessagePart, next: OpenCodeMessagePart): OpenCodeMessagePart {
+  if (base.kind === "tool" || next.kind === "tool") {
+    if (isTerminalToolStatus(base.tool_status) && !isTerminalToolStatus(next.tool_status)) {
+      return base;
+    }
+    return {
+      ...base,
+      ...next,
+      kind: next.kind || base.kind,
+      id: next.id || base.id,
+      tool_name: next.tool_name || base.tool_name,
+      tool_status: next.tool_status || base.tool_status,
+      tool_input: next.tool_input || base.tool_input,
+      tool_output: next.tool_output || base.tool_output,
+      tool_error: next.tool_error || base.tool_error,
+    };
+  }
+  const baseText = base.text ?? "";
+  const nextText = next.text ?? "";
+  return {
+    ...base,
+    ...next,
+    kind: next.kind || base.kind,
+    id: next.id || base.id,
+    text: nextText.length >= baseText.length ? nextText : baseText,
+  };
+}
+
+function mergeMessageParts(
+  serverParts: OpenCodeMessagePart[] | undefined,
+  streamedParts: OpenCodeMessagePart[] | undefined,
+): OpenCodeMessagePart[] | undefined {
+  if (!streamedParts || streamedParts.length === 0) return serverParts;
+  if (!serverParts || serverParts.length === 0) return streamedParts;
+
+  const merged = [...serverParts];
+  for (let i = 0; i < streamedParts.length; i++) {
+    const item = streamedParts[i]!;
+    const byId = item.id ? merged.findIndex((part) => part.id && part.id === item.id) : -1;
+    if (byId >= 0) {
+      merged[byId] = mergeMessagePart(merged[byId]!, item);
+    } else if (i < merged.length && merged[i]!.kind === item.kind && (!merged[i]!.id || !item.id)) {
+      merged[i] = mergeMessagePart(merged[i]!, item);
     } else {
       merged.push(item);
     }
@@ -409,13 +503,170 @@ function mergeStreamedMessages(server: OpenCodeMessage[], streamed: OpenCodeMess
   return merged;
 }
 
+function mergeStreamedMessages(server: OpenCodeMessage[], streamed: OpenCodeMessage[]): OpenCodeMessage[] {
+  if (streamed.length === 0) return sortMessagesChronologically(server);
+  const merged = [...server];
+  for (const item of streamed) {
+    const index = merged.findIndex((message) => message.id === item.id);
+    if (index >= 0) {
+      const existing = merged[index]!;
+      const nextParts = mergeMessageParts(existing.parts, item.parts);
+      const nextText = item.text.length > existing.text.length ? item.text : existing.text;
+      if (nextText !== existing.text || nextParts !== existing.parts || (!existing.role && Boolean(item.role))) {
+        merged[index] = {
+          ...existing,
+          role: existing.role || item.role,
+          text: nextText,
+          ...(nextParts ? { parts: nextParts } : {}),
+        };
+      }
+    } else {
+      merged.push(item);
+    }
+  }
+  return sortMessagesChronologically(merged);
+}
+
+function findTextualPartIndex(
+  parts: OpenCodeMessagePart[],
+  kind: "text" | "reasoning",
+  partId: string | undefined,
+  ordinal: number,
+): number {
+  if (partId) {
+    return parts.findIndex((part) => part.id === partId);
+  }
+  if (ordinal >= 0 && ordinal < parts.length && parts[ordinal]!.kind === kind) {
+    return ordinal;
+  }
+  if (parts.length > 0 && parts[parts.length - 1]!.kind === kind) {
+    return parts.length - 1;
+  }
+  return -1;
+}
+
+function applyAiMessageDelta(previous: OpenCodeMessage[], event: AiMessageDeltaEvent): OpenCodeMessage[] {
+  const partKind =
+    typeof event.part_kind === "string" && event.part_kind.trim() ? event.part_kind.trim().toLowerCase() : "text";
+  const partId = typeof event.part_id === "string" && event.part_id ? event.part_id : undefined;
+  const ordinal = typeof event.ordinal === "number" && Number.isInteger(event.ordinal) ? event.ordinal : -1;
+  const delta = typeof event.delta === "string" ? event.delta : "";
+  const replacement = typeof event.text === "string" ? event.text : null;
+  const toolName = typeof event.tool_name === "string" ? event.tool_name : "";
+  const toolStatus = typeof event.tool_status === "string" ? event.tool_status : "";
+  const toolInput = typeof event.tool_input === "string" ? event.tool_input : "";
+  const toolOutput = typeof event.tool_output === "string" ? event.tool_output : "";
+  const toolError = typeof event.tool_error === "string" ? event.tool_error : "";
+
+  if (partKind === "tool") {
+    if (!partId && !toolName && !toolStatus && !toolInput && !toolOutput && !toolError) return previous;
+  } else if (!delta && replacement === null) {
+    return previous;
+  }
+
+  const id = typeof event.message_id === "string" && event.message_id ? event.message_id : "stream";
+  const role = typeof event.role === "string" && event.role ? event.role : "assistant";
+  const at = typeof event.created_at_ms === "number" && event.created_at_ms > 0 ? event.created_at_ms : Date.now();
+
+  const existingIndex = previous.findIndex((message) => message.id === id);
+  const existing: OpenCodeMessage =
+    existingIndex >= 0
+      ? previous[existingIndex]!
+      : { id, role, text: "", parts: [], created_at_ms: at };
+
+  const parts: OpenCodeMessagePart[] = Array.isArray(existing.parts) ? [...existing.parts] : [];
+  let nextText = existing.text;
+
+  if (partKind === "tool") {
+    const toolIndex = partId ? parts.findIndex((part) => part.kind === "tool" && part.id === partId) : -1;
+    if (toolIndex >= 0) {
+      const current = parts[toolIndex]!;
+      parts[toolIndex] = {
+        ...current,
+        kind: "tool",
+        id: partId ?? current.id,
+        tool_name: toolName || current.tool_name,
+        tool_status: toolStatus || current.tool_status,
+        tool_input: toolInput || current.tool_input,
+        tool_output: toolOutput || current.tool_output,
+        tool_error: toolError || current.tool_error,
+      };
+    } else {
+      parts.push({
+        kind: "tool",
+        ...(partId ? { id: partId } : {}),
+        ...(toolName ? { tool_name: toolName } : {}),
+        ...(toolStatus ? { tool_status: toolStatus } : {}),
+        ...(toolInput ? { tool_input: toolInput } : {}),
+        ...(toolOutput ? { tool_output: toolOutput } : {}),
+        ...(toolError ? { tool_error: toolError } : {}),
+      });
+    }
+  } else if (partKind === "reasoning") {
+    const reasoningIndex = findTextualPartIndex(parts, "reasoning", partId, ordinal);
+    if (reasoningIndex >= 0) {
+      const current = parts[reasoningIndex]!;
+      const currentText = current.text ?? "";
+      parts[reasoningIndex] = {
+        ...current,
+        kind: "reasoning",
+        id: partId ?? current.id,
+        text: delta ? currentText + delta : replacement!,
+      };
+    } else {
+      parts.push({
+        kind: "reasoning",
+        ...(partId ? { id: partId } : {}),
+        text: delta ? delta : replacement!,
+      });
+    }
+  } else {
+    if (parts.length === 0 && existing.text) {
+      parts.push({ kind: "text", text: existing.text });
+    }
+    const textIndex = findTextualPartIndex(parts, "text", partId, ordinal);
+    if (textIndex >= 0) {
+      const current = parts[textIndex]!;
+      const currentText = current.text ?? "";
+      parts[textIndex] = {
+        ...current,
+        kind: "text",
+        id: partId ?? current.id,
+        text: delta ? currentText + delta : replacement!,
+      };
+    } else {
+      parts.push({
+        kind: "text",
+        ...(partId ? { id: partId } : {}),
+        text: delta ? delta : replacement!,
+      });
+    }
+    nextText = delta ? existing.text + delta : replacement!;
+  }
+
+  const updated: OpenCodeMessage = {
+    ...existing,
+    role: event.role ? role : existing.role,
+    text: nextText,
+    parts,
+  };
+
+  if (existingIndex >= 0) {
+    const next = [...previous];
+    next[existingIndex] = updated;
+    return next;
+  }
+  return [...previous, updated];
+}
+
 function SessionStatusPill({ status }: { status: AiSessionStatus }) {
+  const { t } = useI18n();
   const label: Record<AiSessionStatus, string> = {
-    Idle: "Idle",
-    Running: "Running",
-    WaitingApproval: "Waiting approval",
-    Error: "Error",
-    Closed: "Closed",
+    Idle: t("ai.copilot.status.Idle"),
+    Running: t("ai.copilot.status.Running"),
+    WaitingApproval: t("ai.copilot.status.WaitingApproval"),
+    Error: t("ai.copilot.status.Error"),
+    Closed: t("ai.copilot.status.Closed"),
   };
   if (status === "Running") {
     return (
@@ -465,10 +716,161 @@ function MessageTime({ at }: { at: number }) {
   );
 }
 
+function ReasoningPart({ text, streaming }: { text: string; streaming: boolean }) {
+  const { t } = useI18n();
+  const [expanded, setExpanded] = useState(false);
+  const label = streaming ? t("ai.copilot.thinkingActive") : t("ai.copilot.thinking");
+  const toggleLabel = expanded ? t("ai.copilot.reasoningHide") : t("ai.copilot.reasoningShow");
+
+  return (
+    <div data-ai-part="reasoning" className="overflow-hidden rounded-md border border-border/70 bg-muted/20">
+      <button
+        type="button"
+        aria-expanded={expanded}
+        onClick={() => setExpanded((previous) => !previous)}
+        className="flex w-full cursor-pointer items-center justify-between gap-2 px-3 py-1.5 text-left text-xs text-muted-foreground transition-colors outline-none hover:bg-muted/40 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
+      >
+        <span className="flex min-w-0 items-center gap-1.5">
+          <ChevronRightIcon
+            className={cn("size-3.5 shrink-0 transition-transform", expanded && "rotate-90")}
+            aria-hidden="true"
+          />
+          <BrainIcon className={cn("size-3.5 shrink-0", streaming && "animate-pulse")} aria-hidden="true" />
+          <span className="truncate font-medium">{label}</span>
+        </span>
+        <span className="shrink-0 text-[11px]">{toggleLabel}</span>
+      </button>
+      {expanded && (
+        <div className="max-h-64 overflow-auto border-t border-border/60 bg-muted/30 px-3 py-2 font-mono text-[11px]/5 break-words [overflow-wrap:anywhere] whitespace-pre-wrap text-muted-foreground">
+          {text}
+        </div>
+      )}
+    </div>
+  );
+}
+
+type NormalizedToolStatus = "streaming" | "running" | "completed" | "error";
+
+function normalizeToolStatus(part: OpenCodeMessagePart): NormalizedToolStatus {
+  const raw = (part.tool_status ?? "").toLowerCase();
+  if (raw === "streaming" || raw === "running" || raw === "completed" || raw === "error") {
+    return raw;
+  }
+  if (part.tool_error?.trim()) return "error";
+  if (part.tool_output?.trim()) return "completed";
+  return "running";
+}
+
+function ToolPart({ part }: { part: OpenCodeMessagePart }) {
+  const { t } = useI18n();
+  const [expanded, setExpanded] = useState(false);
+  const status = normalizeToolStatus(part);
+  const statusLabels: Record<NormalizedToolStatus, string> = {
+    streaming: t("ai.copilot.toolStatus.streaming"),
+    running: t("ai.copilot.toolStatus.running"),
+    completed: t("ai.copilot.toolStatus.completed"),
+    error: t("ai.copilot.toolStatus.error"),
+  };
+  const toolInput = part.tool_input?.trim() ? part.tool_input : "";
+  const toolOutput = part.tool_output?.trim() ? part.tool_output : "";
+  const toolError = part.tool_error?.trim() ? part.tool_error : "";
+  const hasDetails = Boolean(toolInput || toolOutput || toolError);
+
+  return (
+    <div
+      data-ai-part="tool"
+      data-tool-status={status}
+      className={cn(
+        "overflow-hidden rounded-md border bg-muted/20",
+        status === "error" ? "border-destructive/30" : "border-border/70",
+      )}
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 text-xs">
+        <div className="flex min-w-0 items-center gap-2">
+          {status === "completed" ? (
+            <CheckIcon className="size-3.5 shrink-0 text-ok" aria-hidden="true" />
+          ) : status === "error" ? (
+            <AlertTriangleIcon className="size-3.5 shrink-0 text-destructive" aria-hidden="true" />
+          ) : (
+            <Loader2Icon className="size-3.5 shrink-0 animate-spin text-muted-foreground" aria-hidden="true" />
+          )}
+          <span className="truncate font-mono text-xs text-foreground">
+            {part.tool_name || t("ai.copilot.toolCall")}
+          </span>
+          <span
+            className={cn(
+              "shrink-0 text-[11px]",
+              status === "error"
+                ? "text-destructive"
+                : status === "completed"
+                  ? "text-ok"
+                  : "text-muted-foreground",
+            )}
+          >
+            {statusLabels[status]}
+          </span>
+        </div>
+        {hasDetails && (
+          <button
+            type="button"
+            aria-expanded={expanded}
+            onClick={() => setExpanded((previous) => !previous)}
+            className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-sm px-1.5 py-0.5 text-[11px] text-muted-foreground transition-colors outline-none hover:bg-muted/50 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
+          >
+            <ChevronRightIcon
+              className={cn("size-3 transition-transform", expanded && "rotate-90")}
+              aria-hidden="true"
+            />
+            {expanded ? t("ai.copilot.toolHideDetails") : t("ai.copilot.toolShowDetails")}
+          </button>
+        )}
+      </div>
+      {expanded && hasDetails && (
+        <div className="flex flex-col gap-2 border-t border-border/60 bg-background/60 px-3 py-2 text-[11px]">
+          {toolInput && (
+            <div className="flex flex-col gap-1">
+              <span className="font-medium text-muted-foreground">{t("ai.copilot.toolInput")}</span>
+              <pre className="max-h-48 overflow-auto rounded border border-border/60 bg-muted/30 px-2.5 py-1.5 font-mono text-[11px]/5 break-words [overflow-wrap:anywhere] whitespace-pre-wrap text-foreground/90">
+                {toolInput}
+              </pre>
+            </div>
+          )}
+          {toolOutput && (
+            <div className="flex flex-col gap-1">
+              <span className="font-medium text-muted-foreground">{t("ai.copilot.toolOutput")}</span>
+              <pre className="max-h-48 overflow-auto rounded border border-border/60 bg-muted/30 px-2.5 py-1.5 font-mono text-[11px]/5 break-words [overflow-wrap:anywhere] whitespace-pre-wrap text-foreground/90">
+                {toolOutput}
+              </pre>
+            </div>
+          )}
+          {toolError && (
+            <div className="flex flex-col gap-1">
+              <span className="font-medium text-destructive">{t("ai.copilot.toolError")}</span>
+              <pre className="max-h-48 overflow-auto rounded border border-destructive/25 bg-destructive/5 px-2.5 py-1.5 font-mono text-[11px]/5 break-words [overflow-wrap:anywhere] whitespace-pre-wrap text-destructive/90">
+                {toolError}
+              </pre>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
 /** `continued` drops the name and avatar when the same side is still talking. */
-function MessageBlock({ message, continued }: { message: OpenCodeMessage; continued: boolean }) {
-  const role = (message.role || "assistant").toLowerCase();
+function MessageBlock({
+  message,
+  continued,
+  isStreaming,
+}: {
+  message: OpenCodeMessage;
+  continued: boolean;
+  isStreaming: boolean;
+}) {
+  const { t } = useI18n();
+  const role = (message.role ?? "").trim().toLowerCase();
   if (role === "user") {
+    const promptText = displayUserPrompt(message.text ?? "");
     return (
       <div
         data-ai-message={message.id}
@@ -477,17 +879,19 @@ function MessageBlock({ message, continued }: { message: OpenCodeMessage; contin
       >
         {!continued && (
           <p className="flex items-center gap-2 text-xs text-muted-foreground">
-            <span className="font-medium text-foreground">Responder</span>
+            <span className="font-medium text-foreground">{t("ai.copilot.roleResponder")}</span>
             <MessageTime at={message.created_at_ms} />
           </p>
         )}
         <div className="max-w-[85%] rounded-lg border border-primary/20 bg-primary/8 px-3.5 py-2.5 text-sm/6 break-words whitespace-pre-wrap text-foreground dark:bg-primary/14">
-          {message.text}
+          {promptText}
         </div>
       </div>
     );
   }
   if (role === "assistant") {
+    const visibleParts = Array.isArray(message.parts) ? message.parts.filter(hasVisiblePart) : [];
+    const hasMarkdownText = typeof message.text === "string" && message.text.trim().length > 0;
     return (
       <div
         data-ai-message={message.id}
@@ -502,18 +906,31 @@ function MessageBlock({ message, continued }: { message: OpenCodeMessage; contin
             <BotIcon className="size-4" />
           </span>
         )}
-        <div className="col-start-2 flex min-w-0 flex-col gap-1.5">
+        <div className="col-start-2 flex min-w-0 flex-col gap-2">
           {!continued && (
             <p className="flex h-7 items-center gap-2 text-xs text-muted-foreground">
-              <span className="font-medium text-foreground">OpenCode</span>
+              <span className="font-medium text-foreground">{t("ai.copilot.roleAssistant")}</span>
               <MessageTime at={message.created_at_ms} />
             </p>
           )}
-          {message.text ? (
-            <AiMarkdown content={message.text} className="max-w-[75ch]" />
-          ) : (
-            <span className="text-sm/6 text-muted-foreground">…</span>
-          )}
+          {visibleParts.length > 0
+            ? visibleParts.map((part, index) => {
+                const key = part.id ? `${part.kind}:${part.id}` : `${part.kind}:${index}`;
+                if (part.kind === "reasoning") {
+                  return (
+                    <ReasoningPart
+                      key={key}
+                      text={part.text ?? ""}
+                      streaming={isStreaming && index === visibleParts.length - 1}
+                    />
+                  );
+                }
+                if (part.kind === "tool") {
+                  return <ToolPart key={key} part={part} />;
+                }
+                return <AiMarkdown key={key} content={part.text ?? ""} className="max-w-[75ch]" />;
+              })
+            : hasMarkdownText && <AiMarkdown content={message.text} className="max-w-[75ch]" />}
         </div>
       </div>
     );
@@ -542,6 +959,7 @@ function PermissionRequest({
   title: string;
   showRawJson: boolean;
 }) {
+  const { t } = useI18n();
   const { action, command, resources, message, reason, formattedJson } = detail;
   const shell = /^(bash|sh|shell|zsh)$/i.test(action ?? "");
   const lines = [...(command ? [command] : []), ...resources];
@@ -573,7 +991,7 @@ function PermissionRequest({
       {(action || lines.length > 0) && (
         <div className="flex min-h-9 flex-wrap items-center justify-between gap-2 border-b bg-muted/40 py-1.5 pr-2 pl-3 last:border-b-0">
           <div className="flex min-w-0 flex-wrap items-center gap-2 text-xs text-muted-foreground">
-            <span>Permission</span>
+            <span>{t("ai.copilot.permissionLabel")}</span>
             {action && (
               <Badge
                 variant="outline"
@@ -584,7 +1002,7 @@ function PermissionRequest({
               </Badge>
             )}
           </div>
-          {lines.length > 0 && <CopyButton text={lines.join("\n")} label="Copy request" />}
+          {lines.length > 0 && <CopyButton text={lines.join("\n")} label={t("ai.copilot.copyRequest")} />}
         </div>
       )}
       {lines.length > 0 && (
@@ -601,7 +1019,7 @@ function PermissionRequest({
         <details key={detailJson} open={unshown} className="group not-first:border-t">
           <summary className="flex w-fit cursor-pointer list-none items-center gap-1.5 rounded-sm px-3 py-2 text-xs text-muted-foreground outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring [&::-webkit-details-marker]:hidden">
             <ChevronRightIcon className="size-3.5 transition-transform group-open:rotate-90" aria-hidden="true" />
-            Raw request
+            {t("ai.copilot.rawRequest")}
           </summary>
           <pre className="max-h-48 overflow-auto px-3 pb-3 font-mono text-[11px]/5 break-words [overflow-wrap:anywhere] whitespace-pre-wrap text-muted-foreground">
             {formattedJson}
@@ -661,8 +1079,8 @@ function ApprovalCard({
   }, [hasStructuredFields, questionFields]);
 
   const formValidation = useMemo(
-    () => (hasStructuredFields ? buildQuestionAnswer(questionFields, formValues) : null),
-    [hasStructuredFields, questionFields, formValues],
+    () => (hasStructuredFields ? buildQuestionAnswer(questionFields, formValues, t) : null),
+    [hasStructuredFields, questionFields, formValues, t],
   );
 
   const detailsMissing = isPermission && !parsedDetail.hasDetails;
@@ -670,9 +1088,9 @@ function ApprovalCard({
   const approveTitle = !canWrite
     ? noPermission
     : readOnly
-      ? "Approvals are disabled under the read-only policy"
+      ? t("ai.copilot.approvalsDisabledReadOnly")
       : detailsMissing
-        ? "Loading approval details…"
+        ? t("ai.copilot.loadingApprovalDetails")
         : undefined;
 
   const showRawJson =
@@ -719,17 +1137,18 @@ function ApprovalCard({
           </span>
           <div className="flex min-w-0 flex-col gap-0.5">
             <p className="flex items-center gap-2 text-xs text-muted-foreground">
-              <span>{isPermission ? "Permission Request" : "Question"}</span>
+              <span>{isPermission ? t("ai.copilot.permissionRequest") : t("ai.copilot.questionLabel")}</span>
               <MessageTime at={approval.created_at_ms} />
             </p>
             <p className="font-semibold break-words [overflow-wrap:anywhere] text-foreground">
-              {approval.title || (isPermission ? "Approval needed" : "Copilot question")}
+              {approval.title ||
+                (isPermission ? t("ai.copilot.approvalNeededFallback") : t("ai.copilot.questionFallback"))}
             </p>
           </div>
         </div>
         {isPermission && readOnly && (
           <Badge variant="outline" className="text-muted-foreground">
-            Read-only policy
+            {t("ai.copilot.readOnlyPolicyBadge")}
           </Badge>
         )}
       </div>
@@ -774,7 +1193,7 @@ function ApprovalCard({
               onClick={() => onRespond({ decision: "approve" })}
             >
               <CheckIcon data-icon="inline-start" aria-hidden="true" />
-              Approve
+              {t("ai.copilot.approve")}
             </Button>
             <Button
               type="button"
@@ -784,7 +1203,7 @@ function ApprovalCard({
               title={approveTitle}
               onClick={() => onRespond({ decision: "approve_always" })}
             >
-              Approve Always
+              {t("ai.copilot.approveAlways")}
             </Button>
             <Button
               type="button"
@@ -795,18 +1214,16 @@ function ApprovalCard({
               onClick={() => onRespond({ decision: "reject" })}
             >
               <XIcon data-icon="inline-start" aria-hidden="true" />
-              Reject
+              {t("ai.copilot.reject")}
             </Button>
           </div>
           {readOnly ? (
-            <p className="text-xs text-muted-foreground">
-              Approvals are disabled under the read-only policy. Reject to dismiss the request.
-            </p>
+            <p className="text-xs text-muted-foreground">{t("ai.copilot.approvalsDisabledReadOnlyHint")}</p>
           ) : (
             detailsMissing && (
               <p data-approval-loading className="flex items-center gap-1.5 text-xs text-muted-foreground">
                 <Loader2Icon className="size-3 animate-spin" aria-hidden="true" />
-                Loading approval details…
+                {t("ai.copilot.loadingApprovalDetails")}
               </p>
             )
           )}
@@ -965,7 +1382,7 @@ function ApprovalCard({
                     aria-invalid={showFieldError || undefined}
                     placeholder={
                       field.type === "multiselect"
-                        ? "Comma-separated values…"
+                        ? t("ai.copilot.multiselectPlaceholder")
                         : field.description || undefined
                     }
                     value={typeof value === "string" ? value : Array.isArray(value) ? value.join(", ") : ""}
@@ -991,7 +1408,7 @@ function ApprovalCard({
               title={canWrite ? undefined : noPermission}
             >
               <SendIcon data-icon="inline-start" aria-hidden="true" />
-              Submit Answer
+              {t("ai.copilot.submitAnswer")}
             </Button>
             <Button
               type="button"
@@ -1001,7 +1418,7 @@ function ApprovalCard({
               title={canWrite ? undefined : noPermission}
               onClick={() => onRespond({ decision: "reject" })}
             >
-              Reject / Dismiss
+              {t("ai.copilot.rejectDismiss")}
             </Button>
           </div>
         </form>
@@ -1020,8 +1437,8 @@ function ApprovalCard({
           }}
         >
           <Input
-            aria-label="Your answer"
-            placeholder="Type your answer…"
+            aria-label={t("ai.copilot.yourAnswerAria")}
+            placeholder={t("ai.copilot.yourAnswerPlaceholder")}
             value={answer}
             disabled={!canWrite || pending}
             title={canWrite ? undefined : noPermission}
@@ -1035,7 +1452,7 @@ function ApprovalCard({
               title={canWrite ? undefined : noPermission}
             >
               <SendIcon data-icon="inline-start" aria-hidden="true" />
-              Submit Answer
+              {t("ai.copilot.submitAnswer")}
             </Button>
             <Button
               type="button"
@@ -1045,7 +1462,7 @@ function ApprovalCard({
               title={canWrite ? undefined : noPermission}
               onClick={() => onRespond({ decision: "reject" })}
             >
-              Reject / Dismiss
+              {t("ai.copilot.rejectDismiss")}
             </Button>
           </div>
         </form>
@@ -1074,31 +1491,11 @@ export function IncidentAiCopilot({ incident }: { incident: Incident }) {
   const activeSessionRef = useRef(data?.session);
   activeSessionRef.current = data?.session;
 
-  // Subscribe to live token deltas from `/events` (ai.message.delta).
+  // Subscribe to live token, reasoning, and tool deltas from `/events` (ai.message.delta).
   useEffect(() => {
     return subscribeAiMessageDelta(incident.id, (event: AiMessageDeltaEvent) => {
       if (!aiDeltaMatchesSession(activeSessionRef.current, event)) return;
-      const delta = typeof event.delta === "string" ? event.delta : "";
-      const replacement = typeof event.text === "string" ? event.text : null;
-      if (!delta && replacement === null) return;
-      const id =
-        typeof event.message_id === "string" && event.message_id ? event.message_id : "stream";
-      const role = typeof event.role === "string" && event.role ? event.role : "assistant";
-      const at = typeof event.created_at_ms === "number" ? event.created_at_ms : Date.now();
-      setStreamed((previous) => {
-        const index = previous.findIndex((message) => message.id === id);
-        if (index >= 0) {
-          const existing = previous[index]!;
-          const next = [...previous];
-          next[index] = {
-            ...existing,
-            role: event.role ? role : existing.role,
-            text: delta ? existing.text + delta : replacement!,
-          };
-          return next;
-        }
-        return [...previous, { id, role, text: delta ? delta : replacement!, created_at_ms: at }];
-      });
+      setStreamed((previous) => applyAiMessageDelta(previous, event));
     });
   }, [incident.id]);
 
@@ -1115,7 +1512,10 @@ export function IncidentAiCopilot({ incident }: { incident: Incident }) {
     }
   }, [serverMessages]);
 
-  const messages = useMemo(() => mergeStreamedMessages(serverMessages, streamed), [serverMessages, streamed]);
+  const messages = useMemo(
+    () => mergeStreamedMessages(serverMessages, streamed).filter(isVisibleMessage),
+    [serverMessages, streamed],
+  );
 
   if (!data) return null;
   if (query.error && query.isError && serverMessages.length === 0 && !data.session) return null;
@@ -1130,7 +1530,7 @@ export function IncidentAiCopilot({ incident }: { incident: Incident }) {
 
   const submitPrompt = () => {
     const trimmed = prompt.trim();
-    if (!trimmed || !canWrite || send.isPending) return;
+    if (!trimmed || !canWrite || !data.enabled || send.isPending) return;
     setPrompt("");
     setStreamed([]);
     send.mutate({ prompt: trimmed });
@@ -1166,16 +1566,14 @@ export function IncidentAiCopilot({ incident }: { incident: Incident }) {
           </span>
           <div className="flex min-w-0 flex-col gap-0.5">
             <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-              <h2 className="mr-0.5 text-sm font-semibold">Copilot</h2>
+              <h2 className="mr-0.5 text-sm font-semibold">{t("ai.copilot.title")}</h2>
               <SessionStatusPill status={status} />
               <Badge variant="outline" className="text-muted-foreground">
-                {readOnly ? "Read-only" : "Approval required"}
+                {readOnly ? t("ai.policy.ReadOnly") : t("ai.policy.ApprovalRequired")}
               </Badge>
             </div>
             <p className="text-xs text-muted-foreground">
-              {readOnly
-                ? "Ask about this incident. OpenCode can look things up but not act."
-                : "Ask about this incident. OpenCode asks before it acts."}
+              {readOnly ? t("ai.copilot.descriptionReadOnly") : t("ai.copilot.descriptionApproval")}
             </p>
           </div>
         </div>
@@ -1190,7 +1588,7 @@ export function IncidentAiCopilot({ incident }: { incident: Incident }) {
               onClick={() => abort.mutate()}
             >
               <SquareIcon data-icon="inline-start" aria-hidden="true" />
-              Stop
+              {t("ai.copilot.stop")}
             </Button>
           )}
           <Button
@@ -1205,7 +1603,7 @@ export function IncidentAiCopilot({ incident }: { incident: Incident }) {
             }}
           >
             <RotateCcwIcon data-icon="inline-start" aria-hidden="true" />
-            Reset
+            {t("ai.copilot.reset")}
           </Button>
         </div>
       </div>
@@ -1216,7 +1614,7 @@ export function IncidentAiCopilot({ incident }: { incident: Incident }) {
           className="flex items-center gap-2 border-b bg-hatch px-5 py-2 text-xs font-medium text-drill"
         >
           <ShieldAlertIcon className="size-3.5 shrink-0" aria-hidden="true" />
-          Drill mode — read-only guidance
+          {t("ai.copilot.drillMode")}
         </div>
       )}
 
@@ -1224,7 +1622,7 @@ export function IncidentAiCopilot({ incident }: { incident: Incident }) {
         <div data-ai-approvals className="flex flex-col gap-3 border-b bg-warning/6 p-5">
           <div className="flex items-center gap-2 text-sm font-semibold text-warning">
             <span className="size-1.5 rounded-full bg-current" aria-hidden="true" />
-            <h3>Decision needed</h3>
+            <h3>{t("ai.copilot.decisionNeeded")}</h3>
             {pendingApprovals.length > 1 && (
               <span className="font-normal tabular-nums">{pendingApprovals.length}</span>
             )}
@@ -1234,7 +1632,7 @@ export function IncidentAiCopilot({ incident }: { incident: Incident }) {
               key={approval.id}
               approval={approval}
               readOnly={readOnly}
-              canWrite={canWrite}
+              canWrite={canWrite && data.enabled}
               pending={respond.isPending}
               answer={answers[approval.id] ?? ""}
               onAnswerChange={(value) => setAnswers((previous) => ({ ...previous, [approval.id]: value }))}
@@ -1251,15 +1649,20 @@ export function IncidentAiCopilot({ incident }: { incident: Incident }) {
 
       <div data-ai-transcript className="flex min-h-24 flex-col p-5">
         {messages.length === 0 ? (
-          <p className="py-3 text-sm text-muted-foreground">No messages yet. Ask Copilot about this incident.</p>
+          <p className="py-3 text-sm text-muted-foreground">{t("ai.copilot.emptyTranscript")}</p>
         ) : (
-          messages.map((message, index) => (
-            <MessageBlock
-              key={`${message.id}:${index}`}
-              message={message}
-              continued={index > 0 && (messages[index - 1]?.role || "assistant") === (message.role || "assistant")}
-            />
-          ))
+          messages.map((message, index) => {
+            const role = (message.role ?? "").trim().toLowerCase();
+            const previousRole = index > 0 ? (messages[index - 1]?.role ?? "").trim().toLowerCase() : "";
+            return (
+              <MessageBlock
+                key={`${message.id}:${index}`}
+                message={message}
+                continued={index > 0 && previousRole === role}
+                isStreaming={running && role === "assistant" && index === messages.length - 1}
+              />
+            );
+          })
         )}
       </div>
 
@@ -1272,11 +1675,11 @@ export function IncidentAiCopilot({ incident }: { incident: Incident }) {
       >
         <div className="flex items-end gap-2 rounded-lg border bg-background p-2 focus-within:border-ring">
           <Textarea
-            aria-label="Ask Copilot"
-            placeholder="Ask about this incident…"
+            aria-label={t("ai.copilot.askAria")}
+            placeholder={t("ai.copilot.askPlaceholder")}
             rows={2}
             value={prompt}
-            disabled={!canWrite || send.isPending}
+            disabled={!canWrite || !data.enabled || send.isPending}
             title={canWrite ? undefined : noPermission}
             onChange={(event) => setPrompt(event.target.value)}
             onKeyDown={onComposerKeyDown}
@@ -1286,7 +1689,7 @@ export function IncidentAiCopilot({ incident }: { incident: Incident }) {
             type="submit"
             size="sm"
             variant="secondary"
-            disabled={!canWrite || send.isPending || !prompt.trim()}
+            disabled={!canWrite || !data.enabled || send.isPending || !prompt.trim()}
             title={canWrite ? undefined : noPermission}
           >
             {send.isPending ? (
@@ -1294,10 +1697,10 @@ export function IncidentAiCopilot({ incident }: { incident: Incident }) {
             ) : (
               <SendIcon data-icon="inline-start" aria-hidden="true" />
             )}
-            Send
+            {t("ai.copilot.send")}
           </Button>
         </div>
-        <p className="text-right text-xs text-muted-foreground">⌘/Ctrl + Enter to send</p>
+        <p className="text-right text-xs text-muted-foreground">{t("ai.copilot.shortcutHint")}</p>
         {send.error && (
           <p role="alert" className="text-xs text-destructive/90">
             {send.error.message}

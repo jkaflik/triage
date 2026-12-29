@@ -710,11 +710,12 @@ function parsePostmortemStructured(json: string, locale: Locale): PostmortemStru
 // ---------------------------------------------------------------------------
 
 function ArtifactStatusPill({ artifact }: { artifact: AiArtifact }) {
+  const { t } = useI18n();
   if (artifact.status === "Pending" || artifact.status === "Running") {
     return (
       <Badge variant="outline" data-ai-status={artifact.status} className="gap-1.5 text-muted-foreground">
         <Loader2Icon className="size-3 animate-spin" aria-hidden="true" />
-        {artifact.status}
+        {artifact.status === "Pending" ? t("ai.brief.statusPending") : t("ai.brief.statusRunning")}
       </Badge>
     );
   }
@@ -722,14 +723,14 @@ function ArtifactStatusPill({ artifact }: { artifact: AiArtifact }) {
     return (
       <Badge variant="warning" data-ai-status="Failed">
         <AlertTriangleIcon aria-hidden="true" />
-        Failed
+        {t("ai.brief.statusFailed")}
       </Badge>
     );
   }
   return (
     <Badge variant="outline" data-ai-status="Ready" className="gap-1.5 text-muted-foreground">
       <span className="size-1.5 rounded-full bg-ok" aria-hidden="true" />
-      <span>Ready</span>
+      <span>{t("ai.brief.statusReady")}</span>
     </Badge>
   );
 }
@@ -762,7 +763,7 @@ function CardHeader({
   auto?: boolean;
   actions?: ReactNode;
 }) {
-  const { locale } = useI18n();
+  const { locale, t } = useI18n();
   const finished = artifact && (artifact.status === "Ready" || artifact.status === "Failed");
   return (
     <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-3 border-b px-5 py-3.5">
@@ -780,17 +781,17 @@ function CardHeader({
             {auto && (
               <Badge
                 variant="outline"
-                title="New incidents on this escalation path are investigated automatically."
+                title={t("ai.brief.autoBadgeTitle")}
                 className="text-muted-foreground"
               >
-                Auto
+                {t("ai.brief.autoBadge")}
               </Badge>
             )}
           </div>
           <p className="text-xs text-muted-foreground">
             {finished ? (
               <>
-                Updated{" "}
+                {t("ai.brief.updatedPrefix")}
                 <time
                   dateTime={new Date(artifact.updated_at_ms).toISOString()}
                   title={fullTime(artifact.updated_at_ms, locale)}
@@ -843,11 +844,16 @@ function EmptyArtifact({ children }: { children: ReactNode }) {
 }
 
 function BriefArtifactBody({ artifact }: { artifact: AiArtifact }) {
+  const { t } = useI18n();
   if (artifact.status === "Pending" || artifact.status === "Running") {
-    return <RunningArtifact label={artifact.status === "Pending" ? "Brief queued…" : "Writing brief…"} />;
+    return (
+      <RunningArtifact
+        label={artifact.status === "Pending" ? t("ai.brief.queued") : t("ai.brief.writing")}
+      />
+    );
   }
   if (artifact.status === "Failed") {
-    return <FailedArtifact error={artifact.error} fallback="The brief could not be generated." />;
+    return <FailedArtifact error={artifact.error} fallback={t("ai.brief.failedFallback")} />;
   }
   const structured = parseBriefStructured(artifact.structured_json);
   const markdown = artifact.content_markdown.trim();
@@ -856,36 +862,41 @@ function BriefArtifactBody({ artifact }: { artifact: AiArtifact }) {
       {structured && (
         <div className="divide-y">
           {structured.probableCause && (
-            <SectionBlock title="Probable cause">
+            <SectionBlock title={t("ai.brief.sectionProbableCause")}>
               <p className="whitespace-pre-wrap">
                 <AiInline text={structured.probableCause} />
               </p>
             </SectionBlock>
           )}
           {structured.evidence.length > 0 && (
-            <SectionBlock title="Evidence">
+            <SectionBlock title={t("ai.brief.sectionEvidence")}>
               <AiList items={structured.evidence} />
             </SectionBlock>
           )}
           {structured.nextSteps.length > 0 && (
-            <SectionBlock title="Next steps">
+            <SectionBlock title={t("ai.brief.sectionNextSteps")}>
               <AiList items={structured.nextSteps} ordered />
             </SectionBlock>
           )}
         </div>
       )}
       {markdown && <MarkdownSections content={artifact.content_markdown} />}
-      {!structured && !markdown && <EmptyArtifact>No brief content yet.</EmptyArtifact>}
+      {!structured && !markdown && <EmptyArtifact>{t("ai.brief.emptyContent")}</EmptyArtifact>}
     </div>
   );
 }
 
 function SnapshotArtifactBody({ artifact }: { artifact: AiArtifact }) {
+  const { t } = useI18n();
   if (artifact.status === "Pending" || artifact.status === "Running") {
-    return <RunningArtifact label={artifact.status === "Pending" ? "Analyze queued…" : "Analyzing snapshot…"} />;
+    return (
+      <RunningArtifact
+        label={artifact.status === "Pending" ? t("ai.snapshot.queued") : t("ai.snapshot.running")}
+      />
+    );
   }
   if (artifact.status === "Failed") {
-    return <FailedArtifact error={artifact.error} fallback="The snapshot could not be analyzed." />;
+    return <FailedArtifact error={artifact.error} fallback={t("ai.snapshot.failedFallback")} />;
   }
   const structured = parseSnapshotStructured(artifact.structured_json);
   const markdown = artifact.content_markdown.trim();
@@ -894,37 +905,41 @@ function SnapshotArtifactBody({ artifact }: { artifact: AiArtifact }) {
       {structured && (
         <div className="divide-y">
           {structured.summary && (
-            <SectionBlock title="Summary">
+            <SectionBlock title={t("ai.snapshot.sectionSummary")}>
               <p className="whitespace-pre-wrap">
                 <AiInline text={structured.summary} />
               </p>
             </SectionBlock>
           )}
           {structured.findings.length > 0 && (
-            <SectionBlock title="Observations">
+            <SectionBlock title={t("ai.snapshot.sectionObservations")}>
               <AiList items={structured.findings} />
             </SectionBlock>
           )}
           {structured.nextSteps.length > 0 && (
-            <SectionBlock title="Next steps">
+            <SectionBlock title={t("ai.snapshot.sectionNextSteps")}>
               <AiList items={structured.nextSteps} ordered />
             </SectionBlock>
           )}
         </div>
       )}
       {markdown && <MarkdownSections content={artifact.content_markdown} />}
-      {!structured && !markdown && <EmptyArtifact>No snapshot analysis yet.</EmptyArtifact>}
+      {!structured && !markdown && <EmptyArtifact>{t("ai.snapshot.emptyContent")}</EmptyArtifact>}
     </div>
   );
 }
 
 function PostmortemArtifactBody({ artifact }: { artifact: AiArtifact }) {
-  const { locale } = useI18n();
+  const { locale, t } = useI18n();
   if (artifact.status === "Pending" || artifact.status === "Running") {
-    return <RunningArtifact label={artifact.status === "Pending" ? "Postmortem queued…" : "Writing postmortem…"} />;
+    return (
+      <RunningArtifact
+        label={artifact.status === "Pending" ? t("ai.postmortem.queued") : t("ai.postmortem.writing")}
+      />
+    );
   }
   if (artifact.status === "Failed") {
-    return <FailedArtifact error={artifact.error} fallback="The postmortem could not be generated." />;
+    return <FailedArtifact error={artifact.error} fallback={t("ai.postmortem.failedFallback")} />;
   }
   const structured = parsePostmortemStructured(artifact.structured_json, locale);
   const markdown = artifact.content_markdown.trim();
@@ -936,27 +951,27 @@ function PostmortemArtifactBody({ artifact }: { artifact: AiArtifact }) {
             <dl className="flex flex-wrap gap-x-8 gap-y-2 py-4 text-sm">
               {structured.mtta && (
                 <div className="flex items-baseline gap-2">
-                  <dt className="text-xs text-muted-foreground">MTTA</dt>
+                  <dt className="text-xs text-muted-foreground">{t("ai.postmortem.mtta")}</dt>
                   <dd className="font-medium tabular-nums">{structured.mtta}</dd>
                 </div>
               )}
               {structured.mttr && (
                 <div className="flex items-baseline gap-2">
-                  <dt className="text-xs text-muted-foreground">MTTR</dt>
+                  <dt className="text-xs text-muted-foreground">{t("ai.postmortem.mttr")}</dt>
                   <dd className="font-medium tabular-nums">{structured.mttr}</dd>
                 </div>
               )}
             </dl>
           )}
           {structured.rootCause && (
-            <SectionBlock title="Root cause">
+            <SectionBlock title={t("ai.postmortem.sectionRootCause")}>
               <p className="whitespace-pre-wrap">
                 <AiInline text={structured.rootCause} />
               </p>
             </SectionBlock>
           )}
           {structured.timeline.length > 0 && (
-            <SectionBlock title="Timeline">
+            <SectionBlock title={t("ai.postmortem.sectionTimeline")}>
               <ul className="flex flex-col gap-1.5">
                 {structured.timeline.map((item, index) => (
                   <li key={index} className="border-l-2 border-border pl-3">
@@ -967,14 +982,14 @@ function PostmortemArtifactBody({ artifact }: { artifact: AiArtifact }) {
             </SectionBlock>
           )}
           {structured.followUps.length > 0 && (
-            <SectionBlock title="Follow-ups">
+            <SectionBlock title={t("ai.postmortem.sectionFollowUps")}>
               <AiList items={structured.followUps} />
             </SectionBlock>
           )}
         </div>
       )}
       {markdown && <MarkdownSections content={artifact.content_markdown} />}
-      {!structured && !markdown && <EmptyArtifact>No postmortem content yet.</EmptyArtifact>}
+      {!structured && !markdown && <EmptyArtifact>{t("ai.postmortem.emptyContent")}</EmptyArtifact>}
     </div>
   );
 }
@@ -1013,7 +1028,7 @@ export function IncidentAiBrief({ incident }: { incident: Incident }) {
   if (!data.enabled && !brief && !snapshot && !postmortemArtifact) return null;
 
   const showBrief = data.enabled || Boolean(brief);
-  const showSnapshot = Boolean(snapshot) || (hasSnapshotEvidence(incident) && canWrite);
+  const showSnapshot = Boolean(snapshot) || (Boolean(data.allow_media_evidence) && hasSnapshotEvidence(incident) && canWrite);
   const closed = incident.status === "Resolved" || incident.status === "FalseAlarm";
   const showPostmortem = Boolean(postmortemArtifact) || closed;
 
@@ -1025,8 +1040,8 @@ export function IncidentAiBrief({ incident }: { incident: Incident }) {
         <section data-ai-card="brief" className="@container overflow-hidden rounded-lg border bg-card">
           <CardHeader
             icon={<SparklesIcon className="size-4" aria-hidden="true" />}
-            title="AI Brief"
-            description="First-responder summary from OpenCode."
+            title={t("ai.brief.title")}
+            description={t("ai.brief.description")}
             artifact={brief}
             auto={data.auto_investigate}
             actions={
@@ -1034,7 +1049,7 @@ export function IncidentAiBrief({ incident }: { incident: Incident }) {
                 type="button"
                 variant="outline"
                 size="sm"
-                disabled={!canWrite || refresh.isPending}
+                disabled={!canWrite || !data.enabled || refresh.isPending}
                 title={canWrite ? undefined : noPermission}
                 onClick={() => refresh.mutate({})}
               >
@@ -1043,7 +1058,7 @@ export function IncidentAiBrief({ incident }: { incident: Incident }) {
                   className={cn(refresh.isPending && "animate-spin")}
                   aria-hidden="true"
                 />
-                Refresh
+                {t("ai.brief.refresh")}
               </Button>
             }
           />
@@ -1052,9 +1067,7 @@ export function IncidentAiBrief({ incident }: { incident: Incident }) {
               <BriefArtifactBody artifact={brief} />
             ) : (
               <EmptyArtifact>
-                {data.enabled
-                  ? "No brief has been generated for this incident yet."
-                  : "No brief content is available for this incident."}
+                {data.enabled ? t("ai.brief.emptyEnabled") : t("ai.brief.emptyDisabled")}
               </EmptyArtifact>
             )}
             {!canWrite && !brief && <p className="pb-4 text-xs text-muted-foreground">{noPermission}</p>}
@@ -1067,11 +1080,11 @@ export function IncidentAiBrief({ incident }: { incident: Incident }) {
         <section data-ai-card="snapshot" className="@container overflow-hidden rounded-lg border bg-card">
           <CardHeader
             icon={<ScanSearchIcon className="size-4" aria-hidden="true" />}
-            title="Snapshot Analysis"
-            description="What the attached camera snapshot shows."
+            title={t("ai.snapshot.title")}
+            description={t("ai.snapshot.description")}
             artifact={snapshot}
             actions={
-              canWrite ? (
+              canWrite && data.enabled && data.allow_media_evidence ? (
                 <Button
                   type="button"
                   variant="outline"
@@ -1084,7 +1097,7 @@ export function IncidentAiBrief({ incident }: { incident: Incident }) {
                     className={cn(analyze.isPending && "animate-pulse")}
                     aria-hidden="true"
                   />
-                  Analyze Snapshot
+                  {t("ai.snapshot.analyze")}
                 </Button>
               ) : null
             }
@@ -1093,9 +1106,7 @@ export function IncidentAiBrief({ incident }: { incident: Incident }) {
             {snapshot ? (
               <SnapshotArtifactBody artifact={snapshot} />
             ) : (
-              <EmptyArtifact>
-                Optionally analyze the attached camera snapshot for visual context.
-              </EmptyArtifact>
+              <EmptyArtifact>{t("ai.snapshot.emptyPrompt")}</EmptyArtifact>
             )}
             {analyze.error && <InlineError message={analyze.error.message} />}
           </div>
@@ -1106,15 +1117,15 @@ export function IncidentAiBrief({ incident }: { incident: Incident }) {
         <section data-ai-card="postmortem" className="@container overflow-hidden rounded-lg border bg-card">
           <CardHeader
             icon={<FileTextIcon className="size-4" aria-hidden="true" />}
-            title="Postmortem"
-            description="What happened, why, and what to follow up on."
+            title={t("ai.postmortem.title")}
+            description={t("ai.postmortem.description")}
             artifact={postmortemArtifact}
             actions={
               <Button
                 type="button"
                 variant="outline"
                 size="sm"
-                disabled={!canWrite || postmortem.isPending}
+                disabled={!canWrite || !data.enabled || postmortem.isPending}
                 title={canWrite ? undefined : noPermission}
                 onClick={() => postmortem.mutate({})}
               >
@@ -1123,7 +1134,7 @@ export function IncidentAiBrief({ incident }: { incident: Incident }) {
                   className={cn(postmortem.isPending && "animate-spin")}
                   aria-hidden="true"
                 />
-                {postmortemArtifact ? "Regenerate" : "Generate Postmortem"}
+                {postmortemArtifact ? t("ai.postmortem.regenerate") : t("ai.postmortem.generate")}
               </Button>
             }
           />
@@ -1131,9 +1142,7 @@ export function IncidentAiBrief({ incident }: { incident: Incident }) {
             {postmortemArtifact ? (
               <PostmortemArtifactBody artifact={postmortemArtifact} />
             ) : (
-              <EmptyArtifact>
-                Generate a postmortem with MTTA/MTTR, timeline, root cause, and follow-ups.
-              </EmptyArtifact>
+              <EmptyArtifact>{t("ai.postmortem.emptyPrompt")}</EmptyArtifact>
             )}
             {!canWrite && !postmortemArtifact && <p className="pb-4 text-xs text-muted-foreground">{noPermission}</p>}
             {postmortem.error && <InlineError message={postmortem.error.message} />}

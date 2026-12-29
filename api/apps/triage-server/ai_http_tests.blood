@@ -689,6 +689,31 @@ test "AI HTTP E2E copilot, approvals, postmortem, drafts, simulator scenario, an
 
             let now_ms: i64 = 1_767_200_010_000
             let inc_id = shared.with { mut rt =>
+                let _ = try {
+                    rt.store.upsert_escalation_path(triage.core.EscalationPath {
+                        id: "path-copilot",
+                        name: "Copilot Test Path",
+                        description: "AI enabled path for copilot E2E",
+                        steps: [],
+                        ai_config: .Some(triage.core.EscalationAiConfig {
+                            enabled: true,
+                            auto_investigate: false,
+                            ..triage.core.EscalationAiConfig {}
+                        }),
+                    }, now_ms)?
+                    rt.store.upsert_routing_rule(triage.core.RoutingRule {
+                        id: "rule-copilot",
+                        name: "Copilot Rule",
+                        priority: 10,
+                        enabled: true,
+                        source_type: "alertmanager",
+                        escalation_path_id: "path-copilot",
+                        ..triage.core.RoutingRule { id: "rule-copilot", name: "Copilot Rule", escalation_path_id: "path-copilot" }
+                    }, now_ms)?
+                    true
+                } catch {
+                    triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => false,
+                }
                 let res = try {
                     rt.ingest_signal(ai_http_trigger_signal("Demo API 5xx", "ck-cop-1", .Critical, now_ms), now_ms, false, 1u32)?
                 } catch {
@@ -984,6 +1009,317 @@ test "AI HTTP E2E copilot, approvals, postmortem, drafts, simulator scenario, an
             assert r_http_brief_final.status == 200u16
             let http_brief_final_json = ai_http_body(r_http_brief_final)
             assert mcp_brief_text == http_brief_final_json
+        }
+    }
+}
+
+test "AI HTTP E2E strict path opt-in, MCP setup with scoped API key, and already-configured skip" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-ai-http-mcp-setup-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+        let cfg = ai_http_test_config(db_path)
+        let cfg = RuntimeConfig {
+            public_url: "https://triage.example.com",
+            ..cfg
+        }
+        let rt = Runtime.open(cfg)?
+        let shared = std.sync.Mutex.new(move rt)
+        defer {
+            let inner = std.sync.Mutex.into_inner(move shared)
+            Runtime.close(move inner)
+        }
+
+        let stub_cfg = http.ClientStubConfig {
+            routes: [
+                http.StubRoute {
+                    method: .Some(.Get),
+                    matcher: .Exact { path: "/api/mcp" },
+                    reply: ai_http_json_reply(200u16, "[]"),
+                },
+                http.StubRoute {
+                    method: .Some(.Put),
+                    matcher: .Exact { path: "/api/experimental/mcp/triage" },
+                    reply: ai_http_json_reply(200u16, "{\"ok\":true}"),
+                },
+                http.StubRoute {
+                    method: .Some(.Post),
+                    matcher: .Exact { path: "/api/experimental/mcp/triage/connect" },
+                    reply: ai_http_json_reply(200u16, "{\"status\":\"connected\"}"),
+                },
+            ],
+            chunk_size: 0u64,
+            default_reply: .None,
+        }
+
+        provide {
+            http.Client.Stub(move stub_cfg),
+            http.SseHub.None,
+            std.tasks.PoolTasks,
+            PrometheusQueryState.Empty,
+            TriageExchange(shared),
+        } {
+            let srv = http.TestServer.new()?
+
+            // 1. Seed default AI profile (even with allow_media_evidence = true)
+            let r_prof = srv.call(
+                http.TestReq.post("/api/ai/profiles")
+                    .bearer("tok-config-write")
+                    .header("Idempotency-Key", "idem-mcp-prof")
+                    .body_json("{\"id\":\"prof-mcp\",\"name\":\"MCP Profile\",\"is_default\":true,\"base_url\":\"https://opencode.example.com\",\"auth_mode\":\"Bearer\",\"auth_secret\":\"tok-oc\",\"allow_media_evidence\":true}")
+            )
+            assert r_prof.status == 201u16
+
+            // 2. Incident on a path WITHOUT ai_config must report enabled=false and allow_media_evidence=false
+            let now_ms: i64 = 1_767_200_020_000
+            let inc_id = shared.with { mut rt =>
+                let res = try {
+                    rt.ingest_signal(ai_http_trigger_signal("No Opt-In Alert", "ck-noopt-1", .Warning, now_ms), now_ms, false, 1u32)?
+                } catch {
+                    triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => .IgnoredUnmatchedClear,
+                }
+                match res {
+                    .Created(inc) => inc.id,
+                    _ => "",
+                }
+            }
+            assert !inc_id.is_empty()
+
+            let r_brief = srv.call(http.TestReq.get("/api/incidents/${inc_id}/ai/brief").bearer("tok-viewer"))
+            assert r_brief.status == 200u16
+            let brief_v = std.json.decode<IncidentAiBriefView>(ai_http_body(r_brief))?
+            assert !brief_v.enabled
+            assert !brief_v.allow_media_evidence
+
+            let r_sess = srv.call(http.TestReq.get("/api/incidents/${inc_id}/ai/session").bearer("tok-viewer"))
+            assert r_sess.status == 200u16
+            let sess_v = std.json.decode<IncidentAiSessionView>(ai_http_body(r_sess))?
+            assert !sess_v.enabled
+
+            // 2b. Direct manual brief refresh & prompt on opted-out incident must fail closed
+            let r_optout_brief = srv.call(
+                http.TestReq.post("/api/incidents/${inc_id}/ai/brief/refresh")
+                    .bearer("tok-responder")
+                    .header("Idempotency-Key", "idem-optout-brief")
+                    .body_json("{}")
+            )
+            assert r_optout_brief.status >= 400u16
+            let r_optout_prompt = srv.call(
+                http.TestReq.post("/api/incidents/${inc_id}/ai/prompt")
+                    .bearer("tok-responder")
+                    .header("Idempotency-Key", "idem-optout-prompt")
+                    .body_json("{\"prompt\":\"Should be rejected\"}")
+            )
+            assert r_optout_prompt.status >= 400u16
+
+            // 2c. MCP setup rejects untrusted destination origin, query strings, and invalid server names
+            let r_bad_origin = srv.call(
+                http.TestReq.post("/api/ai/profiles/prof-mcp/mcp/setup")
+                    .bearer("tok-config-write")
+                    .header("Idempotency-Key", "idem-mcp-bad-origin")
+                    .body_json("{\"triage_mcp_url\":\"https://evil.example.net/mcp\"}")
+            )
+            assert r_bad_origin.status == 400u16
+            let r_bad_query = srv.call(
+                http.TestReq.post("/api/ai/profiles/prof-mcp/mcp/setup")
+                    .bearer("tok-config-write")
+                    .header("Idempotency-Key", "idem-mcp-bad-query")
+                    .body_json("{\"triage_mcp_url\":\"https://triage.example.com/mcp?secret=1\"}")
+            )
+            assert r_bad_query.status == 400u16
+            let r_bad_name = srv.call(
+                http.TestReq.post("/api/ai/profiles/prof-mcp/mcp/setup")
+                    .bearer("tok-config-write")
+                    .header("Idempotency-Key", "idem-mcp-bad-name")
+                    .body_json("{\"server_name\":\"../evil\"}")
+            )
+            assert r_bad_name.status == 400u16
+
+            // 3. Configure Triage MCP on OpenCode -> generates tr_mcp_* key, registers & connects
+            let r_setup = srv.call(
+                http.TestReq.post("/api/ai/profiles/prof-mcp/mcp/setup")
+                    .bearer("tok-config-write")
+                    .header("Idempotency-Key", "idem-mcp-setup-1")
+                    .body_json("{}")
+            )
+            assert r_setup.status == 200u16
+            let setup_res = std.json.decode<AiProfileMcpSetupResult>(ai_http_body(r_setup))?
+            assert setup_res.status == "configured"
+            assert setup_res.server_name == "triage"
+            assert setup_res.connected
+            assert setup_res.key_prefix.starts_with("tr_mcp_")
+            assert setup_res.triage_mcp_url == "https://triage.example.com/mcp"
+
+            // Extract the generated bearer token sent to PUT /api/experimental/mcp/triage
+            let put_body = ""
+            for req in http.ClientStubCtrl.requests() {
+                if req.method == .Put && req.url.contains("/api/experimental/mcp/triage") {
+                    put_body = match req.body {
+                        .Json { data } | .Text { data } => data.clone(),
+                        .Bytes { data } => std.text.from_utf8_lossy(data),
+                        .Empty => "",
+                    }
+                }
+            }
+            assert put_body.contains("Bearer tr_mcp_")
+            let put_root = std.json.Value.parse(put_body)?
+            let auth_hdr = match put_root.get_view("config") {
+                .Some(cfg_v) => match cfg_v.get_view("headers") {
+                    .Some(hdrs) => match hdrs.get_view("Authorization") {
+                        .Some(a) => a.as_str() ?? "",
+                        .None => "",
+                    },
+                    .None => "",
+                },
+                .None => "",
+            }
+            assert auth_hdr.starts_with("Bearer tr_mcp_")
+            let generated_token = auth_hdr[7u64..auth_hdr.len()].clone()
+
+            // 4. Generated tr_mcp_* token enforces AI opt-in & privacy boundaries:
+            //    - GET /api/incidents excludes opted-out incident
+            //    - GET /api/incidents/{opted_out} and timeline -> 403
+            //    - Camera media, global /events SSE, correlate, and write ops -> 403
+            let r_mcp_read = srv.call(http.TestReq.get("/api/incidents").bearer(generated_token.clone()))
+            assert r_mcp_read.status == 200u16
+            assert !ai_http_body(r_mcp_read).contains(inc_id)
+            let r_mcp_inc_get = srv.call(http.TestReq.get("/api/incidents/${inc_id}").bearer(generated_token.clone()))
+            assert r_mcp_inc_get.status == 403u16
+            let r_mcp_tl = srv.call(http.TestReq.get("/api/incidents/${inc_id}/timeline").bearer(generated_token.clone()))
+            assert r_mcp_tl.status == 403u16
+            let r_mcp_cam = srv.call(http.TestReq.get("/sources/frigate/cameras/front/snapshot.jpg").bearer(generated_token.clone()))
+            assert r_mcp_cam.status == 403u16
+            let r_mcp_sse = srv.call(http.TestReq.get("/events").bearer(generated_token.clone()))
+            assert r_mcp_sse.status == 403u16
+            let r_mcp_corr = srv.call(
+                http.TestReq.post("/api/incidents/ai/correlate")
+                    .bearer(generated_token.clone())
+                    .body_json("{}")
+            )
+            assert r_mcp_corr.status == 403u16
+            let r_mcp_write = srv.call(
+                http.TestReq.post("/api/ai/profiles")
+                    .bearer(generated_token)
+                    .header("Idempotency-Key", "idem-mcp-forbid")
+                    .body_json("{\"name\":\"Forbidden\",\"base_url\":\"https://opencode.example.com\"}")
+            )
+            assert r_mcp_write.status == 403u16
+
+            // 5. Profile list reflects mcp_configured = true and key prefix
+            let r_list = srv.call(http.TestReq.get("/api/ai/profiles").bearer("tok-config-write"))
+            assert r_list.status == 200u16
+            let list_views = std.json.decode<Vec<AiProfileView>>(ai_http_body(r_list))?
+            assert list_views.len() == 1u64
+            assert list_views[0u64].mcp_configured
+            assert list_views[0u64].mcp_key_prefix == setup_res.key_prefix
+            assert list_views[0u64].triage_mcp_url == "https://triage.example.com/mcp"
+
+            // 6. Verify tool payload redaction strips Bearer, tr_mcp_*, JSON secret fields, and private keys
+            let redacted = oc_redact_tool_payload("{\"authorization\":\"Bearer tok-secret-123\",\"password\":\"p@ss\",\"note\":\"tr_mcp_abcdef012345\"}")
+            assert !redacted.contains("tok-secret-123")
+            assert !redacted.contains("p@ss")
+            assert !redacted.contains("tr_mcp_abcdef012345")
+            assert redacted.contains("[REDACTED]")
+            assert oc_redact_tool_payload("-----BEGIN RSA PRIVATE KEY-----\nabc\n-----END RSA PRIVATE KEY-----") == "[REDACTED PRIVATE KEY]"
+        }
+    }
+}
+
+test "AI HTTP E2E MCP setup skips when already configured and rolls back key on PUT failure" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-ai-http-mcp-skip-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+        let cfg = RuntimeConfig {
+            public_url: "https://triage.example.com",
+            ..ai_http_test_config(db_path)
+        }
+        let rt = Runtime.open(cfg)?
+        let shared = std.sync.Mutex.new(move rt)
+        defer {
+            let inner = std.sync.Mutex.into_inner(move shared)
+            Runtime.close(move inner)
+        }
+
+        // Case A: OpenCode already has "triage" MCP configured -> skip without PUT
+        let stub_skip = http.ClientStubConfig {
+            routes: [
+                http.StubRoute {
+                    method: .Some(.Get),
+                    matcher: .Exact { path: "/api/mcp" },
+                    reply: ai_http_json_reply(200u16, "[{\"name\":\"triage\",\"status\":\"connected\"}]"),
+                },
+            ],
+            chunk_size: 0u64,
+            default_reply: .None,
+        }
+        provide {
+            http.Client.Stub(move stub_skip),
+            http.SseHub.None,
+            std.tasks.PoolTasks,
+            PrometheusQueryState.Empty,
+            TriageExchange(shared),
+        } {
+            let srv = http.TestServer.new()?
+            let r_prof = srv.call(
+                http.TestReq.post("/api/ai/profiles")
+                    .bearer("tok-config-write")
+                    .header("Idempotency-Key", "idem-mcp-skip-prof")
+                    .body_json("{\"id\":\"prof-skip\",\"name\":\"Skip Profile\",\"is_default\":true,\"base_url\":\"https://opencode.example.com\",\"auth_mode\":\"Bearer\",\"auth_secret\":\"tok-oc\"}")
+            )
+            assert r_prof.status == 201u16
+
+            let r_skip = srv.call(
+                http.TestReq.post("/api/ai/profiles/prof-skip/mcp/setup")
+                    .bearer("tok-config-write")
+                    .header("Idempotency-Key", "idem-mcp-skip-1")
+                    .body_json("{}")
+            )
+            assert r_skip.status == 200u16
+            let skip_res = std.json.decode<AiProfileMcpSetupResult>(ai_http_body(r_skip))?
+            assert skip_res.status == "already_configured"
+            assert skip_res.connected
+            assert skip_res.server_name == "triage"
+        }
+
+        // Case B: PUT fails -> newly created MCP key must be rolled back (mcp_configured stays false)
+        let stub_fail_put = http.ClientStubConfig {
+            routes: [
+                http.StubRoute {
+                    method: .Some(.Get),
+                    matcher: .Exact { path: "/api/mcp" },
+                    reply: ai_http_json_reply(200u16, "[]"),
+                },
+                http.StubRoute {
+                    method: .Some(.Put),
+                    matcher: .Exact { path: "/api/experimental/mcp/triage" },
+                    reply: ai_http_json_reply(500u16, "{\"error\":\"upstream_boom\"}"),
+                },
+            ],
+            chunk_size: 0u64,
+            default_reply: .None,
+        }
+        provide {
+            http.Client.Stub(move stub_fail_put),
+            http.SseHub.None,
+            std.tasks.PoolTasks,
+            PrometheusQueryState.Empty,
+            TriageExchange(shared),
+        } {
+            let srv = http.TestServer.new()?
+            let r_fail = srv.call(
+                http.TestReq.post("/api/ai/profiles/prof-skip/mcp/setup")
+                    .bearer("tok-config-write")
+                    .header("Idempotency-Key", "idem-mcp-fail-put")
+                    .body_json("{\"force_recreate\":true}")
+            )
+            assert r_fail.status >= 400u16
+            let has_key = shared.with { mut rt =>
+                try { rt.store.get_ai_profile_mcp_key("prof-skip")? is .Some(_) } catch {
+                    triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => false,
+                }
+            }
+            assert !has_key
         }
     }
 }
@@ -1516,6 +1852,26 @@ test "AI HTTP E2E slow upstream never blocks reactor or runtime mutex" {
                     created_at_ms: now_ms,
                     updated_at_ms: now_ms,
                 })?
+                rt.store.upsert_escalation_path(triage.core.EscalationPath {
+                    id: "path-slow",
+                    name: "Slow AI Path",
+                    description: "AI enabled path for slow upstream test",
+                    steps: [],
+                    ai_config: .Some(triage.core.EscalationAiConfig {
+                        enabled: true,
+                        auto_investigate: false,
+                        ..triage.core.EscalationAiConfig {}
+                    }),
+                }, now_ms)?
+                rt.store.upsert_routing_rule(triage.core.RoutingRule {
+                    id: "rule-slow",
+                    name: "Slow Rule",
+                    priority: 10,
+                    enabled: true,
+                    source_type: "alertmanager",
+                    escalation_path_id: "path-slow",
+                    ..triage.core.RoutingRule { id: "rule-slow", name: "Slow Rule", escalation_path_id: "path-slow" }
+                }, now_ms)?
                 true
             } catch {
                 triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => false,

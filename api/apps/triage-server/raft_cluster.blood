@@ -1911,6 +1911,85 @@ pub fn Runtime.replicate_ai_commit_delta(
 
 /// Replicates cancellation/abort cleanup (releasing the in-flight idempotency reservation
 /// and marking any staged `.Failed` artifacts) through Raft.
+pub fn Runtime.save_ai_mcp_key_replicated(
+    mut rt: Runtime,
+    key: triage.core.AiProfileMcpKey,
+    expected_gen: i64,
+    origin_raft_term: u64,
+    origin_raft_epoch: u64,
+) -> bool needs { std.sys.Fs } {
+    if rt.config.cluster.enabled {
+        if !rt.ai_raft_fence_matches(origin_raft_term, origin_raft_epoch) {
+            return false
+        }
+        let exp_gen_opt: Option<i64> = if expected_gen > 0 { .Some(expected_gen) } else { .None }
+        let plan = triage.store.TxnPlan {
+            kind: "ai_mcp_key",
+            ai_profile_require_exists_id: .Some(key.ai_profile_id.clone()),
+            ai_profile_expected_generation: exp_gen_opt,
+            upsert_ai_mcp_key: .Some(key.clone()),
+            ..triage.store.TxnPlan {}
+        }
+        let prop = rt.propose_raft_plan_tracked(plan, key.updated_at_ms)
+        rt.ai_last_raft_proposal = prop
+        prop.is_some()
+    } else {
+        try {
+            rt.store.upsert_ai_profile_mcp_key_fenced(key, expected_gen)?
+        } catch {
+            triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => false,
+        }
+    }
+}
+
+pub fn Runtime.rollback_ai_mcp_key_replicated(
+    mut rt: Runtime,
+    profile_id: str,
+    expected_key_id: str,
+    prev_key: Option<triage.core.AiProfileMcpKey>,
+    expected_gen: i64,
+    origin_raft_term: u64,
+    origin_raft_epoch: u64,
+    now_ms: i64,
+) -> bool needs { std.sys.Fs } {
+    if expected_key_id.trim().is_empty() {
+        return false
+    }
+    if rt.config.cluster.enabled {
+        if !rt.ai_raft_fence_matches(origin_raft_term, origin_raft_epoch) {
+            return false
+        }
+        let exp_gen_opt: Option<i64> = if expected_gen > 0 { .Some(expected_gen) } else { .None }
+        let plan = match prev_key.clone() {
+            .Some(old_key) => triage.store.TxnPlan {
+                kind: "ai_mcp_key_rollback",
+                ai_profile_require_exists_id: .Some(profile_id.clone()),
+                ai_profile_expected_generation: exp_gen_opt,
+                upsert_ai_mcp_key: .Some(old_key.clone()),
+                delete_ai_mcp_key_expected_id: .Some(expected_key_id.clone()),
+                ..triage.store.TxnPlan {}
+            },
+            .None => triage.store.TxnPlan {
+                kind: "ai_mcp_key_rollback",
+                ai_profile_require_exists_id: .Some(profile_id.clone()),
+                ai_profile_expected_generation: exp_gen_opt,
+                delete_ai_mcp_key_profile_id: .Some(profile_id.clone()),
+                delete_ai_mcp_key_expected_id: .Some(expected_key_id.clone()),
+                ..triage.store.TxnPlan {}
+            },
+        }
+        let prop = rt.propose_raft_plan_tracked(plan, now_ms)
+        rt.ai_last_raft_proposal = prop
+        prop.is_some()
+    } else {
+        try {
+            rt.store.rollback_ai_profile_mcp_key_if_id(profile_id, expected_key_id, prev_key, expected_gen)?
+        } catch {
+            triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => false,
+        }
+    }
+}
+
 pub fn Runtime.replicate_ai_abort_outcome(
     mut rt: Runtime,
     ctx: OperationContext,

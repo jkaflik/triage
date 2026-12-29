@@ -9,6 +9,7 @@ export interface ApiRequest {
   path: string;
   body?: unknown;
   idempotencyKey?: string;
+  timeoutMs?: number;
 }
 
 export interface StreamHandlers {
@@ -90,7 +91,7 @@ export class HttpTransport implements Transport {
         method: req.method,
         headers,
         body: req.body === undefined ? undefined : JSON.stringify(req.body),
-        signal: AbortSignal.timeout(15_000),
+        signal: AbortSignal.timeout(req.timeoutMs ?? 15_000),
       });
       text = await res.text();
     } catch {
@@ -194,8 +195,10 @@ export class ApiClient {
   }
 
   /** Runs a one-shot read-only discovery probe with no idempotency key and no automatic retry. */
-  async probe<T>(path: string, body: unknown): Promise<T> {
-    return this.unwrap<T>(await this.transport.send({ method: "POST", path, body }));
+  async probe<T>(path: string, body: unknown, opts?: { timeoutMs?: number }): Promise<T> {
+    const request: ApiRequest = { method: "POST", path, body };
+    if (opts?.timeoutMs !== undefined) request.timeoutMs = opts.timeoutMs;
+    return this.unwrap<T>(await this.transport.send(request));
   }
 
   /** Scoped Alertmanager incident PromQL query for the requested time range. */
@@ -229,17 +232,24 @@ export class ApiClient {
 
   /**
    * Runs one user action under one idempotency key. If the answer is lost the same key is retried,
-   * so the server can replay its result instead of acting twice.
+   * so the server can replay its result instead of acting twice (unless `retryOnUnreachable` is false).
    */
-  async command<T>(method: "POST" | "PUT" | "DELETE", path: string, body?: unknown): Promise<T> {
+  async command<T>(
+    method: "POST" | "PUT" | "DELETE",
+    path: string,
+    body?: unknown,
+    opts?: { timeoutMs?: number; retryOnUnreachable?: boolean },
+  ): Promise<T> {
     const request: ApiRequest = { method, path, body: body ?? {}, idempotencyKey: uuid() };
     if (method === "DELETE") delete request.body;
+    if (opts?.timeoutMs !== undefined) request.timeoutMs = opts.timeoutMs;
+    const retryOnUnreachable = opts?.retryOnUnreachable !== false;
     for (let attempt = 0; ; attempt++) {
       try {
         return this.unwrap<T>(await this.transport.send(request));
       } catch (error) {
         const lost = error instanceof ApiError && error.code === "unreachable";
-        if (!lost || attempt === 2) throw error;
+        if (!lost || !retryOnUnreachable || attempt === 2) throw error;
         await new Promise((resolve) => setTimeout(resolve, 600 * (attempt + 1)));
       }
     }

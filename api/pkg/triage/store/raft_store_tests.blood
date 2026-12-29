@@ -52,7 +52,24 @@ test "schema v9 creates raft and fencing tables and rejects newer schema version
             assert mig9.len() == 1u64
             assert col_str(mig9, 0u64, 0u64)? == "v9_local_effect_fences"
 
+            let mig10 = query_sql(
+                mut store.db,
+                "SELECT name FROM schema_migrations WHERE version = 10",
+                [],
+            )?
+            assert mig10.len() == 1u64
+            assert col_str(mig10, 0u64, 0u64)? == "v10_byo_opencode_ai"
+
+            let mig11 = query_sql(
+                mut store.db,
+                "SELECT name FROM schema_migrations WHERE version = 11",
+                [],
+            )?
+            assert mig11.len() == 1u64
+            assert col_str(mig11, 0u64, 0u64)? == "v11_ai_mcp_keys"
+
             assert table_has_column(mut store.db, "raft_meta", "fence_epoch")?
+            assert table_has_column(mut store.db, "ai_profile_mcp_keys", "key_hash")?
             assert table_has_column(mut store.db, "effect_ledger", "in_flight_expires_at_ms")?
             assert table_has_column(mut store.db, "minority_emergency_log", "origin_node_id")?
             assert table_has_column(mut store.db, "effect_ledger", "reservation_gen")?
@@ -80,6 +97,13 @@ test "schema v9 creates raft and fencing tables and rejects newer schema version
                 [],
             )?
             assert idx.len() == 1u64
+
+            let mcp_key_idx = query_sql(
+                mut store.db,
+                "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_ai_profile_mcp_keys_hash'",
+                [],
+            )?
+            assert mcp_key_idx.len() == 1u64
 
             let sync_rows = query_sql(mut store.db, "PRAGMA synchronous", [])?
             assert col_i64(sync_rows, 0u64, 0u64) == .Some(2)
@@ -2929,5 +2953,241 @@ test "raft AI generation precondition fails closed and releases in-flight idempo
         let .Some(now_new) = store.get_ai_profile_oauth_token("prof-race")? else { assert false; return }
         assert now_new.access_token == "at-new"
         assert now_new.refresh_token == "rt-new"
+    }
+}
+
+test "AI profile MCP keys replicate, rotate, cascade delete and snapshot round-trip" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-raft-ai-mcp-keys-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_src = dir.join("src.db")?
+        let db_dst = dir.join("dst.db")?
+
+        let store_src = Store.open(db_src)?
+        defer { Store.close(move store_src) }
+        let store_dst = Store.open(db_dst)?
+        defer { Store.close(move store_dst) }
+
+        assert CURRENT_SCHEMA_VERSION == 11
+        let mig11 = query_sql(
+            mut store_src.db,
+            "SELECT name FROM schema_migrations WHERE version = 11",
+            [],
+        )?
+        assert mig11.len() == 1u64
+        assert col_str(mig11, 0u64, 0u64)? == "v11_ai_mcp_keys"
+
+        let prof_a = triage.core.AiProfile {
+            id: "prof-mcp-a",
+            name: "Primary AI Profile",
+            base_url: "https://opencode.example.com",
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+        }
+        let prof_b = triage.core.AiProfile {
+            id: "prof-mcp-b",
+            name: "Secondary AI Profile",
+            base_url: "https://opencode.example.com",
+            created_at_ms: 1_100,
+            updated_at_ms: 1_100,
+        }
+        assert store_src.apply_raft_entry_outcome(1u64, TxnPlan {
+            kind: "ai_profiles_create",
+            ai_profile: .Some(prof_a),
+            replicated_now_ms: 1_000,
+            ..TxnPlan {}
+        })? == RaftEntryApplyOutcome.Applied
+
+        let key_a = triage.core.AiProfileMcpKey {
+            id: "mcp-key-a-1",
+            ai_profile_id: "prof-mcp-a",
+            key_prefix: "tr_mcp_aaaaaaaa",
+            key_hash: "placeholder-hash-a-1",
+            scopes: ["incidents:read", "incidents:write"],
+            mcp_server_name: "triage",
+            triage_mcp_url: "https://triage.example.com/mcp",
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+        }
+        assert store_src.apply_raft_entry_outcome(2u64, TxnPlan {
+            kind: "ai_mcp_keys_upsert",
+            upsert_ai_mcp_key: .Some(key_a.clone()),
+            replicated_now_ms: 1_000,
+            ..TxnPlan {}
+        })? == RaftEntryApplyOutcome.Applied
+
+        let .Some(stored_a) = store_src.get_ai_profile_mcp_key("prof-mcp-a")? else { assert false; return }
+        assert stored_a.id == "mcp-key-a-1"
+        assert stored_a.key_prefix == "tr_mcp_aaaaaaaa"
+        assert stored_a.scopes.len() == 2u64
+        assert stored_a.scopes[0] == "incidents:read"
+        assert stored_a.scopes[1] == "incidents:write"
+        assert stored_a.mcp_server_name == "triage"
+        assert stored_a.triage_mcp_url == "https://triage.example.com/mcp"
+        let .Some(by_hash_a) = store_src.get_ai_profile_mcp_key_by_hash("placeholder-hash-a-1")? else { assert false; return }
+        assert by_hash_a.ai_profile_id == "prof-mcp-a"
+        assert store_src.list_ai_profile_mcp_keys()?.len() == 1u64
+
+        // Rotating a key for the same profile replaces the previous row.
+        let key_a_rotated = triage.core.AiProfileMcpKey {
+            id: "mcp-key-a-2",
+            key_prefix: "tr_mcp_bbbbbbbb",
+            key_hash: "placeholder-hash-a-2",
+            created_at_ms: 2_000,
+            updated_at_ms: 2_000,
+            ..key_a.clone()
+        }
+        assert store_src.apply_raft_entry_outcome(3u64, TxnPlan {
+            kind: "ai_mcp_keys_rotate",
+            upsert_ai_mcp_key: .Some(key_a_rotated),
+            replicated_now_ms: 2_000,
+            ..TxnPlan {}
+        })? == RaftEntryApplyOutcome.Applied
+        assert store_src.get_ai_profile_mcp_key_by_hash("placeholder-hash-a-1")? is .None
+        let .Some(rotated_a) = store_src.get_ai_profile_mcp_key("prof-mcp-a")? else { assert false; return }
+        assert rotated_a.id == "mcp-key-a-2"
+        assert rotated_a.key_hash == "placeholder-hash-a-2"
+        assert rotated_a.scopes.len() == 2u64
+        assert store_src.list_ai_profile_mcp_keys()?.len() == 1u64
+
+        assert store_src.apply_raft_entry_outcome(4u64, TxnPlan {
+            kind: "ai_profiles_create",
+            ai_profile: .Some(prof_b),
+            replicated_now_ms: 1_200,
+            ..TxnPlan {}
+        })? == RaftEntryApplyOutcome.Applied
+
+        let key_b = triage.core.AiProfileMcpKey {
+            id: "mcp-key-b-1",
+            ai_profile_id: "prof-mcp-b",
+            key_prefix: "tr_mcp_cccccccc",
+            key_hash: "placeholder-hash-b-1",
+            scopes: ["incidents:read"],
+            mcp_server_name: "triage",
+            triage_mcp_url: "https://triage.example.com/mcp",
+            created_at_ms: 1_200,
+            updated_at_ms: 1_200,
+        }
+        store_src.upsert_ai_profile_mcp_key(key_b.clone())?
+        assert store_src.list_ai_profile_mcp_keys()?.len() == 2u64
+        let .Some(by_hash_b) = store_src.get_ai_profile_mcp_key_by_hash("placeholder-hash-b-1")? else { assert false; return }
+        assert by_hash_b.ai_profile_id == "prof-mcp-b"
+
+        store_src.delete_ai_profile_mcp_key("prof-mcp-b")?
+        assert store_src.get_ai_profile_mcp_key("prof-mcp-b")? is .None
+        assert store_src.get_ai_profile_mcp_key_by_hash("placeholder-hash-b-1")? is .None
+        assert store_src.list_ai_profile_mcp_keys()?.len() == 1u64
+        store_src.upsert_ai_profile_mcp_key(key_b.clone())?
+
+        let snap = store_src.export_logical_snapshot(4u64, 1u64, 3_000)?
+        let payload = std.json.decode<LogicalSnapshotPayload>(snap.data_json.clone())?
+        assert payload.ai_profile_mcp_keys.len() == 2u64
+        store_dst.install_logical_snapshot(snap)?
+        assert store_dst.list_ai_profile_mcp_keys()?.len() == 2u64
+        let .Some(restored_a) = store_dst.get_ai_profile_mcp_key_by_hash("placeholder-hash-a-2")? else { assert false; return }
+        assert restored_a.ai_profile_id == "prof-mcp-a"
+        assert restored_a.scopes.len() == 2u64
+        assert restored_a.mcp_server_name == "triage"
+        let .Some(restored_b) = store_dst.get_ai_profile_mcp_key("prof-mcp-b")? else { assert false; return }
+        assert restored_b.key_hash == "placeholder-hash-b-1"
+        assert restored_b.scopes.len() == 1u64
+        assert restored_b.scopes[0] == "incidents:read"
+
+        // Replicated AI profile deletion cascades to its MCP key.
+        assert store_dst.apply_raft_entry_outcome(5u64, TxnPlan {
+            kind: "ai_profiles_delete",
+            delete_entity: .Some("ai_profile"),
+            delete_id: .Some("prof-mcp-a"),
+            replicated_now_ms: 4_000,
+        })? == RaftEntryApplyOutcome.Applied
+        assert store_dst.get_ai_profile("prof-mcp-a")? is .None
+        assert store_dst.get_ai_profile_mcp_key("prof-mcp-a")? is .None
+        assert store_dst.get_ai_profile_mcp_key_by_hash("placeholder-hash-a-2")? is .None
+        assert store_dst.list_ai_profile_mcp_keys()?.len() == 1u64
+
+        // Explicit replicated MCP key deletion removes only the targeted profile key.
+        assert store_dst.apply_raft_entry_outcome(6u64, TxnPlan {
+            kind: "ai_mcp_keys_delete",
+            delete_ai_mcp_key_profile_id: .Some("prof-mcp-b"),
+            replicated_now_ms: 5_000,
+        })? == RaftEntryApplyOutcome.Applied
+        assert store_dst.get_ai_profile_mcp_key("prof-mcp-b")? is .None
+        assert store_dst.list_ai_profile_mcp_keys()?.is_empty()
+
+        // Direct Store.delete_ai_profile also cascades to MCP keys.
+        assert store_src.delete_ai_profile("prof-mcp-a")?
+        assert store_src.get_ai_profile_mcp_key("prof-mcp-a")? is .None
+        assert store_src.get_ai_profile_mcp_key_by_hash("placeholder-hash-a-2")? is .None
+        let remaining = store_src.list_ai_profile_mcp_keys()?
+        assert remaining.len() == 1u64
+        assert remaining[0].ai_profile_id == "prof-mcp-b"
+    }
+}
+
+test "v10 database migrates cleanly to v11 and creates ai_profile_mcp_keys" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-store-v10-v11-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("legacy-v10.db")?
+
+        {
+            let store = Store.open(db_path)?
+            defer { Store.close(move store) }
+            store.upsert_ai_profile(triage.core.AiProfile {
+                id: "prof-v10",
+                name: "Legacy v10 AI Profile",
+                base_url: "https://opencode.example.com",
+                created_at_ms: 1_000,
+                updated_at_ms: 1_000,
+            })?
+        }
+
+        // Simulate a v10 database by removing the v11 table and migration record.
+        {
+            let db = bsqlite.Database.open_rw(db_path)?
+            defer { bsqlite.Database.close(move db) }
+            let _ = db.exec("DROP TABLE IF EXISTS ai_profile_mcp_keys")?
+            let _ = db.exec("DELETE FROM schema_migrations WHERE version = 11")?
+        }
+
+        {
+            let store = Store.open(db_path)?
+            defer { Store.close(move store) }
+            assert store.applied_schema_version()? == 11
+            let m11 = query_sql(
+                mut store.db,
+                "SELECT name FROM schema_migrations WHERE version = 11",
+                [],
+            )?
+            assert m11.len() == 1u64
+            assert col_str(m11, 0u64, 0u64)? == "v11_ai_mcp_keys"
+            assert store.get_ai_profile("prof-v10")? is .Some(_)
+            let tbl = query_sql(
+                mut store.db,
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'ai_profile_mcp_keys'",
+                [],
+            )?
+            assert tbl.len() == 1u64
+            let idx = query_sql(
+                mut store.db,
+                "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_ai_profile_mcp_keys_hash'",
+                [],
+            )?
+            assert idx.len() == 1u64
+
+            store.upsert_ai_profile_mcp_key(triage.core.AiProfileMcpKey {
+                id: "mcp-key-v10",
+                ai_profile_id: "prof-v10",
+                key_prefix: "tr_mcp_v10",
+                key_hash: "placeholder-hash-v10",
+                scopes: ["incidents:read"],
+                mcp_server_name: "triage",
+                triage_mcp_url: "https://triage.example.com/mcp",
+                created_at_ms: 2_000,
+                updated_at_ms: 2_000,
+            })?
+            assert store.get_ai_profile_mcp_key("prof-v10")? is .Some(_)
+            assert store.get_ai_profile_mcp_key_by_hash("placeholder-hash-v10")? is .Some(_)
+        }
     }
 }

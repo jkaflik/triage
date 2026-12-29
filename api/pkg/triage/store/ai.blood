@@ -5,6 +5,7 @@ namespace triage.store
 // ---------------------------------------------------------------------------
 
 priv const AI_PROFILE_COLS: str = "id, name, is_default, enabled, base_url, auth_mode, auth_secret, oauth_config_json, extra_headers_json, auth_status, default_agent, default_model, location_directory, allow_media_evidence, permission_policy, timeout_ms, credential_generation, created_at_ms, updated_at_ms"
+priv const AI_PROFILE_MCP_KEY_COLS: str = "id, ai_profile_id, key_prefix, key_hash, scopes_json, mcp_server_name, triage_mcp_url, created_at_ms, updated_at_ms"
 priv const AI_OAUTH_TOKEN_COLS: str = "profile_id, access_token, id_token, refresh_token, token_type, expires_at_ms, updated_at_ms"
 priv const INCIDENT_AI_SESSION_COLS: str = "incident_id, ai_profile_id, opencode_session_id, status, last_error, session_generation, security_fingerprint, created_at_ms, updated_at_ms"
 priv const AI_ARTIFACT_COLS: str = "id, incident_id, kind, status, content_markdown, structured_json, opencode_session_id, error, created_at_ms, updated_at_ms"
@@ -51,6 +52,24 @@ priv fn decode_ai_profile_row(rows: bsqlite.RowSet, row: u64) -> triage.core.AiP
         credential_generation: col_i64_req(rows, row, 16u64)?,
         created_at_ms: col_i64_req(rows, row, 17u64)?,
         updated_at_ms: col_i64_req(rows, row, 18u64)?,
+    }
+}
+
+priv fn decode_ai_profile_mcp_key_row(rows: bsqlite.RowSet, row: u64) -> triage.core.AiProfileMcpKey fails { Error } {
+    let scopes_raw = col_str(rows, row, 4u64)?
+    let scopes: Vec<str> = try { std.json.decode<Vec<str>>(scopes_raw)? } catch {
+        std.json.Bad { .. } => fail Error.Decode("invalid ai_profile_mcp_key scopes_json"),
+    }
+    triage.core.AiProfileMcpKey {
+        id: col_str(rows, row, 0u64)?,
+        ai_profile_id: col_str(rows, row, 1u64)?,
+        key_prefix: col_str(rows, row, 2u64)?,
+        key_hash: col_str(rows, row, 3u64)?,
+        scopes,
+        mcp_server_name: col_str(rows, row, 5u64)?,
+        triage_mcp_url: col_str(rows, row, 6u64)?,
+        created_at_ms: col_i64_req(rows, row, 7u64)?,
+        updated_at_ms: col_i64_req(rows, row, 8u64)?,
     }
 }
 
@@ -294,6 +313,7 @@ pub fn Store.delete_ai_profile(mut store: Store, id: str) -> bool needs { std.sy
     let deleted: bool = try {
         store.db.transaction_immediate { mut tx =>
             let _ = invalidate_ai_sessions_for_profile_tx(mut tx, id, 0)?
+            let _ = tx.exec_params("DELETE FROM ai_profile_mcp_keys WHERE ai_profile_id = ?", [val_text(id)])?
             let n = tx.exec_params("DELETE FROM ai_profiles WHERE id = ?", [val_text(id)])?
             n > 0
         }?
@@ -315,6 +335,195 @@ pub fn Store.set_ai_profile_auth_status(
         [val_text(status.as_str()), val_i64(now_ms), val_text(id)],
     )?
     n > 0
+}
+
+// ---------------------------------------------------------------------------
+// Per-profile Triage MCP API keys
+// ---------------------------------------------------------------------------
+
+pub fn Store.rollback_ai_profile_mcp_key_if_id(
+    mut store: Store,
+    profile_id: str,
+    expected_key_id: str,
+    prev_key: Option<triage.core.AiProfileMcpKey>,
+    expected_gen: i64,
+) -> bool needs { std.sys.Fs } fails { Error } {
+    let rolled = try {
+        store.db.transaction_immediate { mut tx =>
+            let cur_rows = tx.query_params(
+                "SELECT id FROM ai_profile_mcp_keys WHERE ai_profile_id = ?",
+                [val_text(profile_id.clone())],
+            )?
+            if cur_rows.is_empty() || cell_str(cur_rows, 0u64, 0u64) != expected_key_id {
+                false
+            } else {
+                let _ = tx.exec_params(
+                    "DELETE FROM ai_profile_mcp_keys WHERE ai_profile_id = ? AND id = ?",
+                    [val_text(profile_id.clone()), val_text(expected_key_id.clone())],
+                )?
+                if prev_key.clone() is .Some(old_key) {
+                    let p_rows = tx.query_params(
+                        "SELECT enabled, credential_generation FROM ai_profiles WHERE id = ?",
+                        [val_text(profile_id.clone())],
+                    )?
+                    if !p_rows.is_empty() && cell_i64(p_rows, 0u64, 0u64) != 0 && (expected_gen <= 0 || cell_i64(p_rows, 0u64, 1u64) == expected_gen) {
+                        let scopes_json = std.json.encode(old_key.scopes)
+                        let _ = tx.exec_params(
+                            "INSERT INTO ai_profile_mcp_keys (id, ai_profile_id, key_prefix, key_hash, scopes_json, mcp_server_name, triage_mcp_url, created_at_ms, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                            [
+                                val_text(old_key.id),
+                                val_text(old_key.ai_profile_id),
+                                val_text(old_key.key_prefix),
+                                val_text(old_key.key_hash),
+                                val_text(scopes_json),
+                                val_text(old_key.mcp_server_name),
+                                val_text(old_key.triage_mcp_url),
+                                val_i64(old_key.created_at_ms),
+                                val_i64(old_key.updated_at_ms),
+                            ],
+                        )?
+                    }
+                }
+                true
+            }
+        }?
+    } catch {
+        e => fail Error.Db(bsqlite.error_text(e)),
+    }
+    rolled
+}
+
+pub fn Store.upsert_ai_profile_mcp_key_fenced(
+    mut store: Store,
+    key: triage.core.AiProfileMcpKey,
+    expected_gen: i64,
+) -> bool needs { std.sys.Fs } fails { Error } {
+    let scopes_json = std.json.encode(key.scopes)
+    let saved = try {
+        store.db.transaction_immediate { mut tx =>
+            let p_rows = tx.query_params(
+                "SELECT enabled, credential_generation FROM ai_profiles WHERE id = ?",
+                [val_text(key.ai_profile_id.clone())],
+            )?
+            if p_rows.is_empty() {
+                false
+            } else {
+                let en = cell_i64(p_rows, 0u64, 0u64) != 0
+                let gen = cell_i64(p_rows, 0u64, 1u64)
+                if !en || (expected_gen > 0 && gen != expected_gen) {
+                    false
+                } else {
+                    let _ = tx.exec_params(
+                        "DELETE FROM ai_profile_mcp_keys WHERE ai_profile_id = ?",
+                        [val_text(key.ai_profile_id)],
+                    )?
+                    let _ = tx.exec_params(
+                        "INSERT INTO ai_profile_mcp_keys (id, ai_profile_id, key_prefix, key_hash, scopes_json, mcp_server_name, triage_mcp_url, created_at_ms, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        [
+                            val_text(key.id),
+                            val_text(key.ai_profile_id),
+                            val_text(key.key_prefix),
+                            val_text(key.key_hash),
+                            val_text(scopes_json),
+                            val_text(key.mcp_server_name),
+                            val_text(key.triage_mcp_url),
+                            val_i64(key.created_at_ms),
+                            val_i64(key.updated_at_ms),
+                        ],
+                    )?
+                    true
+                }
+            }
+        }?
+    } catch {
+        e => fail Error.Db(bsqlite.error_text(e)),
+    }
+    saved
+}
+
+pub fn Store.upsert_ai_profile_mcp_key(
+    mut store: Store,
+    key: triage.core.AiProfileMcpKey,
+) needs { std.sys.Fs } fails { Error } {
+    let scopes_json = std.json.encode(key.scopes)
+    try {
+        store.db.transaction_immediate { mut tx =>
+            let _ = tx.exec_params(
+                "DELETE FROM ai_profile_mcp_keys WHERE ai_profile_id = ?",
+                [val_text(key.ai_profile_id)],
+            )?
+            let _ = tx.exec_params(
+                "INSERT INTO ai_profile_mcp_keys (id, ai_profile_id, key_prefix, key_hash, scopes_json, mcp_server_name, triage_mcp_url, created_at_ms, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    val_text(key.id),
+                    val_text(key.ai_profile_id),
+                    val_text(key.key_prefix),
+                    val_text(key.key_hash),
+                    val_text(scopes_json),
+                    val_text(key.mcp_server_name),
+                    val_text(key.triage_mcp_url),
+                    val_i64(key.created_at_ms),
+                    val_i64(key.updated_at_ms),
+                ],
+            )?
+        }?
+    } catch {
+        e => fail Error.Db(bsqlite.error_text(e)),
+    }
+}
+
+pub fn Store.get_ai_profile_mcp_key(
+    mut store: Store,
+    profile_id: str,
+) -> Option<triage.core.AiProfileMcpKey> needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(
+        mut store.db,
+        "SELECT ${AI_PROFILE_MCP_KEY_COLS} FROM ai_profile_mcp_keys WHERE ai_profile_id = ?",
+        [val_text(profile_id)],
+    )?
+    if rows.is_empty() {
+        return .None
+    }
+    .Some(decode_ai_profile_mcp_key_row(rows, 0u64)?)
+}
+
+pub fn Store.get_ai_profile_mcp_key_by_hash(
+    mut store: Store,
+    key_hash: str,
+) -> Option<triage.core.AiProfileMcpKey> needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(
+        mut store.db,
+        "SELECT ${AI_PROFILE_MCP_KEY_COLS} FROM ai_profile_mcp_keys WHERE key_hash = ?",
+        [val_text(key_hash)],
+    )?
+    if rows.is_empty() {
+        return .None
+    }
+    .Some(decode_ai_profile_mcp_key_row(rows, 0u64)?)
+}
+
+pub fn Store.list_ai_profile_mcp_keys(mut store: Store) -> Vec<triage.core.AiProfileMcpKey> needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(
+        mut store.db,
+        "SELECT ${AI_PROFILE_MCP_KEY_COLS} FROM ai_profile_mcp_keys ORDER BY ai_profile_id ASC, id ASC",
+        [],
+    )?
+    let out: Vec<triage.core.AiProfileMcpKey> = []
+    for i in 0..rows.len() {
+        out.push(decode_ai_profile_mcp_key_row(rows, i)?)
+    }
+    out
+}
+
+pub fn Store.delete_ai_profile_mcp_key(
+    mut store: Store,
+    profile_id: str,
+) needs { std.sys.Fs } fails { Error } {
+    let _ = exec_params(
+        mut store.db,
+        "DELETE FROM ai_profile_mcp_keys WHERE ai_profile_id = ?",
+        [val_text(profile_id)],
+    )?
 }
 
 // ---------------------------------------------------------------------------

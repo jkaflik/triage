@@ -639,8 +639,27 @@ export interface AiProfileView {
   allow_media_evidence: boolean;
   permission_policy: AiPermissionPolicy;
   timeout_ms: number;
+  mcp_configured?: boolean;
+  mcp_key_prefix?: string;
+  mcp_server_name?: string;
+  triage_mcp_url?: string;
   created_at_ms: number;
   updated_at_ms: number;
+}
+
+export interface AiProfileMcpSetupInput {
+  triage_mcp_url?: string;
+  server_name?: string;
+  force_recreate?: boolean;
+}
+
+export interface AiProfileMcpSetupResult {
+  status: "configured" | "already_configured";
+  server_name: string;
+  connected: boolean;
+  key_prefix?: string;
+  triage_mcp_url?: string;
+  message?: string;
 }
 
 export interface AiProfileUpsertInput {
@@ -720,12 +739,46 @@ export interface IncidentAiSession {
   updated_at_ms: number;
 }
 
+export interface OpenCodeMessagePart {
+  kind: "text" | "reasoning" | "tool" | string;
+  id?: string;
+  text?: string;
+  tool_name?: string;
+  tool_status?: "streaming" | "running" | "completed" | "error" | string;
+  tool_input?: string;
+  tool_output?: string;
+  tool_error?: string;
+}
+
 export interface OpenCodeMessage {
   id: string;
   role: string;
   text: string;
+  parts?: OpenCodeMessagePart[];
   created_at_ms: number;
   raw_json?: string;
+}
+
+export interface AiMessageDeltaEvent {
+  incident_id: string;
+  session_id?: string;
+  opencode_session_id?: string;
+  session_generation?: number;
+  message_id?: string;
+  role?: string;
+  delta?: string;
+  text?: string;
+  done?: boolean;
+  created_at_ms?: number;
+  part_kind?: string;
+  part_id?: string;
+  ordinal?: number;
+  tool_name?: string;
+  tool_status?: string;
+  tool_input?: string;
+  tool_output?: string;
+  tool_error?: string;
+  [key: string]: unknown;
 }
 
 export interface AiArtifact {
@@ -759,6 +812,7 @@ export interface AiPendingApproval {
 export interface IncidentAiBriefView {
   enabled: boolean;
   auto_investigate: boolean;
+  allow_media_evidence?: boolean;
   profile_id: string;
   brief?: Maybe<AiArtifact>;
   snapshot_analysis?: Maybe<AiArtifact>;

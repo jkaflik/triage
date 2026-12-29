@@ -1,6 +1,7 @@
 import { cn } from "cn";
 import {
   AlertCircleIcon,
+  CableIcon,
   CheckCircle2Icon,
   CheckIcon,
   ExternalLinkIcon,
@@ -18,6 +19,7 @@ import {
 import { useEffect, useState, type ReactNode } from "react";
 import { toast } from "sonner";
 import { SwitchField, TextField } from "@/components/forms";
+import { tStatic, useI18n, type TranslationKey } from "@/lib/i18n";
 import { CommandButton, CopyButton, EmptyState, Loaded, Panel, Picker, Section } from "@/components/kit";
 import {
   AlertDialog,
@@ -52,6 +54,7 @@ import {
   useDeleteAiProfile,
   useDisconnectAiProfileOAuth,
   usePairAiProfile,
+  useSetupAiProfileMcp,
   useStartAiProfileOAuth,
   useTestAiProfile,
   useUpdateAiProfile,
@@ -79,36 +82,41 @@ export const AI_PERMISSION_POLICIES: readonly AiPermissionPolicy[] = ["ReadOnly"
 
 export const AI_OAUTH_TOKEN_SOURCES: readonly AiOAuthTokenSource[] = ["AccessToken", "IdToken"];
 
-export function aiAuthModeLabel(mode: AiAuthMode): string {
+type Translate = (key: TranslationKey, vars?: Record<string, string | number>) => string;
+
+export function aiAuthModeLabel(mode: AiAuthMode, t: Translate = tStatic): string {
   switch (mode) {
     case "None":
-      return "None";
+      return t("ai.authMode.None");
     case "Basic":
-      return "Basic";
+      return t("ai.authMode.Basic");
     case "Bearer":
-      return "Bearer";
+      return t("ai.authMode.Bearer");
     case "OAuth2ClientCredentials":
-      return "OAuth2 Client Credentials";
+      return t("ai.authMode.OAuth2ClientCredentials");
     case "OAuth2AuthCode":
-      return "OAuth2 Auth Code";
+      return t("ai.authMode.OAuth2AuthCode");
   }
 }
 
-export function aiPermissionPolicyLabel(policy: AiPermissionPolicy): string {
-  return policy === "ApprovalRequired" ? "Approval required" : "Read-only";
+export function aiPermissionPolicyLabel(policy: AiPermissionPolicy, t: Translate = tStatic): string {
+  return t(policy === "ApprovalRequired" ? "ai.policy.ApprovalRequired" : "ai.policy.ReadOnly");
 }
 
-export function aiAuthStatusMeta(status: AiAuthStatus): {
+export function aiAuthStatusMeta(
+  status: AiAuthStatus,
+  t: Translate = tStatic,
+): {
   label: string;
   variant: "ok" | "warning" | "critical";
 } {
   switch (status) {
     case "Ready":
-      return { label: "Ready", variant: "ok" };
+      return { label: t("ai.authStatus.Ready"), variant: "ok" };
     case "PendingOAuth":
-      return { label: "Pending OAuth", variant: "warning" };
+      return { label: t("ai.authStatus.PendingOAuth"), variant: "warning" };
     case "ReauthRequired":
-      return { label: "Reauth required", variant: "critical" };
+      return { label: t("ai.authStatus.ReauthRequired"), variant: "critical" };
   }
 }
 
@@ -270,18 +278,21 @@ export function buildAiProfileInput(draft: AiProfileDraft): AiProfileUpsertInput
   return input;
 }
 
-function validateDraft(draft: AiProfileDraft): { name?: string; base_url?: string; timeout_ms?: string } {
+function validateDraft(
+  draft: AiProfileDraft,
+  t: Translate,
+): { name?: string; base_url?: string; timeout_ms?: string } {
   const errors: { name?: string; base_url?: string; timeout_ms?: string } = {};
-  if (!draft.name.trim()) errors.name = "Enter a profile name.";
+  if (!draft.name.trim()) errors.name = t("ai.profiles.errorName");
   const url = draft.base_url.trim();
   if (!url) {
-    errors.base_url = "Enter the OpenCode server URL.";
+    errors.base_url = t("ai.profiles.errorBaseUrlRequired");
   } else if (!/^https?:\/\/[^/\s]+/.test(url)) {
-    errors.base_url = "Use an http:// or https:// URL.";
+    errors.base_url = t("ai.profiles.errorBaseUrlInvalid");
   }
   const timeout = Number.parseInt(draft.timeout_ms.trim(), 10);
   if (!Number.isFinite(timeout) || timeout < 1000) {
-    errors.timeout_ms = "Enter a timeout of at least 1000 ms.";
+    errors.timeout_ms = t("ai.profiles.errorTimeout");
   }
   return errors;
 }
@@ -334,6 +345,7 @@ export function AiProfileRow({
   deleting,
   onTest,
   onPair,
+  onConfigureMcp,
   onStartOAuth,
   onDisconnectOAuth,
   onEdit,
@@ -348,24 +360,31 @@ export function AiProfileRow({
   deleting?: boolean;
   onTest?: () => void;
   onPair?: () => void;
+  onConfigureMcp?: () => void;
   onStartOAuth?: () => void;
   onDisconnectOAuth?: () => void;
   onEdit?: () => void;
   onDelete?: () => void;
 }) {
-  const statusMeta = aiAuthStatusMeta(profile.auth_status);
+  const { t } = useI18n();
+  const statusMeta = aiAuthStatusMeta(profile.auth_status, t);
   const savedHeaders = profile.extra_header_names ?? [];
-  const writeTitle = (fallback?: string) => (canWrite ? fallback : "Requires config:write permission");
+  const writeTitle = (fallback?: string) => (canWrite ? fallback : t("ai.profiles.requiresWrite"));
   const writeBtnClass = !canWrite ? "pointer-events-auto cursor-not-allowed" : undefined;
 
   const usesSecret = profile.auth_mode === "Basic" || profile.auth_mode === "Bearer";
   const needsOAuth = !profile.oauth_connected || profile.auth_status !== "Ready";
   const saved = [
-    profile.auth_mode === "OAuth2AuthCode" && profile.oauth_connected && "OAuth connected",
-    isOAuthMode(profile.auth_mode) && profile.oauth_config?.client_secret_configured && "Client secret saved",
-    usesSecret && profile.auth_configured && "Secret saved",
+    profile.auth_mode === "OAuth2AuthCode" && profile.oauth_connected && t("ai.profiles.oauthConnected"),
+    isOAuthMode(profile.auth_mode) && profile.oauth_config?.client_secret_configured && t("ai.profiles.clientSecretSaved"),
+    usesSecret && profile.auth_configured && t("ai.profiles.secretSaved"),
   ].filter((label): label is string => Boolean(label));
-  const hasAccessActions = Boolean(onPair) || (profile.auth_mode === "OAuth2AuthCode" && Boolean(onStartOAuth || onDisconnectOAuth));
+  const hasAccessActions =
+    Boolean(onPair || onConfigureMcp) ||
+    (profile.auth_mode === "OAuth2AuthCode" && Boolean(onStartOAuth || onDisconnectOAuth));
+  const mcpActionLabel = profile.mcp_configured
+    ? t("ai.profiles.mcp.reconfigure")
+    : t("ai.profiles.mcp.configure");
 
   return (
     <li data-ai-profile={profile.id} className="@container overflow-hidden rounded-lg border bg-card">
@@ -380,8 +399,12 @@ export function AiProfileRow({
             >
               {profile.name}
             </h3>
-            {profile.is_default && <Badge variant="secondary">Default</Badge>}
-            {!profile.enabled && <Badge variant="outline" className="text-muted-foreground">Disabled</Badge>}
+            {profile.is_default && <Badge variant="secondary">{t("ai.profiles.defaultBadge")}</Badge>}
+            {!profile.enabled && (
+              <Badge variant="outline" className="text-muted-foreground">
+                {t("ai.profiles.disabledBadge")}
+              </Badge>
+            )}
             <Badge variant={statusMeta.variant}>
               <span className="size-1.5 rounded-full bg-current" aria-hidden="true" />
               {statusMeta.label}
@@ -391,7 +414,7 @@ export function AiProfileRow({
             {onTest && (
               <Button type="button" variant="outline" size="sm" disabled={testing} onClick={onTest}>
                 {testing ? <Spinner data-icon="inline-start" /> : <PlugZapIcon data-icon="inline-start" />}
-                Test connection
+                {t("ai.profiles.testConnection")}
               </Button>
             )}
             {onEdit && (
@@ -400,8 +423,8 @@ export function AiProfileRow({
                 variant="ghost"
                 size="icon-sm"
                 disabled={!canWrite}
-                aria-label={`Edit ${profile.name}`}
-                title={writeTitle(`Edit ${profile.name}`)}
+                aria-label={t("ai.profiles.editAria", { name: profile.name })}
+                title={writeTitle(t("ai.profiles.editAria", { name: profile.name }))}
                 className={writeBtnClass}
                 onClick={onEdit}
               >
@@ -416,8 +439,8 @@ export function AiProfileRow({
                     variant="ghost"
                     size="icon-sm"
                     disabled={!canWrite || deleting}
-                    aria-label={`Delete ${profile.name}`}
-                    title={writeTitle(`Delete ${profile.name}`)}
+                    aria-label={t("ai.profiles.deleteAria", { name: profile.name })}
+                    title={writeTitle(t("ai.profiles.deleteAria", { name: profile.name }))}
                     className={cn("text-destructive", writeBtnClass)}
                   >
                     {deleting ? <Spinner /> : <Trash2Icon />}
@@ -425,14 +448,12 @@ export function AiProfileRow({
                 </AlertDialogTrigger>
                 <AlertDialogContent>
                   <AlertDialogHeader>
-                    <AlertDialogTitle>Delete {profile.name}?</AlertDialogTitle>
-                    <AlertDialogDescription>
-                      Escalation paths referencing this profile will stop using it until reassigned or switched to the default profile.
-                    </AlertDialogDescription>
+                    <AlertDialogTitle>{t("ai.profiles.deleteTitle", { name: profile.name })}</AlertDialogTitle>
+                    <AlertDialogDescription>{t("ai.profiles.deleteDesc")}</AlertDialogDescription>
                   </AlertDialogHeader>
                   <AlertDialogFooter>
-                    <AlertDialogCancel>Cancel</AlertDialogCancel>
-                    <AlertDialogAction onClick={onDelete}>Delete profile</AlertDialogAction>
+                    <AlertDialogCancel>{t("common.cancel")}</AlertDialogCancel>
+                    <AlertDialogAction onClick={onDelete}>{t("ai.profiles.deleteConfirm")}</AlertDialogAction>
                   </AlertDialogFooter>
                 </AlertDialogContent>
               </AlertDialog>
@@ -443,32 +464,58 @@ export function AiProfileRow({
         <div className="flex min-h-9 items-center gap-2.5 rounded-md border bg-background py-1.5 pr-1.5 pl-3">
           <ServerIcon className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
           <span className="min-w-0 flex-1 font-mono text-[0.8125rem]/5 break-all">{profile.base_url}</span>
-          <CopyButton text={profile.base_url} label={`Copy URL of ${profile.name}`} />
+          <CopyButton text={profile.base_url} label={t("ai.profiles.copyUrlAria", { name: profile.name })} />
         </div>
 
         <dl className="grid gap-x-6 gap-y-2.5 text-sm @sm:gap-y-4 @sm:grid-cols-2 @xl:grid-cols-3">
-          <ProfileFact label="Auth">{aiAuthModeLabel(profile.auth_mode)}</ProfileFact>
-          <ProfileFact label="Permission policy">
+          <ProfileFact label={t("ai.profiles.factAuth")}>{aiAuthModeLabel(profile.auth_mode, t)}</ProfileFact>
+          <ProfileFact label={t("ai.profiles.factPermissionPolicy")}>
             <span className="flex flex-wrap items-center gap-x-2 gap-y-1">
-              {aiPermissionPolicyLabel(profile.permission_policy)}
+              {aiPermissionPolicyLabel(profile.permission_policy, t)}
               {profile.allow_media_evidence && (
-                <Badge variant="info" title="Snapshots may be sent to this server when the escalation path also allows it.">
+                <Badge variant="info" title={t("ai.profiles.mediaOptInTitle")}>
                   <ShieldCheckIcon aria-hidden="true" />
-                  Media opt-in
+                  {t("ai.profiles.mediaOptInBadge")}
                 </Badge>
               )}
             </span>
           </ProfileFact>
-          <ProfileFact label="Agent" mono fallback="Server default">{profile.default_agent}</ProfileFact>
-          <ProfileFact label="Model" mono fallback="Server default">{profile.default_model}</ProfileFact>
-          <ProfileFact label="Directory" mono fallback="Server default">{profile.location_directory}</ProfileFact>
-          <ProfileFact label="Proxy headers" mono fallback="None">
+          <ProfileFact label={t("ai.profiles.factAgent")} mono fallback={t("ai.profiles.serverDefault")}>
+            {profile.default_agent}
+          </ProfileFact>
+          <ProfileFact label={t("ai.profiles.factModel")} mono fallback={t("ai.profiles.serverDefault")}>
+            {profile.default_model}
+          </ProfileFact>
+          <ProfileFact label={t("ai.profiles.factDirectory")} mono fallback={t("ai.profiles.serverDefault")}>
+            {profile.location_directory}
+          </ProfileFact>
+          <ProfileFact label={t("ai.profiles.factProxyHeaders")} mono fallback={t("common.none")}>
             {savedHeaders.length > 0 && (
               <span className="flex flex-col">
                 {savedHeaders.map((headerName) => (
                   <span key={headerName}>{headerName}</span>
                 ))}
               </span>
+            )}
+          </ProfileFact>
+          <ProfileFact label={t("ai.profiles.mcp.serverName")}>
+            {profile.mcp_configured ? (
+              <span className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                <Badge variant="ok">
+                  <CheckIcon aria-hidden="true" />
+                  {t("ai.profiles.mcp.statusConnected")}
+                </Badge>
+                {profile.mcp_key_prefix && (
+                  <span
+                    className="font-mono text-[0.8125rem] text-muted-foreground"
+                    title={`${t("ai.profiles.mcp.keyPrefix")}: ${profile.mcp_key_prefix}`}
+                  >
+                    {profile.mcp_key_prefix}
+                  </span>
+                )}
+              </span>
+            ) : (
+              <span className="text-muted-foreground">{t("ai.profiles.mcp.statusNotConfigured")}</span>
             )}
           </ProfileFact>
         </dl>
@@ -490,16 +537,21 @@ export function AiProfileRow({
             )}
             {testResult.ok ? (
               <>
-                <span className="font-medium">Connection ok</span>
+                <span className="font-medium">{t("ai.profiles.connectionOk")}</span>
                 <span className="text-muted-foreground">
-                  {testResult.ready ? "Ready" : "Not ready"}
+                  {testResult.ready
+                    ? t("ai.profiles.connectionReady")
+                    : t("ai.profiles.connectionNotReady")}
                   {testResult.version ? ` · v${testResult.version}` : ""}
                   {` · ${testResult.latency_ms} ms`}
                   {testResult.instance_id ? ` · ${testResult.instance_id}` : ""}
                 </span>
               </>
             ) : (
-              <span>{testResult.error || `Connection failed (${testResult.latency_ms} ms)`}</span>
+              <span>
+                {testResult.error ||
+                  t("ai.profiles.connectionFailed", { latency: testResult.latency_ms })}
+              </span>
             )}
           </div>
         )}
@@ -518,6 +570,20 @@ export function AiProfileRow({
             </ul>
           )}
           <div className="-ml-2.5 flex flex-wrap items-center gap-1 @xl:ml-auto">
+            {onConfigureMcp && (
+              <Button
+                type="button"
+                variant={profile.mcp_configured ? "ghost" : "outline"}
+                size="sm"
+                disabled={!canWrite}
+                title={writeTitle(mcpActionLabel)}
+                className={writeBtnClass}
+                onClick={onConfigureMcp}
+              >
+                <CableIcon data-icon="inline-start" />
+                {mcpActionLabel}
+              </Button>
+            )}
             {onPair && (
               <Button
                 type="button"
@@ -529,7 +595,7 @@ export function AiProfileRow({
                 onClick={onPair}
               >
                 <KeyRoundIcon data-icon="inline-start" />
-                Pair with code
+                {t("ai.profiles.pairWithCode")}
               </Button>
             )}
             {profile.auth_mode === "OAuth2AuthCode" && onStartOAuth && (
@@ -543,7 +609,9 @@ export function AiProfileRow({
                 onClick={onStartOAuth}
               >
                 {oauthStarting ? <Spinner data-icon="inline-start" /> : <ExternalLinkIcon data-icon="inline-start" />}
-                {profile.oauth_connected ? "Reconnect OAuth" : "Connect with OAuth"}
+                {profile.oauth_connected
+                  ? t("ai.profiles.reconnectOAuth")
+                  : t("ai.profiles.connectOAuth")}
               </Button>
             )}
             {profile.auth_mode === "OAuth2AuthCode" && profile.oauth_connected && onDisconnectOAuth && (
@@ -554,23 +622,25 @@ export function AiProfileRow({
                     variant="ghost"
                     size="sm"
                     disabled={!canWrite || oauthDisconnecting}
-                    title={writeTitle("Disconnect")}
+                    title={writeTitle(t("ai.profiles.disconnect"))}
                     className={writeBtnClass}
                   >
                     {oauthDisconnecting ? <Spinner data-icon="inline-start" /> : <UnlinkIcon data-icon="inline-start" />}
-                    Disconnect
+                    {t("ai.profiles.disconnect")}
                   </Button>
                 </AlertDialogTrigger>
                 <AlertDialogContent>
                   <AlertDialogHeader>
-                    <AlertDialogTitle>Disconnect OAuth for {profile.name}?</AlertDialogTitle>
-                    <AlertDialogDescription>
-                      Stored OAuth tokens for this profile will be removed. You will need to connect again before running AI requests.
-                    </AlertDialogDescription>
+                    <AlertDialogTitle>
+                      {t("ai.profiles.disconnectTitle", { name: profile.name })}
+                    </AlertDialogTitle>
+                    <AlertDialogDescription>{t("ai.profiles.disconnectDesc")}</AlertDialogDescription>
                   </AlertDialogHeader>
                   <AlertDialogFooter>
-                    <AlertDialogCancel>Cancel</AlertDialogCancel>
-                    <AlertDialogAction onClick={onDisconnectOAuth}>Disconnect</AlertDialogAction>
+                    <AlertDialogCancel>{t("common.cancel")}</AlertDialogCancel>
+                    <AlertDialogAction onClick={onDisconnectOAuth}>
+                      {t("ai.profiles.disconnect")}
+                    </AlertDialogAction>
                   </AlertDialogFooter>
                 </AlertDialogContent>
               </AlertDialog>
@@ -593,6 +663,7 @@ export function AiProfilesList({
   deletingId,
   onTest,
   onPair,
+  onConfigureMcp,
   onStartOAuth,
   onDisconnectOAuth,
   onEdit,
@@ -607,17 +678,17 @@ export function AiProfilesList({
   deletingId?: string | null;
   onTest?: (profile: AiProfileView) => void;
   onPair?: (profile: AiProfileView) => void;
+  onConfigureMcp?: (profile: AiProfileView) => void;
   onStartOAuth?: (profile: AiProfileView) => void;
   onDisconnectOAuth?: (profile: AiProfileView) => void;
   onEdit?: (profile: AiProfileView) => void;
   onDelete?: (profile: AiProfileView) => void;
 }) {
+  const { t } = useI18n();
   if (profiles.length === 0) {
     return (
       <Panel>
-        <EmptyState title="No AI backends configured">
-          Connect a self-hosted or remote OpenCode server to enable incident briefs, copilot sessions, and config drafts.
-        </EmptyState>
+        <EmptyState title={t("ai.profiles.emptyTitle")}>{t("ai.profiles.emptyDesc")}</EmptyState>
       </Panel>
     );
   }
@@ -635,6 +706,7 @@ export function AiProfilesList({
           deleting={deletingId === profile.id}
           onTest={onTest ? () => onTest(profile) : undefined}
           onPair={onPair ? () => onPair(profile) : undefined}
+          onConfigureMcp={onConfigureMcp ? () => onConfigureMcp(profile) : undefined}
           onStartOAuth={onStartOAuth ? () => onStartOAuth(profile) : undefined}
           onDisconnectOAuth={onDisconnectOAuth ? () => onDisconnectOAuth(profile) : undefined}
           onEdit={onEdit ? () => onEdit(profile) : undefined}
@@ -652,6 +724,7 @@ export function PairProfileDialog({
   profile: AiProfileView | null;
   onClose: () => void;
 }) {
+  const { t } = useI18n();
   const [code, setCode] = useState("");
   const pair = usePairAiProfile();
   const resetPair = pair.reset;
@@ -673,7 +746,11 @@ export function PairProfileDialog({
       { id: profile.id, code: code.trim() },
       {
         onSuccess: (res) => {
-          toast.success(res.paired ? `Paired ${profile.name}` : `Updated pairing for ${profile.name}`);
+          toast.success(
+            res.paired
+              ? t("ai.profiles.pairedToast", { name: profile.name })
+              : t("ai.profiles.pairUpdatedToast", { name: profile.name }),
+          );
           setCode("");
           resetPair();
           onClose();
@@ -686,10 +763,9 @@ export function PairProfileDialog({
     <Dialog open={Boolean(profile)} onOpenChange={(open) => !open && handleClose()}>
       <DialogContent key={profile?.id ?? "closed"} className="sm:max-w-md">
         <DialogHeader>
-          <DialogTitle>Pair with code</DialogTitle>
+          <DialogTitle>{t("ai.profiles.pairTitle")}</DialogTitle>
           <DialogDescription>
-            Paste a one-time pairing code generated by OpenCode for{" "}
-            <span className="font-medium text-foreground">{profile?.name}</span>.
+            {t("ai.profiles.pairDesc", { name: profile?.name ?? "" })}
           </DialogDescription>
         </DialogHeader>
         <form
@@ -701,21 +777,135 @@ export function PairProfileDialog({
         >
           <TextField
             id="ai-pair-code"
-            label="Pairing code"
+            label={t("ai.profiles.pairCodeLabel")}
             type="password"
             mono
             autoComplete="one-time-code"
-            placeholder="Paste one-time code"
+            placeholder={t("ai.profiles.pairCodePlaceholder")}
             value={code}
             onChange={setCode}
           />
           <DialogFooter>
             <Button type="button" variant="outline" onClick={handleClose}>
-              Cancel
+              {t("common.cancel")}
             </Button>
             <Button type="submit" disabled={!code.trim() || pair.isPending}>
               {pair.isPending && <Spinner data-icon="inline-start" />}
-              Pair profile
+              {t("ai.profiles.pairSubmit")}
+            </Button>
+          </DialogFooter>
+        </form>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+export function AiProfileMcpSetupDialog({
+  profile,
+  onClose,
+}: {
+  profile: AiProfileView | null;
+  onClose: () => void;
+}) {
+  const { t } = useI18n();
+  const [triageMcpUrl, setTriageMcpUrl] = useState(profile?.triage_mcp_url ?? "");
+  const [serverName, setServerName] = useState(profile?.mcp_server_name || "triage");
+  const [forceRecreate, setForceRecreate] = useState(false);
+  const setupMcp = useSetupAiProfileMcp();
+  const resetSetup = setupMcp.reset;
+
+  useEffect(() => {
+    setTriageMcpUrl(profile?.triage_mcp_url ?? "");
+    setServerName(profile?.mcp_server_name || "triage");
+    setForceRecreate(false);
+    resetSetup();
+  }, [profile?.id, resetSetup]);
+
+  const handleClose = () => {
+    resetSetup();
+    onClose();
+  };
+
+  const submit = () => {
+    if (!profile) return;
+    setupMcp.mutate(
+      {
+        id: profile.id,
+        triage_mcp_url: triageMcpUrl.trim() || undefined,
+        server_name: serverName.trim() || "triage",
+        force_recreate: forceRecreate,
+      },
+      {
+        onSuccess: (res) => {
+          if (res.status === "already_configured") {
+            toast.info(t("ai.profiles.mcp.alreadyConfiguredToast", { name: profile.name }));
+          } else if (res.connected === false) {
+            toast.warning(res.message || t("ai.profiles.mcp.configuredToast", { name: profile.name }));
+          } else {
+            toast.success(t("ai.profiles.mcp.configuredToast", { name: profile.name }));
+          }
+          onClose();
+        },
+      },
+    );
+  };
+
+  return (
+    <Dialog open={Boolean(profile)} onOpenChange={(open) => !open && handleClose()}>
+      <DialogContent key={profile?.id ?? "closed"} className="sm:max-w-md">
+        <DialogHeader>
+          <DialogTitle>{t("ai.profiles.mcp.title")}</DialogTitle>
+          <DialogDescription>{t("ai.profiles.mcp.description")}</DialogDescription>
+        </DialogHeader>
+        <form
+          className="flex flex-col gap-4"
+          onSubmit={(e) => {
+            e.preventDefault();
+            submit();
+          }}
+        >
+          <TextField
+            id="ai-profile-mcp-url"
+            label={t("ai.profiles.mcp.urlLabel")}
+            type="url"
+            inputMode="url"
+            mono
+            placeholder={t("ai.profiles.mcp.urlPlaceholder")}
+            description={t("ai.profiles.mcp.urlDesc")}
+            value={triageMcpUrl}
+            onChange={setTriageMcpUrl}
+          />
+          <TextField
+            id="ai-profile-mcp-server-name"
+            label={t("ai.profiles.mcp.serverNameLabel")}
+            mono
+            placeholder={t("ai.profiles.mcp.serverNamePlaceholder")}
+            value={serverName}
+            onChange={setServerName}
+          />
+          <SwitchField
+            id="ai-profile-mcp-force-recreate"
+            label={t("ai.profiles.mcp.forceRecreateLabel")}
+            description={t("ai.profiles.mcp.forceRecreateDesc")}
+            checked={forceRecreate}
+            onChange={setForceRecreate}
+          />
+          {setupMcp.isError && (
+            <div
+              role="alert"
+              className="flex items-start gap-2 rounded-md border border-critical/30 bg-critical/5 px-3 py-2 text-xs text-critical"
+            >
+              <AlertCircleIcon className="mt-px size-3.5 shrink-0" aria-hidden="true" />
+              <span>{setupMcp.error.message || t("ai.profiles.mcp.setupFailed")}</span>
+            </div>
+          )}
+          <DialogFooter>
+            <Button type="button" variant="outline" onClick={handleClose}>
+              {t("common.cancel")}
+            </Button>
+            <Button type="submit" disabled={setupMcp.isPending}>
+              {setupMcp.isPending && <Spinner data-icon="inline-start" />}
+              {t("ai.profiles.mcp.submit")}
             </Button>
           </DialogFooter>
         </form>
@@ -733,6 +923,7 @@ function AiProfileDialog({
   editing: AiProfileView | null;
   onClose: () => void;
 }) {
+  const { t } = useI18n();
   const [draft, setDraft] = useState<AiProfileDraft>(() => createAiProfileDraft(editing));
   const [submitted, setSubmitted] = useState(false);
   const [headerNameDraft, setHeaderNameDraft] = useState("");
@@ -747,7 +938,7 @@ function AiProfileDialog({
   const models = modelsQuery.data?.models ?? [];
 
   const patch = (partial: Partial<AiProfileDraft>) => setDraft((prev) => ({ ...prev, ...partial }));
-  const errors = validateDraft(draft);
+  const errors = validateDraft(draft, t);
   const hasErrors = Object.keys(errors).length > 0;
   const saving = createProfile.isPending || updateProfile.isPending;
 
@@ -793,7 +984,7 @@ function AiProfileDialog({
         { id: editing.id, ...payload },
         {
           onSuccess: () => {
-            toast.success(`Updated ${payload.name}`);
+            toast.success(t("ai.profiles.updatedToast", { name: payload.name }));
             onClose();
           },
         },
@@ -801,7 +992,7 @@ function AiProfileDialog({
     } else {
       createProfile.mutate(payload, {
         onSuccess: () => {
-          toast.success(`Added ${payload.name}`);
+          toast.success(t("ai.profiles.addedToast", { name: payload.name }));
           onClose();
         },
       });
@@ -812,10 +1003,12 @@ function AiProfileDialog({
     <Dialog open={open} onOpenChange={(next) => !next && onClose()}>
       <DialogContent className="flex max-h-[90vh] flex-col gap-0 p-0 sm:max-w-2xl">
         <DialogHeader className="border-b px-6 py-4">
-          <DialogTitle>{editing ? `Edit ${editing.name}` : "Add OpenCode profile"}</DialogTitle>
-          <DialogDescription>
-            Secrets and header values are write-only and are never returned after saving.
-          </DialogDescription>
+          <DialogTitle>
+            {editing
+              ? t("ai.profiles.dialogEditTitle", { name: editing.name })
+              : t("ai.profiles.dialogAddTitle")}
+          </DialogTitle>
+          <DialogDescription>{t("ai.profiles.dialogDesc")}</DialogDescription>
         </DialogHeader>
 
         <form
@@ -831,21 +1024,21 @@ function AiProfileDialog({
               <div className="grid gap-4 sm:grid-cols-2">
                 <TextField
                   id="ai-profile-name"
-                  label="Name"
+                  label={t("ai.profiles.nameLabel")}
                   required
-                  placeholder="Primary OpenCode"
+                  placeholder={t("ai.profiles.namePlaceholder")}
                   value={draft.name}
                   onChange={(name) => patch({ name })}
                   error={submitted ? errors.name : undefined}
                 />
                 <TextField
                   id="ai-profile-base-url"
-                  label="Base URL"
+                  label={t("ai.profiles.baseUrlLabel")}
                   type="url"
                   inputMode="url"
                   required
                   mono
-                  placeholder="https://opencode.example.com"
+                  placeholder={t("ai.profiles.baseUrlPlaceholder")}
                   value={draft.base_url}
                   onChange={(base_url) => patch({ base_url })}
                   error={submitted ? errors.base_url : undefined}
@@ -855,7 +1048,7 @@ function AiProfileDialog({
               <div className="grid gap-4 sm:grid-cols-2">
                 <TextField
                   id="ai-profile-timeout"
-                  label="Timeout (ms)"
+                  label={t("ai.profiles.timeoutLabel")}
                   inputMode="numeric"
                   placeholder="30000"
                   value={draft.timeout_ms}
@@ -864,27 +1057,27 @@ function AiProfileDialog({
                 />
                 <TextField
                   id="ai-profile-location"
-                  label="Location directory"
+                  label={t("ai.profiles.locationLabel")}
                   mono
-                  placeholder="/workspace"
+                  placeholder={t("ai.profiles.locationPlaceholder")}
                   value={draft.location_directory}
                   onChange={(location_directory) => patch({ location_directory })}
-                  description="Optional remote working directory passed to OpenCode."
+                  description={t("ai.profiles.locationDesc")}
                 />
               </div>
 
               <div className="grid gap-4 sm:grid-cols-2">
                 <SwitchField
                   id="ai-profile-enabled"
-                  label="Enabled"
-                  description="Disabled profiles cannot be used for new briefs or chats."
+                  label={t("ai.profiles.enabledLabel")}
+                  description={t("ai.profiles.enabledDesc")}
                   checked={draft.enabled}
                   onChange={(enabled) => patch({ enabled })}
                 />
                 <SwitchField
                   id="ai-profile-default"
-                  label="Default profile"
-                  description="Used by paths that do not pick a specific profile."
+                  label={t("ai.profiles.defaultLabel")}
+                  description={t("ai.profiles.defaultDesc")}
                   checked={draft.is_default}
                   onChange={(is_default) => patch({ is_default })}
                 />
@@ -892,13 +1085,13 @@ function AiProfileDialog({
 
               <div className="flex flex-col gap-4 border-t pt-5">
                 <Field>
-                  <FieldLabel htmlFor="ai-profile-auth-mode">Authentication mode</FieldLabel>
+                  <FieldLabel htmlFor="ai-profile-auth-mode">{t("ai.profiles.authModeLabel")}</FieldLabel>
                   <Picker
                     id="ai-profile-auth-mode"
                     value={draft.auth_mode}
                     options={AI_AUTH_MODES.map((mode) => ({
                       value: mode,
-                      label: aiAuthModeLabel(mode),
+                      label: aiAuthModeLabel(mode, t),
                     }))}
                     onChange={(auth_mode) =>
                       patch({ auth_mode, auth_secret: "", clear_auth_secret: false, client_secret: "", clear_client_secret: false })
@@ -910,16 +1103,20 @@ function AiProfileDialog({
                   <div className="flex flex-col gap-2">
                     <TextField
                       id="ai-profile-auth-secret"
-                      label={draft.auth_mode === "Basic" ? "Basic credentials" : "Bearer token"}
+                      label={
+                        draft.auth_mode === "Basic"
+                          ? t("ai.profiles.basicCredentialsLabel")
+                          : t("ai.profiles.bearerTokenLabel")
+                      }
                       type="password"
                       autoComplete="new-password"
                       disabled={draft.clear_auth_secret}
                       placeholder={
                         editing?.auth_configured
-                          ? "Saved (leave blank to keep)"
+                          ? t("ai.profiles.savedLeaveBlank")
                           : draft.auth_mode === "Basic"
-                            ? "username:password"
-                            : "Enter bearer token"
+                            ? t("ai.profiles.basicPlaceholder")
+                            : t("ai.profiles.bearerPlaceholder")
                       }
                       value={draft.auth_secret}
                       onChange={(auth_secret) => patch({ auth_secret })}
@@ -932,7 +1129,7 @@ function AiProfileDialog({
                           checked={draft.clear_auth_secret}
                           onChange={(e) => patch({ clear_auth_secret: e.target.checked, auth_secret: "" })}
                         />
-                        Clear saved secret
+                        {t("ai.profiles.clearSavedSecret")}
                       </label>
                     )}
                   </div>
@@ -942,10 +1139,10 @@ function AiProfileDialog({
                   <div className="flex flex-col gap-4 rounded-lg border bg-muted/20 p-4">
                     <TextField
                       id="ai-profile-issuer-url"
-                      label="Issuer URL"
+                      label={t("ai.profiles.issuerUrlLabel")}
                       type="url"
                       mono
-                      placeholder="https://idp.example.com"
+                      placeholder={t("ai.profiles.issuerUrlPlaceholder")}
                       value={draft.issuer_url}
                       onChange={(issuer_url) => patch({ issuer_url })}
                     />
@@ -953,20 +1150,20 @@ function AiProfileDialog({
                       {draft.auth_mode === "OAuth2AuthCode" && (
                         <TextField
                           id="ai-profile-auth-endpoint"
-                          label="Authorization endpoint (optional)"
+                          label={t("ai.profiles.authEndpointLabel")}
                           type="url"
                           mono
-                          placeholder="https://idp.example.com/oauth2/authorize"
+                          placeholder={t("ai.profiles.authEndpointPlaceholder")}
                           value={draft.authorization_endpoint}
                           onChange={(authorization_endpoint) => patch({ authorization_endpoint })}
                         />
                       )}
                       <TextField
                         id="ai-profile-token-endpoint"
-                        label="Token endpoint (optional)"
+                        label={t("ai.profiles.tokenEndpointLabel")}
                         type="url"
                         mono
-                        placeholder="https://idp.example.com/oauth2/token"
+                        placeholder={t("ai.profiles.tokenEndpointPlaceholder")}
                         value={draft.token_endpoint}
                         onChange={(token_endpoint) => patch({ token_endpoint })}
                       />
@@ -974,23 +1171,23 @@ function AiProfileDialog({
                     <div className="grid gap-4 sm:grid-cols-2">
                       <TextField
                         id="ai-profile-client-id"
-                        label="Client ID"
+                        label={t("ai.profiles.clientIdLabel")}
                         mono
-                        placeholder="triage-opencode"
+                        placeholder={t("ai.profiles.clientIdPlaceholder")}
                         value={draft.client_id}
                         onChange={(client_id) => patch({ client_id })}
                       />
                       <div className="flex flex-col gap-2">
                         <TextField
                           id="ai-profile-client-secret"
-                          label="Client secret"
+                          label={t("ai.profiles.clientSecretLabel")}
                           type="password"
                           autoComplete="new-password"
                           disabled={draft.clear_client_secret}
                           placeholder={
                             editing?.oauth_config?.client_secret_configured
-                              ? "Saved (leave blank to keep)"
-                              : "Enter client secret"
+                              ? t("ai.profiles.savedLeaveBlank")
+                              : t("ai.profiles.clientSecretPlaceholder")
                           }
                           value={draft.client_secret}
                           onChange={(client_secret) => patch({ client_secret })}
@@ -1003,7 +1200,7 @@ function AiProfileDialog({
                               checked={draft.clear_client_secret}
                               onChange={(e) => patch({ clear_client_secret: e.target.checked, client_secret: "" })}
                             />
-                            Clear saved client secret
+                            {t("ai.profiles.clearClientSecret")}
                           </label>
                         )}
                       </div>
@@ -1011,35 +1208,35 @@ function AiProfileDialog({
                     <div className="grid gap-4 sm:grid-cols-2">
                       <TextField
                         id="ai-profile-scopes"
-                        label="Scopes"
+                        label={t("ai.profiles.scopesLabel")}
                         mono
-                        placeholder="openid profile email"
+                        placeholder={t("ai.profiles.scopesPlaceholder")}
                         value={draft.scopes}
                         onChange={(scopes) => patch({ scopes })}
                       />
                       <TextField
                         id="ai-profile-audience"
-                        label="Audience (optional)"
+                        label={t("ai.profiles.audienceLabel")}
                         mono
-                        placeholder="https://opencode.example.com"
+                        placeholder={t("ai.profiles.baseUrlPlaceholder")}
                         value={draft.audience}
                         onChange={(audience) => patch({ audience })}
                       />
                     </div>
                     <Field>
-                      <FieldLabel htmlFor="ai-profile-token-source">Token source</FieldLabel>
+                      <FieldLabel htmlFor="ai-profile-token-source">
+                        {t("ai.profiles.tokenSourceLabel")}
+                      </FieldLabel>
                       <Picker
                         id="ai-profile-token-source"
                         value={draft.token_source}
                         options={[
-                          { value: "AccessToken", label: "Access token (AccessToken)" },
-                          { value: "IdToken", label: "ID token (IdToken)" },
+                          { value: "AccessToken", label: t("ai.profiles.tokenSourceAccess") },
+                          { value: "IdToken", label: t("ai.profiles.tokenSourceId") },
                         ]}
                         onChange={(token_source) => patch({ token_source })}
                       />
-                      <FieldDescription>
-                        Use ID token when authenticating behind an OIDC proxy such as oauth2-proxy that expects an IdToken.
-                      </FieldDescription>
+                      <FieldDescription>{t("ai.profiles.tokenSourceDesc")}</FieldDescription>
                     </Field>
                   </div>
                 )}
@@ -1047,16 +1244,14 @@ function AiProfileDialog({
 
               <div className="flex flex-col gap-3 border-t pt-5">
                 <div>
-                  <h3 className="text-sm font-medium">Protected proxy headers</h3>
-                  <p className="text-xs text-muted-foreground">
-                    Add custom headers such as X-Proxy-Token or CF-Access-Client-Id. Values are write-only.
-                  </p>
+                  <h3 className="text-sm font-medium">{t("ai.profiles.headersTitle")}</h3>
+                  <p className="text-xs text-muted-foreground">{t("ai.profiles.headersDesc")}</p>
                 </div>
 
                 {draft.saved_header_names.length > 0 && (
                   <div className="flex flex-col gap-1.5">
                     <span className="text-xs text-muted-foreground">
-                      Saved headers ({activeSavedHeaders.length} kept)
+                      {t("ai.profiles.savedHeadersCount", { count: activeSavedHeaders.length })}
                     </span>
                     <div className="flex flex-wrap gap-1.5">
                       {draft.saved_header_names.map((name) => {
@@ -1070,7 +1265,11 @@ function AiProfileDialog({
                             {name}
                             <button
                               type="button"
-                              aria-label={markedRemoved ? `Keep header ${name}` : `Remove header ${name}`}
+                              aria-label={
+                                markedRemoved
+                                  ? t("ai.profiles.keepHeaderAria", { name })
+                                  : t("ai.profiles.removeHeaderAria", { name })
+                              }
                               onClick={() => toggleRemoveSavedHeader(name)}
                               className="grid size-4 place-items-center rounded-sm hover:bg-foreground/10"
                             >
@@ -1090,7 +1289,7 @@ function AiProfileDialog({
                         {entry.name}: ••••••
                         <button
                           type="button"
-                          aria-label={`Discard new header ${entry.name}`}
+                          aria-label={t("ai.profiles.discardNewHeaderAria", { name: entry.name })}
                           onClick={() => removeNewHeader(entry.name)}
                           className="grid size-4 place-items-center rounded-sm hover:bg-foreground/10"
                         >
@@ -1103,7 +1302,7 @@ function AiProfileDialog({
 
                 <div className="grid gap-2 sm:grid-cols-[1fr_1fr_auto]">
                   <Input
-                    aria-label="Header name"
+                    aria-label={t("ai.profiles.headerNameAria")}
                     placeholder="CF-Access-Client-Id"
                     value={headerNameDraft}
                     onChange={(e) => setHeaderNameDraft(e.target.value)}
@@ -1111,8 +1310,8 @@ function AiProfileDialog({
                   />
                   <Input
                     type="password"
-                    aria-label="Header value"
-                    placeholder="Header value"
+                    aria-label={t("ai.profiles.headerValueAria")}
+                    placeholder={t("ai.profiles.headerValuePlaceholder")}
                     autoComplete="new-password"
                     value={headerValueDraft}
                     onChange={(e) => setHeaderValueDraft(e.target.value)}
@@ -1125,17 +1324,17 @@ function AiProfileDialog({
                     onClick={addHeaderPair}
                   >
                     <PlusIcon data-icon="inline-start" />
-                    Add header
+                    {t("ai.profiles.addHeader")}
                   </Button>
                 </div>
               </div>
 
               <div className="flex flex-col gap-4 border-t pt-5">
-                <h3 className="text-sm font-medium">Agent &amp; policy</h3>
+                <h3 className="text-sm font-medium">{t("ai.profiles.agentPolicyTitle")}</h3>
                 <div className="grid gap-4 sm:grid-cols-2">
                   <OpenCodeAgentField
                     id="ai-profile-default-agent"
-                    label="Default agent"
+                    label={t("ai.profiles.defaultAgentLabel")}
                     placeholder="build"
                     value={draft.default_agent}
                     onChange={(default_agent) => patch({ default_agent })}
@@ -1146,7 +1345,7 @@ function AiProfileDialog({
                   />
                   <OpenCodeModelField
                     id="ai-profile-default-model"
-                    label="Default model"
+                    label={t("ai.profiles.defaultModelLabel")}
                     placeholder="provider/model"
                     value={draft.default_model}
                     onChange={(default_model) => patch({ default_model })}
@@ -1158,25 +1357,25 @@ function AiProfileDialog({
                 </div>
 
                 <Field>
-                  <FieldLabel htmlFor="ai-profile-permission-policy">Permission policy</FieldLabel>
+                  <FieldLabel htmlFor="ai-profile-permission-policy">
+                    {t("ai.profiles.factPermissionPolicy")}
+                  </FieldLabel>
                   <Picker
                     id="ai-profile-permission-policy"
                     value={draft.permission_policy}
                     options={AI_PERMISSION_POLICIES.map((policy) => ({
                       value: policy,
-                      label: aiPermissionPolicyLabel(policy),
+                      label: aiPermissionPolicyLabel(policy, t),
                     }))}
                     onChange={(permission_policy) => patch({ permission_policy })}
                   />
-                  <FieldDescription>
-                    Read-only prevents tool writes. Approval required pauses mutating actions until a responder approves them.
-                  </FieldDescription>
+                  <FieldDescription>{t("ai.profiles.permissionPolicyDesc")}</FieldDescription>
                 </Field>
 
                 <SwitchField
                   id="ai-profile-allow-media"
-                  label="Allow media evidence (snapshot analysis)"
-                  description="Disabled by default for privacy. Sending snapshots to OpenCode requires opt-in on both this profile and the escalation path."
+                  label={t("ai.profiles.allowMediaLabel")}
+                  description={t("ai.profiles.allowMediaDesc")}
                   checked={draft.allow_media_evidence}
                   onChange={(allow_media_evidence) => patch({ allow_media_evidence })}
                 />
@@ -1186,11 +1385,11 @@ function AiProfileDialog({
 
           <DialogFooter className="border-t px-6 py-4">
             <Button type="button" variant="outline" onClick={onClose}>
-              Cancel
+              {t("common.cancel")}
             </Button>
             <Button type="submit" disabled={saving}>
               {saving && <Spinner data-icon="inline-start" />}
-              {editing ? "Save changes" : "Add profile"}
+              {editing ? t("ai.profiles.saveChanges") : t("ai.profiles.addProfile")}
             </Button>
           </DialogFooter>
         </form>
@@ -1200,6 +1399,7 @@ function AiProfileDialog({
 }
 
 export function AiProfilesPanel() {
+  const { t } = useI18n();
   const canRead = useCan("config:read");
   const canWrite = useCan("config:write");
   const query = useAiProfiles();
@@ -1211,6 +1411,7 @@ export function AiProfilesPanel() {
   const [dialogOpen, setDialogOpen] = useState(false);
   const [editing, setEditing] = useState<AiProfileView | null>(null);
   const [pairing, setPairing] = useState<AiProfileView | null>(null);
+  const [mcpSetup, setMcpSetup] = useState<AiProfileView | null>(null);
   const [testResults, setTestResults] = useState<Record<string, AiProfileTestResult>>({});
 
   if (!canRead) return null;
@@ -1261,7 +1462,7 @@ export function AiProfilesPanel() {
   const handleDisconnectOAuth = (profile: AiProfileView) => {
     disconnectOAuth.mutate(profile.id, {
       onSuccess: () => {
-        toast.success(`Disconnected OAuth for ${profile.name}`);
+        toast.success(t("ai.profiles.disconnectedToast", { name: profile.name }));
       },
     });
   };
@@ -1269,7 +1470,7 @@ export function AiProfilesPanel() {
   const handleDelete = (profile: AiProfileView) => {
     deleteProfile.mutate(profile.id, {
       onSuccess: () => {
-        toast.success(`Deleted ${profile.name}`);
+        toast.success(t("ai.profiles.deletedToast", { name: profile.name }));
       },
     });
   };
@@ -1279,14 +1480,14 @@ export function AiProfilesPanel() {
       title={
         <span className="inline-flex items-center gap-2">
           <SparklesIcon className="size-4 text-muted-foreground" aria-hidden="true" />
-          AI Backends (OpenCode)
+          {t("ai.profiles.sectionTitle")}
         </span>
       }
-      description="Bring your own OpenCode server profiles for incident briefs, copilot sessions, and configuration drafts. Secrets are write-only."
+      description={t("ai.profiles.sectionDesc")}
       actions={
         <CommandButton scope="config:write" size="sm" onClick={openCreate}>
           <PlusIcon data-icon="inline-start" />
-          Add profile
+          {t("ai.profiles.addProfile")}
         </CommandButton>
       }
     >
@@ -1302,6 +1503,7 @@ export function AiProfilesPanel() {
             deletingId={deleteProfile.isPending ? deleteProfile.variables ?? null : null}
             onTest={handleTest}
             onPair={setPairing}
+            onConfigureMcp={setMcpSetup}
             onStartOAuth={handleStartOAuth}
             onDisconnectOAuth={handleDisconnectOAuth}
             onEdit={openEdit}
@@ -1323,6 +1525,13 @@ export function AiProfilesPanel() {
           key={pairing.id}
           profile={pairing}
           onClose={() => setPairing(null)}
+        />
+      )}
+      {mcpSetup && (
+        <AiProfileMcpSetupDialog
+          key={mcpSetup.id}
+          profile={mcpSetup}
+          onClose={() => setMcpSetup(null)}
         />
       )}
     </Section>

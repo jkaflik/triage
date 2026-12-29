@@ -9,9 +9,12 @@ import type {
   AiArtifact,
   AiConfigDraftResult,
   AiCorrelateResult,
+  AiMessageDeltaEvent,
   AiOAuthStartResult,
   AiPendingApproval,
   AiProfileAgentsOutput,
+  AiProfileMcpSetupInput,
+  AiProfileMcpSetupResult,
   AiProfileModelsOutput,
   AiProfilePairResult,
   AiProfileTestResult,
@@ -557,19 +560,7 @@ export function refreshIncidentAiApprovals(queryClient: QueryClient, id: string)
 // BYO OpenCode AI delta pub/sub (live token streaming over SSE `/events`)
 // ---------------------------------------------------------------------------
 
-export interface AiMessageDeltaEvent {
-  incident_id: string;
-  session_id?: string;
-  opencode_session_id?: string;
-  session_generation?: number;
-  message_id?: string;
-  role?: string;
-  delta?: string;
-  text?: string;
-  done?: boolean;
-  created_at_ms?: number;
-  [key: string]: unknown;
-}
+export type { AiMessageDeltaEvent };
 
 interface AiSessionWatermark {
   highestGen: number;
@@ -1007,11 +998,33 @@ export function useDisconnectAiProfileOAuth() {
   );
 }
 
+export function useSetupAiProfileMcp() {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ id, ...input }: { id: string } & AiProfileMcpSetupInput) =>
+      client.command<AiProfileMcpSetupResult>(
+        "POST",
+        `/api/ai/profiles/${encodeURIComponent(id)}/mcp/setup`,
+        input,
+        { timeoutMs: 30_000, retryOnUnreachable: false },
+      ),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: keys.aiProfiles });
+    },
+  });
+}
+
 export function useRefreshIncidentAiBrief(incidentId: string) {
   return useIncidentAiCommand<IncidentAiBriefRefreshInput | void, AiArtifact>(
     incidentId,
     (client, input) =>
-      client.command("POST", `/api/incidents/${encodeURIComponent(incidentId)}/ai/brief/refresh`, input ?? {}),
+      client.command(
+        "POST",
+        `/api/incidents/${encodeURIComponent(incidentId)}/ai/brief/refresh`,
+        input ?? {},
+        { timeoutMs: 135_000, retryOnUnreachable: false },
+      ),
     refreshIncidentAiBrief,
   );
 }
@@ -1020,7 +1033,12 @@ export function useAnalyzeIncidentSnapshot(incidentId: string) {
   return useIncidentAiCommand<IncidentAiAnalyzeSnapshotInput | void, AiArtifact>(
     incidentId,
     (client, input) =>
-      client.command("POST", `/api/incidents/${encodeURIComponent(incidentId)}/ai/analyze-evidence`, input ?? {}),
+      client.command(
+        "POST",
+        `/api/incidents/${encodeURIComponent(incidentId)}/ai/analyze-evidence`,
+        input ?? {},
+        { timeoutMs: 135_000, retryOnUnreachable: false },
+      ),
     refreshIncidentAiBrief,
   );
 }
@@ -1029,7 +1047,12 @@ export function useGenerateIncidentPostmortem(incidentId: string) {
   return useIncidentAiCommand<IncidentAiPostmortemInput | void, AiArtifact>(
     incidentId,
     (client, input) =>
-      client.command("POST", `/api/incidents/${encodeURIComponent(incidentId)}/ai/postmortem`, input ?? {}),
+      client.command(
+        "POST",
+        `/api/incidents/${encodeURIComponent(incidentId)}/ai/postmortem`,
+        input ?? {},
+        { timeoutMs: 135_000, retryOnUnreachable: false },
+      ),
     refreshIncidentAiBrief,
   );
 }
@@ -1038,7 +1061,12 @@ export function useSendIncidentAiPrompt(incidentId: string) {
   return useIncidentAiCommand<IncidentAiPromptInput, IncidentAiPromptResult>(
     incidentId,
     (client, input) =>
-      client.command("POST", `/api/incidents/${encodeURIComponent(incidentId)}/ai/prompt`, input),
+      client.command(
+        "POST",
+        `/api/incidents/${encodeURIComponent(incidentId)}/ai/prompt`,
+        input,
+        { timeoutMs: 135_000, retryOnUnreachable: false },
+      ),
     (queryClient, id) => {
       refreshIncidentAiApprovals(queryClient, id);
       void queryClient.invalidateQueries({ queryKey: keys.timeline(id) });
@@ -1114,7 +1142,7 @@ export function useCorrelateIncidentsAi() {
   const { client } = useApi();
   return useMutation({
     mutationFn: (input?: AiCorrelateInput): Promise<AiCorrelateResult> =>
-      client.probe<AiCorrelateResult>("/api/incidents/ai/correlate", input ?? {}),
+      client.probe<AiCorrelateResult>("/api/incidents/ai/correlate", input ?? {}, { timeoutMs: 135_000 }),
   });
 }
 
@@ -1122,13 +1150,17 @@ export function useAiConfigDraft() {
   const { client } = useApi();
   return useMutation({
     mutationFn: (input: AiConfigDraftInput): Promise<AiConfigDraftResult> =>
-      client.probe<AiConfigDraftResult>("/api/ai/config/draft", input),
+      client.probe<AiConfigDraftResult>("/api/ai/config/draft", input, { timeoutMs: 135_000 }),
   });
 }
 
 export function useGenerateAiSimulatorScenario() {
   return useCommand<AiSimulatorScenarioInput, AiSimulatorScenarioResult>(
-    (client, input) => client.command("POST", "/api/simulator/ai/scenario", input),
+    (client, input) =>
+      client.command("POST", "/api/simulator/ai/scenario", input, {
+        timeoutMs: 135_000,
+        retryOnUnreachable: false,
+      }),
   );
 }
 

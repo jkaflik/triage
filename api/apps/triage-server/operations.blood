@@ -921,6 +921,15 @@ pub fn list_operations() -> Vec<OperationSpec> {
             input_schema_json: "{\"type\":\"object\",\"required\":[\"id\",\"code\"],\"properties\":{\"id\":{\"type\":\"string\"},\"code\":{\"type\":\"string\"}}}",
         },
         OperationSpec {
+            operation_id: "ai_profiles_mcp_setup",
+            description: "Configure the Triage MCP server on the profile's OpenCode instance using a dedicated scoped API key (skips if already configured).",
+            http_method: "POST",
+            http_path: "/api/ai/profiles/:id/mcp/setup",
+            required_scope: .ConfigWrite,
+            is_command: true,
+            input_schema_json: "{\"type\":\"object\",\"required\":[\"id\"],\"properties\":{\"id\":{\"type\":\"string\"},\"triage_mcp_url\":{\"type\":\"string\"},\"server_name\":{\"type\":\"string\"},\"force_recreate\":{\"type\":\"boolean\"}}}",
+        },
+        OperationSpec {
             operation_id: "ai_profiles_oauth_start",
             description: "Start an OAuth2 Authorization Code + PKCE S256 flow for an AI profile.",
             http_method: "POST",
@@ -3462,6 +3471,10 @@ priv fn stage_ai_op_for_raft(
             } else {
                 rt.store.get_ai_profile_oauth_token(next_profile.id.clone())? is .Some(_)
             }
+            let revoke_mcp_key = match existing.clone() {
+                .Some(ex) => ex.base_url.trim() != next_profile.base_url.trim() || !next_profile.enabled,
+                .None => false,
+            }
             let plan = triage.store.TxnPlan {
                 kind: "ai_profiles_update",
                 ai_profile: .Some(next_profile.clone()),
@@ -3476,6 +3489,7 @@ priv fn stage_ai_op_for_raft(
                 ai_profile_clear_other_defaults: next_profile.is_default,
                 ai_profile_clear_oauth_tokens: oauth_reset,
                 ai_profile_invalidate_sessions: existing.is_some(),
+                delete_ai_mcp_key_profile_id: if revoke_mcp_key { .Some(next_profile.id.clone()) } else { .None },
                 replicated_now_ms: now_ms,
                 ..triage.store.TxnPlan {}
             }
@@ -3579,6 +3593,27 @@ priv fn stage_op_for_raft(
     }
 }
 
+pub fn ai_mcp_key_profile_id(principal: Principal) -> Option<str> {
+    if principal.auth_method == "ai_mcp_key" && principal.subject.starts_with("ai_mcp:") {
+        let pid = principal.subject[7u64..principal.subject.len()].trim().clone()
+        if !pid.is_empty() {
+            return .Some(pid)
+        }
+    }
+    .None
+}
+
+pub fn incident_allowed_for_ai_mcp_profile(
+    mut rt: Runtime,
+    inc: triage.core.Incident,
+    profile_id: str,
+) -> bool needs { std.sys.Fs } {
+    match resolve_incident_ai_effective(mut rt, inc, .None) {
+        .Some(eff) => eff.profile.id == profile_id,
+        .None => false,
+    }
+}
+
 priv fn dispatch_op_inner(
     mut rt: Runtime,
     principal: Principal,
@@ -3592,6 +3627,15 @@ priv fn dispatch_op_inner(
                 std.json.Bad { .. } => return (err_result(400u16, "invalid_input", "Invalid JSON for incidents_list"), ""),
             }
             let items = rt.store.list_incidents(input.status, input.include_test, input.limit)?
+            if ai_mcp_key_profile_id(principal) is .Some(pid) {
+                let filtered: Vec<triage.core.Incident> = []
+                for inc in items {
+                    if incident_allowed_for_ai_mcp_profile(mut rt, inc.clone(), pid) {
+                        filtered.push(inc.clone())
+                    }
+                }
+                return (ok_json(200u16, filtered), "")
+            }
             (ok_json(200u16, items), "")
         },
         "incidents_get" => {
@@ -3601,6 +3645,11 @@ priv fn dispatch_op_inner(
             let .Some(inc) = rt.store.get_incident(input.incident_id)? else {
                 return (err_result(404u16, "not_found", "Incident not found"), input.incident_id)
             }
+            if ai_mcp_key_profile_id(principal.clone()) is .Some(pid) {
+                if !incident_allowed_for_ai_mcp_profile(mut rt, inc.clone(), pid) {
+                    return (err_result(403u16, "forbidden", "Incident is not opted in to AI for this profile"), input.incident_id)
+                }
+            }
             let run = rt.store.get_escalation_run_for_incident(inc.id)?
             let attempts = rt.store.list_delivery_attempts(inc.id)?
             (ok_json(200u16, IncidentDetailOutput { incident: inc, escalation_run: run, delivery_attempts: attempts }), input.incident_id)
@@ -3608,6 +3657,14 @@ priv fn dispatch_op_inner(
         "incidents_timeline" => {
             let input = try { std.json.decode<IncidentIdInput>(params_json)? } catch {
                 std.json.Bad { .. } => return (err_result(400u16, "invalid_input", "Invalid JSON for incidents_timeline"), ""),
+            }
+            if ai_mcp_key_profile_id(principal.clone()) is .Some(pid) {
+                let .Some(inc) = rt.store.get_incident(input.incident_id.clone())? else {
+                    return (err_result(404u16, "not_found", "Incident not found"), input.incident_id)
+                }
+                if !incident_allowed_for_ai_mcp_profile(mut rt, inc, pid) {
+                    return (err_result(403u16, "forbidden", "Incident is not opted in to AI for this profile"), input.incident_id)
+                }
             }
             let events = rt.store.list_incident_events(input.incident_id)?
             (ok_json(200u16, events), input.incident_id)
@@ -4740,6 +4797,11 @@ priv fn dispatch_op_inner(
             let .Some(inc) = rt.store.get_incident(input.incident_id)? else {
                 return (err_result(404u16, "not_found", "Incident not found"), input.incident_id)
             }
+            if ai_mcp_key_profile_id(principal) is .Some(pid) {
+                if !incident_allowed_for_ai_mcp_profile(mut rt, inc.clone(), pid) {
+                    return (err_result(403u16, "forbidden", "Incident is not opted in to AI for this profile"), input.incident_id)
+                }
+            }
             let (_am_url, ts_url) = resolve_alertmanager_urls(
                 mut rt.store,
                 rt.config.alertmanager_url,
@@ -4826,7 +4888,8 @@ priv fn dispatch_op_inner(
             let views: Vec<AiProfileView> = []
             for p in profiles {
                 let has_tok = rt.store.get_ai_profile_oauth_token(p.id.clone())? is .Some(_)
-                views.push(sanitize_ai_profile(p, has_tok))
+                let mcp_key = rt.store.get_ai_profile_mcp_key(p.id.clone())?
+                views.push(sanitize_ai_profile(p, has_tok, mcp_key))
             }
             (ok_json(200u16, views), "")
         },
@@ -4838,7 +4901,8 @@ priv fn dispatch_op_inner(
                 return (err_result(404u16, "not_found", "AI profile not found"), input.id)
             }
             let has_tok = rt.store.get_ai_profile_oauth_token(p.id.clone())? is .Some(_)
-            (ok_json(200u16, sanitize_ai_profile(p, has_tok)), input.id)
+            let mcp_key = rt.store.get_ai_profile_mcp_key(p.id.clone())?
+            (ok_json(200u16, sanitize_ai_profile(p, has_tok, mcp_key)), input.id)
         },
         "ai_profiles_create" => {
             let input = try { std.json.decode<AiProfileUpsertInput>(params_json)? } catch {
@@ -4882,10 +4946,17 @@ priv fn dispatch_op_inner(
                 .Some(ex) => ai_profile_needs_oauth_reset(ex, built.clone()),
                 .None => false,
             }
+            let revoke_mcp_key = match existing.clone() {
+                .Some(ex) => ex.base_url.trim() != built.base_url.trim() || !built.enabled,
+                .None => false,
+            }
             if existing is .Some(_) {
                 let _ = rt.store.update_ai_profile_atomic(built.clone(), oauth_reset)?
             } else {
                 rt.store.upsert_ai_profile(built.clone())?
+            }
+            if revoke_mcp_key {
+                let _ = rt.store.delete_ai_profile_mcp_key(built.id.clone())?
             }
             let saved = rt.store.get_ai_profile(built.id.clone())? ?? built.clone()
             let has_tok = rt.store.get_ai_profile_oauth_token(saved.id.clone())? is .Some(_)
@@ -4954,6 +5025,14 @@ priv fn dispatch_op_inner(
         "incidents_ai_brief_get" => {
             let input = try { std.json.decode<IncidentIdInput>(params_json)? } catch {
                 std.json.Bad { .. } => return (err_result(400u16, "invalid_input", "Invalid JSON for incidents_ai_brief_get"), ""),
+            }
+            if ai_mcp_key_profile_id(principal.clone()) is .Some(pid) {
+                let .Some(inc) = rt.store.get_incident(input.incident_id.clone())? else {
+                    return (err_result(404u16, "not_found", "Incident not found"), input.incident_id)
+                }
+                if !incident_allowed_for_ai_mcp_profile(mut rt, inc, pid) {
+                    return (err_result(403u16, "forbidden", "Incident is not opted in to AI for this profile"), input.incident_id)
+                }
             }
             let view = try { ai_get_incident_brief_view(mut rt, input.incident_id.clone())? } catch {
                 err => return (ai_err_to_op(err), input.incident_id),
@@ -5078,6 +5157,9 @@ priv fn dispatch_op_inner(
             (ok_json(200u16, art), input.incident_id)
         },
         "incidents_ai_correlate" => {
+            if principal.auth_method == "ai_mcp_key" {
+                return (err_result(403u16, "forbidden", "AI MCP key cannot invoke incidents_ai_correlate"), "")
+            }
             let res = try { ai_correlate_active_incidents(mut rt, now_ms)? } catch {
                 err => return (ai_err_to_op(err), ""),
             }

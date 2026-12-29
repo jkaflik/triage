@@ -82,16 +82,17 @@ export function buildPathSavePayload(
 }
 
 export function PathAiBadge({ aiConfig }: { aiConfig?: Maybe<EscalationAiConfig> }) {
+  const { t } = useI18n();
   if (!aiConfig?.enabled) return null;
   return aiConfig.auto_investigate ? (
     <Badge variant="info" className="font-normal">
       <SparklesIcon aria-hidden="true" />
-      AI Auto-Brief
+      {t("ai.path.badgeAutoBrief")}
     </Badge>
   ) : (
     <Badge variant="secondary" className="font-normal">
       <SparklesIcon aria-hidden="true" />
-      AI Enabled
+      {t("ai.path.badgeEnabled")}
     </Badge>
   );
 }
@@ -156,6 +157,7 @@ export function PathAiConfigSection({
   defaultOpen?: boolean;
   onChange: (next: EscalationAiConfig) => void;
 }) {
+  const { t } = useI18n();
   const value: EscalationAiConfig = {
     ...EMPTY_AI_CONFIG,
     ...(config ?? {}),
@@ -164,7 +166,8 @@ export function PathAiConfigSection({
   const patch = (partial: Partial<EscalationAiConfig>) => onChange({ ...value, ...partial });
   const selectedProfile = resolveEffectiveAiProfile(profiles, value.ai_profile_id);
 
-  const profileDefault = (label: string | undefined) => (label ? `Profile default: ${label}.` : undefined);
+  const profileDefault = (value: string | undefined) =>
+    value ? t("ai.path.profileDefaultHint", { value }) : undefined;
 
   return (
     <Panel className="overflow-hidden">
@@ -179,14 +182,14 @@ export function PathAiConfigSection({
             <SparklesIcon className="size-4" />
           </span>
           <span className="flex min-w-0 flex-1 flex-col gap-0.5">
-            <span className="font-semibold">AI Triage (OpenCode)</span>
-            <span className="hidden text-sm font-normal text-muted-foreground sm:block">Briefs and Copilot for incidents on this path.</span>
+            <span className="font-semibold">{t("ai.path.sectionTitle")}</span>
+            <span className="hidden text-sm font-normal text-muted-foreground sm:block">{t("ai.path.sectionDesc")}</span>
           </span>
           {value.enabled ? (
             <PathAiBadge aiConfig={value} />
           ) : (
             <Badge variant="outline" className="font-normal text-muted-foreground">
-              Off
+              {t("ai.path.badgeOff")}
             </Badge>
           )}
           {open ? (
@@ -202,16 +205,16 @@ export function PathAiConfigSection({
           <FieldGroup className="gap-4 px-5 py-4">
             <SwitchField
               id="path-ai-enabled"
-              label="Enable AI for this escalation path"
-              description="Incidents routed through this path can use OpenCode for briefs and Copilot sessions."
+              label={t("ai.path.enableLabel")}
+              description={t("ai.path.enableDesc")}
               checked={value.enabled}
               onChange={(enabled) => patch({ enabled })}
             />
             {value.enabled && (
               <SwitchField
                 id="path-ai-auto-investigate"
-                label="Auto-investigate new incidents"
-                description="Writes a first-responder brief in the background. Paging never waits for it."
+                label={t("ai.path.autoInvestigateLabel")}
+                description={t("ai.path.autoInvestigateDesc")}
                 checked={value.auto_investigate}
                 onChange={(auto_investigate) => patch({ auto_investigate })}
               />
@@ -220,16 +223,16 @@ export function PathAiConfigSection({
 
           {value.enabled && (
             <>
-              <PathAiGroup title="Backend">
+              <PathAiGroup title={t("ai.path.groupBackend")}>
                 <Field>
-                  <FieldLabel htmlFor="path-ai-profile">OpenCode profile</FieldLabel>
+                  <FieldLabel htmlFor="path-ai-profile">{t("ai.path.profileLabel")}</FieldLabel>
                   <Picker
                     id="path-ai-profile"
                     value={value.ai_profile_id ?? ""}
-                    none="Default profile"
+                    none={t("ai.path.defaultProfile")}
                     options={profiles.map((profile) => ({
                       value: profile.id,
-                      label: `${profile.name}${profile.is_default ? " (Default)" : ""}${!profile.enabled ? " (Disabled)" : ""}`,
+                      label: `${profile.name}${profile.is_default ? t("ai.path.profileOptionDefaultSuffix") : ""}${!profile.enabled ? t("ai.path.profileOptionDisabledSuffix") : ""}`,
                     }))}
                     onChange={(nextId) => patch({ ai_profile_id: nextId || null })}
                   />
@@ -240,53 +243,53 @@ export function PathAiConfigSection({
                         <span className="font-mono text-[0.8125rem] break-all">{selectedProfile.base_url}</span>
                       </>
                     ) : value.ai_profile_id ? (
-                      "Selected profile is disabled or unavailable."
+                      t("ai.path.profileDisabledError")
                     ) : profiles.length === 0 ? (
-                      "No OpenCode profiles configured yet. Add one under Settings."
+                      t("ai.path.noProfilesConfigured")
                     ) : (
-                      "No enabled OpenCode profiles available. Enable one under Settings."
+                      t("ai.path.noProfilesEnabled")
                     )}
                   </FieldDescription>
                 </Field>
                 <div className="grid gap-5 md:grid-cols-2">
                   <OpenCodeAgentField
                     id="path-ai-agent"
-                    label="Agent override"
-                    placeholder={selectedProfile?.default_agent || "Inherit from profile"}
+                    label={t("ai.path.agentOverrideLabel")}
+                    placeholder={selectedProfile?.default_agent || t("ai.path.inheritFromProfile")}
                     value={value.agent_override}
                     onChange={(agent_override) => patch({ agent_override })}
                     agents={agents}
                     loading={loadingAgents}
                     loadError={agentsError}
                     hasProfile={Boolean(selectedProfile)}
-                    description="Leave empty to use the profile’s agent."
+                    description={t("ai.path.agentOverrideDesc")}
                   />
                   <OpenCodeModelField
                     id="path-ai-model"
-                    label="Model override"
-                    placeholder={selectedProfile?.default_model || "Inherit from profile"}
+                    label={t("ai.path.modelOverrideLabel")}
+                    placeholder={selectedProfile?.default_model || t("ai.path.inheritFromProfile")}
                     value={value.model_override}
                     onChange={(model_override) => patch({ model_override })}
                     models={models}
                     loading={loadingModels}
                     loadError={modelsError}
                     hasProfile={Boolean(selectedProfile)}
-                    description="Leave empty to use the profile’s model."
+                    description={t("ai.path.modelOverrideDesc")}
                   />
                 </div>
               </PathAiGroup>
 
-              <PathAiGroup title="Permissions">
+              <PathAiGroup title={t("ai.path.groupPermissions")}>
                 <div className="grid gap-5 md:grid-cols-2">
                   <Field>
-                    <FieldLabel htmlFor="path-ai-permission">Permission policy override</FieldLabel>
+                    <FieldLabel htmlFor="path-ai-permission">{t("ai.path.permissionOverrideLabel")}</FieldLabel>
                     <Picker
                       id="path-ai-permission"
                       value={value.permission_policy_override ?? ""}
-                      none="Inherit from profile"
+                      none={t("ai.path.inheritFromProfile")}
                       options={[
-                        { value: "ReadOnly" as AiPermissionPolicy, label: "Read-only" },
-                        { value: "ApprovalRequired" as AiPermissionPolicy, label: "Approval required" },
+                        { value: "ReadOnly" as AiPermissionPolicy, label: t("ai.policy.ReadOnly") },
+                        { value: "ApprovalRequired" as AiPermissionPolicy, label: t("ai.policy.ApprovalRequired") },
                       ]}
                       onChange={(policy) =>
                         patch({
@@ -297,28 +300,28 @@ export function PathAiConfigSection({
                     <FieldDescription>
                       {profileDefault(
                         selectedProfile &&
-                          (selectedProfile.permission_policy === "ApprovalRequired" ? "Approval required" : "Read-only"),
-                      ) ?? "Decides whether OpenCode may ask to run actions."}
+                          (selectedProfile.permission_policy === "ApprovalRequired"
+                            ? t("ai.policy.ApprovalRequired")
+                            : t("ai.policy.ReadOnly")),
+                      ) ?? t("ai.path.permissionOverrideDesc")}
                     </FieldDescription>
                   </Field>
 
                   <Field>
-                    <FieldLabel htmlFor="path-ai-media">Allow media evidence (snapshot analysis)</FieldLabel>
+                    <FieldLabel htmlFor="path-ai-media">{t("ai.path.mediaOverrideLabel")}</FieldLabel>
                     <Picker
                       id="path-ai-media"
                       value={mediaOverrideToValue(value.allow_media_evidence_override)}
                       options={[
-                        { value: "inherit", label: "Inherit from profile" },
-                        { value: "disabled", label: "Disabled" },
-                        { value: "enabled", label: "Enabled" },
+                        { value: "inherit", label: t("ai.path.inheritFromProfile") },
+                        { value: "disabled", label: t("ai.path.mediaOverrideDisabled") },
+                        { value: "enabled", label: t("ai.path.mediaOverrideEnabled") },
                       ]}
                       onChange={(mode) =>
                         patch({ allow_media_evidence_override: valueToMediaOverride(mode) })
                       }
                     />
-                    <FieldDescription>
-                      Double opt-in: the selected OpenCode profile must also allow media evidence.
-                    </FieldDescription>
+                    <FieldDescription>{t("ai.path.mediaOverrideDesc")}</FieldDescription>
                   </Field>
                 </div>
               </PathAiGroup>
@@ -326,12 +329,12 @@ export function PathAiConfigSection({
               <PathAiGroup>
                 <TextField
                   id="path-ai-instructions"
-                  label="Runbook / prompt instructions"
+                  label={t("ai.path.instructionsLabel")}
                   multiline={4}
-                  placeholder="Focus on recent deploys, host metrics, and check whether the downstream dependency is degraded before paging backup."
+                  placeholder={t("ai.path.instructionsPlaceholder")}
                   value={value.prompt_instructions}
                   onChange={(prompt_instructions) => patch({ prompt_instructions })}
-                  description="Added to every brief and Copilot prompt for incidents on this path."
+                  description={t("ai.path.instructionsDesc")}
                 />
               </PathAiGroup>
             </>

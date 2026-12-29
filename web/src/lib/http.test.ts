@@ -42,6 +42,35 @@ describe("ApiClient", () => {
     expect(requests[0]!.idempotencyKey).toMatch(/^[0-9a-f-]{36}$/);
     expect(requests[1]!.idempotencyKey).toBe(requests[0]!.idempotencyKey);
   });
+  it("forwards timeoutMs and skips retrying on unreachable when retryOnUnreachable is false", async () => {
+    const { api, requests } = client([lost, () => ({ status: 200, body: "ok" })]);
+    await expect(
+      api.command("POST", "/ai/prompt", { prompt: "hi" }, { timeoutMs: 135_000, retryOnUnreachable: false }),
+    ).rejects.toMatchObject({ status: 0, code: "unreachable" });
+    expect(requests).toHaveLength(1);
+    expect(requests[0]!.timeoutMs).toBe(135_000);
+    expect(requests[0]!.idempotencyKey).toMatch(/^[0-9a-f-]{36}$/);
+  });
+  it("forwards timeoutMs on single-shot probes without an idempotency key", async () => {
+    const { api, requests } = client([() => ({ status: 200, body: { ok: true } })]);
+    await api.probe("/api/incidents/ai/correlate", {}, { timeoutMs: 135_000 });
+    expect(requests).toHaveLength(1);
+    expect(requests[0]!.timeoutMs).toBe(135_000);
+    expect(requests[0]!.idempotencyKey).toBeUndefined();
+  });
+  it("passes req.timeoutMs to AbortSignal.timeout in HttpTransport", async () => {
+    const timeoutSpy = vi.spyOn(AbortSignal, "timeout");
+    const fetched = vi.fn(async () => new Response("{}", { status: 200 }));
+    vi.stubGlobal("fetch", fetched);
+    try {
+      const transport = new HttpTransport("", async () => null);
+      await transport.send({ method: "POST", path: "/ai/prompt", body: {}, timeoutMs: 135_000 });
+      expect(timeoutSpy).toHaveBeenCalledWith(135_000);
+    } finally {
+      timeoutSpy.mockRestore();
+      vi.unstubAllGlobals();
+    }
+  });
   it("does not retry an answer, and reports an expired session", async () => {
     const { api, requests, expired } = client([() => ({ status: 401, body: { error: "unauthenticated", message: "no" } })]);
     await expect(api.command("POST", "/x")).rejects.toMatchObject({ status: 401, message: "no" });

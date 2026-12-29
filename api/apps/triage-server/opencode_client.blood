@@ -163,12 +163,27 @@ pub struct OpenCodePromptAck {
 }
 
 @derive(Eq, Show, std.Json)
+pub struct OpenCodeMessagePart {
+    /// "text" | "reasoning" | "tool"
+    pub kind: str = "text",
+    pub id: str = "",
+    pub text: str = "",
+    pub tool_name: str = "",
+    /// "streaming" | "running" | "completed" | "error"
+    pub tool_status: str = "",
+    pub tool_input: str = "",
+    pub tool_output: str = "",
+    pub tool_error: str = "",
+}
+
+@derive(Eq, Show, std.Json)
 pub struct OpenCodeMessage {
     pub id: str = "",
     pub role: str = "",
     pub text: str = "",
     pub created_at_ms: i64 = 0,
     pub raw_json: str = "",
+    pub parts: Vec<OpenCodeMessagePart> = [],
 }
 
 @derive(Eq, Show, std.Json)
@@ -198,6 +213,21 @@ pub struct OpenCodeStreamEvent {
     pub title: str = "",
     pub detail_json: str = "{}",
     pub raw_data: str = "",
+    pub part_kind: str = "",
+    pub part_id: str = "",
+    pub ordinal: i64 = -1,
+    pub tool_name: str = "",
+    pub tool_status: str = "",
+    pub tool_input: str = "",
+    pub tool_output: str = "",
+    pub tool_error: str = "",
+}
+
+@derive(Eq, Show, std.Json)
+pub struct OpenCodeMcpServer {
+    pub name: str,
+    pub status: str = "",
+    pub title: str = "",
 }
 
 /// Encodes UTF-8 text as standard RFC 4648 Base64 (with `=` padding) for HTTP Basic auth.
@@ -255,6 +285,28 @@ priv fn oc_encode_id(label: str, raw: str) -> str fails { OpenCodeError } {
         fail .InvalidConfig("${label} contains control characters")
     }
     url_encode_param(clean)
+}
+
+priv fn oc_validate_remote_url(url: str) -> str fails { OpenCodeError } {
+    let clean = url.trim()
+    if clean.is_empty() {
+        fail .InvalidConfig("url must not be empty")
+    }
+    if oc_has_ws_or_ctrl(clean) {
+        fail .InvalidConfig("url contains whitespace or control characters")
+    }
+    let lower = ascii_lower(clean)
+    let rest = if lower.starts_with("https://") {
+        clean[8..clean.len()].clone()
+    } else if lower.starts_with("http://") {
+        clean[7..clean.len()].clone()
+    } else {
+        fail .InvalidConfig("url must use http:// or https://")
+    }
+    if rest.is_empty() || rest.starts_with("/") || rest.starts_with(".") || rest.starts_with("?") || rest.starts_with("#") {
+        fail .InvalidConfig("url must include a valid host")
+    }
+    clean
 }
 
 priv fn oc_build_timeout(timeout_ms: u64) -> http.ClientTimeout {
@@ -559,6 +611,299 @@ priv fn oc_append_text_block(mut out: str, text: str) {
     out.push(text)
 }
 
+priv fn oc_truncate_text(s: str, max_bytes: u64) -> str {
+    if max_bytes == 0u64 || s.len() <= max_bytes {
+        return s.clone()
+    }
+    let cut = s.floor_char_boundary(max_bytes)
+    s[0u64..cut].clone()
+}
+
+priv fn oc_extract_content_text(v: std.json.Value) -> str {
+    if v.is_array() {
+        let out = ""
+        let n = v.len()
+        for i in 0..n {
+            match v.at_view(i) {
+                .Some(item) => {
+                    if item.is_object() {
+                        let t = oc_json_str(item, "text")
+                        oc_append_text_block(mut out, t)
+                    }
+                },
+                .None => {},
+            }
+        }
+        return out
+    }
+    if v.is_object() {
+        return oc_json_str(v, "text")
+    }
+    match v.as_str() {
+        .Some(s) => s,
+        .None => "",
+    }
+}
+
+priv fn oc_extract_error_text(v: std.json.Value) -> str {
+    if v.is_object() {
+        let msg = oc_json_str(v, "message")
+        if !msg.trim().is_empty() {
+            return oc_truncate_text(msg, 512u64)
+        }
+        let name = oc_json_str(v, "name")
+        if !name.trim().is_empty() {
+            return oc_truncate_text(name, 512u64)
+        }
+        return oc_truncate_text(v.encode(), 512u64)
+    }
+    match v.as_str() {
+        .Some(s) => oc_truncate_text(s, 512u64),
+        .None => oc_truncate_text(v.encode(), 512u64),
+    }
+}
+
+/// Redacts credentials, bearer tokens, private keys, and sensitive KV fields from
+/// tool inputs/outputs/errors before returning them in transcripts or SSE deltas.
+pub fn oc_redact_tool_payload(raw: str) -> str {
+    let s = raw.clone()
+    if s.is_empty() {
+        return ""
+    }
+    if s.contains("-----BEGIN ") && s.contains("PRIVATE KEY-----") {
+        return "[REDACTED PRIVATE KEY]"
+    }
+    let out = ""
+    let b = std.bytes.of_str(s.clone())
+    let n = b.len()
+    let i = 0u64
+    let lower = ascii_lower(s.clone())
+    let lb = std.bytes.of_str(lower.clone())
+    while i < n {
+        // Redact "Bearer <token>" or "Basic <token>"
+        let is_bearer = i + 7u64 <= n && lower[i..i + 7u64] == "bearer "
+        let is_basic = !is_bearer && i + 6u64 <= n && lower[i..i + 6u64] == "basic "
+        if is_bearer || is_basic {
+            let prefix_len = if is_bearer { 7u64 } else { 6u64 }
+            out.push(s[i..i + prefix_len].clone())
+            let j = i + prefix_len
+            while j < n && lb[j] == 32u8 {
+                out.push(" ")
+                j = j + 1u64
+            }
+            let k = j
+            while k < n {
+                let c = lb[k]
+                if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 || c == 34u8 || c == 39u8 || c == 44u8 || c == 125u8 || c == 93u8 || c == 59u8 {
+                    break
+                }
+                k = k + 1u64
+            }
+            out.push("[REDACTED]")
+            i = k
+            continue
+        }
+        // Redact known token prefixes: tr_mcp_, triage_at_, ghp_, gho_, sk-
+        let tok_prefix = (i + 7u64 <= n && lower[i..i + 7u64] == "tr_mcp_")
+            || (i + 10u64 <= n && lower[i..i + 10u64] == "triage_at_")
+            || (i + 4u64 <= n && lower[i..i + 4u64] == "ghp_")
+            || (i + 4u64 <= n && lower[i..i + 4u64] == "gho_")
+            || (i + 3u64 <= n && lower[i..i + 3u64] == "sk-" && (i == 0u64 || lb[i - 1u64] == 32u8 || lb[i - 1u64] == 34u8 || lb[i - 1u64] == 39u8 || lb[i - 1u64] == 61u8 || lb[i - 1u64] == 58u8))
+        if tok_prefix {
+            let k = i
+            while k < n {
+                let c = lb[k]
+                if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 || c == 34u8 || c == 39u8 || c == 44u8 || c == 125u8 || c == 93u8 || c == 59u8 {
+                    break
+                }
+                k = k + 1u64
+            }
+            out.push("[REDACTED]")
+            i = k
+            continue
+        }
+        // Redact JSON sensitive keys
+        if b[i] == 34u8 {
+            let matched_key = 0u64
+            let keys: Vec<str> = [
+                "\"authorization\"",
+                "\"password\"",
+                "\"secret\"",
+                "\"api_key\"",
+                "\"apikey\"",
+                "\"access_token\"",
+                "\"refresh_token\"",
+                "\"id_token\"",
+                "\"client_secret\"",
+                "\"auth_secret\"",
+                "\"x-api-key\"",
+                "\"token\"",
+            ]
+            for kw in keys {
+                let kl = kw.len()
+                if i + kl <= n && lower[i..i + kl] == kw {
+                    matched_key = kl
+                    break
+                }
+            }
+            if matched_key > 0u64 {
+                let after = i + matched_key
+                while after < n && (b[after] == 32u8 || b[after] == 9u8) {
+                    after = after + 1u64
+                }
+                if after < n && b[after] == 58u8 {
+                    after = after + 1u64
+                    while after < n && (b[after] == 32u8 || b[after] == 9u8) {
+                        after = after + 1u64
+                    }
+                    if after < n && b[after] == 34u8 {
+                        out.push(s[i..after + 1u64].clone())
+                        let k = after + 1u64
+                        let escaped = false
+                        while k < n {
+                            if escaped {
+                                escaped = false
+                            } else if b[k] == 92u8 {
+                                escaped = true
+                            } else if b[k] == 34u8 {
+                                break
+                            }
+                            k = k + 1u64
+                        }
+                        out.push("[REDACTED]")
+                        if k < n {
+                            out.push("\"")
+                            i = k + 1u64
+                        } else {
+                            i = n
+                        }
+                        continue
+                    }
+                }
+            }
+        }
+        let step = if b[i] < 128u8 {
+            1u64
+        } else if b[i] < 224u8 {
+            2u64
+        } else if b[i] < 240u8 {
+            3u64
+        } else {
+            4u64
+        }
+        let end = if i + step <= n { i + step } else { n }
+        out.push(s[i..end].clone())
+        i = end
+    }
+    out
+}
+
+priv fn oc_parse_tool_part(part: std.json.Value) -> OpenCodeMessagePart {
+    let id = oc_json_str(part, "id")
+    let tool_name = oc_json_str(part, "name")
+    let tool_status = ""
+    let tool_input = ""
+    let tool_output = ""
+    let tool_error = ""
+
+    match part.get_view("state") {
+        .Some(state) => {
+            if state.is_object() {
+                tool_status = oc_parse_status_value(state, "status")
+                match state.get_view("input") {
+                    .Some(inp) => {
+                        if !inp.is_null() {
+                            tool_input = oc_truncate_text(oc_redact_tool_payload(inp.encode()), 512u64)
+                        }
+                    },
+                    .None => {},
+                }
+                match state.get_view("content") {
+                    .Some(content) => {
+                        tool_output = oc_truncate_text(oc_redact_tool_payload(oc_extract_content_text(content)), 1024u64)
+                    },
+                    .None => {},
+                }
+                match state.get_view("error") {
+                    .Some(errv) => {
+                        tool_error = oc_redact_tool_payload(oc_extract_error_text(errv))
+                    },
+                    .None => {},
+                }
+            }
+        },
+        .None => {},
+    }
+    OpenCodeMessagePart {
+        kind: "tool",
+        id,
+        tool_name,
+        tool_status,
+        tool_input,
+        tool_output,
+        tool_error,
+        ..OpenCodeMessagePart {}
+    }
+}
+
+priv fn oc_extract_parts_from_array(v: std.json.Value, array_key: str) -> Option<Vec<OpenCodeMessagePart>> {
+    let .Some(arr) = v.get_view(array_key) else {
+        return .None
+    }
+    if !arr.is_array() {
+        return .None
+    }
+    let out: Vec<OpenCodeMessagePart> = []
+    let n = arr.len()
+    for i in 0..n {
+        match arr.at_view(i) {
+            .Some(part) => {
+                if part.is_object() {
+                    let part_type = oc_json_str(part, "type")
+                    if part_type == "reasoning" {
+                        let t = oc_json_str(part, "text")
+                        if !t.trim().is_empty() {
+                            out.push(OpenCodeMessagePart {
+                                kind: "reasoning",
+                                text: t,
+                                ..OpenCodeMessagePart {}
+                            })
+                        }
+                    } else if part_type == "tool" {
+                        out.push(oc_parse_tool_part(part))
+                    } else if part_type == "text" || part_type.is_empty() {
+                        let t = oc_json_str(part, "text")
+                        if !t.trim().is_empty() {
+                            out.push(OpenCodeMessagePart {
+                                kind: "text",
+                                text: t,
+                                ..OpenCodeMessagePart {}
+                            })
+                        }
+                    }
+                }
+            },
+            .None => {},
+        }
+    }
+    .Some(out)
+}
+
+priv fn oc_extract_message_parts(v: std.json.Value) -> Vec<OpenCodeMessagePart> {
+    if oc_extract_parts_from_array(v, "content") is .Some(content_parts) {
+        if !content_parts.is_empty() {
+            return content_parts
+        }
+    }
+    if oc_extract_parts_from_array(v, "parts") is .Some(parts) {
+        if !parts.is_empty() {
+            return parts
+        }
+    }
+    let out: Vec<OpenCodeMessagePart> = []
+    out
+}
+
 priv fn oc_extract_array_text(v: std.json.Value, array_key: str, require_explicit_text_type: bool) -> Option<str> {
     let .Some(arr) = v.get_view(array_key) else {
         return .None
@@ -664,15 +1009,28 @@ priv fn oc_parse_messages(root: std.json.Value) -> Vec<OpenCodeMessage> fails { 
     let payload = oc_unwrap_data(root)
     let arr = oc_extract_list(payload, "messages", "items", "")?
     let out: Vec<OpenCodeMessage> = []
+    let has_timestamp = false
     let n = arr.len()
     for i in 0..n {
         match arr.at_view(i) {
             .Some(item) => {
                 if item.is_object() {
+                    let item_type = oc_json_str(item, "type")
+                    let item_type = if item_type.is_empty() { oc_json_nested_str(item, "info", "type") } else { item_type }
+                    if item_type == "idle" {
+                        continue
+                    }
+                    let role = oc_message_role(item)
+                    if role != "user" && role != "assistant" && role != "system" {
+                        continue
+                    }
                     let id = oc_json_str_first2(item, "id", "messageID")
                     let id = if id.is_empty() { oc_json_nested_str(item, "info", "id") } else { id }
-                    let role = oc_message_role(item)
                     let text = oc_extract_message_text(item)
+                    let parts = oc_extract_message_parts(item)
+                    if (role == "assistant" || role == "system") && text.trim().is_empty() && parts.is_empty() {
+                        continue
+                    }
                     let created_at_ms = oc_json_i64_or(item, "created_at_ms", oc_json_i64_or(item, "createdAtMs", oc_json_i64_or(item, "created_at", 0)))
                     let created_at_ms = if created_at_ms == 0 { oc_json_nested_i64_or(item, "time", "created", 0) } else { created_at_ms }
                     let created_at_ms = if created_at_ms == 0 {
@@ -689,16 +1047,32 @@ priv fn oc_parse_messages(root: std.json.Value) -> Vec<OpenCodeMessage> fails { 
                     } else {
                         created_at_ms
                     }
+                    if created_at_ms > 0 {
+                        has_timestamp = true
+                    }
                     out.push(OpenCodeMessage {
                         id,
                         role,
                         text,
                         created_at_ms,
                         raw_json: "",
+                        parts,
                     })
                 }
             },
             .None => {},
+        }
+    }
+    if has_timestamp && out.len() >= 2u64 {
+        let n = out.len()
+        for i in 1u64..n {
+            let key = out[i].clone()
+            let j = i
+            while j > 0u64 && out[j - 1u64].created_at_ms > key.created_at_ms {
+                out[j] = out[j - 1u64].clone()
+                j = j - 1u64
+            }
+            out[j] = key
         }
     }
     out
@@ -723,6 +1097,15 @@ priv fn oc_build_delete_req(cfg: OpenCodeClientConfig, path: str) -> http.Client
 priv fn oc_build_post_json_req(cfg: OpenCodeClientConfig, path: str, body_json: str) -> http.ClientRequest fails { OpenCodeError } {
     let base = oc_validate_base_url(cfg.base_url)?
     let req = http.ClientRequest.post("${base}${path}")
+        .with_json_body(body_json)
+        .with_timeout(oc_build_timeout(cfg.timeout_ms))
+    let req = oc_with_header(move req, "Accept", "application/json", "Accept header")?
+    oc_apply_headers(move req, cfg.auth)?
+}
+
+priv fn oc_build_put_json_req(cfg: OpenCodeClientConfig, path: str, body_json: str) -> http.ClientRequest fails { OpenCodeError } {
+    let base = oc_validate_base_url(cfg.base_url)?
+    let req = http.ClientRequest.put("${base}${path}")
         .with_json_body(body_json)
         .with_timeout(oc_build_timeout(cfg.timeout_ms))
     let req = oc_with_header(move req, "Accept", "application/json", "Accept header")?
@@ -1050,6 +1433,160 @@ pub fn opencode_delete_session(
     let enc_id = oc_encode_id("session_id", session_id)?
     let req = oc_build_delete_req(cfg, "/api/session/${enc_id}")?
     let _ = oc_exec_request(req, "DELETE /api/session/{id}")?
+}
+
+/// Lists configured MCP servers (`GET {base}/api/mcp`) from V2 array or map responses.
+pub fn opencode_list_mcp_servers(cfg: OpenCodeClientConfig) -> Vec<OpenCodeMcpServer> needs { http.Client } fails { OpenCodeError } {
+    let req = oc_build_get_req(cfg, "/api/mcp")?
+    let resp = oc_exec_request(req, "GET /api/mcp")?
+    let raw = std.text.from_utf8_lossy(resp.body)
+    let root = oc_parse_json_root(raw)?
+    let payload = oc_unwrap_data(root)
+    let out: Vec<OpenCodeMcpServer> = []
+    if payload.is_array() {
+        let n = payload.len()
+        for i in 0..n {
+            match payload.at_view(i) {
+                .Some(item) => {
+                    if item.is_object() {
+                        let name = oc_json_str_first2(item, "name", "id").trim().clone()
+                        if name.is_empty() {
+                            continue
+                        }
+                        out.push(OpenCodeMcpServer {
+                            name,
+                            status: oc_parse_status_value(item, "status"),
+                            title: oc_json_str(item, "title"),
+                        })
+                    }
+                },
+                .None => {},
+            }
+        }
+        return out
+    }
+    if payload is .Object { keys, values } {
+        let n = keys.len()
+        for i in 0..n {
+            let name = keys[i].trim().clone()
+            if name.is_empty() {
+                continue
+            }
+            let entry = values[i].clone()
+            let status = ""
+            let title = ""
+            if entry.is_object() {
+                status = oc_parse_status_value(entry, "status")
+                title = oc_json_str(entry, "title")
+            } else {
+                match entry.as_str() {
+                    .Some(s) => status = s.trim().clone(),
+                    .None => {},
+                }
+            }
+            out.push(OpenCodeMcpServer {
+                name,
+                status,
+                title,
+            })
+        }
+        return out
+    }
+    fail .InvalidResponse("expected JSON array or object for MCP servers")
+}
+
+/// Registers or updates a remote MCP server for a session-less global OpenCode config
+/// (`PUT {base}/api/experimental/mcp/{server}`).
+pub fn opencode_put_remote_mcp_server(
+    cfg: OpenCodeClientConfig,
+    server_name: str,
+    url: str,
+    bearer_token: str,
+) needs { http.Client } fails { OpenCodeError } {
+    let enc_name = oc_encode_id("server_name", server_name)?
+    let clean_url = oc_validate_remote_url(url)?
+    let token = bearer_token.trim()
+    if has_control_chars(token) {
+        fail .InvalidConfig("bearer_token contains control characters")
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("config")
+    w.begin_object()
+    w.field_str("type", "remote")
+    w.field_str("url", clean_url)
+    w.field_bool("oauth", false)
+    if !token.is_empty() {
+        w.key("headers")
+        w.begin_object()
+        w.field_str("Authorization", "Bearer ${token}")
+        w.end_object()
+    }
+    w.end_object()
+    w.end_object()
+    let body = std.json.Writer.finish(move w)
+    let req = oc_build_put_json_req(cfg, "/api/experimental/mcp/${enc_name}", body)?
+    let _ = oc_exec_request(req, "PUT /api/experimental/mcp/{server}")?
+}
+
+/// Connects a configured MCP server (`POST {base}/api/experimental/mcp/{server}/connect`).
+/// Returns the parsed status string, or `"connected"` when the response body is empty.
+pub fn opencode_connect_mcp_server(
+    cfg: OpenCodeClientConfig,
+    server_name: str,
+) -> str needs { http.Client } fails { OpenCodeError } {
+    let enc_name = oc_encode_id("server_name", server_name)?
+    let req = oc_build_post_empty_req(cfg, "/api/experimental/mcp/${enc_name}/connect")?
+    let resp = oc_exec_request(req, "POST /api/experimental/mcp/{server}/connect")?
+    let raw = std.text.from_utf8_lossy(resp.body)
+    if raw.trim().is_empty() {
+        return "connected"
+    }
+    let root = oc_parse_json_root(raw)?
+    let data = oc_unwrap_data(root)
+    let status = ""
+    if data.is_object() {
+        status = oc_parse_status_value(data, "status")
+    } else {
+        match data.as_str() {
+            .Some(s) => status = s.trim().clone(),
+            .None => {},
+        }
+    }
+    if status.is_empty() {
+        let root_status = oc_parse_status_value(root, "status")
+        if !root_status.is_empty() {
+            status = root_status
+        }
+    }
+    if status.is_empty() && data.is_object() {
+        status = oc_json_str(data, "type")
+    }
+    if status.is_empty() && root.is_object() {
+        status = oc_json_str(root, "type")
+    }
+    if status.is_empty() {
+        return "connected"
+    }
+    status
+}
+
+/// Sets a per-session instruction entry (`PUT {base}/api/experimental/session/{sessionID}/instructions/entries/{key}`).
+pub fn opencode_set_session_instruction(
+    cfg: OpenCodeClientConfig,
+    session_id: str,
+    key: str,
+    value: str,
+) needs { http.Client } fails { OpenCodeError } {
+    let enc_sid = oc_encode_id("session_id", session_id)?
+    let enc_key = oc_encode_id("key", key)?
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("value", value)
+    w.end_object()
+    let body = std.json.Writer.finish(move w)
+    let req = oc_build_put_json_req(cfg, "/api/experimental/session/${enc_sid}/instructions/entries/${enc_key}", body)?
+    let _ = oc_exec_request(req, "PUT /api/experimental/session/{id}/instructions/entries/{key}")?
 }
 
 /// Sends a prompt to a session (`POST {base}/api/session/{sessionID}/prompt`) using the published
@@ -1431,6 +1968,79 @@ pub fn opencode_parse_sse_event(ev: http.SseEvent) -> OpenCodeStreamEvent {
     let delta_text = if delta_text.is_empty() { oc_json_str(props, "text") } else { delta_text }
     let delta_text = if delta_text.is_empty() { oc_json_nested_str(props, "part", "text") } else { delta_text }
 
+    let ordinal = oc_json_i64_or(props, "ordinal", -1)
+    let ordinal = if ordinal < 0 { oc_json_i64_or(inner, "ordinal", -1) } else { ordinal }
+    let ordinal = if ordinal < 0 { oc_json_i64_or(root, "ordinal", -1) } else { ordinal }
+
+    let part_kind = ""
+    let part_id = ""
+    let tool_name = ""
+    let tool_status = ""
+    let tool_input = ""
+    let tool_output = ""
+    let tool_error = ""
+
+    if event_type == "session.text.delta" {
+        part_kind = "text"
+    } else if event_type == "session.reasoning.started" {
+        part_kind = "reasoning"
+        delta_text = ""
+    } else if event_type == "session.reasoning.delta" {
+        part_kind = "reasoning"
+        delta_text = oc_json_str_first2(props, "delta", "delta_text")
+        if delta_text.is_empty() {
+            delta_text = oc_json_nested_str(props, "delta", "text")
+        }
+    } else if event_type == "session.reasoning.ended" {
+        part_kind = "reasoning"
+        delta_text = ""
+    } else if event_type == "session.tool.input.started" {
+        part_kind = "tool"
+        part_id = oc_json_str(props, "id")
+        tool_name = oc_json_str(props, "name")
+        tool_status = "streaming"
+    } else if event_type == "session.tool.called" {
+        part_kind = "tool"
+        part_id = oc_json_str(props, "id")
+        tool_status = "running"
+        match props.get_view("input") {
+            .Some(inp) => {
+                if !inp.is_null() {
+                    tool_input = oc_truncate_text(oc_redact_tool_payload(inp.encode()), 512u64)
+                }
+            },
+            .None => {},
+        }
+    } else if event_type == "session.tool.progress" {
+        part_kind = "tool"
+        part_id = oc_json_str(props, "id")
+        tool_status = "running"
+    } else if event_type == "session.tool.success" {
+        part_kind = "tool"
+        part_id = oc_json_str(props, "id")
+        tool_status = "completed"
+        match props.get_view("content") {
+            .Some(content) => {
+                tool_output = oc_truncate_text(oc_redact_tool_payload(oc_extract_content_text(content)), 1024u64)
+            },
+            .None => {},
+        }
+    } else if event_type == "session.tool.failed" {
+        part_kind = "tool"
+        part_id = oc_json_str(props, "id")
+        tool_status = "error"
+        match props.get_view("error") {
+            .Some(errv) => {
+                tool_error = oc_redact_tool_payload(oc_extract_error_text(errv))
+            },
+            .None => {},
+        }
+    }
+
+    if part_kind == "tool" && !delta_text.is_empty() {
+        delta_text = oc_redact_tool_payload(delta_text)
+    }
+
     let status = oc_parse_status_value(props, "status")
     let status = if status.is_empty() { oc_json_str(props, "state") } else { status }
     let status = if status.is_empty() { oc_parse_status_value(inner, "status") } else { status }
@@ -1459,6 +2069,14 @@ pub fn opencode_parse_sse_event(ev: http.SseEvent) -> OpenCodeStreamEvent {
         title,
         detail_json,
         raw_data: ev.data.clone(),
+        part_kind,
+        part_id,
+        ordinal,
+        tool_name,
+        tool_status,
+        tool_input,
+        tool_output,
+        tool_error,
     }
 }
 

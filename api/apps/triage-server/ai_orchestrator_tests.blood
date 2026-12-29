@@ -754,6 +754,7 @@ test "ai_orchestrator incident brief happy path, drill guardrail, auto gate, and
         defer { Runtime.close(move rt) }
 
         let _ = aio_t_seed_profile(mut rt, "prof-brief", true, .ReadOnly, false)?
+        aio_t_seed_path(mut rt, "path-brief", triage.core.EscalationAiConfig { enabled: true, auto_investigate: false, ..triage.core.EscalationAiConfig {} })?
         let inc = aio_t_save_incident(
             mut rt,
             "inc-drill",
@@ -762,7 +763,7 @@ test "ai_orchestrator incident brief happy path, drill guardrail, auto gate, and
             1_700_000_000_000,
             .None,
             .None,
-            .None,
+            .Some("path-brief"),
         )?
         assert inc.is_test
 
@@ -933,6 +934,7 @@ test "ai_orchestrator incident prompt, abort, reset, and fail-open interrupt" {
         defer { Runtime.close(move rt) }
 
         let _ = aio_t_seed_profile(mut rt, "prof-chat", true, .ApprovalRequired, false)?
+        aio_t_seed_path(mut rt, "path-chat", triage.core.EscalationAiConfig { enabled: true, auto_investigate: false, ..triage.core.EscalationAiConfig {} })?
         let _ = aio_t_save_incident(
             mut rt,
             "inc-chat",
@@ -941,7 +943,7 @@ test "ai_orchestrator incident prompt, abort, reset, and fail-open interrupt" {
             1_700_000_000_000,
             .None,
             .None,
-            .None,
+            .Some("path-chat"),
         )?
 
         let stub_cfg = http.ClientStubConfig {
@@ -1500,8 +1502,9 @@ test "ai_orchestrator postmortem computes MTTA/MTTR and rejects open incidents" 
         defer { Runtime.close(move rt) }
 
         let _ = aio_t_seed_profile(mut rt, "prof-pm", true, .ReadOnly, false)?
-        let _ = aio_t_save_incident(mut rt, "inc-open", false, .New, 1_000, .None, .None, .None)?
-        let _ = aio_t_save_incident(mut rt, "inc-pm", false, .Resolved, 10_000, .Some(13_000), .Some(22_000), .None)?
+        aio_t_seed_path(mut rt, "path-pm", triage.core.EscalationAiConfig { enabled: true, auto_investigate: false, ..triage.core.EscalationAiConfig {} })?
+        let _ = aio_t_save_incident(mut rt, "inc-open", false, .New, 1_000, .None, .None, .Some("path-pm"))?
+        let _ = aio_t_save_incident(mut rt, "inc-pm", false, .Resolved, 10_000, .Some(13_000), .Some(22_000), .Some("path-pm"))?
 
         let stub_cfg = http.ClientStubConfig {
             routes: [
@@ -1574,9 +1577,12 @@ test "ai_orchestrator active incident correlation parses JSON and falls back to 
         defer { Runtime.close(move rt) }
 
         let _ = aio_t_seed_profile(mut rt, "prof-corr", true, .ReadOnly, false)?
-        let _ = aio_t_save_incident(mut rt, "inc-c1", false, .New, 1_000, .None, .None, .None)?
-        let _ = aio_t_save_incident(mut rt, "inc-c2", false, .Acked, 2_000, .Some(3_000), .None, .None)?
-        let _ = aio_t_save_incident(mut rt, "inc-c3", false, .Resolved, 500, .Some(700), .Some(900), .None)?
+        aio_t_seed_path(mut rt, "path-corr", triage.core.EscalationAiConfig { enabled: true, auto_investigate: false, ..triage.core.EscalationAiConfig {} })?
+        let _ = aio_t_save_incident(mut rt, "inc-c1", false, .New, 1_000, .None, .None, .Some("path-corr"))?
+        let _ = aio_t_save_incident(mut rt, "inc-c2", false, .Acked, 2_000, .Some(3_000), .None, .Some("path-corr"))?
+        let _ = aio_t_save_incident(mut rt, "inc-c3", false, .Resolved, 500, .Some(700), .Some(900), .Some("path-corr"))?
+        // Opted-out active incident must be excluded from correlation!
+        let _ = aio_t_save_incident(mut rt, "inc-c4-opted-out", false, .New, 2_500, .None, .None, .None)?
 
         let corr_text = r#"{"summary_markdown":"Shared power loss.","groups":[{"root_cause":"UPS failure","incident_ids":["inc-c1","inc-c2"],"confidence":"high","recommended_action":"Check UPS"}],"tuning_suggestions":[{"target_kind":"routing_rule","target_id":"rule-1","summary":"Group by UPS","rationale":"Same root cause"}]}"#
         let stub_cfg = http.ClientStubConfig {
@@ -2040,7 +2046,17 @@ test "ai_orchestrator effective config override, manual fallback, and context pr
         }
         rt.store.save_incident(inc.clone())?
 
-        // Manual fallback without a path: default profile, auto disabled, media disabled.
+        // Strict path opt-in: incident without an AI-enabled escalation path returns .None.
+        assert resolve_incident_ai_effective(mut rt, inc.clone(), .None) is .None
+        assert resolve_incident_ai_for_auto(mut rt, inc.clone()) is .None
+
+        // Once attached to an AI-enabled path, manual resolution succeeds and profile override picks alternate profile.
+        aio_t_seed_path(mut rt, "path-optin-eff", triage.core.EscalationAiConfig { enabled: true, auto_investigate: false, ..triage.core.EscalationAiConfig {} })?
+        let inc = triage.core.Incident {
+            escalation_path_id: .Some("path-optin-eff"),
+            ..inc
+        }
+        rt.store.save_incident(inc.clone())?
         let manual = resolve_incident_ai_effective(mut rt, inc.clone(), .None)
         assert manual.is_some()
         let manual_eff = match manual {
@@ -2099,7 +2115,7 @@ test "ai_orchestrator effective config override, manual fallback, and context pr
         assert mop.permission_policy == .ReadOnly
         assert mop.allow_media_evidence
 
-        // Disabled path -> manual fallback allowed, auto not allowed, media disabled.
+        // Disabled path -> strict opt-in blocks both auto and manual AI.
         aio_t_seed_path(mut rt, "path-off", triage.core.EscalationAiConfig {
             enabled: false,
             auto_investigate: true,
@@ -2111,14 +2127,7 @@ test "ai_orchestrator effective config override, manual fallback, and context pr
         }
         rt.store.save_incident(inc_off.clone())?
         assert resolve_incident_ai_for_auto(mut rt, inc_off.clone()) is .None
-        let manual_off = resolve_incident_ai_effective(mut rt, inc_off.clone(), .None)
-        assert manual_off.is_some()
-        let mo = match manual_off {
-            .Some(e) => e,
-            .None => triage.core.EffectiveAiConfig { profile: def_profile.clone() },
-        }
-        assert !mo.auto_investigate
-        assert !mo.allow_media_evidence
+        assert resolve_incident_ai_effective(mut rt, inc_off.clone(), .None) is .None
 
         // Context prompt includes drill guardrail and hides media path unless allowed.
         let eff_no_media = triage.core.EffectiveAiConfig {
@@ -3032,7 +3041,8 @@ test "ai_orchestrator Wave 7 hardening: credential gen, idempotency lock, sessio
         // 3. Atomic idempotency reservation rejects concurrent duplicates with 409 InFlight (Finding #6),
         //    and ai_abort_prepared_work releases slot, incident lock, and reservation (Findings #7 & #8).
         let _ = aio_t_seed_profile(mut rt, "prof-w7", true, .ApprovalRequired, false)?
-        let _ = aio_t_save_incident(mut rt, "inc-w7", false, .New, now_ms, .None, .None, .None)?
+        aio_t_seed_path(mut rt, "path-w7", triage.core.EscalationAiConfig { enabled: true, auto_investigate: false, ..triage.core.EscalationAiConfig {} })?
+        let _ = aio_t_save_incident(mut rt, "inc-w7", false, .New, now_ms, .None, .None, .Some("path-w7"))?
         let prep1 = ai_prepare_operation(
             mut rt,
             admin.clone(),

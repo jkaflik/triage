@@ -17,34 +17,32 @@ import {
 import { Field, FieldDescription, FieldLabel } from "@/components/ui/field";
 import { Spinner } from "@/components/ui/spinner";
 import { Textarea } from "@/components/ui/textarea";
+import { useI18n, type TranslationKey } from "@/lib/i18n";
 import { useAiConfigDraft, useAiProfiles } from "@/lib/queries";
 import type { AiConfigDraftResult } from "@/lib/types";
 
 export type AiConfigDraftKind = "routing_rule" | "escalation_path" | "message_template";
 
-const KIND_META: Record<
-  AiConfigDraftKind,
-  { title: string; description: string; placeholder: string }
-> = {
+const KIND_KEYS = {
   routing_rule: {
-    title: "Draft routing rule",
-    description: "Describe when alerts should match and which escalation path to trigger.",
-    placeholder:
-      "Example: Route high or critical Prometheus alerts for database hosts to the primary on-call path with a 2-minute grace window.",
+    title: "ai.draft.routingRule.title",
+    description: "ai.draft.routingRule.description",
+    placeholder: "ai.draft.routingRule.placeholder",
   },
   escalation_path: {
-    title: "Draft escalation path",
-    description: "Describe the notification steps, timing, channels, and optional AI triage behavior.",
-    placeholder:
-      "Example: Push immediately to primary on-call, critical alert after 5 minutes, hardware SMS after 10 minutes repeating every 15 minutes.",
+    title: "ai.draft.escalationPath.title",
+    description: "ai.draft.escalationPath.description",
+    placeholder: "ai.draft.escalationPath.placeholder",
   },
   message_template: {
-    title: "Draft message template",
-    description: "Describe the alert notification tone, length, and incident details to include.",
-    placeholder:
-      "Example: Concise SMS alert under 160 characters containing severity, title, host attribute, and incident ID.",
+    title: "ai.draft.messageTemplate.title",
+    description: "ai.draft.messageTemplate.description",
+    placeholder: "ai.draft.messageTemplate.placeholder",
   },
-};
+} as const satisfies Record<
+  AiConfigDraftKind,
+  { title: TranslationKey; description: TranslationKey; placeholder: TranslationKey }
+>;
 
 function formatDraftJson(raw: string): string {
   try {
@@ -58,7 +56,7 @@ export function AiConfigDraftDialog({
   kind,
   aiProfileId,
   onApplyJson,
-  label = "Draft with AI",
+  label,
   variant = "outline",
   size = "sm",
   disabled,
@@ -71,6 +69,7 @@ export function AiConfigDraftDialog({
   size?: ComponentProps<typeof Button>["size"];
   disabled?: boolean;
 }) {
+  const { t } = useI18n();
   const [open, setOpen] = useState(false);
   const [prompt, setPrompt] = useState("");
   const [selectedProfileId, setSelectedProfileId] = useState(aiProfileId ?? "");
@@ -79,7 +78,7 @@ export function AiConfigDraftDialog({
   const profilesQuery = useAiProfiles();
   const enabledProfiles = (profilesQuery.data ?? []).filter((p) => p.enabled);
   const draftMutation = useAiConfigDraft();
-  const meta = KIND_META[kind];
+  const meta = KIND_KEYS[kind];
 
   const handleOpenChange = (nextOpen: boolean) => {
     setOpen(nextOpen);
@@ -113,29 +112,29 @@ export function AiConfigDraftDialog({
       <DialogTrigger asChild>
         <Button type="button" variant={variant} size={size} disabled={disabled}>
           <SparklesIcon data-icon="inline-start" />
-          {label}
+          {label ?? t("ai.draft.triggerLabel")}
         </Button>
       </DialogTrigger>
       <DialogContent className="flex max-h-[85vh] flex-col gap-0 p-0 sm:max-w-2xl">
         <DialogHeader className="border-b px-6 py-4">
           <DialogTitle className="flex items-center gap-2 text-base">
             <SparklesIcon className="size-4 text-ring" aria-hidden="true" />
-            {meta.title}
+            {t(meta.title)}
           </DialogTitle>
-          <DialogDescription>{meta.description}</DialogDescription>
+          <DialogDescription>{t(meta.description)}</DialogDescription>
         </DialogHeader>
 
         <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto px-6 py-5">
           {enabledProfiles.length > 1 && (
             <Field>
-              <FieldLabel htmlFor={`ai-draft-profile-${kind}`}>OpenCode profile</FieldLabel>
+              <FieldLabel htmlFor={`ai-draft-profile-${kind}`}>{t("ai.draft.profileLabel")}</FieldLabel>
               <Picker
                 id={`ai-draft-profile-${kind}`}
                 value={selectedProfileId}
-                none="Default profile"
+                none={t("ai.draft.defaultProfile")}
                 options={enabledProfiles.map((p) => ({
                   value: p.id,
-                  label: p.is_default ? `${p.name} (Default)` : p.name,
+                  label: p.is_default ? t("ai.draft.defaultSuffix", { name: p.name }) : p.name,
                 }))}
                 onChange={setSelectedProfileId}
               />
@@ -143,24 +142,22 @@ export function AiConfigDraftDialog({
           )}
 
           <Field>
-            <FieldLabel htmlFor={`ai-draft-prompt-${kind}`}>What should be drafted?</FieldLabel>
+            <FieldLabel htmlFor={`ai-draft-prompt-${kind}`}>{t("ai.draft.promptLabel")}</FieldLabel>
             <Textarea
               id={`ai-draft-prompt-${kind}`}
               rows={4}
               value={prompt}
-              placeholder={meta.placeholder}
+              placeholder={t(meta.placeholder)}
               onChange={(e) => setPrompt(e.target.value)}
               className="bg-card"
             />
-            <FieldDescription>
-              Drafts are validated against the server schema before you apply or copy them.
-            </FieldDescription>
+            <FieldDescription>{t("ai.draft.promptDesc")}</FieldDescription>
           </Field>
 
           {draftMutation.error && (
             <Alert variant="destructive">
               <AlertCircleIcon aria-hidden="true" />
-              <AlertTitle>Could not generate draft</AlertTitle>
+              <AlertTitle>{t("ai.draft.errorTitle")}</AlertTitle>
               <AlertDescription>{draftMutation.error.message}</AlertDescription>
             </Alert>
           )}
@@ -174,9 +171,9 @@ export function AiConfigDraftDialog({
                   ) : (
                     <AlertCircleIcon aria-hidden="true" />
                   )}
-                  {result.valid ? "Valid draft" : "Validation errors"}
+                  {result.valid ? t("ai.draft.validBadge") : t("ai.draft.invalidBadge")}
                 </Badge>
-                <CopyButton text={formattedJson} label="Copy JSON draft" />
+                <CopyButton text={formattedJson} label={t("ai.draft.copyJson")} />
               </div>
 
               {result.explanation && (
@@ -186,7 +183,7 @@ export function AiConfigDraftDialog({
               {result.validation_errors.length > 0 && (
                 <Alert variant="destructive" className="bg-background">
                   <AlertCircleIcon aria-hidden="true" />
-                  <AlertTitle>Schema validation issues</AlertTitle>
+                  <AlertTitle>{t("ai.draft.schemaIssuesTitle")}</AlertTitle>
                   <AlertDescription>
                     <ul className="list-disc space-y-1 pl-4">
                       {result.validation_errors.map((err, i) => (
@@ -206,7 +203,7 @@ export function AiConfigDraftDialog({
 
         <DialogFooter className="border-t px-6 py-4">
           <Button type="button" variant="outline" onClick={() => setOpen(false)}>
-            Close
+            {t("common.close")}
           </Button>
           <Button
             type="button"
@@ -215,7 +212,7 @@ export function AiConfigDraftDialog({
             onClick={generate}
           >
             {draftMutation.isPending && <Spinner data-icon="inline-start" />}
-            {result ? "Regenerate" : "Generate draft"}
+            {result ? t("ai.draft.regenerate") : t("ai.draft.generate")}
           </Button>
           {result && onApplyJson && (
             <Button
@@ -226,7 +223,7 @@ export function AiConfigDraftDialog({
                 setOpen(false);
               }}
             >
-              Apply draft
+              {t("ai.draft.apply")}
             </Button>
           )}
         </DialogFooter>

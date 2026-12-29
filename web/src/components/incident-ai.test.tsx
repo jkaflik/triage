@@ -358,7 +358,7 @@ describe("IncidentAiBrief", () => {
     mocks.useAnalyzeIncidentSnapshot.mockReturnValue(
       mutation(mutate.analyze, { error: new Error("Snapshot analysis requires AI media opt-in.") }),
     );
-    mockBriefQuery(makeBriefView());
+    mockBriefQuery(makeBriefView({ allow_media_evidence: true }));
     const incident = makeIncident({
       evidence_refs: [
         {
@@ -375,6 +375,27 @@ describe("IncidentAiBrief", () => {
     expect(mutate.analyze).toHaveBeenCalledTimes(1);
     expect(container.querySelector("[role='alert']")?.textContent).toContain("Snapshot analysis requires AI media opt-in.");
   });
+
+  it.each([undefined, false])(
+    "hides Snapshot Analysis when allow_media_evidence is %s and no snapshot artifact exists",
+    (allowMediaEvidence) => {
+      mockBriefQuery(
+        makeBriefView(allowMediaEvidence === undefined ? {} : { allow_media_evidence: allowMediaEvidence }),
+      );
+      const incident = makeIncident({
+        evidence_refs: [
+          {
+            kind: "camera_snapshot",
+            id: "evt-1",
+            label: "Front gate snapshot",
+            local_path: "/sources/frigate/events/evt-1/snapshot.jpg",
+          },
+        ],
+      });
+      render(<IncidentAiBrief incident={incident} />);
+      expect(screen.queryByRole("heading", { name: "Snapshot Analysis" })).toBeNull();
+    },
+  );
 
   it("hides Snapshot Analysis without snapshot evidence or an artifact", () => {
     mockBriefQuery(makeBriefView());
@@ -561,6 +582,204 @@ describe("IncidentAiCopilot", () => {
       });
     });
     expect(screen.getByText("Checking logs...")).toBeTruthy();
+  });
+
+  it("renders messages in chronological ascending order when server returns them newest-first", () => {
+    const messages = [
+      { id: "m-new", role: "assistant", text: "Newer reply", created_at_ms: 2000 },
+      { id: "m-old", role: "user", text: "Older question", created_at_ms: 1000 },
+    ];
+    mockSessionQuery(makeSessionView({ messages }));
+    const { container } = render(<IncidentAiCopilot incident={makeIncident()} />);
+
+    const renderedIds = Array.from(container.querySelectorAll("[data-ai-message]")).map((el) =>
+      el.getAttribute("data-ai-message"),
+    );
+    expect(renderedIds).toEqual(["m-old", "m-new"]);
+  });
+
+  it("omits empty or idle assistant messages instead of rendering lonely ellipsis bubbles", () => {
+    const messages = [
+      { id: "m-user", role: "user", text: "Any updates?", created_at_ms: 1000 },
+      { id: "m-empty", role: "assistant", text: "", created_at_ms: 1500 },
+      { id: "m-blank-parts", role: "assistant", text: "   ", parts: [{ kind: "text", text: "  " }], created_at_ms: 1600 },
+    ];
+    mockSessionQuery(makeSessionView({ session: makeSession({ status: "Idle" }), messages }));
+    const { container } = render(<IncidentAiCopilot incident={makeIncident()} />);
+
+    const transcript = container.querySelector("[data-ai-transcript]");
+    const renderedIds = Array.from(container.querySelectorAll("[data-ai-message]")).map((el) =>
+      el.getAttribute("data-ai-message"),
+    );
+    expect(renderedIds).toEqual(["m-user"]);
+    expect(transcript?.textContent).not.toContain("…");
+  });
+
+  it("strips the # Incident Context wrapper from user prompts", () => {
+    const wrapped = "# Incident Context\n- Title: Disk almost full\n- Severity: Warning\n\n## Task\nWhen did this happen?";
+    const messages = [{ id: "m-ctx", role: "user", text: wrapped, created_at_ms: 1000 }];
+    mockSessionQuery(makeSessionView({ messages }));
+    const { container } = render(<IncidentAiCopilot incident={makeIncident()} />);
+
+    const bubble = container.querySelector('[data-ai-message="m-ctx"]')?.textContent ?? "";
+    expect(bubble).toContain("When did this happen?");
+    expect(bubble).not.toContain("# Incident Context");
+    expect(bubble).not.toContain("## Task");
+  });
+
+  it("renders structured reasoning, expandable tool details, and final text parts", () => {
+    const messages = [
+      {
+        id: "m-parts",
+        role: "assistant",
+        text: "",
+        created_at_ms: 1000,
+        parts: [
+          { kind: "reasoning", text: "Checking timeline..." },
+          {
+            kind: "tool",
+            id: "t1",
+            tool_name: "incidents_get",
+            tool_status: "completed",
+            tool_input: '{"id":"inc-1"}',
+            tool_output: "ok",
+          },
+          { kind: "text", text: "Final answer" },
+        ],
+      },
+    ];
+    mockSessionQuery(makeSessionView({ messages }));
+    const { container } = render(<IncidentAiCopilot incident={makeIncident()} />);
+
+    const reasoningToggle = screen.getByRole("button", { name: /Thinking/ });
+    expect(reasoningToggle.getAttribute("aria-expanded")).toBe("false");
+    expect(screen.queryByText("Checking timeline...")).toBeNull();
+
+    fireEvent.click(reasoningToggle);
+    expect(reasoningToggle.getAttribute("aria-expanded")).toBe("true");
+    expect(reasoningToggle.textContent).toContain("Hide reasoning");
+    expect(screen.getByText("Checking timeline...")).toBeTruthy();
+
+    const toolCard = container.querySelector('[data-ai-part="tool"]');
+    expect(toolCard?.getAttribute("data-tool-status")).toBe("completed");
+    expect(screen.getByText("incidents_get")).toBeTruthy();
+    expect(screen.getByText("Completed")).toBeTruthy();
+    expect(screen.queryByText('{"id":"inc-1"}')).toBeNull();
+
+    const detailsToggle = screen.getByRole("button", { name: "Show details" });
+    expect(detailsToggle.getAttribute("aria-expanded")).toBe("false");
+    fireEvent.click(detailsToggle);
+    expect(detailsToggle.getAttribute("aria-expanded")).toBe("true");
+    expect(screen.getByRole("button", { name: "Hide details" })).toBeTruthy();
+    expect(screen.getByText("Input")).toBeTruthy();
+    expect(screen.getByText('{"id":"inc-1"}')).toBeTruthy();
+    expect(screen.getByText("Output")).toBeTruthy();
+    expect(screen.getByText("ok")).toBeTruthy();
+
+    expect(screen.getByText("Final answer")).toBeTruthy();
+  });
+
+  it("streams live reasoning and tool lifecycle deltas over SSE", () => {
+    mockSessionQuery(
+      makeSessionView({
+        session: makeSession({ status: "Running", session_generation: 3 }),
+        messages: [{ id: "m1", role: "user", text: "Check the incident", created_at_ms: T0 }],
+      }),
+    );
+    const { container } = render(<IncidentAiCopilot incident={makeIncident()} />);
+    expect(deltaListener).toBeTypeOf("function");
+
+    act(() => {
+      deltaListener?.({
+        incident_id: "inc_1",
+        session_id: "oc-1",
+        session_generation: 3,
+        message_id: "m-stream",
+        role: "assistant",
+        part_kind: "reasoning",
+        part_id: "r1",
+        delta: "Inspecting ",
+        created_at_ms: T0 + 1,
+      });
+      deltaListener?.({
+        incident_id: "inc_1",
+        session_id: "oc-1",
+        session_generation: 3,
+        message_id: "m-stream",
+        role: "assistant",
+        part_kind: "reasoning",
+        part_id: "r1",
+        delta: "alerts...",
+        created_at_ms: T0 + 1,
+      });
+    });
+
+    const reasoningButton = screen.getByRole("button", { name: /Thinking/ });
+    expect(reasoningButton.textContent).toContain("Thinking…");
+    fireEvent.click(reasoningButton);
+    expect(screen.getByText("Inspecting alerts...")).toBeTruthy();
+
+    act(() => {
+      deltaListener?.({
+        incident_id: "inc_1",
+        session_id: "oc-1",
+        session_generation: 3,
+        message_id: "m-stream",
+        role: "assistant",
+        part_kind: "tool",
+        part_id: "t-live",
+        tool_name: "incidents_get",
+        tool_status: "streaming",
+        created_at_ms: T0 + 2,
+      });
+    });
+
+    let toolCard = container.querySelector('[data-ai-part="tool"]');
+    expect(toolCard?.getAttribute("data-tool-status")).toBe("streaming");
+    expect(toolCard?.textContent).toContain("incidents_get");
+    expect(toolCard?.textContent).toContain("Streaming");
+
+    act(() => {
+      deltaListener?.({
+        incident_id: "inc_1",
+        session_id: "oc-1",
+        session_generation: 3,
+        message_id: "m-stream",
+        role: "assistant",
+        part_kind: "tool",
+        part_id: "t-live",
+        tool_status: "running",
+        tool_input: '{"id":"inc_1"}',
+        created_at_ms: T0 + 2,
+      });
+    });
+
+    toolCard = container.querySelector('[data-ai-part="tool"]');
+    expect(toolCard?.getAttribute("data-tool-status")).toBe("running");
+    expect(toolCard?.textContent).toContain("Running");
+
+    act(() => {
+      deltaListener?.({
+        incident_id: "inc_1",
+        session_id: "oc-1",
+        session_generation: 3,
+        message_id: "m-stream",
+        role: "assistant",
+        part_kind: "tool",
+        part_id: "t-live",
+        tool_status: "completed",
+        tool_output: "done",
+        created_at_ms: T0 + 2,
+      });
+    });
+
+    toolCard = container.querySelector('[data-ai-part="tool"]');
+    expect(toolCard?.getAttribute("data-tool-status")).toBe("completed");
+    expect(toolCard?.textContent).toContain("Completed");
+
+    fireEvent.click(screen.getByRole("button", { name: "Show details" }));
+    expect(screen.getByText('{"id":"inc_1"}')).toBeTruthy();
+    expect(screen.getByText("done")).toBeTruthy();
   });
 
   it("shows the drill-mode safety indicator for test incidents", () => {

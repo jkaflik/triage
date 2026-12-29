@@ -39,8 +39,30 @@ pub struct AiProfileView {
     pub allow_media_evidence: bool = false,
     pub permission_policy: triage.core.AiPermissionPolicy = .ReadOnly,
     pub timeout_ms: u64 = 30_000u64,
+    pub mcp_configured: bool = false,
+    pub mcp_key_prefix: str = "",
+    pub mcp_server_name: str = "",
+    pub triage_mcp_url: str = "",
     pub created_at_ms: i64 = 0,
     pub updated_at_ms: i64 = 0,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AiProfileMcpSetupInput {
+    pub id: str = "",
+    pub triage_mcp_url: str = "",
+    pub server_name: str = "triage",
+    pub force_recreate: bool = false,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AiProfileMcpSetupResult {
+    pub status: str = "configured",
+    pub server_name: str = "triage",
+    pub connected: bool = false,
+    pub key_prefix: str = "",
+    pub triage_mcp_url: str = "",
+    pub message: str = "",
 }
 
 @derive(Eq, Show, std.Json)
@@ -226,6 +248,7 @@ pub struct AiOAuthCallbackExecution {
 pub struct IncidentAiBriefView {
     pub enabled: bool = false,
     pub auto_investigate: bool = false,
+    pub allow_media_evidence: bool = false,
     pub profile_id: str = "",
     pub brief: Option<triage.core.AiArtifact> = .None,
     pub snapshot_analysis: Option<triage.core.AiArtifact> = .None,
@@ -1252,7 +1275,11 @@ priv fn aio_resolve_profile_auth_pure(
 // Profile sanitization, validation & OAuth lifecycle
 // ---------------------------------------------------------------------------
 
-pub fn sanitize_ai_profile(p: triage.core.AiProfile, has_oauth_token: bool) -> AiProfileView {
+pub fn sanitize_ai_profile(
+    p: triage.core.AiProfile,
+    has_oauth_token: bool,
+    mcp_key: Option<triage.core.AiProfileMcpKey> = .None,
+) -> AiProfileView {
     let auth_configured = match p.auth_mode {
         .None => true,
         .Basic | .Bearer => !p.auth_secret.trim().is_empty(),
@@ -1260,6 +1287,10 @@ pub fn sanitize_ai_profile(p: triage.core.AiProfile, has_oauth_token: bool) -> A
         .OAuth2AuthCode => has_oauth_token,
     }
     let is_oauth_mode = p.auth_mode == .OAuth2ClientCredentials || p.auth_mode == .OAuth2AuthCode
+    let (mcp_configured, mcp_key_prefix, mcp_server_name, triage_mcp_url) = match mcp_key {
+        .Some(k) => (true, k.key_prefix.clone(), k.mcp_server_name.clone(), k.triage_mcp_url.clone()),
+        .None => (false, "", "", ""),
+    }
     AiProfileView {
         id: p.id.clone(),
         name: p.name.clone(),
@@ -1287,6 +1318,10 @@ pub fn sanitize_ai_profile(p: triage.core.AiProfile, has_oauth_token: bool) -> A
         allow_media_evidence: p.allow_media_evidence,
         permission_policy: p.permission_policy,
         timeout_ms: p.timeout_ms,
+        mcp_configured,
+        mcp_key_prefix,
+        mcp_server_name,
+        triage_mcp_url,
         created_at_ms: p.created_at_ms,
         updated_at_ms: p.updated_at_ms,
     }
@@ -2110,71 +2145,26 @@ pub fn resolve_incident_ai_for_manual(
         .Some(cfg) => cfg.enabled,
         .None => false,
     }
-    if path_enabled {
-        let .Some(cfg) = path_ai.clone() else {
-            return .None
-        }
-        let patched = aio_apply_profile_override(cfg.clone(), profile_override.clone())
-        if triage.core.resolve_effective_ai_config(.Some(patched), profiles) is .Some(eff_override) {
-            return .Some(eff_override)
-        }
-        let has_override = match profile_override.clone() {
-            .Some(raw) => !raw.trim().is_empty(),
-            .None => false,
-        }
-        if has_override {
-            if triage.core.resolve_effective_ai_config(.Some(cfg), profiles) is .Some(eff_path) {
-                return .Some(eff_path)
-            }
-        }
+    if !path_enabled {
         return .None
     }
-
-    let .Some(profile) = aio_select_profile(profiles, profile_override) else {
+    let .Some(cfg) = path_ai.clone() else {
         return .None
     }
-    let permission_policy: triage.core.AiPermissionPolicy = match path_ai.clone() {
-        .Some(cfg) => match cfg.permission_policy_override {
-            .Some(p) => p,
-            .None => profile.permission_policy,
-        },
-        .None => profile.permission_policy,
+    let patched = aio_apply_profile_override(cfg.clone(), profile_override.clone())
+    if triage.core.resolve_effective_ai_config(.Some(patched), profiles) is .Some(eff_override) {
+        return .Some(eff_override)
     }
-    let agent = match path_ai.clone() {
-        .Some(cfg) => {
-            let v = cfg.agent_override.trim()
-            if v.is_empty() {
-                profile.default_agent.clone()
-            } else {
-                v.clone()
-            }
-        },
-        .None => profile.default_agent.clone(),
+    let has_override = match profile_override.clone() {
+        .Some(raw) => !raw.trim().is_empty(),
+        .None => false,
     }
-    let model = match path_ai.clone() {
-        .Some(cfg) => {
-            let v = cfg.model_override.trim()
-            if v.is_empty() {
-                profile.default_model.clone()
-            } else {
-                v.clone()
-            }
-        },
-        .None => profile.default_model.clone(),
+    if has_override {
+        if triage.core.resolve_effective_ai_config(.Some(cfg), profiles) is .Some(eff_path) {
+            return .Some(eff_path)
+        }
     }
-    let prompt_instructions = match path_ai {
-        .Some(cfg) => cfg.prompt_instructions.clone(),
-        .None => "",
-    }
-    .Some(triage.core.EffectiveAiConfig {
-        profile,
-        auto_investigate: false,
-        agent,
-        model,
-        permission_policy,
-        allow_media_evidence: false,
-        prompt_instructions,
-    })
+    .None
 }
 
 pub fn resolve_incident_ai_for_auto(
@@ -2288,6 +2278,41 @@ pub fn build_incident_context_prompt(
     out
 }
 
+/// Builds per-session instructions stored via OpenCode V2 `PUT /api/experimental/session/{id}/instructions/entries/triage-incident`
+/// so the operator's chat message stays clean instead of embedding a wall of context text.
+/// When the Triage MCP server is configured on the profile, emits a compact pointer to the incident
+/// and tells the assistant to fetch details via Triage MCP tools; otherwise embeds the full context.
+pub fn build_incident_session_instruction(
+    inc: triage.core.Incident,
+    timeline: [triage.core.IncidentEvent],
+    eff: triage.core.EffectiveAiConfig,
+    mcp_configured: bool,
+) -> str {
+    if !mcp_configured {
+        return build_incident_context_prompt(inc, timeline, eff, "")
+    }
+    let out = ""
+    if inc.is_test {
+        out.push("[TEST INCIDENT / DRILL — DO NOT MODIFY REAL INFRASTRUCTURE OR TRIGGER EXTERNAL ACTIONS]\n\n")
+    }
+    out.push("# Active Triage Incident\n")
+    out.push("- Incident ID: ${inc.id}\n")
+    out.push("- Title: ${inc.title}\n")
+    out.push("- Severity: ${inc.severity.as_str()}\n")
+    out.push("- Status: ${inc.status.as_str()}\n")
+    out.push("- Source: ${inc.source_type}\n")
+    out.push("- Created at (epoch ms): ${inc.created_at_ms}\n")
+    if !eff.allow_media_evidence {
+        out.push("- Media Policy: Media evidence analysis is disabled; do not request, fetch, or include raw camera media.\n")
+    }
+    out.push("\nUse the connected Triage MCP server tools (e.g. `incidents_get`, `incidents_timeline`, `incidents_list`) with incident_id `${inc.id}` whenever you need full attributes, timeline events, routing rules, or related incidents.\n")
+    if !eff.prompt_instructions.trim().is_empty() {
+        out.push("\n## Runbook / Operator Instructions\n")
+        out.push("${eff.prompt_instructions.trim()}\n")
+    }
+    out
+}
+
 // ---------------------------------------------------------------------------
 // Session & OpenCode invocation helpers
 // ---------------------------------------------------------------------------
@@ -2322,6 +2347,8 @@ pub struct AutoBriefJob {
     pub security_fingerprint: str = "",
     pub running_artifact_id: str = "",
     pub prompt_text: str = "",
+    pub raw_user_prompt: str = "",
+    pub session_instruction: str = "",
     pub attachments: Vec<OpenCodeAttachment> = [],
     pub is_automated: bool = true,
     pub now_ms: i64 = 0,
@@ -3345,10 +3372,28 @@ pub fn ai_get_incident_brief_view(
     incident_id: str,
 ) -> IncidentAiBriefView needs { std.sys.Fs } fails { AiOrchestratorError } {
     let inc = aio_load_incident(mut rt.store, incident_id)?
-    let eff_opt = resolve_incident_ai_effective(mut rt, inc, .None)
-    let (enabled, auto_investigate, profile_id) = match eff_opt {
-        .Some(eff) => (true, eff.auto_investigate, eff.profile.id.clone()),
-        .None => (false, false, ""),
+    let path_ai = aio_load_path_ai(mut rt.store, inc.clone())
+    let path_enabled = match path_ai.clone() {
+        .Some(cfg) => cfg.enabled,
+        .None => false,
+    }
+    let eff_opt: Option<triage.core.EffectiveAiConfig> = if path_enabled {
+        resolve_incident_ai_effective(mut rt, inc.clone(), .None)
+    } else {
+        .None
+    }
+    let path_override_ok = match path_ai {
+        .Some(cfg) => cfg.enabled && cfg.allow_media_evidence_override == .Some(true),
+        .None => false,
+    }
+    let (enabled, auto_investigate, allow_media_evidence, profile_id) = match eff_opt {
+        .Some(eff) => (
+            true,
+            eff.auto_investigate,
+            path_override_ok && eff.profile.allow_media_evidence && eff.allow_media_evidence,
+            eff.profile.id.clone(),
+        ),
+        .None => (false, false, false, ""),
     }
     let brief = aio_try_latest_artifact(mut rt.store, incident_id.clone(), .Brief)
     let snapshot_analysis = aio_try_latest_artifact(mut rt.store, incident_id.clone(), .SnapshotAnalysis)
@@ -3356,6 +3401,7 @@ pub fn ai_get_incident_brief_view(
     IncidentAiBriefView {
         enabled,
         auto_investigate,
+        allow_media_evidence,
         profile_id,
         brief,
         snapshot_analysis,
@@ -3545,9 +3591,18 @@ pub fn ai_get_incident_session_view(
     now_ms: i64,
 ) -> IncidentAiSessionView needs { std.sys.Fs, http.Client } fails { AiOrchestratorError } {
     let inc = aio_load_incident(mut rt.store, incident_id.clone())?
-    let eff_opt = resolve_incident_ai_effective(mut rt, inc.clone(), .None)
+    let path_ai = aio_load_path_ai(mut rt.store, inc.clone())
+    let path_enabled = match path_ai {
+        .Some(cfg) => cfg.enabled,
+        .None => false,
+    }
+    let eff_opt: Option<triage.core.EffectiveAiConfig> = if path_enabled {
+        resolve_incident_ai_effective(mut rt, inc.clone(), .None)
+    } else {
+        .None
+    }
     let session_opt = aio_try_load_session(mut rt.store, incident_id.clone())
-    let enabled = eff_opt.is_some() || session_opt.is_some()
+    let enabled = eff_opt.is_some()
     let permission_policy = match session_opt.clone() {
         .Some(session) => aio_session_permission_policy(mut rt, inc.clone(), session).unwrap_or(.ReadOnly),
         .None => match eff_opt.clone() {
@@ -3565,7 +3620,7 @@ pub fn ai_get_incident_session_view(
 
     let pending_approvals: Vec<triage.core.AiPendingApproval> = []
     let messages: Vec<OpenCodeMessage> = []
-    let session_active = match session_opt.clone() {
+    let session_active = enabled && match session_opt.clone() {
         .Some(session) => session.status != .Closed && !session.opencode_session_id.trim().is_empty(),
         .None => false,
     }
@@ -4615,25 +4670,29 @@ pub fn ai_correlate_active_incidents(
     let acked_incidents = try { rt.store.list_incidents(.Some("acked"), false, 100u64)? } catch {
         triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => fail .Message("failed to load active incidents"),
     }
+    let profiles = aio_list_profiles(mut rt.store)
+    let .Some(profile) = aio_select_profile(profiles, .None) else {
+        fail .Message("no enabled AI profile available")
+    }
     let incidents: Vec<triage.core.Incident> = []
     for inc in new_incidents {
-        incidents.push(inc.clone())
+        if resolve_incident_ai_effective(mut rt, inc.clone(), .None) is .Some(eff) && eff.profile.id == profile.id {
+            incidents.push(inc.clone())
+        }
     }
     for inc in acked_incidents {
-        incidents.push(inc.clone())
+        if resolve_incident_ai_effective(mut rt, inc.clone(), .None) is .Some(eff) && eff.profile.id == profile.id {
+            incidents.push(inc.clone())
+        }
     }
     let count = incidents.len()
     if count == 0u64 {
         return AiCorrelateResult {
-            summary_markdown: "No active incidents to correlate.",
+            summary_markdown: "No AI-enabled active incidents to correlate.",
             groups: [],
             tuning_suggestions: [],
             analyzed_incident_count: 0u64,
         }
-    }
-    let profiles = aio_list_profiles(mut rt.store)
-    let .Some(profile) = aio_select_profile(profiles, .None) else {
-        fail .Message("no enabled AI profile available")
     }
     let cfg = resolve_profile_client_config(mut rt, profile.clone(), now_ms)?
     let incidents_text = ""
@@ -5129,6 +5188,26 @@ pub struct AiProfilePairWork {
 }
 
 @derive(Eq, Show)
+pub struct AiProfileMcpSetupWork {
+    pub auth: AiProfileAuthPrep,
+    pub server_name: str = "triage",
+    pub triage_mcp_url: str = "",
+    pub force_recreate: bool = false,
+    pub prev_key: Option<triage.core.AiProfileMcpKey> = .None,
+    pub origin_raft_term: u64 = 0u64,
+    pub origin_raft_epoch: u64 = 0u64,
+}
+
+@derive(Eq, Show)
+pub struct AiProfileMcpSetupExecution {
+    pub auth_res: AiAuthResolution,
+    pub result: AiProfileMcpSetupResult = AiProfileMcpSetupResult {},
+    pub generated_key: Option<triage.core.AiProfileMcpKey> = .None,
+    pub key_saved: bool = false,
+    pub error: str = "",
+}
+
+@derive(Eq, Show)
 pub struct AiProfilePairExecution {
     pub token: str = "",
     pub error: str = "",
@@ -5260,6 +5339,7 @@ pub enum AiWork {
     ProfileAgents { auth: AiProfileAuthPrep },
     ProfileModels { auth: AiProfileAuthPrep },
     ProfilePair { work: AiProfilePairWork },
+    ProfileMcpSetup { work: AiProfileMcpSetupWork },
     ProfileOAuthStart { work: AiOAuthStartWork },
     ApprovalsList { ctx: AiApprovalSyncContext },
     SessionGet { work: AiSessionViewWork },
@@ -5281,6 +5361,7 @@ pub enum AiWorkExecution {
     ProfileAgentsDispatch { exec: AiProfileAgentsExecution },
     ProfileModelsDispatch { exec: AiProfileModelsExecution },
     ProfilePairDispatch { exec: AiProfilePairExecution },
+    ProfileMcpSetupDispatch { exec: AiProfileMcpSetupExecution },
     OAuthStartDispatch { exec: AiOAuthStartExecution },
     ApprovalsSyncDispatch { remote: AiApprovalsRemote },
     SessionGetDispatch {
@@ -5380,6 +5461,7 @@ pub fn aio_operation_uses_worker_slot(operation_id: str) -> bool {
         | "ai_profiles_agents_list"
         | "ai_profiles_models_list"
         | "ai_profiles_pair"
+        | "ai_profiles_mcp_setup"
         | "ai_profiles_oauth_start"
         | "incidents_ai_snapshot_analyze" => true,
         _ => false,
@@ -5938,6 +6020,9 @@ priv fn aio_approval_sync_context(
     let .Some(inc) = aio_try_load_incident(mut rt.store, incident_id.clone()) else {
         return .None
     }
+    if resolve_incident_ai_effective(mut rt, inc.clone(), .None) is .None {
+        return .None
+    }
     let .Some(policy) = aio_session_permission_policy(mut rt, inc, session.clone()) else {
         return .None
     }
@@ -6194,13 +6279,28 @@ priv fn aio_prep_prompt(
         .None => false,
     }
     let first_turn = !reusable
-    let prompt_text = if first_turn {
+    let mcp_configured = match (try { rt.store.get_ai_profile_mcp_key(adj_eff.profile.id.clone())? } catch {
+        triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => .None,
+    }) {
+        .Some(_) => true,
+        .None => false,
+    }
+    let session_instruction = if first_turn {
         let timeline = aio_list_timeline(mut rt.store, inc.id.clone())
-        build_incident_context_prompt(inc.clone(), timeline, adj_eff.clone(), clean_prompt.clone())
-    } else if inc.is_test {
+        build_incident_session_instruction(inc.clone(), timeline, adj_eff.clone(), mcp_configured)
+    } else {
+        ""
+    }
+    let raw_user_prompt = if inc.is_test {
         "[TEST INCIDENT / DRILL — DO NOT MODIFY REAL INFRASTRUCTURE OR TRIGGER EXTERNAL ACTIONS]\n\n${clean_prompt}"
     } else {
         clean_prompt.clone()
+    }
+    let prompt_text = if first_turn {
+        let timeline = aio_list_timeline(mut rt.store, inc.id.clone())
+        build_incident_context_prompt(inc.clone(), timeline, adj_eff.clone(), clean_prompt.clone())
+    } else {
+        raw_user_prompt.clone()
     }
     let (cached, tok_err) = aio_load_cached_token(mut rt.store, adj_eff.profile.clone())
     if !tok_err.is_empty() {
@@ -6275,6 +6375,8 @@ priv fn aio_prep_prompt(
         security_fingerprint: expected_fp,
         running_artifact_id: "",
         prompt_text,
+        raw_user_prompt,
+        session_instruction,
         attachments: [],
         is_automated: false,
         now_ms,
@@ -6504,25 +6606,29 @@ priv fn aio_prep_correlate(
     } catch {
         triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => return aio_imm(ai_err_to_op(.Message("failed to load active incidents")), ""),
     }
+    let profiles = aio_list_profiles(mut rt.store)
+    let .Some(profile) = aio_select_profile(profiles, .None) else {
+        return aio_imm(ai_err_to_op(.Message("no enabled AI profile available")), "")
+    }
     let incidents: Vec<triage.core.Incident> = []
     for inc in new_incidents {
-        incidents.push(inc.clone())
+        if resolve_incident_ai_effective(mut rt, inc.clone(), .None) is .Some(eff) && eff.profile.id == profile.id {
+            incidents.push(inc.clone())
+        }
     }
     for inc in acked_incidents {
-        incidents.push(inc.clone())
+        if resolve_incident_ai_effective(mut rt, inc.clone(), .None) is .Some(eff) && eff.profile.id == profile.id {
+            incidents.push(inc.clone())
+        }
     }
     let count = incidents.len()
     if count == 0u64 {
         return aio_imm(ok_json(200u16, AiCorrelateResult {
-            summary_markdown: "No active incidents to correlate.",
+            summary_markdown: "No AI-enabled active incidents to correlate.",
             groups: [],
             tuning_suggestions: [],
             analyzed_incident_count: 0u64,
         }), "")
-    }
-    let profiles = aio_list_profiles(mut rt.store)
-    let .Some(profile) = aio_select_profile(profiles, .None) else {
-        return aio_imm(ai_err_to_op(.Message("no enabled AI profile available")), "")
     }
     let (cached, tok_err) = aio_load_cached_token(mut rt.store, profile.clone())
     if !tok_err.is_empty() {
@@ -6585,6 +6691,186 @@ priv fn aio_prep_profile_test(
         now_ms,
     }
     aio_work(AiWork.ProfileTest { auth }, target_id)
+}
+
+priv fn aio_is_valid_mcp_server_name(name: str) -> bool {
+    let trimmed = name.trim()
+    let n = trimmed.len()
+    if n == 0u64 || n > 64u64 {
+        return false
+    }
+    let bytes = std.bytes.of_str(trimmed)
+    for i in 0..n {
+        let c = bytes[i]
+        let ok = (c >= 48u8 && c <= 57u8)
+            || (c >= 65u8 && c <= 90u8)
+            || (c >= 97u8 && c <= 122u8)
+            || c == 45u8
+            || c == 95u8
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn aio_url_origin(raw: str) -> str {
+    let s = raw.trim()
+    if s.is_empty() || s.contains("?") || s.contains("#") || s.contains("@") || s.contains(" ") {
+        return ""
+    }
+    let lower = ascii_lower(s.clone())
+    let scheme_end = if lower.starts_with("https://") {
+        8u64
+    } else if lower.starts_with("http://") {
+        7u64
+    } else {
+        return ""
+    }
+    let b = std.bytes.of_str(lower.clone())
+    let n = b.len()
+    let slash = n
+    let i = scheme_end
+    while i < n {
+        if b[i] == 47u8 {
+            slash = i
+            break
+        }
+        i = i + 1u64
+    }
+    if slash <= scheme_end {
+        return ""
+    }
+    lower[0u64..slash].clone()
+}
+
+priv fn aio_is_loopback_origin(origin: str) -> bool {
+    origin == "http://localhost"
+        || origin.starts_with("http://localhost:")
+        || origin == "https://localhost"
+        || origin.starts_with("https://localhost:")
+        || origin == "http://127.0.0.1"
+        || origin.starts_with("http://127.0.0.1:")
+        || origin == "https://127.0.0.1"
+        || origin.starts_with("https://127.0.0.1:")
+        || origin == "http://[::1]"
+        || origin.starts_with("http://[::1]:")
+        || origin == "https://[::1]"
+        || origin.starts_with("https://[::1]:")
+}
+
+priv fn aio_prep_profile_mcp_setup(
+    mut rt: Runtime,
+    params_json: str,
+    now_ms: i64,
+) -> AiPrepOutcome needs { std.sys.Fs } {
+    let input = try { std.json.decode<AiProfileMcpSetupInput>(params_json)? } catch {
+        std.json.Bad { .. } => return aio_imm(err_result(400u16, "invalid_input", "Invalid JSON for ai_profiles_mcp_setup"), ""),
+    }
+    let target_id = input.id.clone()
+    let profile = try { aio_load_profile(mut rt.store, input.id.clone())? } catch {
+        err => return aio_imm(ai_err_to_op(err), target_id),
+    }
+    if !profile.enabled {
+        return aio_imm(
+            err_result(409u16, "profile_disabled", "Cannot configure MCP on a disabled AI profile"),
+            target_id,
+        )
+    }
+    let lock_key = "mcp_setup:${profile.id}"
+    let in_flight: Option<(str, i64)> = try { .Some(rt.in_flight_ai_incidents.get(lock_key.clone())?) } catch { NotFound => .None }
+    if in_flight is .Some((wid, started_at)) && (rt.active_ai_work_ids.contains(wid) || now_ms - started_at < 60_000) {
+        return aio_imm(
+            err_result(409u16, "conflict", "MCP setup is already in progress for this AI profile"),
+            target_id,
+        )
+    }
+    let configured_public = if !rt.config.public_url.trim().is_empty() {
+        rt.config.public_url.trim().clone()
+    } else {
+        rt.config.public_base_url.trim().clone()
+    }
+    let raw_url = input.triage_mcp_url.trim().clone()
+    let mcp_url = if !raw_url.is_empty() {
+        raw_url
+    } else if !configured_public.is_empty() {
+        "${aio_trim_trailing_slash(configured_public.clone())}/mcp"
+    } else {
+        ""
+    }
+    if mcp_url.is_empty() {
+        return aio_imm(
+            err_result(400u16, "invalid_input", "triage_mcp_url is required (or configure TRIAGE_PUBLIC_URL on the server)"),
+            target_id,
+        )
+    }
+    if has_control_chars(mcp_url) || mcp_url.contains("?") || mcp_url.contains("#") || mcp_url.contains("@") || !is_valid_http_url(mcp_url, true) {
+        return aio_imm(
+            err_result(400u16, "invalid_input", "triage_mcp_url must be a valid URL without query strings, fragments, or userinfo"),
+            target_id,
+        )
+    }
+    let origin = aio_url_origin(mcp_url.clone())
+    if origin.is_empty() {
+        return aio_imm(
+            err_result(400u16, "invalid_input", "triage_mcp_url has an invalid origin"),
+            target_id,
+        )
+    }
+    let allowed_origin = aio_url_origin(configured_public)
+    if !allowed_origin.is_empty() {
+        if origin != allowed_origin {
+            return aio_imm(
+                err_result(400u16, "invalid_input", "triage_mcp_url origin must match the configured Triage public URL"),
+                target_id,
+            )
+        }
+    } else if !aio_is_loopback_origin(origin.clone()) {
+        return aio_imm(
+            err_result(400u16, "invalid_input", "TRIAGE_PUBLIC_URL must be configured before using a non-loopback triage_mcp_url"),
+            target_id,
+        )
+    }
+    if !origin.starts_with("https://") && !aio_is_loopback_origin(origin.clone()) {
+        return aio_imm(
+            err_result(400u16, "invalid_input", "triage_mcp_url must use https:// except for loopback development addresses"),
+            target_id,
+        )
+    }
+    let server_name = if !input.server_name.trim().is_empty() {
+        input.server_name.trim().clone()
+    } else {
+        "triage"
+    }
+    if !aio_is_valid_mcp_server_name(server_name.clone()) {
+        return aio_imm(
+            err_result(400u16, "invalid_input", "server_name must be 1-64 ASCII letters, digits, hyphens, or underscores"),
+            target_id,
+        )
+    }
+    let (cached, tok_err) = aio_load_cached_token(mut rt.store, profile.clone())
+    if !tok_err.is_empty() {
+        return aio_imm(ai_err_to_op(.Message(tok_err)), target_id)
+    }
+    let prev_key = try { rt.store.get_ai_profile_mcp_key(profile.id.clone())? } catch {
+        triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => .None,
+    }
+    let (origin_raft_term, origin_raft_epoch) = rt.raft_term_epoch()
+    let work = AiProfileMcpSetupWork {
+        auth: AiProfileAuthPrep {
+            profile,
+            cached_oauth_token: cached,
+            allowed_ai_hosts: rt.config.ai_allowed_hosts.clone(),
+            now_ms,
+        },
+        server_name,
+        triage_mcp_url: mcp_url,
+        force_recreate: input.force_recreate,
+        prev_key,
+        origin_raft_term,
+        origin_raft_epoch,
+    }
+    aio_work(AiWork.ProfileMcpSetup { work }, target_id)
 }
 
 priv fn aio_prep_profile_agents(
@@ -6698,6 +6984,7 @@ priv fn aio_prep_oauth_start(
 
 priv fn aio_prep_approvals_list(
     mut rt: Runtime,
+    principal: Principal,
     params_json: str,
     now_ms: i64,
 ) -> AiPrepOutcome needs { std.sys.Fs } {
@@ -6710,8 +6997,13 @@ priv fn aio_prep_approvals_list(
     } catch {
         e => return aio_imm(err_result(500u16, "store_error", "Operation failed: $e"), target_id),
     }
-    if inc_opt is .None {
+    let .Some(inc) = inc_opt else {
         return aio_imm(err_result(404u16, "not_found", "Incident not found"), target_id)
+    }
+    if ai_mcp_key_profile_id(principal) is .Some(pid) {
+        if !incident_allowed_for_ai_mcp_profile(mut rt, inc.clone(), pid) {
+            return aio_imm(err_result(403u16, "forbidden", "Incident is not opted in to AI for this profile"), target_id)
+        }
     }
     let ctx_opt = aio_approval_sync_context(mut rt, input.incident_id.clone(), now_ms)
     let .Some(ctx) = ctx_opt else {
@@ -6727,6 +7019,7 @@ priv fn aio_prep_approvals_list(
 
 priv fn aio_prep_session_get(
     mut rt: Runtime,
+    principal: Principal,
     params_json: str,
     now_ms: i64,
 ) -> AiPrepOutcome needs { std.sys.Fs } {
@@ -6737,9 +7030,23 @@ priv fn aio_prep_session_get(
     let inc = try { aio_load_incident(mut rt.store, input.incident_id.clone())? } catch {
         err => return aio_imm(ai_err_to_op(err), target_id),
     }
-    let eff_opt = resolve_incident_ai_effective(mut rt, inc.clone(), .None)
+    if ai_mcp_key_profile_id(principal) is .Some(pid) {
+        if !incident_allowed_for_ai_mcp_profile(mut rt, inc.clone(), pid) {
+            return aio_imm(err_result(403u16, "forbidden", "Incident is not opted in to AI for this profile"), target_id)
+        }
+    }
+    let path_ai = aio_load_path_ai(mut rt.store, inc.clone())
+    let path_enabled = match path_ai {
+        .Some(cfg) => cfg.enabled,
+        .None => false,
+    }
+    let eff_opt: Option<triage.core.EffectiveAiConfig> = if path_enabled {
+        resolve_incident_ai_effective(mut rt, inc.clone(), .None)
+    } else {
+        .None
+    }
     let session_opt = aio_try_load_session(mut rt.store, input.incident_id.clone())
-    let enabled = eff_opt.is_some() || session_opt.is_some()
+    let enabled = eff_opt.is_some()
     let permission_policy = match session_opt.clone() {
         .Some(session) => aio_session_permission_policy(mut rt, inc.clone(), session).unwrap_or(.ReadOnly),
         .None => match eff_opt.clone() {
@@ -6754,7 +7061,7 @@ priv fn aio_prep_session_get(
             .None => "",
         },
     }
-    let session_active = match session_opt.clone() {
+    let session_active = enabled && match session_opt.clone() {
         .Some(session) => session.status != .Closed && !session.opencode_session_id.trim().is_empty(),
         .None => false,
     }
@@ -7116,6 +7423,9 @@ priv fn aio_prep_approval_respond(
     if approval0.opencode_session_id != session.opencode_session_id {
         return aio_imm(ai_err_to_op(.Message("approval does not belong to the active session")), target_id)
     }
+    if resolve_incident_ai_effective(mut rt, inc.clone(), .None) is .None {
+        return aio_imm(err_result(409u16, "ai_disabled", "AI is disabled on this incident's escalation path"), target_id)
+    }
     let .Some(policy) = aio_session_permission_policy(mut rt, inc.clone(), session.clone()) else {
         return aio_imm(ai_err_to_op(.Message("no enabled AI profile available for this session")), target_id)
     }
@@ -7263,18 +7573,23 @@ pub fn ai_prepare_operation(
         "incidents_ai_postmortem_generate" => aio_prep_postmortem(mut rt, params_json.clone(), now_ms),
         "ai_config_draft" => aio_prep_config_draft(mut rt, params_json.clone(), now_ms),
         "simulator_ai_scenario_generate" => aio_prep_simulator(mut rt, params_json.clone(), now_ms),
-        "incidents_ai_correlate" => aio_prep_correlate(mut rt, params_json.clone(), now_ms),
+        "incidents_ai_correlate" => if principal.auth_method == "ai_mcp_key" {
+            aio_imm(err_result(403u16, "forbidden", "AI MCP key cannot invoke incidents_ai_correlate"), "")
+        } else {
+            aio_prep_correlate(mut rt, params_json.clone(), now_ms)
+        },
         "ai_profiles_test" => aio_prep_profile_test(mut rt, params_json.clone(), now_ms),
         "ai_profiles_agents_list" => aio_prep_profile_agents(mut rt, params_json.clone(), now_ms),
         "ai_profiles_models_list" => aio_prep_profile_models(mut rt, params_json.clone(), now_ms),
         "ai_profiles_pair" => aio_prep_profile_pair(mut rt, params_json.clone(), now_ms),
+        "ai_profiles_mcp_setup" => aio_prep_profile_mcp_setup(mut rt, params_json.clone(), now_ms),
         "ai_profiles_oauth_start" => aio_prep_oauth_start(mut rt, principal.clone(), params_json.clone(), now_ms),
         "incidents_ai_snapshot_analyze" => aio_prep_snapshot(mut rt, params_json.clone(), now_ms),
         "incidents_ai_abort" => aio_prep_abort(mut rt, principal.clone(), params_json.clone(), now_ms),
         "incidents_ai_reset" => aio_prep_reset(mut rt, principal.clone(), params_json.clone(), now_ms),
         "incidents_ai_approval_respond" => aio_prep_approval_respond(mut rt, principal.clone(), params_json.clone(), now_ms),
-        "incidents_ai_approvals_list" => aio_prep_approvals_list(mut rt, params_json.clone(), now_ms),
-        "incidents_ai_session_get" => aio_prep_session_get(mut rt, params_json.clone(), now_ms),
+        "incidents_ai_approvals_list" => aio_prep_approvals_list(mut rt, principal.clone(), params_json.clone(), now_ms),
+        "incidents_ai_session_get" => aio_prep_session_get(mut rt, principal.clone(), params_json.clone(), now_ms),
         _ => aio_imm(err_result(404u16, "unknown_operation", "Unknown operation_id: ${operation_id}"), ""),
     }
     match prep {
@@ -7309,6 +7624,8 @@ pub fn ai_prepare_operation(
             }
             if work is AiWork.Prompt { incident_id, .. } {
                 rt.in_flight_ai_incidents.insert(incident_id.clone(), (work_id.clone(), now_ms))
+            } else if work is AiWork.ProfileMcpSetup { work: mcp_w } {
+                rt.in_flight_ai_incidents.insert("mcp_setup:${mcp_w.auth.profile.id}", (work_id.clone(), now_ms))
             }
             let intent_prop: Option<(u64, u64)> = .None
             if rt.config.cluster.enabled {
@@ -7324,6 +7641,8 @@ pub fn ai_prepare_operation(
                     }
                     if work is AiWork.Prompt { incident_id, .. } {
                         aio_release_incident_lock(mut rt, incident_id, work_id.clone())
+                    } else if work is AiWork.ProfileMcpSetup { work: mcp_w } {
+                        aio_release_incident_lock(mut rt, "mcp_setup:${mcp_w.auth.profile.id}", work_id.clone())
                     }
                     abort_operation_reservation(mut rt, ctx)
                     rt.reset_ai_commit_trackers()
@@ -7342,6 +7661,164 @@ pub fn ai_prepare_operation(
 }
 
 /// Execute the outbound HTTP phase of a prepared AI operation without holding the runtime lock.
+pub fn ai_execute_profile_mcp_setup_with_save(
+    work: AiProfileMcpSetupWork,
+    on_save_key: |triage.core.AiProfileMcpKey| -> bool,
+) -> AiWorkExecution needs { http.Client, std.sys.Clock, std.sys.Random } {
+    let auth_res = aio_resolve_profile_auth_pure(
+        work.auth.profile.clone(),
+        work.auth.cached_oauth_token.clone(),
+        work.auth.now_ms,
+        work.auth.allowed_ai_hosts.clone(),
+    )
+    if !auth_res.error.is_empty() {
+        return AiWorkExecution.ProfileMcpSetupDispatch {
+            exec: AiProfileMcpSetupExecution {
+                auth_res: auth_res.clone(),
+                error: auth_res.error.clone(),
+                ..AiProfileMcpSetupExecution { auth_res }
+            },
+        }
+    }
+    let cfg = auth_res.cfg.clone()
+    let target_name = if !work.server_name.trim().is_empty() {
+        work.server_name.trim().clone()
+    } else {
+        "triage"
+    }
+
+    // 1. Check existing MCP servers on OpenCode first; skip registration if already configured.
+    //    Fail closed on discovery error unless force_recreate is explicitly requested.
+    let list_res: Result<Vec<OpenCodeMcpServer>, OpenCodeError> = try {
+        opencode_list_mcp_servers(cfg.clone())?
+    }
+    if list_res is .Err(err) && !work.force_recreate {
+        return AiWorkExecution.ProfileMcpSetupDispatch {
+            exec: AiProfileMcpSetupExecution {
+                auth_res: auth_res.clone(),
+                error: "failed to inspect existing OpenCode MCP servers: ${err.describe()}",
+                ..AiProfileMcpSetupExecution { auth_res }
+            },
+        }
+    }
+    if list_res is .Ok(servers) && !work.force_recreate {
+        for srv in servers {
+            if srv.name.trim() == target_name {
+                let is_connected = ascii_lower(srv.status.trim()) == "connected"
+                return AiWorkExecution.ProfileMcpSetupDispatch {
+                    exec: AiProfileMcpSetupExecution {
+                        auth_res,
+                        result: AiProfileMcpSetupResult {
+                            status: "already_configured",
+                            server_name: srv.name.trim().clone(),
+                            connected: is_connected,
+                            key_prefix: "",
+                            triage_mcp_url: work.triage_mcp_url.clone(),
+                            message: "Triage MCP server is already configured on OpenCode",
+                        },
+                        generated_key: .None,
+                        key_saved: false,
+                        error: "",
+                    },
+                }
+            }
+        }
+    }
+
+    // 2. Generate a dedicated scoped API key for this AI profile and persist its hash BEFORE
+    //    registering/connecting OpenCode so OpenCode's connection authenticates immediately.
+    let raw_token = try { random_token_hex("tr_mcp_", 24u64)? } catch {
+        std.os.Errno { .. } => return AiWorkExecution.ProfileMcpSetupDispatch {
+            exec: AiProfileMcpSetupExecution {
+                auth_res: auth_res.clone(),
+                error: "failed to generate MCP API key",
+                ..AiProfileMcpSetupExecution { auth_res }
+            },
+        },
+    }
+    let key_prefix = if raw_token.len() > 15u64 {
+        raw_token[0u64..15u64].clone()
+    } else {
+        raw_token.clone()
+    }
+    let key_hash = sha256_base64url(raw_token.clone())
+    let mcp_key = triage.core.AiProfileMcpKey {
+        id: "mcpkey_${work.auth.profile.id}_${work.auth.now_ms}",
+        ai_profile_id: work.auth.profile.id.clone(),
+        key_prefix: key_prefix.clone(),
+        key_hash,
+        scopes: ["incidents:read", "config:read"],
+        mcp_server_name: target_name.clone(),
+        triage_mcp_url: work.triage_mcp_url.clone(),
+        created_at_ms: work.auth.now_ms,
+        updated_at_ms: work.auth.now_ms,
+    }
+    let saved = on_save_key(mcp_key.clone())
+    if !saved {
+        return AiWorkExecution.ProfileMcpSetupDispatch {
+            exec: AiProfileMcpSetupExecution {
+                auth_res: auth_res.clone(),
+                error: "failed to persist Triage MCP API key before registering OpenCode MCP server",
+                ..AiProfileMcpSetupExecution { auth_res }
+            },
+        }
+    }
+
+    // 3. Register the remote MCP server on OpenCode and connect it.
+    let put_res: Result<(), OpenCodeError> = try {
+        opencode_put_remote_mcp_server(cfg.clone(), target_name.clone(), work.triage_mcp_url.clone(), raw_token)?
+    }
+    if put_res is .Err(err) {
+        return AiWorkExecution.ProfileMcpSetupDispatch {
+            exec: AiProfileMcpSetupExecution {
+                auth_res: auth_res.clone(),
+                generated_key: .Some(mcp_key),
+                key_saved: true,
+                error: "failed to register Triage MCP server on OpenCode: ${err.describe()}",
+                ..AiProfileMcpSetupExecution { auth_res }
+            },
+        }
+    }
+    let conn_res: Result<str, OpenCodeError> = try {
+        opencode_connect_mcp_server(cfg, target_name.clone())?
+    }
+    let (connected, conn_err) = match conn_res {
+        .Ok(st) => {
+            let st_lower = ascii_lower(st.trim())
+            let ok = st_lower == "connected" || st_lower == "ok"
+            (ok, if ok { "" } else { "Triage MCP server registered, but OpenCode connection status was '${st.trim()}'" })
+        },
+        .Err(err) => (false, "Triage MCP server registered, but OpenCode failed to connect: ${err.describe()}"),
+    }
+    if !connected {
+        return AiWorkExecution.ProfileMcpSetupDispatch {
+            exec: AiProfileMcpSetupExecution {
+                auth_res: auth_res.clone(),
+                generated_key: .Some(mcp_key),
+                key_saved: true,
+                error: conn_err,
+                ..AiProfileMcpSetupExecution { auth_res }
+            },
+        }
+    }
+    AiWorkExecution.ProfileMcpSetupDispatch {
+        exec: AiProfileMcpSetupExecution {
+            auth_res,
+            result: AiProfileMcpSetupResult {
+                status: "configured",
+                server_name: target_name,
+                connected: true,
+                key_prefix,
+                triage_mcp_url: work.triage_mcp_url.clone(),
+                message: "Triage MCP server configured and connected",
+            },
+            generated_key: .Some(mcp_key),
+            key_saved: true,
+            error: "",
+        },
+    }
+}
+
 pub fn ai_execute_operation(work: AiWork) -> AiWorkExecution needs { http.Client, std.sys.Clock, std.sys.Random } {
     match work {
         .BriefRefresh { spec } => {
@@ -7599,6 +8076,18 @@ pub fn ai_execute_operation(work: AiWork) -> AiWorkExecution needs { http.Client
                         token: "",
                         error: "pairing failed: ${err.describe()}",
                     },
+                },
+            }
+        },
+        .ProfileMcpSetup { work } => {
+            let empty_auth = AiAuthResolution {
+                cfg: OpenCodeClientConfig { base_url: work.auth.profile.base_url.clone() },
+            }
+            AiWorkExecution.ProfileMcpSetupDispatch {
+                exec: AiProfileMcpSetupExecution {
+                    auth_res: empty_auth.clone(),
+                    error: "MCP setup requires persistent key-save callback",
+                    ..AiProfileMcpSetupExecution { auth_res: empty_auth }
                 },
             }
         },
@@ -8231,6 +8720,7 @@ priv fn aio_work_replication_ids(work: AiWork) -> (str, str) {
         .ProfileAgents { auth } => (auth.profile.id.clone(), ""),
         .ProfileModels { auth } => (auth.profile.id.clone(), ""),
         .ProfilePair { work: w } => (w.profile.id.clone(), ""),
+        .ProfileMcpSetup { work: w } => (w.auth.profile.id.clone(), ""),
         .ProfileOAuthStart { work: w } => (w.profile.id.clone(), ""),
         .ApprovalsList { ctx } => (ctx.auth.profile.id.clone(), ctx.incident_id.clone()),
         .SessionGet { work: w } => (w.profile_id.clone(), w.incident_id.clone()),
@@ -8264,6 +8754,8 @@ pub fn ai_commit_operation(
     if !rt.ai_raft_fence_matches(ctx.origin_raft_term, ctx.origin_raft_epoch) {
         if work.clone() is AiWork.Prompt { incident_id, .. } {
             aio_release_incident_lock(mut rt, incident_id, work_id)
+        } else if work.clone() is AiWork.ProfileMcpSetup { work: mcp_w } {
+            aio_release_incident_lock(mut rt, "mcp_setup:${mcp_w.auth.profile.id}", work_id)
         }
         abort_operation_reservation(mut rt, ctx)
         return AiOperationOutcome.from_result(err_result(
@@ -8470,6 +8962,48 @@ pub fn ai_commit_operation(
                         }
                     },
                 }
+            }
+        },
+        (AiWork.ProfileMcpSetup { work }, AiWorkExecution.ProfileMcpSetupDispatch { exec }) => {
+            aio_release_incident_lock(mut rt, "mcp_setup:${work.auth.profile.id}", work_id.clone())
+            let perr = aio_commit_auth_resolution(
+                mut rt,
+                work.auth.profile.clone(),
+                exec.auth_res.clone(),
+                now_ms,
+            )
+            let gen_key_id = match exec.generated_key.clone() {
+                .Some(k) => k.id,
+                .None => "",
+            }
+            if !perr.is_empty() {
+                if exec.key_saved && !gen_key_id.is_empty() {
+                    let _ = rt.rollback_ai_mcp_key_replicated(
+                        work.auth.profile.id.clone(),
+                        gen_key_id.clone(),
+                        work.prev_key.clone(),
+                        work.auth.profile.credential_generation,
+                        work.origin_raft_term,
+                        work.origin_raft_epoch,
+                        now_ms,
+                    )
+                }
+                ai_err_to_op(.Message(perr))
+            } else if !exec.error.is_empty() {
+                if exec.key_saved && !gen_key_id.is_empty() {
+                    let _ = rt.rollback_ai_mcp_key_replicated(
+                        work.auth.profile.id.clone(),
+                        gen_key_id,
+                        work.prev_key.clone(),
+                        work.auth.profile.credential_generation,
+                        work.origin_raft_term,
+                        work.origin_raft_epoch,
+                        now_ms,
+                    )
+                }
+                ai_err_to_op(.Message(exec.error.clone()))
+            } else {
+                ok_json(200u16, exec.result.clone())
             }
         },
         (AiWork.ProfileOAuthStart { work }, AiWorkExecution.OAuthStartDispatch { exec }) => {
@@ -8973,6 +9507,7 @@ pub fn ai_work_oauth_refresh_target(
         .ProfileTest { auth } => .Some((auth.profile.clone(), auth.cached_oauth_token.clone())),
         .ProfileAgents { auth } => .Some((auth.profile.clone(), auth.cached_oauth_token.clone())),
         .ProfileModels { auth } => .Some((auth.profile.clone(), auth.cached_oauth_token.clone())),
+        .ProfileMcpSetup { work: w } => .Some((w.auth.profile.clone(), w.auth.cached_oauth_token.clone())),
         .ApprovalsList { ctx } => .Some((ctx.auth.profile.clone(), ctx.auth.cached_oauth_token.clone())),
         .SessionGet { work: w } => .Some((w.sync_ctx.auth.profile.clone(), w.sync_ctx.auth.cached_oauth_token.clone())),
         .Abort { work: w } => .Some((w.auth.profile.clone(), w.auth.cached_oauth_token.clone())),
@@ -9027,6 +9562,12 @@ pub fn ai_work_with_oauth_token(work: AiWork, next_token: Option<triage.core.AiP
         },
         .ProfileModels { auth } => .ProfileModels {
             auth: AiProfileAuthPrep { cached_oauth_token: tok, ..auth },
+        },
+        .ProfileMcpSetup { work: w } => .ProfileMcpSetup {
+            work: AiProfileMcpSetupWork {
+                auth: AiProfileAuthPrep { cached_oauth_token: tok, ..w.auth },
+                ..w
+            },
         },
         .ApprovalsList { ctx } => .ApprovalsList {
             ctx: AiApprovalSyncContext {
@@ -9092,6 +9633,8 @@ pub fn ai_abort_prepared_work(
     abort_operation_reservation(mut rt, ctx.clone())
     if work.clone() is AiWork.Prompt { incident_id, .. } {
         aio_release_incident_lock(mut rt, incident_id, work_id)
+    } else if work.clone() is AiWork.ProfileMcpSetup { work: mcp_w } {
+        aio_release_incident_lock(mut rt, "mcp_setup:${mcp_w.auth.profile.id}", work_id)
     }
     if !rt.ai_raft_fence_matches(ctx.origin_raft_term, ctx.origin_raft_epoch) {
         return
@@ -9264,6 +9807,16 @@ pub fn ai_execute_prompt_live_with_relay(
     let sid = session.opencode_session_id.clone()
     out.opencode_session_id = sid.clone()
 
+    let effective_prompt_text = job.prompt_text.clone()
+    if !reusable && !job.session_instruction.trim().is_empty() {
+        let inst_res: Result<(), OpenCodeError> = try {
+            opencode_set_session_instruction(cfg.clone(), sid.clone(), "triage-incident", job.session_instruction.clone())?
+        }
+        if inst_res is .Ok(_) && !job.raw_user_prompt.trim().is_empty() {
+            effective_prompt_text = job.raw_user_prompt.clone()
+        }
+    }
+
     let pre_ids: Vec<str> = []
     if reusable {
         let before = aio_fetch_session_messages(cfg.clone(), sid.clone())
@@ -9274,8 +9827,8 @@ pub fn ai_execute_prompt_live_with_relay(
         return AiWorkExecution.PromptChat { outcome: out, approvals: AiApprovalsRemote {}, sent_ok: false }
     }
 
-    // Attach live upstream OpenCode V2 SSE stream in parallel so `session.text.delta` frames
-    // reach connected Triage Web/iOS clients in real time while waiting for completion.
+    // Attach live upstream OpenCode V2 SSE stream in parallel so text, reasoning, and tool
+    // frames reach connected Triage Web/iOS clients in real time while waiting for completion.
     let streamed_flag = std.sync.Mutex.new(false)
     let stream_cfg = http.StreamConfig {
         allow_http: true,
@@ -9307,8 +9860,21 @@ pub fn ai_execute_prompt_live_with_relay(
                             if !is_session_current(stream_inc.clone(), stream_sid.clone(), stream_gen) {
                                 return false
                             }
-                            if !ev.delta_text.is_empty() && (ev.event_type == "session.text.delta" || ev.event_type == "message.delta" || ev.event_type == "delta") {
-                                let _ = streamed_flag.with { mut flag => flag = true; true }
+                            let is_text = !ev.delta_text.is_empty() && (ev.event_type == "session.text.delta" || ev.event_type == "message.delta" || ev.event_type == "delta")
+                            let is_reasoning = ev.part_kind == "reasoning"
+                                || ev.event_type == "session.reasoning.started"
+                                || ev.event_type == "session.reasoning.delta"
+                                || ev.event_type == "session.reasoning.ended"
+                            let is_tool = ev.part_kind == "tool"
+                                || ev.event_type == "session.tool.input.started"
+                                || ev.event_type == "session.tool.called"
+                                || ev.event_type == "session.tool.progress"
+                                || ev.event_type == "session.tool.success"
+                                || ev.event_type == "session.tool.failed"
+                            if is_text || is_reasoning || is_tool {
+                                if is_text {
+                                    let _ = streamed_flag.with { mut flag => flag = true; true }
+                                }
                                 let now_ev = current_wall_ms()
                                 let w = std.json.Writer.new()
                                 w.begin_object()
@@ -9316,10 +9882,43 @@ pub fn ai_execute_prompt_live_with_relay(
                                 w.field_str("session_id", stream_sid.clone())
                                 w.field_i64("session_generation", stream_gen)
                                 w.field_str("message_id", ev.request_id.trim())
-                                w.field_str("delta", ev.delta_text)
+                                let safe_delta = if is_tool {
+                                    oc_redact_tool_payload(ev.delta_text)
+                                } else {
+                                    ev.delta_text
+                                }
+                                w.field_str("delta", safe_delta)
                                 w.field_str("role", "assistant")
                                 w.field_i64("created_at_ms", now_ev)
                                 w.field_bool("done", false)
+                                if is_reasoning {
+                                    w.field_str("part_kind", "reasoning")
+                                } else if is_tool {
+                                    w.field_str("part_kind", "tool")
+                                } else {
+                                    w.field_str("part_kind", "text")
+                                }
+                                if !ev.part_id.trim().is_empty() {
+                                    w.field_str("part_id", ev.part_id.trim())
+                                }
+                                if ev.ordinal >= 0 {
+                                    w.field_i64("ordinal", ev.ordinal)
+                                }
+                                if !ev.tool_name.trim().is_empty() {
+                                    w.field_str("tool_name", ev.tool_name.trim())
+                                }
+                                if !ev.tool_status.trim().is_empty() {
+                                    w.field_str("tool_status", ev.tool_status.trim())
+                                }
+                                if !ev.tool_input.is_empty() {
+                                    w.field_str("tool_input", oc_redact_tool_payload(ev.tool_input))
+                                }
+                                if !ev.tool_output.is_empty() {
+                                    w.field_str("tool_output", oc_redact_tool_payload(ev.tool_output))
+                                }
+                                if !ev.tool_error.is_empty() {
+                                    w.field_str("tool_error", oc_redact_tool_payload(ev.tool_error))
+                                }
                                 w.end_object()
                                 let frame_data = std.json.Writer.finish(move w)
                                 let _ = http.SseHub.publish("events", http.SseFrame {
@@ -9349,7 +9948,7 @@ pub fn ai_execute_prompt_live_with_relay(
             }
         }
         let req = OpenCodePromptRequest {
-            text: job.prompt_text.clone(),
+            text: effective_prompt_text.clone(),
             agent: "",
             model: "",
             attachments: job.attachments.clone(),
@@ -9505,7 +10104,27 @@ pub fn execute_ai_operation_off_mutex(
                     "Cluster leadership changed before AI operation executed",
                 )), [])
             }
-            let execution = ai_execute_operation(work.clone())
+            let execution = match work.clone() {
+                AiWork.ProfileMcpSetup { work: mcp_work } => {
+                    ai_execute_profile_mcp_setup_with_save(
+                        mcp_work.clone(),
+                        |key: triage.core.AiProfileMcpKey| -> bool {
+                            let (saved, prop) = runtime.with { mut rt =>
+                                let ok = rt.save_ai_mcp_key_replicated(
+                                    key.clone(),
+                                    mcp_work.auth.profile.credential_generation,
+                                    mcp_work.origin_raft_term,
+                                    mcp_work.origin_raft_epoch,
+                                )
+                                (ok, rt.take_ai_last_raft_proposal())
+                            }
+                            let wait = await_raft_proposal(runtime, prop, 2_000u64)
+                            saved && wait == .Applied
+                        },
+                    )
+                },
+                other => ai_execute_operation(other),
+            }
             let (outcome, commit_events) = runtime.with { mut rt =>
                 let o = ai_commit_operation(mut rt, work_id, ctx, target_id, work, execution, now_ms)
                 let evs = rt.drain_sse()

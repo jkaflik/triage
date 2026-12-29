@@ -142,6 +142,7 @@ priv const R_INCIDENTS_AI_APPROVALS_LIST: u32 = 222u32
 priv const R_INCIDENTS_AI_APPROVAL_RESPOND: u32 = 223u32
 priv const R_INCIDENTS_AI_POSTMORTEM: u32 = 224u32
 priv const R_AI_PROFILES_MODELS: u32 = 225u32
+priv const R_AI_PROFILES_MCP_SETUP: u32 = 226u32
 
 /// Deferred post-commit actions released ONLY after the exact `(index, term)` Raft
 /// proposal is committed by quorum and durably applied to SQLite (C1).
@@ -399,6 +400,47 @@ priv fn auth_lookup_oauth_principal(
                     }
                 },
                 _ => .None,
+            }
+        },
+        .Some(tok) if tok.trim().starts_with("tr_mcp_") => {
+            let tok_hash = sha256_base64url(tok.trim())
+            let rec_opt = try { rt.store.get_ai_profile_mcp_key_by_hash(tok_hash)? } catch {
+                triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => .None,
+            }
+            match rec_opt {
+                .Some(rec) => {
+                    let prof_enabled = match (try { rt.store.get_ai_profile(rec.ai_profile_id.clone())? } catch {
+                        triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => .None,
+                    }) {
+                        .Some(p) => p.enabled,
+                        .None => false,
+                    }
+                    if !prof_enabled {
+                        .None
+                    } else {
+                        let scopes: Vec<Scope> = []
+                        for s in rec.scopes {
+                            if scope_from_str(s) is .Some(sc) {
+                                scopes.push(sc)
+                            }
+                        }
+                        if scopes.is_empty() {
+                            .None
+                        } else {
+                            let role = derive_role(scopes)
+                            .Some(Principal {
+                                actor: "ai-mcp:${rec.ai_profile_id}",
+                                subject: "ai_mcp:${rec.ai_profile_id}",
+                                email: "",
+                                groups: [],
+                                scopes,
+                                role,
+                                auth_method: "ai_mcp_key",
+                            })
+                        }
+                    }
+                },
+                .None => .None,
             }
         },
         _ => .None,
@@ -667,6 +709,12 @@ pub fn register_triage_routes_with_cluster(
         .Post,
         "/api/ai/profiles/{id}/pair",
         R_AI_PROFILES_PAIR,
+        http.BodyPlan.Worker { max_bytes: .Some(65536u64) },
+    )?
+    b.add_with_plan(
+        .Post,
+        "/api/ai/profiles/{id}/mcp/setup",
+        R_AI_PROFILES_MCP_SETUP,
         http.BodyPlan.Worker { max_bytes: .Some(65536u64) },
     )?
     b.add_with_plan(
@@ -2586,6 +2634,7 @@ priv fn build_promql_pending_job(
 priv fn ai_worker_route_operation_id(route_id: u32) -> Option<str> {
     match route_id {
         R_AI_PROFILES_PAIR => .Some("ai_profiles_pair"),
+        R_AI_PROFILES_MCP_SETUP => .Some("ai_profiles_mcp_setup"),
         R_AI_PROFILES_OAUTH_START => .Some("ai_profiles_oauth_start"),
         R_AI_PROFILES_TEST => .Some("ai_profiles_test"),
         R_AI_PROFILES_AGENTS => .Some("ai_profiles_agents_list"),
@@ -2608,7 +2657,7 @@ priv fn ai_worker_route_operation_id(route_id: u32) -> Option<str> {
 
 priv fn ai_worker_route_payload(route_id: u32, p0: str, p1: str, body: str) -> str {
     match route_id {
-        R_AI_PROFILES_PAIR | R_AI_PROFILES_OAUTH_START => inject_field_json(body, "id", p0),
+        R_AI_PROFILES_PAIR | R_AI_PROFILES_MCP_SETUP | R_AI_PROFILES_OAUTH_START => inject_field_json(body, "id", p0),
         R_AI_PROFILES_TEST | R_AI_PROFILES_AGENTS | R_AI_PROFILES_MODELS => "{\"id\":${std.json.encode(p0)}}",
         R_AI_CONFIG_DRAFT | R_AI_SIM_SCENARIO | R_INCIDENTS_AI_CORRELATE => body.clone(),
         R_INCIDENTS_AI_BRIEF_REFRESH
@@ -2877,6 +2926,12 @@ pub enum AiBridgeCmd {
         origin_raft_term: u64 = 0u64,
         origin_raft_epoch: u64 = 0u64,
     },
+    SaveMcpKey {
+        key: triage.core.AiProfileMcpKey,
+        expected_gen: i64 = 0,
+        origin_raft_term: u64 = 0u64,
+        origin_raft_epoch: u64 = 0u64,
+    },
     CheckSessionCurrent {
         incident_id: str,
         opencode_session_id: str,
@@ -2951,6 +3006,7 @@ pub enum AiBridgeResponse {
     },
     Prepared { plan: Option<(AiPreparedOp, Vec<LiveEvent>)> },
     SessionRegistered { ok: bool, events: Vec<LiveEvent> },
+    McpKeySaved { ok: bool },
     SessionCurrent { current: bool },
     FenceChecked { ok: bool },
     ProfileSnapshotValid { valid: bool },
@@ -3090,6 +3146,15 @@ priv fn handle_ai_bridge_cmd(
             let ok = reg && wait == .Applied
             let out_events = if ok { events } else { [] }
             AiBridgeResponse.SessionRegistered { ok, events: out_events }
+        },
+        .SaveMcpKey { key, expected_gen, origin_raft_term, origin_raft_epoch } => {
+            let (saved, prop) = runtime.with { mut rt =>
+                let ok = rt.save_ai_mcp_key_replicated(key, expected_gen, origin_raft_term, origin_raft_epoch)
+                let p = rt.take_ai_last_raft_proposal()
+                (ok, p)
+            }
+            let wait = await_raft_proposal(runtime, prop, 2_000u64)
+            AiBridgeResponse.McpKeySaved { ok: saved && wait == .Applied }
         },
         .CheckSessionCurrent { incident_id, opencode_session_id, expected_generation, origin_raft_term, origin_raft_epoch } => {
             let current = runtime.with { mut rt =>
@@ -3785,6 +3850,23 @@ priv fn execute_ai_op_outcome_via_bridge(
                                         ev_batch,
                                     )
                                 }
+                            }
+                        },
+                    )
+                },
+                AiWork.ProfileMcpSetup { work: mcp_work } => {
+                    ai_execute_profile_mcp_setup_with_save(
+                        mcp_work.clone(),
+                        |key: triage.core.AiProfileMcpKey| -> bool {
+                            let resp = ai_bridge_call(sink, AiBridgeCmd.SaveMcpKey {
+                                key: key.clone(),
+                                expected_gen: mcp_work.auth.profile.credential_generation,
+                                origin_raft_term: mcp_work.origin_raft_term,
+                                origin_raft_epoch: mcp_work.origin_raft_epoch,
+                            })
+                            match resp {
+                                .Some(AiBridgeResponse.McpKeySaved { ok }) => ok,
+                                _ => false,
                             }
                         },
                     )
@@ -4566,6 +4648,24 @@ priv fn execute_ai_op_live_with_runtime(
                         },
                     )
                 },
+                AiWork.ProfileMcpSetup { work: mcp_work } => {
+                    ai_execute_profile_mcp_setup_with_save(
+                        mcp_work.clone(),
+                        |key: triage.core.AiProfileMcpKey| -> bool {
+                            let (saved, prop) = runtime.with { mut rt =>
+                                let ok = rt.save_ai_mcp_key_replicated(
+                                    key.clone(),
+                                    mcp_work.auth.profile.credential_generation,
+                                    mcp_work.origin_raft_term,
+                                    mcp_work.origin_raft_epoch,
+                                )
+                                (ok, rt.take_ai_last_raft_proposal())
+                            }
+                            let wait = await_raft_proposal(runtime, prop, 2_000u64)
+                            saved && wait == .Applied
+                        },
+                    )
+                },
                 other => ai_execute_operation(other),
             }
             let commit_now = current_wall_ms()
@@ -5159,9 +5259,9 @@ priv fn triage_check_head(
                     .with_header("Cache-Control", "no-store")
             )
         }
-        if is_worker_media && !principal.has_scope(.IncidentsRead) {
+        if is_worker_media && (!principal.has_scope(.IncidentsRead) || principal.auth_method == "ai_mcp_key") {
             return .Reply(
-                json_response(403u16, "{\"error\":\"forbidden\",\"message\":\"Missing incidents:read scope\"}", cors)
+                json_response(403u16, "{\"error\":\"forbidden\",\"message\":\"Camera media access is not permitted for this credential\"}", cors)
                     .with_header("Cache-Control", "no-store")
             )
         }
@@ -6316,8 +6416,8 @@ priv fn handle_protected_special_http_routes(
         }
 
         if meta.route_id == R_FRIGATE_EVENT_SNAPSHOT {
-            if !principal.has_scope(.IncidentsRead) {
-                return .Reply(json_response(403u16, "{\"error\":\"forbidden\",\"message\":\"Missing incidents:read scope\"}", cors))
+            if !principal.has_scope(.IncidentsRead) || principal.auth_method == "ai_mcp_key" {
+                return .Reply(json_response(403u16, "{\"error\":\"forbidden\",\"message\":\"Camera media access is not permitted for this credential\"}", cors))
             }
             let event_id = req.param(0u64) ?? ""
             if !is_safe_event_id(event_id) {
@@ -6350,8 +6450,8 @@ priv fn handle_protected_special_http_routes(
         }
 
         if meta.route_id == R_FRIGATE_CAM_SNAPSHOT || meta.route_id == R_FRIGATE_CAM_STREAM {
-            if !principal.has_scope(.IncidentsRead) {
-                return .Reply(json_response(403u16, "{\"error\":\"forbidden\",\"message\":\"Missing incidents:read scope\"}", cors))
+            if !principal.has_scope(.IncidentsRead) || principal.auth_method == "ai_mcp_key" {
+                return .Reply(json_response(403u16, "{\"error\":\"forbidden\",\"message\":\"Camera media access is not permitted for this credential\"}", cors))
             }
             let cam = req.param(0u64) ?? ""
             if !is_safe_camera_id(cam) {
@@ -6470,8 +6570,8 @@ priv fn handle_protected_mcp_and_ops_http_routes(
         }
 
         if meta.route_id == R_EVENTS {
-            if !principal.has_scope(.IncidentsRead) {
-                return .Reply(json_response(403u16, "{\"error\":\"forbidden\",\"message\":\"Missing incidents:read scope\"}", cors))
+            if !principal.has_scope(.IncidentsRead) || principal.auth_method == "ai_mcp_key" {
+                return .Reply(json_response(403u16, "{\"error\":\"forbidden\",\"message\":\"Global SSE stream is not permitted for this credential\"}", cors))
             }
             let _ = http.SseHub.subscribe(meta.conn_id, "events")
             let head = if !cors.trim().is_empty() {
@@ -6731,6 +6831,7 @@ priv fn handle_protected_mcp_and_ops_http_routes(
             R_AI_PROFILES_UPDATE => ("ai_profiles_update", inject_field_json(req_body_str(req), "id", p0)),
             R_AI_PROFILES_DELETE => ("ai_profiles_delete", "{\"id\":${std.json.encode(p0)}}"),
             R_AI_PROFILES_PAIR => ("ai_profiles_pair", inject_field_json(req_body_str(req), "id", p0)),
+            R_AI_PROFILES_MCP_SETUP => ("ai_profiles_mcp_setup", inject_field_json(req_body_str(req), "id", p0)),
             R_AI_PROFILES_OAUTH_START => ("ai_profiles_oauth_start", inject_field_json(req_body_str(req), "id", p0)),
             R_AI_PROFILES_OAUTH_DISCONNECT => ("ai_profiles_oauth_disconnect", "{\"id\":${std.json.encode(p0)}}"),
             R_AI_PROFILES_TEST => ("ai_profiles_test", "{\"id\":${std.json.encode(p0)}}"),

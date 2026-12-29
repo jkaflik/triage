@@ -935,3 +935,402 @@ test "opencode V2 session permissions, model refs, wait, messages and raw_json s
         assert saw_wait
     }
 }
+
+test "opencode V2 message parts, filtering, and chronological sorting" {
+    let stub_cfg = http.ClientStubConfig {
+        routes: [
+            http.StubRoute {
+                method: .Some(.Get),
+                matcher: .Exact { path: "/api/session/ses-parts/message" },
+                reply: oc_test_json_reply(
+                    200u16,
+                    "{\"data\":[{\"id\":\"m-idle\",\"type\":\"idle\",\"time\":{\"created\":400}},{\"id\":\"m-empty\",\"type\":\"assistant\",\"time\":{\"created\":300},\"content\":[]},{\"id\":\"m-asst\",\"type\":\"assistant\",\"time\":{\"created\":200},\"content\":[{\"type\":\"reasoning\",\"text\":\"Check metrics\"},{\"type\":\"text\",\"text\":\"Line one\"},{\"type\":\"tool\",\"id\":\"call-1\",\"name\":\"bash\",\"state\":{\"status\":\"completed\",\"input\":{\"cmd\":\"ls -la\"},\"content\":[{\"type\":\"text\",\"text\":\"file-a\"},{\"type\":\"text\",\"text\":\"file-b\"}]}},{\"type\":\"tool\",\"id\":\"call-2\",\"name\":\"read\",\"state\":{\"status\":\"error\",\"input\":{\"path\":\"/tmp/demo\"},\"error\":{\"message\":\"permission denied\"}}},{\"type\":\"text\",\"text\":\"Line two\"}]},{\"id\":\"m-user\",\"type\":\"user\",\"time\":{\"created\":100},\"text\":\"Analyze\"}]}",
+                ),
+            },
+        ],
+        chunk_size: 0u64,
+        default_reply: .None,
+    }
+    provide { http.Client.Stub(move stub_cfg) } {
+        let cfg = oc_test_cfg("https://opencode.example.com")
+        let msgs = try {
+            opencode_list_messages(cfg, "ses-parts")?
+        } catch {
+            err => {
+                let _ = err.describe()
+                assert false
+                return
+            },
+        }
+        assert msgs.len() == 2u64
+        assert msgs[0u64].id == "m-user"
+        assert msgs[0u64].role == "user"
+        assert msgs[0u64].text == "Analyze"
+        assert msgs[0u64].created_at_ms == 100
+        assert msgs[0u64].parts.is_empty()
+
+        let asst = msgs[1u64].clone()
+        assert asst.id == "m-asst"
+        assert asst.role == "assistant"
+        assert asst.text == "Line one\nLine two"
+        assert !asst.text.contains("Check metrics")
+        assert !asst.text.contains("ls -la")
+        assert asst.created_at_ms == 200
+        assert asst.parts.len() == 5u64
+        assert asst.parts[0u64].kind == "reasoning"
+        assert asst.parts[0u64].text == "Check metrics"
+        assert asst.parts[1u64].kind == "text"
+        assert asst.parts[1u64].text == "Line one"
+
+        let tool_ok = asst.parts[2u64].clone()
+        assert tool_ok.kind == "tool"
+        assert tool_ok.id == "call-1"
+        assert tool_ok.tool_name == "bash"
+        assert tool_ok.tool_status == "completed"
+        assert tool_ok.tool_input == "{\"cmd\":\"ls -la\"}"
+        assert tool_ok.tool_output == "file-a\nfile-b"
+        assert tool_ok.tool_error == ""
+
+        let tool_err = asst.parts[3u64].clone()
+        assert tool_err.kind == "tool"
+        assert tool_err.id == "call-2"
+        assert tool_err.tool_name == "read"
+        assert tool_err.tool_status == "error"
+        assert tool_err.tool_error == "permission denied"
+
+        assert asst.parts[4u64].kind == "text"
+        assert asst.parts[4u64].text == "Line two"
+    }
+}
+
+test "opencode V2 SSE reasoning and tool events" {
+    let ev_text = opencode_parse_sse_event(http.SseEvent {
+        event: "session.text.delta",
+        data: "{\"type\":\"session.text.delta\",\"properties\":{\"sessionID\":\"ses-stream\",\"assistantMessageID\":\"msg-a1\",\"ordinal\":4,\"delta\":\"hi\"}}",
+        id: "1",
+        retry: .None,
+    })
+    assert ev_text.event_type == "session.text.delta"
+    assert ev_text.session_id == "ses-stream"
+    assert ev_text.request_id == "msg-a1"
+    assert ev_text.part_kind == "text"
+    assert ev_text.ordinal == 4
+    assert ev_text.delta_text == "hi"
+
+    let ev_reasoning_started = opencode_parse_sse_event(http.SseEvent {
+        event: "session.reasoning.started",
+        data: "{\"type\":\"session.reasoning.started\",\"properties\":{\"sessionID\":\"ses-stream\",\"assistantMessageID\":\"msg-a1\",\"ordinal\":2}}",
+        id: "2",
+        retry: .None,
+    })
+    assert ev_reasoning_started.event_type == "session.reasoning.started"
+    assert ev_reasoning_started.session_id == "ses-stream"
+    assert ev_reasoning_started.request_id == "msg-a1"
+    assert ev_reasoning_started.part_kind == "reasoning"
+    assert ev_reasoning_started.ordinal == 2
+    assert ev_reasoning_started.delta_text == ""
+
+    let ev_reasoning_delta = opencode_parse_sse_event(http.SseEvent {
+        event: "session.reasoning.delta",
+        data: "{\"type\":\"session.reasoning.delta\",\"properties\":{\"sessionID\":\"ses-stream\",\"assistantMessageID\":\"msg-a1\",\"ordinal\":2,\"delta\":\"weighing options\"}}",
+        id: "3",
+        retry: .None,
+    })
+    assert ev_reasoning_delta.event_type == "session.reasoning.delta"
+    assert ev_reasoning_delta.session_id == "ses-stream"
+    assert ev_reasoning_delta.request_id == "msg-a1"
+    assert ev_reasoning_delta.part_kind == "reasoning"
+    assert ev_reasoning_delta.ordinal == 2
+    assert ev_reasoning_delta.delta_text == "weighing options"
+
+    let ev_reasoning_ended = opencode_parse_sse_event(http.SseEvent {
+        event: "session.reasoning.ended",
+        data: "{\"type\":\"session.reasoning.ended\",\"properties\":{\"sessionID\":\"ses-stream\",\"assistantMessageID\":\"msg-a1\",\"ordinal\":2,\"text\":\"full reasoning\"}}",
+        id: "4",
+        retry: .None,
+    })
+    assert ev_reasoning_ended.event_type == "session.reasoning.ended"
+    assert ev_reasoning_ended.part_kind == "reasoning"
+    assert ev_reasoning_ended.ordinal == 2
+    assert ev_reasoning_ended.delta_text == ""
+    assert ev_reasoning_ended.request_id == "msg-a1"
+
+    let ev_tool_started = opencode_parse_sse_event(http.SseEvent {
+        event: "session.tool.input.started",
+        data: "{\"type\":\"session.tool.input.started\",\"properties\":{\"sessionID\":\"ses-stream\",\"assistantMessageID\":\"msg-a1\",\"id\":\"call-7\",\"name\":\"bash\"}}",
+        id: "5",
+        retry: .None,
+    })
+    assert ev_tool_started.event_type == "session.tool.input.started"
+    assert ev_tool_started.session_id == "ses-stream"
+    assert ev_tool_started.request_id == "msg-a1"
+    assert ev_tool_started.part_kind == "tool"
+    assert ev_tool_started.part_id == "call-7"
+    assert ev_tool_started.tool_name == "bash"
+    assert ev_tool_started.tool_status == "streaming"
+
+    let ev_tool_called = opencode_parse_sse_event(http.SseEvent {
+        event: "session.tool.called",
+        data: "{\"type\":\"session.tool.called\",\"properties\":{\"sessionID\":\"ses-stream\",\"assistantMessageID\":\"msg-a1\",\"id\":\"call-7\",\"input\":{\"command\":\"uptime\"}}}",
+        id: "6",
+        retry: .None,
+    })
+    assert ev_tool_called.event_type == "session.tool.called"
+    assert ev_tool_called.request_id == "msg-a1"
+    assert ev_tool_called.part_kind == "tool"
+    assert ev_tool_called.part_id == "call-7"
+    assert ev_tool_called.tool_status == "running"
+    assert ev_tool_called.tool_input == "{\"command\":\"uptime\"}"
+
+    let ev_tool_progress = opencode_parse_sse_event(http.SseEvent {
+        event: "session.tool.progress",
+        data: "{\"type\":\"session.tool.progress\",\"properties\":{\"sessionID\":\"ses-stream\",\"assistantMessageID\":\"msg-a1\",\"id\":\"call-7\"}}",
+        id: "7",
+        retry: .None,
+    })
+    assert ev_tool_progress.event_type == "session.tool.progress"
+    assert ev_tool_progress.part_kind == "tool"
+    assert ev_tool_progress.part_id == "call-7"
+    assert ev_tool_progress.tool_status == "running"
+
+    let ev_tool_success = opencode_parse_sse_event(http.SseEvent {
+        event: "session.tool.success",
+        data: "{\"type\":\"session.tool.success\",\"properties\":{\"sessionID\":\"ses-stream\",\"assistantMessageID\":\"msg-a1\",\"id\":\"call-7\",\"content\":[{\"type\":\"text\",\"text\":\"ok\"},{\"type\":\"text\",\"text\":\"done\"}]}}",
+        id: "8",
+        retry: .None,
+    })
+    assert ev_tool_success.event_type == "session.tool.success"
+    assert ev_tool_success.request_id == "msg-a1"
+    assert ev_tool_success.part_kind == "tool"
+    assert ev_tool_success.part_id == "call-7"
+    assert ev_tool_success.tool_status == "completed"
+    assert ev_tool_success.tool_output == "ok\ndone"
+
+    let ev_tool_failed = opencode_parse_sse_event(http.SseEvent {
+        event: "session.tool.failed",
+        data: "{\"type\":\"session.tool.failed\",\"properties\":{\"sessionID\":\"ses-stream\",\"assistantMessageID\":\"msg-a1\",\"id\":\"call-7\",\"error\":{\"message\":\"boom\"}}}",
+        id: "9",
+        retry: .None,
+    })
+    assert ev_tool_failed.event_type == "session.tool.failed"
+    assert ev_tool_failed.request_id == "msg-a1"
+    assert ev_tool_failed.part_kind == "tool"
+    assert ev_tool_failed.part_id == "call-7"
+    assert ev_tool_failed.tool_status == "error"
+    assert ev_tool_failed.tool_error == "boom"
+}
+
+test "opencode V2 tool payload caps" {
+    let long_input = ""
+    for _ in 0..700u64 {
+        long_input.push("i")
+    }
+    let long_output = ""
+    for _ in 0..1200u64 {
+        long_output.push("o")
+    }
+    let long_error = ""
+    for _ in 0..700u64 {
+        long_error.push("e")
+    }
+    let ev_called = opencode_parse_sse_event(http.SseEvent {
+        event: "session.tool.called",
+        data: "{\"type\":\"session.tool.called\",\"properties\":{\"sessionID\":\"ses-cap\",\"id\":\"call-cap\",\"input\":{\"blob\":\"${long_input}\"}}}",
+        id: "1",
+        retry: .None,
+    })
+    assert ev_called.tool_input.len() == 512u64
+    let ev_success = opencode_parse_sse_event(http.SseEvent {
+        event: "session.tool.success",
+        data: "{\"type\":\"session.tool.success\",\"properties\":{\"sessionID\":\"ses-cap\",\"id\":\"call-cap\",\"content\":[{\"type\":\"text\",\"text\":\"${long_output}\"}]}}",
+        id: "2",
+        retry: .None,
+    })
+    assert ev_success.tool_output.len() == 1024u64
+    let ev_failed = opencode_parse_sse_event(http.SseEvent {
+        event: "session.tool.failed",
+        data: "{\"type\":\"session.tool.failed\",\"properties\":{\"sessionID\":\"ses-cap\",\"id\":\"call-cap\",\"error\":{\"message\":\"${long_error}\"}}}",
+        id: "3",
+        retry: .None,
+    })
+    assert ev_failed.tool_error.len() == 512u64
+}
+
+test "opencode V2 MCP management and session instructions" {
+    let stub_cfg = http.ClientStubConfig {
+        routes: [
+            http.StubRoute {
+                method: .Some(.Get),
+                matcher: .Exact { path: "/api/mcp" },
+                reply: oc_test_json_reply(
+                    200u16,
+                    "{\"data\":[{\"name\":\"triage\",\"status\":{\"type\":\"connected\"},\"title\":\"Triage MCP\"},{\"name\":\"tr_mcp_test\",\"status\":\"disabled\"}]}",
+                ),
+            },
+            http.StubRoute {
+                method: .Some(.Put),
+                matcher: .Exact { path: "/api/experimental/mcp/triage" },
+                reply: oc_test_json_reply(200u16, "{\"data\":{}}"),
+            },
+            http.StubRoute {
+                method: .Some(.Post),
+                matcher: .Exact { path: "/api/experimental/mcp/triage/connect" },
+                reply: oc_test_json_reply(200u16, "{\"data\":{\"status\":{\"type\":\"connected\"}}}"),
+            },
+            http.StubRoute {
+                method: .Some(.Post),
+                matcher: .Exact { path: "/api/experimental/mcp/tr_mcp_test/connect" },
+                reply: oc_test_json_reply(204u16, ""),
+            },
+            http.StubRoute {
+                method: .Some(.Put),
+                matcher: .Exact { path: "/api/experimental/session/ses-mcp/instructions/entries/persona%2Fv1" },
+                reply: oc_test_json_reply(200u16, "{\"data\":{}}"),
+            },
+        ],
+        chunk_size: 0u64,
+        default_reply: .None,
+    }
+    provide { http.Client.Stub(move stub_cfg) } {
+        let cfg = oc_test_cfg("https://opencode.example.com")
+        let servers = try {
+            opencode_list_mcp_servers(cfg)?
+        } catch {
+            err => {
+                let _ = err.describe()
+                assert false
+                return
+            },
+        }
+        assert servers.len() == 2u64
+        assert servers[0u64].name == "triage"
+        assert servers[0u64].status == "connected"
+        assert servers[0u64].title == "Triage MCP"
+        assert servers[1u64].name == "tr_mcp_test"
+        assert servers[1u64].status == "disabled"
+        assert servers[1u64].title == ""
+
+        let put_with_token = try {
+            opencode_put_remote_mcp_server(cfg, "triage", "https://triage.example.com/mcp", "tr_mcp_secret")?
+            true
+        } catch {
+            err => {
+                let _ = err.describe()
+                assert false
+                false
+            },
+        }
+        assert put_with_token
+
+        let put_without_token = try {
+            opencode_put_remote_mcp_server(cfg, "triage", "https://triage.example.com/mcp", "")?
+            true
+        } catch {
+            err => {
+                let _ = err.describe()
+                assert false
+                false
+            },
+        }
+        assert put_without_token
+
+        let connect_status = try {
+            opencode_connect_mcp_server(cfg, "triage")?
+        } catch {
+            err => {
+                let _ = err.describe()
+                assert false
+                return
+            },
+        }
+        assert connect_status == "connected"
+
+        let connect_empty = try {
+            opencode_connect_mcp_server(cfg, "tr_mcp_test")?
+        } catch {
+            err => {
+                let _ = err.describe()
+                assert false
+                return
+            },
+        }
+        assert connect_empty == "connected"
+
+        let instruction_ok = try {
+            opencode_set_session_instruction(cfg, "ses-mcp", "persona/v1", "Be concise")?
+            true
+        } catch {
+            err => {
+                let _ = err.describe()
+                assert false
+                false
+            },
+        }
+        assert instruction_ok
+
+        let err_empty_name = try {
+            opencode_put_remote_mcp_server(cfg, "  ", "https://triage.example.com/mcp", "")?
+            ""
+        } catch {
+            err => oc_test_err_kind(err),
+        }
+        assert err_empty_name == "invalid_config"
+
+        let err_bad_url = try {
+            opencode_put_remote_mcp_server(cfg, "triage", "not-a-url", "")?
+            ""
+        } catch {
+            err => oc_test_err_kind(err),
+        }
+        assert err_bad_url == "invalid_config"
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 6u64
+        assert reqs[0u64].url == "https://opencode.example.com/api/mcp"
+        assert reqs[1u64].url == "https://opencode.example.com/api/experimental/mcp/triage"
+        let put_body = oc_test_req_body(reqs[1u64].clone())
+        assert put_body == "{\"config\":{\"type\":\"remote\",\"url\":\"https://triage.example.com/mcp\",\"oauth\":false,\"headers\":{\"Authorization\":\"Bearer tr_mcp_secret\"}}}"
+        assert reqs[2u64].url == "https://opencode.example.com/api/experimental/mcp/triage"
+        let put_body_no_token = oc_test_req_body(reqs[2u64].clone())
+        assert put_body_no_token == "{\"config\":{\"type\":\"remote\",\"url\":\"https://triage.example.com/mcp\",\"oauth\":false}}"
+        assert reqs[3u64].url == "https://opencode.example.com/api/experimental/mcp/triage/connect"
+        assert reqs[4u64].url == "https://opencode.example.com/api/experimental/mcp/tr_mcp_test/connect"
+        assert reqs[5u64].url == "https://opencode.example.com/api/experimental/session/ses-mcp/instructions/entries/persona%2Fv1"
+        let instruction_body = oc_test_req_body(reqs[5u64].clone())
+        assert instruction_body == "{\"value\":\"Be concise\"}"
+    }
+
+    let map_stub = http.ClientStubConfig {
+        routes: [
+            http.StubRoute {
+                method: .Some(.Get),
+                matcher: .Exact { path: "/api/mcp" },
+                reply: oc_test_json_reply(
+                    200u16,
+                    "{\"data\":{\"triage\":{\"status\":{\"status\":\"connected\"},\"title\":\"Triage Map\"},\"tr_mcp_test\":{\"status\":\"disabled\"}}}",
+                ),
+            },
+        ],
+        chunk_size: 0u64,
+        default_reply: .None,
+    }
+    provide { http.Client.Stub(move map_stub) } {
+        let cfg = oc_test_cfg("https://opencode.example.com")
+        let servers = try {
+            opencode_list_mcp_servers(cfg)?
+        } catch {
+            err => {
+                let _ = err.describe()
+                assert false
+                return
+            },
+        }
+        assert servers.len() == 2u64
+        assert servers[0u64].name == "triage"
+        assert servers[0u64].status == "connected"
+        assert servers[0u64].title == "Triage Map"
+        assert servers[1u64].name == "tr_mcp_test"
+        assert servers[1u64].status == "disabled"
+        assert servers[1u64].title == ""
+    }
+}
