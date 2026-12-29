@@ -72,18 +72,18 @@ export class HttpTransport implements Transport {
   constructor(
     private readonly baseUrl: string,
     private readonly getToken: () => Promise<string | null>,
+    private readonly refreshRejectedToken?: (rejectedToken: string) => Promise<string | null>,
   ) {}
 
-  private async headers(): Promise<Record<string, string>> {
+  private async authContext(): Promise<{ headers: Record<string, string>; token: string | null }> {
     const token = await this.getToken();
-    return token ? { Authorization: `Bearer ${token}` } : {};
+    return {
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+      token,
+    };
   }
 
-  async send(req: ApiRequest) {
-    const headers = await this.headers();
-    headers.Accept = "application/json";
-    if (req.body !== undefined) headers["Content-Type"] = "application/json";
-    if (req.idempotencyKey) headers["Idempotency-Key"] = req.idempotencyKey;
+  private async sendOnce(req: ApiRequest, headers: Record<string, string>) {
     let res: Response;
     let text: string;
     try {
@@ -98,6 +98,22 @@ export class HttpTransport implements Transport {
       throw new ApiError(0, "unreachable", tStatic("http.unreachable"));
     }
     readServerClock(res);
+    return { res, text };
+  }
+
+  async send(req: ApiRequest) {
+    const { headers, token } = await this.authContext();
+    headers.Accept = "application/json";
+    if (req.body !== undefined) headers["Content-Type"] = "application/json";
+    if (req.idempotencyKey) headers["Idempotency-Key"] = req.idempotencyKey;
+    let { res, text } = await this.sendOnce(req, headers);
+    if (res.status === 401 && token && this.refreshRejectedToken) {
+      const nextToken = await this.refreshRejectedToken(token);
+      if (nextToken && nextToken !== token) {
+        const retryHeaders = { ...headers, Authorization: `Bearer ${nextToken}` };
+        ({ res, text } = await this.sendOnce(req, retryHeaders));
+      }
+    }
     try {
       return { status: res.status, body: text ? (JSON.parse(text) as unknown) : null };
     } catch {
@@ -111,14 +127,26 @@ export class HttpTransport implements Transport {
    * header, never in the URL, and no browser cache is shared between camera views.
    */
   async fetchRaw(path: string, init?: RawRequestInit): Promise<Response> {
-    const headers = await this.headers();
+    const { headers, token } = await this.authContext();
     if (init?.accept) headers.Accept = init.accept;
-    return fetch(this.baseUrl + path, {
+    const res = await fetch(this.baseUrl + path, {
       headers,
       cache: "no-store",
       redirect: "error",
       signal: init?.signal,
     });
+    if (res.status === 401 && token && this.refreshRejectedToken && !init?.signal?.aborted) {
+      const nextToken = await this.refreshRejectedToken(token);
+      if (nextToken && nextToken !== token) {
+        return fetch(this.baseUrl + path, {
+          headers: { ...headers, Authorization: `Bearer ${nextToken}` },
+          cache: "no-store",
+          redirect: "error",
+          signal: init?.signal,
+        });
+      }
+    }
+    return res;
   }
 
   /** Reads `/events` with fetch because `EventSource` cannot send an Authorization header. */
@@ -126,13 +154,22 @@ export class HttpTransport implements Transport {
     const abort = new AbortController();
     void (async () => {
       let failures = 0;
+      let retriedAuth = false;
       while (!abort.signal.aborted) {
         try {
+          const { headers, token } = await this.authContext();
           const res = await fetch(`${this.baseUrl}/events`, {
-            headers: { ...(await this.headers()), Accept: "text/event-stream" },
+            headers: { ...headers, Accept: "text/event-stream" },
             cache: "no-store",
             signal: abort.signal,
           });
+          if (res.status === 401 && token && this.refreshRejectedToken && !retriedAuth) {
+            const nextToken = await this.refreshRejectedToken(token);
+            if (nextToken && nextToken !== token) {
+              retriedAuth = true;
+              continue;
+            }
+          }
           if (res.status === 401 || res.status === 403) {
             // Retrying cannot help until someone signs in again.
             if (!abort.signal.aborted) {
@@ -145,6 +182,7 @@ export class HttpTransport implements Transport {
           const isStream = res.headers.get("Content-Type")?.includes("text/event-stream");
           if (!res.ok || !res.body || !isStream) throw new Error("no stream");
           failures = 0;
+          retriedAuth = false;
           onState("live");
           const parser = new SseParser(onEvent);
           const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();

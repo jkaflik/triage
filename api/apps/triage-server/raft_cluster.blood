@@ -819,7 +819,7 @@ priv fn prune_applied_terms(mut applied_terms: Map<u64, u64>, snapshot_index: u6
 }
 
 /// Records a waiter outcome independent of snapshot compaction (#12) and bounds
-/// map size by keeping only the most recent 512 applied indexes.
+/// map size by keeping the most recent 4096 applied indexes.
 priv fn record_waiter_outcome(
     mut outcomes: Map<u64, (u64, triage.store.RaftEntryApplyOutcome)>,
     idx: u64,
@@ -827,8 +827,8 @@ priv fn record_waiter_outcome(
     outcome: triage.store.RaftEntryApplyOutcome,
 ) {
     outcomes.insert(idx, (term, outcome))
-    if outcomes.len() > 640u64 && idx > 512u64 {
-        let min_keep = idx - 512u64
+    if outcomes.len() > 4608u64 && idx > 4096u64 {
+        let min_keep = idx - 4096u64
         let keep: Vec<(u64, (u64, triage.store.RaftEntryApplyOutcome))> = []
         let k = min_keep
         while k <= idx {
@@ -2967,10 +2967,9 @@ pub fn wait_for_raft_applied_outcome(
                 }
                 return .Some(.LostLeadership)
             }
-            if rt.cluster.applied_terms.lookup(target_index) is .Some(applied_term) {
-                if applied_term == target_term {
-                    return .Some(.Applied(.Applied))
-                }
+            // Fail closed if the exact apply outcome was evicted: never assume `.Applied`
+            // for an index that could have returned `OAuthCodeConsumed` / `OAuthRefreshConsumed` / `PreconditionFailed`.
+            if rt.cluster.applied_terms.lookup(target_index) is .Some(_) {
                 return .Some(.LostLeadership)
             }
             match rt.raft_status() {
@@ -3043,7 +3042,7 @@ pub fn await_raft_proposal(
     match wait_for_raft_applied_outcome(runtime, idx, term, timeout_ms) {
         .Applied(.Applied) | .Applied(.Skipped) => .Applied,
         .Applied(.DuplicateIdempotency) | .Applied(.PreconditionFailed) => .PreconditionFailed,
-        .Applied(.OAuthCodeConsumed) => .Failed,
+        .Applied(.OAuthCodeConsumed) | .Applied(.OAuthRefreshConsumed) => .Failed,
         .LostLeadership | .Timeout | .StorageFault => .Failed,
     }
 }

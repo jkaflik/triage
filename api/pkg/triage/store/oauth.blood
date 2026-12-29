@@ -5,7 +5,7 @@ pub struct OAuthClientRecord {
     pub client_id: str,
     pub client_name: str,
     pub redirect_uris: Vec<str>,
-    pub grant_types: Vec<str> = ["authorization_code"],
+    pub grant_types: Vec<str> = ["authorization_code", "refresh_token"],
     pub response_types: Vec<str> = ["code"],
     pub token_endpoint_auth_method: str = "none",
     pub scope: str = "incidents:read incidents:write devices:write config:read",
@@ -296,4 +296,200 @@ pub fn Store.get_oauth_access_token(mut store: Store, token_hash: str) -> Option
         expires_at_ms: col_i64_req(rows, 0u64, 7u64)?,
         revoked: col_bool(rows, 0u64, 8u64),
     })
+}
+
+@derive(Eq, Show, std.Json)
+pub struct OAuthRefreshTokenRecord {
+    pub token_hash: str,
+    pub family_id: str = "",
+    pub client_id: str,
+    pub actor: str,
+    pub subject: str = "",
+    pub email: str = "",
+    pub groups: Vec<str> = [],
+    pub scopes: Vec<str> = [],
+    pub expires_at_ms: i64,
+    pub absolute_expires_at_ms: i64 = 0,
+    pub revoked: bool = false,
+}
+
+/// Atomically marks a verified authorization code consumed and saves both the issued
+/// access token digest and refresh token digest in a single transaction.
+pub fn Store.exchange_oauth_code_for_tokens(
+    mut store: Store,
+    code_hash: str,
+    access_tok: OAuthAccessTokenRecord,
+    refresh_tok: OAuthRefreshTokenRecord,
+    now_ms: i64,
+) -> bool needs { std.sys.Fs } fails { Error } {
+    try {
+        store.db.transaction_immediate { mut tx =>
+            let changed = tx.exec_params(
+                "UPDATE oauth_codes SET consumed = 1 WHERE code_hash = ? AND consumed = 0",
+                [val_text(code_hash)],
+            )?
+            if changed == 0 {
+                return false
+            }
+            let _ = tx.exec_params(
+                "INSERT INTO oauth_access_tokens (token_hash, client_id, actor, subject, email, groups_json, scopes_json, expires_at_ms, revoked) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    val_text(access_tok.token_hash),
+                    val_text(access_tok.client_id),
+                    val_text(access_tok.actor),
+                    val_text(access_tok.subject),
+                    val_text(access_tok.email),
+                    val_text(std.json.encode(access_tok.groups)),
+                    val_text(std.json.encode(access_tok.scopes)),
+                    val_i64(access_tok.expires_at_ms),
+                    val_bool(access_tok.revoked),
+                ],
+            )?
+            let _ = tx.exec_params(
+                "INSERT INTO oauth_refresh_tokens (token_hash, family_id, client_id, actor, subject, email, groups_json, scopes_json, expires_at_ms, absolute_expires_at_ms, revoked) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    val_text(refresh_tok.token_hash),
+                    val_text(refresh_tok.family_id),
+                    val_text(refresh_tok.client_id),
+                    val_text(refresh_tok.actor),
+                    val_text(refresh_tok.subject),
+                    val_text(refresh_tok.email),
+                    val_text(std.json.encode(refresh_tok.groups)),
+                    val_text(std.json.encode(refresh_tok.scopes)),
+                    val_i64(refresh_tok.expires_at_ms),
+                    val_i64(refresh_tok.absolute_expires_at_ms),
+                    val_bool(refresh_tok.revoked),
+                ],
+            )?
+            if now_ms > 0 {
+                let _ = tx.exec_params(
+                    "DELETE FROM oauth_access_tokens WHERE expires_at_ms < ?",
+                    [val_i64(now_ms - 3_600_000)],
+                )?
+                let _ = tx.exec_params(
+                    "DELETE FROM oauth_refresh_tokens WHERE expires_at_ms < ?",
+                    [val_i64(now_ms - 86_400_000)],
+                )?
+            }
+            true
+        }?
+    } catch {
+        e => fail Error.Db(bsqlite.error_text(e)),
+    }
+}
+
+pub fn Store.get_oauth_refresh_token(mut store: Store, token_hash: str) -> Option<OAuthRefreshTokenRecord> needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(
+        mut store.db,
+        "SELECT token_hash, family_id, client_id, actor, subject, email, groups_json, scopes_json, expires_at_ms, absolute_expires_at_ms, revoked FROM oauth_refresh_tokens WHERE token_hash = ?",
+        [val_text(token_hash)],
+    )?
+    if rows.is_empty() {
+        return .None
+    }
+    let groups_raw = col_str(rows, 0u64, 6u64)?
+    let groups: Vec<str> = try { std.json.decode<Vec<str>>(groups_raw)? } catch {
+        std.json.Bad { .. } => fail Error.Decode("invalid oauth_refresh_tokens groups_json"),
+    }
+    let scopes_raw = col_str(rows, 0u64, 7u64)?
+    let scopes: Vec<str> = try { std.json.decode<Vec<str>>(scopes_raw)? } catch {
+        std.json.Bad { .. } => fail Error.Decode("invalid oauth_refresh_tokens scopes_json"),
+    }
+    .Some(OAuthRefreshTokenRecord {
+        token_hash: col_str(rows, 0u64, 0u64)?,
+        family_id: col_str(rows, 0u64, 1u64)?,
+        client_id: col_str(rows, 0u64, 2u64)?,
+        actor: col_str(rows, 0u64, 3u64)?,
+        subject: col_str(rows, 0u64, 4u64)?,
+        email: col_str(rows, 0u64, 5u64)?,
+        groups,
+        scopes,
+        expires_at_ms: col_i64_req(rows, 0u64, 8u64)?,
+        absolute_expires_at_ms: col_i64_req(rows, 0u64, 9u64)?,
+        revoked: col_bool(rows, 0u64, 10u64),
+    })
+}
+
+/// Revokes every refresh token belonging to `family_id` (used on confirmed refresh-token reuse).
+pub fn Store.revoke_oauth_refresh_family(mut store: Store, family_id: str) needs { std.sys.Fs } fails { Error } {
+    if family_id.trim().is_empty() {
+        return
+    }
+    let _ = exec_params(
+        mut store.db,
+        "UPDATE oauth_refresh_tokens SET revoked = 1 WHERE family_id = ?",
+        [val_text(family_id)],
+    )?
+}
+
+/// Atomically revokes the presented refresh token and persists the rotated refresh token
+/// plus new access token in a single transaction. If the presented token was already revoked,
+/// revokes its entire token family to contain replay attacks and returns `false`.
+pub fn Store.rotate_oauth_refresh_token(
+    mut store: Store,
+    old_refresh_hash: str,
+    access_tok: OAuthAccessTokenRecord,
+    new_refresh_tok: OAuthRefreshTokenRecord,
+    now_ms: i64,
+) -> bool needs { std.sys.Fs } fails { Error } {
+    try {
+        store.db.transaction_immediate { mut tx =>
+            let changed = tx.exec_params(
+                "UPDATE oauth_refresh_tokens SET revoked = 1 WHERE token_hash = ? AND revoked = 0",
+                [val_text(old_refresh_hash.clone())],
+            )?
+            if changed == 0 {
+                if !new_refresh_tok.family_id.trim().is_empty() {
+                    let _ = tx.exec_params(
+                        "UPDATE oauth_refresh_tokens SET revoked = 1 WHERE family_id = ?",
+                        [val_text(new_refresh_tok.family_id)],
+                    )?
+                }
+                return false
+            }
+            let _ = tx.exec_params(
+                "INSERT INTO oauth_access_tokens (token_hash, client_id, actor, subject, email, groups_json, scopes_json, expires_at_ms, revoked) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    val_text(access_tok.token_hash),
+                    val_text(access_tok.client_id),
+                    val_text(access_tok.actor),
+                    val_text(access_tok.subject),
+                    val_text(access_tok.email),
+                    val_text(std.json.encode(access_tok.groups)),
+                    val_text(std.json.encode(access_tok.scopes)),
+                    val_i64(access_tok.expires_at_ms),
+                    val_bool(access_tok.revoked),
+                ],
+            )?
+            let _ = tx.exec_params(
+                "INSERT INTO oauth_refresh_tokens (token_hash, family_id, client_id, actor, subject, email, groups_json, scopes_json, expires_at_ms, absolute_expires_at_ms, revoked) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    val_text(new_refresh_tok.token_hash),
+                    val_text(new_refresh_tok.family_id),
+                    val_text(new_refresh_tok.client_id),
+                    val_text(new_refresh_tok.actor),
+                    val_text(new_refresh_tok.subject),
+                    val_text(new_refresh_tok.email),
+                    val_text(std.json.encode(new_refresh_tok.groups)),
+                    val_text(std.json.encode(new_refresh_tok.scopes)),
+                    val_i64(new_refresh_tok.expires_at_ms),
+                    val_i64(new_refresh_tok.absolute_expires_at_ms),
+                    val_bool(new_refresh_tok.revoked),
+                ],
+            )?
+            if now_ms > 0 {
+                let _ = tx.exec_params(
+                    "DELETE FROM oauth_access_tokens WHERE expires_at_ms < ?",
+                    [val_i64(now_ms - 3_600_000)],
+                )?
+                let _ = tx.exec_params(
+                    "DELETE FROM oauth_refresh_tokens WHERE expires_at_ms < ?",
+                    [val_i64(now_ms - 86_400_000)],
+                )?
+            }
+            true
+        }?
+    } catch {
+        e => fail Error.Db(bsqlite.error_text(e)),
+    }
 }

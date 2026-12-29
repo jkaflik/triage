@@ -24,7 +24,7 @@ pub struct OAuthAuthorizationServerMetadata {
     pub registration_endpoint: str,
     pub scopes_supported: Vec<str>,
     pub response_types_supported: Vec<str> = ["code"],
-    pub grant_types_supported: Vec<str> = ["authorization_code"],
+    pub grant_types_supported: Vec<str> = ["authorization_code", "refresh_token"],
     pub code_challenge_methods_supported: Vec<str> = ["S256"],
     pub token_endpoint_auth_methods_supported: Vec<str> = ["none"],
 }
@@ -33,7 +33,7 @@ pub struct OAuthAuthorizationServerMetadata {
 pub struct OAuthRegisterRequest {
     pub client_name: str = "MCP Client",
     pub redirect_uris: Vec<str> = [],
-    pub grant_types: Vec<str> = ["authorization_code"],
+    pub grant_types: Vec<str> = ["authorization_code", "refresh_token"],
     pub response_types: Vec<str> = ["code"],
     pub token_endpoint_auth_method: str = "none",
     pub scope: str = "incidents:read incidents:write devices:write config:read",
@@ -80,14 +80,48 @@ pub struct OAuthTokenRequest {
     pub redirect_uri: str = "",
     pub client_id: str = "",
     pub code_verifier: str = "",
+    pub refresh_token: str = "",
+    pub scope: str = "",
 }
 
 @derive(Eq, Show, std.Json)
 pub struct OAuthTokenResponse {
     pub access_token: str,
+    pub refresh_token: str = "",
     pub token_type: str = "Bearer",
     pub expires_in: i64 = 3600,
     pub scope: str = "",
+}
+
+priv const OAUTH_ACCESS_TOKEN_TTL_SEC: i64 = 3600
+priv const OAUTH_REFRESH_TOKEN_TTL_SEC: i64 = 2_592_000
+priv const OAUTH_REFRESH_ABSOLUTE_TTL_SEC: i64 = 7_776_000
+
+priv fn normalize_registered_grant_types(requested: Vec<str>) -> Option<Vec<str>> {
+    if requested.is_empty() {
+        return .Some(["authorization_code", "refresh_token"])
+    }
+    let out: Vec<str> = []
+    let has_auth_code = false
+    for g in requested {
+        let clean = g.trim()
+        if clean == "authorization_code" {
+            has_auth_code = true
+            if !out.contains(clean) {
+                out.push(clean)
+            }
+        } else if clean == "refresh_token" {
+            if !out.contains(clean) {
+                out.push(clean)
+            }
+        } else {
+            return .None
+        }
+    }
+    if !has_auth_code {
+        return .None
+    }
+    .Some(out)
 }
 
 pub fn supported_oauth_scopes() -> Vec<str> {
@@ -260,6 +294,9 @@ pub fn handle_oauth_register(
             return (400u16, "{\"error\":\"invalid_redirect_uri\",\"error_description\":\"Redirect URI failed strict validation\"}")
         }
     }
+    let .Some(grant_types) = normalize_registered_grant_types(req.grant_types.clone()) else {
+        return (400u16, "{\"error\":\"invalid_client_metadata\",\"error_description\":\"Unsupported grant_types (allowed: authorization_code, refresh_token)\"}")
+    }
     let client_id = try { random_token_hex("triage_dcr_", 16u64)? } catch {
         std.os.Errno { .. } => return (500u16, "{\"error\":\"server_error\",\"error_description\":\"OS entropy unavailable\"}"),
     }
@@ -267,7 +304,7 @@ pub fn handle_oauth_register(
         client_id: client_id.clone(),
         client_name: if req.client_name.trim().is_empty() { "MCP Client" } else { triage.core.sanitize_plain_text(req.client_name, 80u64) },
         redirect_uris: req.redirect_uris.clone(),
-        grant_types: ["authorization_code"],
+        grant_types,
         response_types: ["code"],
         token_endpoint_auth_method: "none",
         scope: req.scope.clone(),
@@ -314,6 +351,9 @@ pub fn handle_oauth_register_staged(
             return (400u16, "{\"error\":\"invalid_redirect_uri\",\"error_description\":\"Redirect URI failed strict validation\"}", .None)
         }
     }
+    let .Some(grant_types) = normalize_registered_grant_types(req.grant_types.clone()) else {
+        return (400u16, "{\"error\":\"invalid_client_metadata\",\"error_description\":\"Unsupported grant_types (allowed: authorization_code, refresh_token)\"}", .None)
+    }
     let client_id = try { random_token_hex("triage_dcr_", 16u64)? } catch {
         std.os.Errno { .. } => return (500u16, "{\"error\":\"server_error\",\"error_description\":\"OS entropy unavailable\"}", .None),
     }
@@ -321,7 +361,7 @@ pub fn handle_oauth_register_staged(
         client_id: client_id.clone(),
         client_name: if req.client_name.trim().is_empty() { "MCP Client" } else { triage.core.sanitize_plain_text(req.client_name, 80u64) },
         redirect_uris: req.redirect_uris.clone(),
-        grant_types: ["authorization_code"],
+        grant_types,
         response_types: ["code"],
         token_endpoint_auth_method: "none",
         scope: req.scope.clone(),
@@ -844,43 +884,167 @@ pub fn handle_oauth_authorize_decision_staged(
     (302u16, .Some(loc), "", .Some(plan))
 }
 
-/// Handles `POST /oauth/token` (Authorization Code + PKCE S256 exchange).
+priv fn narrow_oauth_scopes(requested_raw: str, granted: Vec<str>) -> Option<Vec<str>> {
+    let trimmed = requested_raw.trim()
+    if trimmed.is_empty() {
+        return .Some(granted.clone())
+    }
+    let out: Vec<str> = []
+    for part in trimmed.split(" ") {
+        let p = part.trim()
+        if p.is_empty() {
+            continue
+        }
+        if !granted.contains(p) {
+            return .None
+        }
+        if !out.contains(p) {
+            out.push(p)
+        }
+    }
+    if out.is_empty() {
+        return .None
+    }
+    .Some(out)
+}
+
+priv fn decode_oauth_token_request(content_type: Option<str>, body_text: str) -> Option<OAuthTokenRequest> {
+    let is_json = match content_type {
+        .Some(ct) => ct.contains("application/json"),
+        .None => body_text.trim().starts_with("{"),
+    }
+    if is_json {
+        try { .Some(std.json.decode<OAuthTokenRequest>(body_text)?) } catch {
+            std.json.Bad { .. } => .None,
+        }
+    } else {
+        let form = parse_form_urlencoded(body_text)
+        .Some(OAuthTokenRequest {
+            grant_type: form.lookup("grant_type") ?? "",
+            code: form.lookup("code") ?? "",
+            redirect_uri: form.lookup("redirect_uri") ?? "",
+            client_id: form.lookup("client_id") ?? "",
+            code_verifier: form.lookup("code_verifier") ?? "",
+            refresh_token: form.lookup("refresh_token") ?? "",
+            scope: form.lookup("scope") ?? "",
+        })
+    }
+}
+
+/// Handles `POST /oauth/token` (`authorization_code` + PKCE S256 and `refresh_token` rotation).
 /// Verifies client binding, redirect_uri, expiry, and PKCE S256 BEFORE atomically consuming the code
-/// and persisting the SHA-256 digest of the issued access token.
+/// or rotating the refresh token and persisting SHA-256 digests at rest.
 pub fn handle_oauth_token(
     mut rt: Runtime,
     content_type: Option<str>,
     body_text: str,
     now_ms: i64,
 ) -> (u16, str) needs { std.sys.Fs, std.sys.Random } {
-    let is_json = match content_type {
-        .Some(ct) => ct.contains("application/json"),
-        .None => body_text.trim().starts_with("{"),
+    let .Some(req) = decode_oauth_token_request(content_type, body_text) else {
+        return (400u16, "{\"error\":\"invalid_request\",\"error_description\":\"Invalid JSON token request\"}")
     }
-    let req = if is_json {
-        try { std.json.decode<OAuthTokenRequest>(body_text)? } catch {
-            std.json.Bad { .. } => return (400u16, "{\"error\":\"invalid_request\",\"error_description\":\"Invalid JSON token request\"}"),
+
+    if req.grant_type == "refresh_token" {
+        if req.refresh_token.trim().is_empty() || req.client_id.trim().is_empty() {
+            return (400u16, "{\"error\":\"invalid_request\",\"error_description\":\"refresh_token and client_id are required\"}")
         }
-    } else {
-        let form = parse_form_urlencoded(body_text)
-        OAuthTokenRequest {
-            grant_type: form.lookup("grant_type") ?? "",
-            code: form.lookup("code") ?? "",
-            redirect_uri: form.lookup("redirect_uri") ?? "",
-            client_id: form.lookup("client_id") ?? "",
-            code_verifier: form.lookup("code_verifier") ?? "",
+        let client_opt = try { rt.store.get_oauth_client(req.client_id.clone())? } catch {
+            e => return (500u16, "{\"error\":\"server_error\",\"error_description\":\"$e\"}"),
         }
+        let .Some(client) = client_opt else {
+            return (400u16, "{\"error\":\"invalid_client\",\"error_description\":\"Unknown client_id\"}")
+        }
+        if !client.grant_types.contains("refresh_token") {
+            return (400u16, "{\"error\":\"unauthorized_client\",\"error_description\":\"Client is not registered for refresh_token grant\"}")
+        }
+        let old_hash = sha256_base64url(req.refresh_token)
+        let rt_opt = try { rt.store.get_oauth_refresh_token(old_hash.clone())? } catch {
+            e => return (500u16, "{\"error\":\"server_error\",\"error_description\":\"$e\"}"),
+        }
+        let .Some(rec) = rt_opt else {
+            return (400u16, "{\"error\":\"invalid_grant\",\"error_description\":\"Unknown refresh token\"}")
+        }
+        if rec.client_id != req.client_id {
+            return (400u16, "{\"error\":\"invalid_grant\",\"error_description\":\"client_id mismatch\"}")
+        }
+        if rec.revoked {
+            // Confirmed replay of an already-rotated/revoked refresh token: revoke the entire family.
+            if !rec.family_id.trim().is_empty() {
+                let _ = try { rt.store.revoke_oauth_refresh_family(rec.family_id)?; true } catch { _ => false }
+            }
+            return (400u16, "{\"error\":\"invalid_grant\",\"error_description\":\"Refresh token expired or revoked\"}")
+        }
+        if now_ms >= rec.expires_at_ms || (rec.absolute_expires_at_ms > 0 && now_ms >= rec.absolute_expires_at_ms) {
+            return (400u16, "{\"error\":\"invalid_grant\",\"error_description\":\"Refresh token expired or revoked\"}")
+        }
+        let .Some(granted_scopes) = narrow_oauth_scopes(req.scope, rec.scopes.clone()) else {
+            return (400u16, "{\"error\":\"invalid_scope\",\"error_description\":\"Requested scope exceeds originally granted scopes\"}")
+        }
+        let access_token = try { random_token_hex("triage_at_", 32u64)? } catch {
+            std.os.Errno { .. } => return (500u16, "{\"error\":\"server_error\",\"error_description\":\"OS entropy unavailable\"}"),
+        }
+        let next_refresh = try { random_token_hex("triage_rt_", 32u64)? } catch {
+            std.os.Errno { .. } => return (500u16, "{\"error\":\"server_error\",\"error_description\":\"OS entropy unavailable\"}"),
+        }
+        let abs_exp = if rec.absolute_expires_at_ms > 0 {
+            rec.absolute_expires_at_ms
+        } else {
+            now_ms + OAUTH_REFRESH_ABSOLUTE_TTL_SEC * 1_000
+        }
+        let sliding_exp = now_ms + OAUTH_REFRESH_TOKEN_TTL_SEC * 1_000
+        let next_rt_exp = if sliding_exp < abs_exp { sliding_exp } else { abs_exp }
+        let access_rec = triage.store.OAuthAccessTokenRecord {
+            token_hash: sha256_base64url(access_token.clone()),
+            client_id: rec.client_id.clone(),
+            actor: rec.actor.clone(),
+            subject: rec.subject.clone(),
+            email: rec.email.clone(),
+            groups: rec.groups.clone(),
+            scopes: granted_scopes.clone(),
+            expires_at_ms: now_ms + OAUTH_ACCESS_TOKEN_TTL_SEC * 1_000,
+            revoked: false,
+        }
+        let refresh_rec = triage.store.OAuthRefreshTokenRecord {
+            token_hash: sha256_base64url(next_refresh.clone()),
+            family_id: rec.family_id.clone(),
+            client_id: rec.client_id,
+            actor: rec.actor,
+            subject: rec.subject,
+            email: rec.email,
+            groups: rec.groups,
+            scopes: granted_scopes.clone(),
+            expires_at_ms: next_rt_exp,
+            absolute_expires_at_ms: abs_exp,
+            revoked: false,
+        }
+        let rotated = try {
+            rt.store.rotate_oauth_refresh_token(old_hash, access_rec, refresh_rec, now_ms)?
+        } catch {
+            e => return (500u16, "{\"error\":\"server_error\",\"error_description\":\"$e\"}"),
+        }
+        if !rotated {
+            return (400u16, "{\"error\":\"invalid_grant\",\"error_description\":\"Refresh token already used or revoked\"}")
+        }
+        let scope_str = std.text.join(granted_scopes, " ")
+        let resp = OAuthTokenResponse {
+            access_token,
+            refresh_token: next_refresh,
+            token_type: "Bearer",
+            expires_in: OAUTH_ACCESS_TOKEN_TTL_SEC,
+            scope: scope_str,
+        }
+        return (200u16, std.json.encode(resp))
     }
 
     if req.grant_type != "authorization_code" {
-        return (400u16, "{\"error\":\"unsupported_grant_type\",\"error_description\":\"Only authorization_code is supported\"}")
+        return (400u16, "{\"error\":\"unsupported_grant_type\",\"error_description\":\"Only authorization_code and refresh_token are supported\"}")
     }
     if req.code.is_empty() || req.client_id.is_empty() || req.code_verifier.is_empty() {
         return (400u16, "{\"error\":\"invalid_request\",\"error_description\":\"code, client_id, and code_verifier are required\"}")
     }
 
     let code_hash = sha256_base64url(req.code)
-    let code_opt = try { rt.store.get_oauth_code(code_hash)? } catch {
+    let code_opt = try { rt.store.get_oauth_code(code_hash.clone())? } catch {
         e => return (500u16, "{\"error\":\"server_error\",\"error_description\":\"$e\"}"),
     }
     let .Some(rec) = code_opt else {
@@ -896,42 +1060,83 @@ pub fn handle_oauth_token(
         return (400u16, "{\"error\":\"invalid_grant\",\"error_description\":\"PKCE S256 code_verifier mismatch\"}")
     }
 
+    let client_opt = try { rt.store.get_oauth_client(rec.client_id.clone())? } catch {
+        e => return (500u16, "{\"error\":\"server_error\",\"error_description\":\"$e\"}"),
+    }
+    let allow_refresh = match client_opt {
+        .Some(c) => c.grant_types.contains("refresh_token"),
+        .None => false,
+    }
+
     let token = try { random_token_hex("triage_at_", 32u64)? } catch {
         std.os.Errno { .. } => return (500u16, "{\"error\":\"server_error\",\"error_description\":\"OS entropy unavailable\"}"),
     }
-    let ttl_sec: i64 = 3600
     let tok_rec = triage.store.OAuthAccessTokenRecord {
-        token_hash: sha256_base64url(token),
-        client_id: rec.client_id,
-        actor: rec.actor,
-        subject: rec.subject,
-        email: rec.email,
-        groups: rec.groups,
+        token_hash: sha256_base64url(token.clone()),
+        client_id: rec.client_id.clone(),
+        actor: rec.actor.clone(),
+        subject: rec.subject.clone(),
+        email: rec.email.clone(),
+        groups: rec.groups.clone(),
         scopes: rec.scopes.clone(),
-        expires_at_ms: now_ms + ttl_sec * 1_000,
+        expires_at_ms: now_ms + OAUTH_ACCESS_TOKEN_TTL_SEC * 1_000,
         revoked: false,
     }
-    let exchanged = try {
-        rt.store.exchange_oauth_code_for_token(code_hash, tok_rec)?
-    } catch {
-        e => return (500u16, "{\"error\":\"server_error\",\"error_description\":\"$e\"}"),
-    }
-    if !exchanged {
-        return (400u16, "{\"error\":\"invalid_grant\",\"error_description\":\"Authorization code already consumed\"}")
+    let issued_refresh = if allow_refresh {
+        let rt_val = try { random_token_hex("triage_rt_", 32u64)? } catch {
+            std.os.Errno { .. } => return (500u16, "{\"error\":\"server_error\",\"error_description\":\"OS entropy unavailable\"}"),
+        }
+        let family_id = try { random_token_hex("triage_rf_", 16u64)? } catch {
+            std.os.Errno { .. } => return (500u16, "{\"error\":\"server_error\",\"error_description\":\"OS entropy unavailable\"}"),
+        }
+        let rt_rec = triage.store.OAuthRefreshTokenRecord {
+            token_hash: sha256_base64url(rt_val.clone()),
+            family_id,
+            client_id: rec.client_id,
+            actor: rec.actor,
+            subject: rec.subject,
+            email: rec.email,
+            groups: rec.groups,
+            scopes: rec.scopes.clone(),
+            expires_at_ms: now_ms + OAUTH_REFRESH_TOKEN_TTL_SEC * 1_000,
+            absolute_expires_at_ms: now_ms + OAUTH_REFRESH_ABSOLUTE_TTL_SEC * 1_000,
+            revoked: false,
+        }
+        let exchanged = try {
+            rt.store.exchange_oauth_code_for_tokens(code_hash, tok_rec, rt_rec, now_ms)?
+        } catch {
+            e => return (500u16, "{\"error\":\"server_error\",\"error_description\":\"$e\"}"),
+        }
+        if !exchanged {
+            return (400u16, "{\"error\":\"invalid_grant\",\"error_description\":\"Authorization code already consumed\"}")
+        }
+        rt_val
+    } else {
+        let exchanged = try {
+            rt.store.exchange_oauth_code_for_token(code_hash, tok_rec)?
+        } catch {
+            e => return (500u16, "{\"error\":\"server_error\",\"error_description\":\"$e\"}"),
+        }
+        if !exchanged {
+            return (400u16, "{\"error\":\"invalid_grant\",\"error_description\":\"Authorization code already consumed\"}")
+        }
+        ""
     }
 
     let scope_str = std.text.join(rec.scopes, " ")
     let resp = OAuthTokenResponse {
         access_token: token,
+        refresh_token: issued_refresh,
         token_type: "Bearer",
-        expires_in: ttl_sec,
+        expires_in: OAUTH_ACCESS_TOKEN_TTL_SEC,
         scope: scope_str,
     }
     (200u16, std.json.encode(resp))
 }
 
-/// Cluster-aware OAuth token exchange: stages `oauth_access_token` + code consumption
-/// via Raft `TxnPlan` without mutating SQLite locally before commit (H9/C1).
+/// Cluster-aware OAuth token exchange & refresh rotation: stages `oauth_access_token` +
+/// `oauth_refresh_token` and atomic grant consumption via Raft `TxnPlan` without mutating
+/// SQLite locally before commit (H9/C1).
 pub fn handle_oauth_token_staged(
     mut rt: Runtime,
     content_type: Option<str>,
@@ -942,26 +1147,116 @@ pub fn handle_oauth_token_staged(
         let (st, rb) = handle_oauth_token(mut rt, content_type, body_text, now_ms)
         return (st, rb, .None)
     }
-    let is_json = match content_type {
-        .Some(ct) => ct.contains("application/json"),
-        .None => body_text.trim().starts_with("{"),
+    let .Some(req) = decode_oauth_token_request(content_type, body_text) else {
+        return (400u16, "{\"error\":\"invalid_request\",\"error_description\":\"Invalid JSON token request\"}", .None)
     }
-    let req = if is_json {
-        try { std.json.decode<OAuthTokenRequest>(body_text)? } catch {
-            std.json.Bad { .. } => return (400u16, "{\"error\":\"invalid_request\",\"error_description\":\"Invalid JSON token request\"}", .None),
+
+    if req.grant_type == "refresh_token" {
+        if req.refresh_token.trim().is_empty() || req.client_id.trim().is_empty() {
+            return (400u16, "{\"error\":\"invalid_request\",\"error_description\":\"refresh_token and client_id are required\"}", .None)
         }
-    } else {
-        let form = parse_form_urlencoded(body_text)
-        OAuthTokenRequest {
-            grant_type: form.lookup("grant_type") ?? "",
-            code: form.lookup("code") ?? "",
-            redirect_uri: form.lookup("redirect_uri") ?? "",
-            client_id: form.lookup("client_id") ?? "",
-            code_verifier: form.lookup("code_verifier") ?? "",
+        let client_opt = try { rt.store.get_oauth_client(req.client_id.clone())? } catch {
+            e => return (500u16, "{\"error\":\"server_error\",\"error_description\":\"$e\"}", .None),
         }
+        let .Some(client) = client_opt else {
+            return (400u16, "{\"error\":\"invalid_client\",\"error_description\":\"Unknown client_id\"}", .None)
+        }
+        if !client.grant_types.contains("refresh_token") {
+            return (400u16, "{\"error\":\"unauthorized_client\",\"error_description\":\"Client is not registered for refresh_token grant\"}", .None)
+        }
+        let old_hash = sha256_base64url(req.refresh_token)
+        let rt_opt = try { rt.store.get_oauth_refresh_token(old_hash.clone())? } catch {
+            e => return (500u16, "{\"error\":\"server_error\",\"error_description\":\"$e\"}", .None),
+        }
+        let .Some(rec) = rt_opt else {
+            return (400u16, "{\"error\":\"invalid_grant\",\"error_description\":\"Unknown refresh token\"}", .None)
+        }
+        if rec.client_id != req.client_id {
+            return (400u16, "{\"error\":\"invalid_grant\",\"error_description\":\"client_id mismatch\"}", .None)
+        }
+        if rec.revoked {
+            // Replicate whole-family revocation via Raft on confirmed reuse while returning 400.
+            let fam_plan: Option<triage.store.TxnPlan> = if !rec.family_id.trim().is_empty() {
+                .Some(triage.store.TxnPlan {
+                    id: "oauth_rf_revoke:${rec.family_id}:${now_ms}",
+                    kind: "oauth_refresh_family_revoke",
+                    delete_entity: .Some("oauth_refresh_family"),
+                    delete_id: .Some(rec.family_id.clone()),
+                    replicated_now_ms: now_ms,
+                    ..triage.store.TxnPlan {}
+                })
+            } else {
+                .None
+            }
+            return (400u16, "{\"error\":\"invalid_grant\",\"error_description\":\"Refresh token expired or revoked\"}", fam_plan)
+        }
+        if now_ms >= rec.expires_at_ms || (rec.absolute_expires_at_ms > 0 && now_ms >= rec.absolute_expires_at_ms) {
+            return (400u16, "{\"error\":\"invalid_grant\",\"error_description\":\"Refresh token expired or revoked\"}", .None)
+        }
+        let .Some(granted_scopes) = narrow_oauth_scopes(req.scope, rec.scopes.clone()) else {
+            return (400u16, "{\"error\":\"invalid_scope\",\"error_description\":\"Requested scope exceeds originally granted scopes\"}", .None)
+        }
+        let access_token = try { random_token_hex("triage_at_", 32u64)? } catch {
+            std.os.Errno { .. } => return (500u16, "{\"error\":\"server_error\",\"error_description\":\"OS entropy unavailable\"}", .None),
+        }
+        let next_refresh = try { random_token_hex("triage_rt_", 32u64)? } catch {
+            std.os.Errno { .. } => return (500u16, "{\"error\":\"server_error\",\"error_description\":\"OS entropy unavailable\"}", .None),
+        }
+        let abs_exp = if rec.absolute_expires_at_ms > 0 {
+            rec.absolute_expires_at_ms
+        } else {
+            now_ms + OAUTH_REFRESH_ABSOLUTE_TTL_SEC * 1_000
+        }
+        let sliding_exp = now_ms + OAUTH_REFRESH_TOKEN_TTL_SEC * 1_000
+        let next_rt_exp = if sliding_exp < abs_exp { sliding_exp } else { abs_exp }
+        let tok_hash = sha256_base64url(access_token.clone())
+        let access_rec = triage.store.OAuthAccessTokenRecord {
+            token_hash: tok_hash.clone(),
+            client_id: rec.client_id.clone(),
+            actor: rec.actor.clone(),
+            subject: rec.subject.clone(),
+            email: rec.email.clone(),
+            groups: rec.groups.clone(),
+            scopes: granted_scopes.clone(),
+            expires_at_ms: now_ms + OAUTH_ACCESS_TOKEN_TTL_SEC * 1_000,
+            revoked: false,
+        }
+        let refresh_rec = triage.store.OAuthRefreshTokenRecord {
+            token_hash: sha256_base64url(next_refresh.clone()),
+            family_id: rec.family_id.clone(),
+            client_id: rec.client_id,
+            actor: rec.actor,
+            subject: rec.subject,
+            email: rec.email,
+            groups: rec.groups,
+            scopes: granted_scopes.clone(),
+            expires_at_ms: next_rt_exp,
+            absolute_expires_at_ms: abs_exp,
+            revoked: false,
+        }
+        let scope_str = std.text.join(granted_scopes, " ")
+        let resp = OAuthTokenResponse {
+            access_token,
+            refresh_token: next_refresh,
+            token_type: "Bearer",
+            expires_in: OAUTH_ACCESS_TOKEN_TTL_SEC,
+            scope: scope_str,
+        }
+        let plan = triage.store.TxnPlan {
+            id: "oauth_rt:${tok_hash}",
+            kind: "oauth_refresh",
+            oauth_access_token: .Some(access_rec),
+            oauth_refresh_token: .Some(refresh_rec),
+            delete_entity: .Some("oauth_refresh_token"),
+            delete_id: .Some(old_hash),
+            replicated_now_ms: now_ms,
+            ..triage.store.TxnPlan {}
+        }
+        return (200u16, std.json.encode(resp), .Some(plan))
     }
+
     if req.grant_type != "authorization_code" {
-        return (400u16, "{\"error\":\"unsupported_grant_type\",\"error_description\":\"Only authorization_code is supported\"}", .None)
+        return (400u16, "{\"error\":\"unsupported_grant_type\",\"error_description\":\"Only authorization_code and refresh_token are supported\"}", .None)
     }
     if req.code.is_empty() || req.client_id.is_empty() || req.code_verifier.is_empty() {
         return (400u16, "{\"error\":\"invalid_request\",\"error_description\":\"code, client_id, and code_verifier are required\"}", .None)
@@ -982,33 +1277,65 @@ pub fn handle_oauth_token_staged(
     if !verify_pkce_s256(rec.code_challenge_method, rec.code_challenge, req.code_verifier) {
         return (400u16, "{\"error\":\"invalid_grant\",\"error_description\":\"PKCE S256 code_verifier mismatch\"}", .None)
     }
+    let client_opt = try { rt.store.get_oauth_client(rec.client_id.clone())? } catch {
+        e => return (500u16, "{\"error\":\"server_error\",\"error_description\":\"$e\"}", .None),
+    }
+    let allow_refresh = match client_opt {
+        .Some(c) => c.grant_types.contains("refresh_token"),
+        .None => false,
+    }
     let token = try { random_token_hex("triage_at_", 32u64)? } catch {
         std.os.Errno { .. } => return (500u16, "{\"error\":\"server_error\",\"error_description\":\"OS entropy unavailable\"}", .None),
     }
-    let ttl_sec: i64 = 3600
     let tok_hash = sha256_base64url(token.clone())
     let tok_rec = triage.store.OAuthAccessTokenRecord {
         token_hash: tok_hash.clone(),
-        client_id: rec.client_id,
-        actor: rec.actor,
-        subject: rec.subject,
-        email: rec.email,
-        groups: rec.groups,
+        client_id: rec.client_id.clone(),
+        actor: rec.actor.clone(),
+        subject: rec.subject.clone(),
+        email: rec.email.clone(),
+        groups: rec.groups.clone(),
         scopes: rec.scopes.clone(),
-        expires_at_ms: now_ms + ttl_sec * 1_000,
+        expires_at_ms: now_ms + OAUTH_ACCESS_TOKEN_TTL_SEC * 1_000,
         revoked: false,
+    }
+    let issued_refresh = ""
+    let rt_rec_opt: Option<triage.store.OAuthRefreshTokenRecord> = .None
+    if allow_refresh {
+        let rt_val = try { random_token_hex("triage_rt_", 32u64)? } catch {
+            std.os.Errno { .. } => return (500u16, "{\"error\":\"server_error\",\"error_description\":\"OS entropy unavailable\"}", .None),
+        }
+        let family_id = try { random_token_hex("triage_rf_", 16u64)? } catch {
+            std.os.Errno { .. } => return (500u16, "{\"error\":\"server_error\",\"error_description\":\"OS entropy unavailable\"}", .None),
+        }
+        issued_refresh = rt_val.clone()
+        rt_rec_opt = .Some(triage.store.OAuthRefreshTokenRecord {
+            token_hash: sha256_base64url(rt_val),
+            family_id,
+            client_id: rec.client_id,
+            actor: rec.actor,
+            subject: rec.subject,
+            email: rec.email,
+            groups: rec.groups,
+            scopes: rec.scopes.clone(),
+            expires_at_ms: now_ms + OAUTH_REFRESH_TOKEN_TTL_SEC * 1_000,
+            absolute_expires_at_ms: now_ms + OAUTH_REFRESH_ABSOLUTE_TTL_SEC * 1_000,
+            revoked: false,
+        })
     }
     let scope_str = std.text.join(rec.scopes, " ")
     let resp = OAuthTokenResponse {
         access_token: token,
+        refresh_token: issued_refresh,
         token_type: "Bearer",
-        expires_in: ttl_sec,
+        expires_in: OAUTH_ACCESS_TOKEN_TTL_SEC,
         scope: scope_str,
     }
     let plan = triage.store.TxnPlan {
         id: "oauth_tok:${tok_hash}",
         kind: "oauth_token",
         oauth_access_token: .Some(tok_rec),
+        oauth_refresh_token: rt_rec_opt,
         delete_entity: .Some("oauth_auth_code"),
         delete_id: .Some(code_hash),
         replicated_now_ms: now_ms,

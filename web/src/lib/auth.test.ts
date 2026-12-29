@@ -1,9 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { apiOrigin, clearCredentials, currentToken, isCredentialCompatible, readCredentials, saveSignIn, type SignIn } from "./credentials";
+import { apiOrigin, clearCredentials, currentToken, isCredentialCompatible, isSignedOut, readCredentials, saveSignIn, signOutCredentials, type SignIn } from "./credentials";
 import { ApiError } from "./http";
 import { setActiveLocale } from "./i18n";
-import { finishSignIn, fetchBodyWithTimeout, OidcError, refreshTokens, startSignIn, type OidcTokens } from "./oidc";
-import { createIdentityRevalidator, nextStateForStorageChange, reconcileIdentity } from "./session";
+import { finishSignIn, fetchBodyWithTimeout, logoutServerSession, OidcError, refreshTokens, startSignIn, type OidcTokens } from "./oidc";
+import { createIdentityRevalidator, nextStateForStorageChange, reconcileIdentity, shouldIgnoreSameSessionStorageEvent } from "./session";
 import type { AuthConfig, Principal } from "./types";
 
 function memoryStorage() {
@@ -540,6 +540,151 @@ describe("OIDC", () => {
       );
       const refreshed = await refreshTokens(serverConfig, "old-refresh", API, "server");
       expect(refreshed.refreshToken).toBe("rotated-refresh");
+    });
+
+    it("supports HttpOnly cookie sessions across tabs without storing any refresh token in JS storage", async () => {
+      const fetchCalls: { url: string; credentials?: RequestCredentials; body: Record<string, string> }[] = [];
+      vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+        if (url.includes(".well-known")) {
+          return new Response(
+            JSON.stringify({ issuer: ISSUER, authorization_endpoint: `${ISSUER}/auth`, token_endpoint: `${ISSUER}/token` }),
+          );
+        }
+        const parsed = init?.body ? (JSON.parse(String(init.body)) as Record<string, string>) : {};
+        fetchCalls.push({ url, credentials: init?.credentials, body: parsed });
+        if (url.endsWith("/api/auth/oidc/exchange")) {
+          return new Response(
+            JSON.stringify({
+              id_token: jwt({ iss: ISSUER, aud: "triage", nonce: parsed.nonce, exp: Math.floor(Date.now() / 1000) + 10 }),
+              refresh_cookie: true,
+            }),
+          );
+        }
+        if (url.endsWith("/api/auth/oidc/refresh")) {
+          return new Response(
+            JSON.stringify({
+              id_token: jwt({ iss: ISSUER, aud: "triage", exp: futureExp }),
+              refresh_cookie: true,
+            }),
+          );
+        }
+        return new Response(JSON.stringify({ ok: true }));
+      });
+
+      const initial = await roundTrip(serverConfig);
+      expect(initial.refreshCookie).toBe(true);
+      expect(initial.refreshToken).toBeUndefined();
+      expect(fetchCalls[0]).toMatchObject({
+        url: `${API}/api/auth/oidc/exchange`,
+        credentials: "include",
+        body: { session_mode: "cookie" },
+      });
+
+      const sessionId = saveSignIn({
+        ...initial,
+        kind: "oidc",
+        origin: API,
+        issuer: ISSUER,
+        clientId: "triage",
+        exchangeMode: "server",
+        remember: true,
+      });
+
+      // Simulate opening a brand-new tab: sessionStorage is completely empty, only localStorage persists.
+      vi.stubGlobal("sessionStorage", memoryStorage());
+      expect(local.dump()).not.toContain("refreshToken");
+
+      const renewedToken = await currentToken(API, serverConfig);
+      expect(renewedToken).toBeTruthy();
+      expect(renewedToken).not.toBe(initial.token);
+      expect(fetchCalls[1]).toEqual({
+        url: `${API}/api/auth/oidc/refresh`,
+        credentials: "include",
+        body: { session_mode: "cookie" },
+      });
+
+      // Sibling tab receiving a storage event for the same session must NOT reset UI or query cache.
+      expect(
+        shouldIgnoreSameSessionStorageEvent("triage.credentials", { sessionId, origin: API }, API, readCredentials(API)),
+      ).toBe(true);
+      expect(
+        shouldIgnoreSameSessionStorageEvent("triage.credentials", { sessionId, origin: API }, API, null),
+      ).toBe(false);
+
+      // Logout clears server cookie via POST /api/auth/oidc/logout with credentials: "include".
+      await logoutServerSession(API);
+      expect(fetchCalls[2]).toEqual({
+        url: `${API}/api/auth/oidc/logout`,
+        credentials: "include",
+        body: {},
+      });
+    });
+
+    it("forces a refresh when rejectedToken matches current token, and reuses a sibling refresh without refetching", async () => {
+      const longLived = Date.now() + 3_600_000;
+      saveSignIn({
+        kind: "oidc",
+        token: "stale-id-token",
+        origin: API,
+        issuer: ISSUER,
+        clientId: "triage",
+        exchangeMode: "server",
+        refreshCookie: true,
+        expiresAtMs: longLived,
+        remember: true,
+      });
+      const refreshFn = vi.fn(async () => ({
+        token: "fresh-id-token",
+        refreshCookie: true,
+        expiresAtMs: longLived + 60_000,
+      }));
+      // Normal call would return cached token because expiresAtMs is far in the future.
+      expect(await currentToken(API, serverConfig, refreshFn)).toBe("stale-id-token");
+      expect(refreshFn).not.toHaveBeenCalled();
+
+      // Passing rejectedToken forces a refresh.
+      expect(await currentToken(API, serverConfig, refreshFn, { rejectedToken: "stale-id-token" })).toBe("fresh-id-token");
+      expect(refreshFn).toHaveBeenCalledOnce();
+
+      // A second caller still holding the old rejectedToken gets the newly saved token without another refresh.
+      expect(await currentToken(API, serverConfig, refreshFn, { rejectedToken: "stale-id-token" })).toBe("fresh-id-token");
+      expect(refreshFn).toHaveBeenCalledOnce();
+    });
+
+    it("rejects a refreshed ID token whose subject differs from the established session", async () => {
+      saveSignIn({
+        kind: "oidc",
+        token: "alice-tok",
+        origin: API,
+        issuer: ISSUER,
+        clientId: "triage",
+        subject: "user-alice",
+        exchangeMode: "server",
+        refreshCookie: true,
+        expiresAtMs: Date.now() + 1_000,
+        remember: true,
+      });
+      serverFetch(() =>
+        new Response(
+          JSON.stringify({
+            id_token: jwt({ iss: ISSUER, aud: "triage", sub: "user-bob", exp: futureExp }),
+            refresh_cookie: true,
+          }),
+        ),
+      );
+      expect(await currentToken(API, serverConfig)).toBeNull();
+      expect(readCredentials(API)).toBeNull();
+    });
+
+    it("persists signed-out marker even when server logout fails and clears it on next sign-in", async () => {
+      saveSignIn({ kind: "bearer", token: "tok", origin: API, remember: true });
+      expect(isSignedOut()).toBe(false);
+      await signOutCredentials(API, async () => false);
+      expect(readCredentials(API)).toBeNull();
+      expect(isSignedOut()).toBe(true);
+
+      saveSignIn({ kind: "bearer", token: "tok-2", origin: API, remember: true });
+      expect(isSignedOut()).toBe(false);
     });
 
     it("keeps the abort timer active while reading a stalled response body", async () => {

@@ -209,6 +209,97 @@ describe("event stream", () => {
     expect(fetched.mock.calls.length).toBeGreaterThan(3);
     expect(onDenied).not.toHaveBeenCalled();
   });
+  it("retries send, fetchRaw, and event stream once after refreshing a 401-rejected token", async () => {
+    let token = "expired-tok";
+    const refresh = vi.fn(async (rejected: string) => {
+      expect(rejected).toBe("expired-tok");
+      token = "fresh-tok";
+      return token;
+    });
+    const seenAuth: string[] = [];
+    vi.stubGlobal("fetch", async (_url: string, init?: RequestInit) => {
+      const auth = (init?.headers as Record<string, string> | undefined)?.Authorization ?? "";
+      seenAuth.push(auth);
+      if (auth === "Bearer expired-tok") return new Response("{\"error\":\"unauthenticated\"}", { status: 401 });
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    });
+
+    const transport = new HttpTransport("https://triage.example.com", async () => token, refresh);
+    const res = await transport.send({ method: "GET", path: "/api/incidents" });
+    expect(res).toEqual({ status: 200, body: { ok: true } });
+    expect(refresh).toHaveBeenCalledTimes(1);
+    expect(seenAuth).toEqual(["Bearer expired-tok", "Bearer fresh-tok"]);
+
+    // Reset for fetchRaw 401 retry
+    token = "expired-tok";
+    seenAuth.length = 0;
+    const rawRes = await transport.fetchRaw("/sources/frigate/events/e1/snapshot.jpg");
+    expect(rawRes.status).toBe(200);
+    expect(seenAuth).toEqual(["Bearer expired-tok", "Bearer fresh-tok"]);
+
+    // Reset for SSE 401 retry: first 401 refreshes and reconnects live without calling onDenied
+    token = "expired-tok";
+    seenAuth.length = 0;
+    const onDenied = vi.fn();
+    const states: string[] = [];
+    vi.stubGlobal("fetch", async (_url: string, init?: RequestInit) => {
+      const auth = (init?.headers as Record<string, string> | undefined)?.Authorization ?? "";
+      seenAuth.push(auth);
+      if (auth === "Bearer expired-tok") return new Response("{}", { status: 401 });
+      return new Response(
+        new ReadableStream({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode(": keepalive\n\n"));
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "text/event-stream" } },
+      );
+    });
+    const stop = new ApiClient(transport, onDenied).subscribe({
+      onEvent: () => {},
+      onState: (s) => states.push(s),
+    });
+    await vi.waitFor(() => expect(states).toContain("live"));
+    stop();
+    expect(onDenied).not.toHaveBeenCalled();
+    expect(seenAuth).toEqual(["Bearer expired-tok", "Bearer fresh-tok"]);
+  });
+
+  it("recovers SSE after a transient refresh failure without calling onDenied", async () => {
+    vi.useFakeTimers();
+    let token = "expired-tok";
+    let refreshAttempt = 0;
+    const refresh = vi.fn(async () => {
+      refreshAttempt++;
+      if (refreshAttempt === 1) throw new ApiError(0, "unreachable", "offline");
+      token = "fresh-tok";
+      return token;
+    });
+    vi.stubGlobal("fetch", async (_url: string, init?: RequestInit) => {
+      const auth = (init?.headers as Record<string, string> | undefined)?.Authorization ?? "";
+      if (auth === "Bearer expired-tok") return new Response("{}", { status: 401 });
+      return new Response(
+        new ReadableStream({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode(": keepalive\n\n"));
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "text/event-stream" } },
+      );
+    });
+    const onDenied = vi.fn();
+    const states: string[] = [];
+    const transport = new HttpTransport("https://triage.example.com", async () => token, refresh);
+    const stop = new ApiClient(transport, onDenied).subscribe({
+      onEvent: () => {},
+      onState: (s) => states.push(s),
+    });
+    await vi.advanceTimersByTimeAsync(2_000);
+    stop();
+    expect(refresh).toHaveBeenCalledTimes(2);
+    expect(onDenied).not.toHaveBeenCalled();
+    expect(states).toContain("live");
+  });
 });
 
 describe("loadIncidents", () => {

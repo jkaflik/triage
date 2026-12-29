@@ -12,6 +12,7 @@ priv const R_AUTH_CONFIG: u32 = 8u32
 priv const R_AUTH_ME: u32 = 9u32
 priv const R_AUTH_OIDC_EXCHANGE: u32 = 18u32
 priv const R_AUTH_OIDC_REFRESH: u32 = 19u32
+priv const R_AUTH_OIDC_LOGOUT: u32 = 24u32
 
 priv const R_INCIDENTS_LIST: u32 = 10u32
 priv const R_INCIDENTS_GET: u32 = 11u32
@@ -214,12 +215,232 @@ priv fn no_raft_leader_response(ctx: ClusterRequestContext, cors: str) -> http.R
 priv fn json_response(status: u16, body: str, cors_origin: str = "") -> http.Response {
     let r = http.Response.text(status, body.clone())
         .with_content_type("application/json; charset=utf-8")
-    if !cors_origin.trim().is_empty() {
-        r.with_header("Access-Control-Allow-Origin", cors_origin.trim())
+    let origin = cors_origin.trim()
+    if !origin.is_empty() {
+        let with_cors = r.with_header("Access-Control-Allow-Origin", origin.clone())
             .with_header("Access-Control-Allow-Headers", "Authorization, Content-Type, Idempotency-Key")
             .with_header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+        if origin != "*" {
+            with_cors
+                .with_header("Access-Control-Allow-Credentials", "true")
+                .with_header("Vary", "Origin")
+        } else {
+            with_cors
+        }
     } else {
         r
+    }
+}
+
+priv const OIDC_REFRESH_COOKIE_NAME: str = "triage_refresh"
+priv const OIDC_REFRESH_COOKIE_MAX_AGE_SEC: i64 = 2_592_000
+
+priv fn is_safe_cookie_value(v: str) -> bool {
+    // Keep serialized Set-Cookie well under the 4096-byte browser cookie cap.
+    if v.is_empty() || v.len() > 3800u64 {
+        return false
+    }
+    for i in 0u64..v.len() {
+        let b = v.byte(i)
+        if b <= 32u8 || b >= 127u8 || b == 59u8 || b == 44u8 || b == 34u8 || b == 92u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_cookie_value(cookie_header: Option<str>, name: str) -> Option<str> {
+    let .Some(raw) = cookie_header else {
+        return .None
+    }
+    for part in raw.split(";") {
+        let p = part.trim()
+        if p.is_empty() {
+            continue
+        }
+        let eq = try { p.find("=")? } catch { NotFound => continue }
+        let k = p[0u64..eq].trim()
+        if k == name {
+            let val = p[eq + 1u64..p.len()].trim()
+            if !val.is_empty() {
+                return .Some(val)
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+priv fn is_loopback_host_str(raw: str) -> bool {
+    let lower = ascii_lower(raw.trim())
+    lower == "localhost"
+        || lower.starts_with("localhost:")
+        || lower == "127.0.0.1"
+        || lower.starts_with("127.0.0.1:")
+        || lower == "[::1]"
+        || lower.starts_with("[::1]:")
+}
+
+priv fn extract_http_origin(raw: str) -> str {
+    let lower = ascii_lower(raw.trim())
+    let scheme_len = if lower.starts_with("https://") {
+        8u64
+    } else if lower.starts_with("http://") {
+        7u64
+    } else {
+        return ""
+    }
+    let rest = lower[scheme_len..lower.len()].clone()
+    let end = try { rest.find("/")? } catch { NotFound => rest.len() }
+    if end == 0u64 {
+        return ""
+    }
+    lower[0u64..scheme_len + end].clone()
+}
+
+priv fn is_json_content_type(req: http.Request) -> bool {
+    match req.header("Content-Type") {
+        .Some(ct) => ascii_lower(ct).contains("application/json"),
+        .None => false,
+    }
+}
+
+priv fn is_trusted_cookie_origin(req: http.Request, public_base_url: str, cors_allowed_origin: str) -> bool {
+    if req.header("Sec-Fetch-Site") is .Some(sfs) {
+        let lower_sfs = ascii_lower(sfs.trim())
+        if lower_sfs == "cross-site" {
+            let cors_origin = extract_http_origin(cors_allowed_origin)
+            let req_origin = match req.header("Origin") {
+                .Some(o) => extract_http_origin(o),
+                .None => "",
+            }
+            if cors_origin.is_empty() || req_origin.is_empty() || req_origin != cors_origin {
+                return false
+            }
+        }
+    }
+    let .Some(origin_hdr) = req.header("Origin") else {
+        return true
+    }
+    let req_origin = extract_http_origin(origin_hdr)
+    if req_origin.is_empty() {
+        return false
+    }
+    let pub_origin = extract_http_origin(public_base_url)
+    if !pub_origin.is_empty() && req_origin == pub_origin {
+        return true
+    }
+    let cors_trimmed = cors_allowed_origin.trim()
+    if !cors_trimmed.is_empty() && cors_trimmed != "*" {
+        let cors_origin = extract_http_origin(cors_trimmed)
+        if !cors_origin.is_empty() && req_origin == cors_origin {
+            return true
+        }
+    }
+    if req.header("Host") is .Some(host) {
+        if is_loopback_host_str(host) && req_origin.starts_with("http://") {
+            let origin_host = req_origin[7u64..req_origin.len()].clone()
+            if is_loopback_host_str(origin_host) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Defaults to `Secure` (fail-safe). Omits `Secure` ONLY for verified loopback HTTP destinations
+/// when `public_base_url` is not HTTPS and no trusted proxy reports HTTPS.
+priv fn should_use_secure_cookie(req: http.Request, public_base_url: str, trust_proxy_headers: bool) -> bool {
+    if ascii_lower(public_base_url.trim()).starts_with("https://") {
+        return true
+    }
+    if trust_proxy_headers {
+        if req.header("X-Forwarded-Proto") is .Some(proto) {
+            if ascii_lower(proto.trim()).starts_with("https") {
+                return true
+            }
+        }
+    }
+    if req.header("Host") is .Some(host) {
+        if is_loopback_host_str(host) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn build_oidc_refresh_cookie(token: str, secure: bool) -> Option<str> {
+    if !is_safe_cookie_value(token) {
+        return .None
+    }
+    let suffix = if secure { "; Secure" } else { "" }
+    .Some("${OIDC_REFRESH_COOKIE_NAME}=${token}; HttpOnly; SameSite=Lax; Path=/api/auth/oidc; Max-Age=${OIDC_REFRESH_COOKIE_MAX_AGE_SEC}${suffix}")
+}
+
+priv fn build_oidc_clear_cookie(secure: bool) -> str {
+    let suffix = if secure { "; Secure" } else { "" }
+    "${OIDC_REFRESH_COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/api/auth/oidc; Max-Age=0${suffix}"
+}
+
+priv fn oidc_cookie_or_json_response(
+    status: u16,
+    raw_resp_body: str,
+    use_cookie: bool,
+    fallback_refresh_token: str,
+    secure_cookie: bool,
+    cors: str,
+) -> http.Response {
+    if !use_cookie || status != 200u16 {
+        return json_response(status, raw_resp_body, cors)
+            .with_header("Cache-Control", "no-store")
+            .with_header("Pragma", "no-cache")
+    }
+    let parsed_opt: Option<OidcRelayTokenPayload> = try {
+        .Some(std.json.decode<OidcRelayTokenPayload>(raw_resp_body)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(parsed) = parsed_opt else {
+        // Fail closed: never leak raw relay JSON (which may contain refresh_token) to browser JS.
+        return json_response(502u16, "{\"error\":\"oidc_relay_malformed\",\"message\":\"Malformed response from OIDC relay\"}", cors)
+            .with_header("Cache-Control", "no-store")
+            .with_header("Pragma", "no-cache")
+    }
+    if parsed.id_token.trim().is_empty() {
+        return json_response(502u16, "{\"error\":\"oidc_relay_malformed\",\"message\":\"OIDC relay response missing id_token\"}", cors)
+            .with_header("Cache-Control", "no-store")
+            .with_header("Pragma", "no-cache")
+    }
+    let effective_rt = if !parsed.refresh_token.trim().is_empty() {
+        parsed.refresh_token.trim()
+    } else {
+        fallback_refresh_token.trim()
+    }
+    match build_oidc_refresh_cookie(effective_rt, secure_cookie) {
+        .Some(cookie_hdr) => {
+            let clean_body = std.json.encode(OidcCookieTokenResponse {
+                id_token: parsed.id_token,
+                expires_in: parsed.expires_in,
+                token_type: parsed.token_type,
+                refresh_cookie: true,
+            })
+            json_response(200u16, clean_body, cors)
+                .with_header("Set-Cookie", cookie_hdr)
+                .with_header("Cache-Control", "no-store")
+                .with_header("Pragma", "no-cache")
+        },
+        .None => {
+            let clean_body = std.json.encode(OidcCookieTokenResponse {
+                id_token: parsed.id_token,
+                expires_in: parsed.expires_in,
+                token_type: parsed.token_type,
+                refresh_cookie: false,
+            })
+            json_response(200u16, clean_body, cors)
+                .with_header("Set-Cookie", build_oidc_clear_cookie(secure_cookie))
+                .with_header("Cache-Control", "no-store")
+                .with_header("Pragma", "no-cache")
+        },
     }
 }
 
@@ -584,6 +805,7 @@ pub fn register_triage_routes_with_cluster(
     b.add(.Get, "/api/auth/me", R_AUTH_ME)?
     b.add(.Post, "/api/auth/oidc/exchange", R_AUTH_OIDC_EXCHANGE)?
     b.add(.Post, "/api/auth/oidc/refresh", R_AUTH_OIDC_REFRESH)?
+    b.add(.Post, "/api/auth/oidc/logout", R_AUTH_OIDC_LOGOUT)?
     b.add_with_plan(
         .Post,
         "/api/ops/sources_frigate_discover",
@@ -5077,6 +5299,17 @@ pub layer TriageClusterWorker(
                                     .with_header("Pragma", "no-cache")
                             )
                         },
+                        .Applied(.OAuthRefreshConsumed) => {
+                            let ctx = mtx.with { mut rt => rt.cluster_context() }
+                            .Reply(
+                                apply_cluster_headers(
+                                    json_response(400u16, "{\"error\":\"invalid_grant\",\"error_description\":\"Refresh token already used or revoked\"}", p.cors),
+                                    ctx,
+                                )
+                                    .with_header("Cache-Control", "no-store")
+                                    .with_header("Pragma", "no-cache")
+                            )
+                        },
                         .Applied(.PreconditionFailed) => {
                             let ctx = mtx.with { mut rt => rt.cluster_context() }
                             .Reply(apply_cluster_headers(
@@ -5793,12 +6026,14 @@ priv fn handle_unauth_auth_oauth_http_routes(
         }
 
         if meta.route_id == R_AUTH_OIDC_EXCHANGE {
-            let (enabled, mode, relay_url, relay_auth) = runtime.with { mut rt =>
+            let (enabled, mode, relay_url, relay_auth, public_base, trust_proxy) = runtime.with { mut rt =>
                 (
                     rt.config.auth.oidc.enabled,
                     rt.config.auth.oidc.token_exchange_mode.clone(),
                     rt.config.auth.oidc.verify_relay_url.clone(),
                     rt.config.apns_relay_auth_token.clone(),
+                    rt.config.public_base_url.clone(),
+                    rt.config.auth.trust_proxy_headers,
                 )
             }
             if !enabled || mode != "server" || relay_url.trim().is_empty() {
@@ -5816,6 +6051,23 @@ priv fn handle_unauth_auth_oauth_http_routes(
                         .with_header("Pragma", "no-cache")
                 ),
             }
+            let use_cookie = ex_req.session_mode.trim() == "cookie"
+            if use_cookie {
+                if !is_json_content_type(req) {
+                    return .Reply(
+                        json_response(415u16, "{\"error\":\"unsupported_media_type\",\"message\":\"application/json Content-Type required\"}", cors)
+                            .with_header("Cache-Control", "no-store")
+                            .with_header("Pragma", "no-cache")
+                    )
+                }
+                if !is_trusted_cookie_origin(req, public_base.clone(), cors.clone()) {
+                    return .Reply(
+                        json_response(403u16, "{\"error\":\"forbidden_origin\",\"message\":\"Untrusted request origin for cookie session\"}", cors)
+                            .with_header("Cache-Control", "no-store")
+                            .with_header("Pragma", "no-cache")
+                    )
+                }
+            }
             if ex_req.code.trim().is_empty()
                 || ex_req.redirect_uri.trim().is_empty()
                 || ex_req.code_verifier.trim().is_empty()
@@ -5827,21 +6079,20 @@ priv fn handle_unauth_auth_oauth_http_routes(
                         .with_header("Pragma", "no-cache")
                 )
             }
+            let secure_cookie = should_use_secure_cookie(req, public_base, trust_proxy)
             let (st, resp_body) = exchange_oidc_via_relay(relay_url, relay_auth, ex_req)
-            return .Reply(
-                json_response(st, resp_body, cors)
-                    .with_header("Cache-Control", "no-store")
-                    .with_header("Pragma", "no-cache")
-            )
+            return .Reply(oidc_cookie_or_json_response(st, resp_body, use_cookie, "", secure_cookie, cors))
         }
 
         if meta.route_id == R_AUTH_OIDC_REFRESH {
-            let (enabled, mode, relay_url, relay_auth) = runtime.with { mut rt =>
+            let (enabled, mode, relay_url, relay_auth, public_base, trust_proxy) = runtime.with { mut rt =>
                 (
                     rt.config.auth.oidc.enabled,
                     rt.config.auth.oidc.token_exchange_mode.clone(),
                     rt.config.auth.oidc.verify_relay_url.clone(),
                     rt.config.apns_relay_auth_token.clone(),
+                    rt.config.public_base_url.clone(),
+                    rt.config.auth.trust_proxy_headers,
                 )
             }
             if !enabled || mode != "server" || relay_url.trim().is_empty() {
@@ -5859,16 +6110,155 @@ priv fn handle_unauth_auth_oauth_http_routes(
                         .with_header("Pragma", "no-cache")
                 ),
             }
-            if rf_req.refresh_token.trim().is_empty() {
+            let use_cookie = rf_req.session_mode.trim() == "cookie"
+            let cookie_rt: Option<str> = if use_cookie {
+                parse_cookie_value(req.header("Cookie"), OIDC_REFRESH_COOKIE_NAME)
+            } else {
+                .None
+            }
+            if use_cookie {
+                if !is_json_content_type(req) {
+                    return .Reply(
+                        json_response(415u16, "{\"error\":\"unsupported_media_type\",\"message\":\"application/json Content-Type required\"}", cors)
+                            .with_header("Cache-Control", "no-store")
+                            .with_header("Pragma", "no-cache")
+                    )
+                }
+                if !is_trusted_cookie_origin(req, public_base.clone(), cors.clone()) {
+                    return .Reply(
+                        json_response(403u16, "{\"error\":\"forbidden_origin\",\"message\":\"Untrusted request origin for cookie session\"}", cors)
+                            .with_header("Cache-Control", "no-store")
+                            .with_header("Pragma", "no-cache")
+                    )
+                }
+            }
+            let body_rt = rf_req.refresh_token.trim()
+            let effective_rt = match cookie_rt {
+                .Some(cv) => {
+                    if !body_rt.is_empty() && body_rt != cv {
+                        return .Reply(
+                            json_response(400u16, "{\"error\":\"invalid_request\",\"message\":\"Conflicting refresh_token in body and cookie\"}", cors)
+                                .with_header("Cache-Control", "no-store")
+                                .with_header("Pragma", "no-cache")
+                        )
+                    }
+                    cv
+                },
+                .None => body_rt,
+            }
+            if effective_rt.is_empty() {
                 return .Reply(
                     json_response(400u16, "{\"error\":\"invalid_request\",\"message\":\"refresh_token is required\"}", cors)
                         .with_header("Cache-Control", "no-store")
                         .with_header("Pragma", "no-cache")
                 )
             }
-            let (st, resp_body) = refresh_oidc_via_relay(relay_url, relay_auth, rf_req)
+            let secure_cookie = should_use_secure_cookie(req, public_base, trust_proxy)
+            let key_hash = sha256_base64url(effective_rt.clone())
+            let cached_before = runtime.with { mut rt => rt.lookup_oidc_refresh_grace(key_hash.clone(), now_ms) }
+            if cached_before is .Some(entry) {
+                return .Reply(oidc_cookie_or_json_response(
+                    200u16,
+                    entry.resp_json,
+                    use_cookie,
+                    entry.new_refresh_token,
+                    secure_cookie,
+                    cors,
+                ))
+            }
+            let relay_req = OidcRefreshRequest {
+                refresh_token: effective_rt.clone(),
+                session_mode: "",
+            }
+            let (st, resp_body) = refresh_oidc_via_relay(relay_url, relay_auth, relay_req)
+            if st == 200u16 {
+                let parsed_payload: Option<OidcRelayTokenPayload> = try {
+                    .Some(std.json.decode<OidcRelayTokenPayload>(resp_body.clone())?)
+                } catch {
+                    std.json.Bad { .. } => .None,
+                }
+                if use_cookie {
+                    let valid_payload = match parsed_payload.clone() {
+                        .Some(p) => !p.id_token.trim().is_empty(),
+                        .None => false,
+                    }
+                    if !valid_payload {
+                        return .Reply(
+                            json_response(502u16, "{\"error\":\"oidc_relay_malformed\",\"message\":\"Malformed response from OIDC relay\"}", cors)
+                                .with_header("Cache-Control", "no-store")
+                                .with_header("Pragma", "no-cache")
+                        )
+                    }
+                }
+                let parsed_rt = match parsed_payload {
+                    .Some(p) if !p.refresh_token.trim().is_empty() => p.refresh_token.trim(),
+                    _ => effective_rt.clone(),
+                }
+                let next_key_hash = sha256_base64url(parsed_rt.clone())
+                let _ = runtime.with { mut rt =>
+                    rt.store_oidc_refresh_grace(key_hash.clone(), next_key_hash, resp_body.clone(), parsed_rt.clone(), now_ms)
+                    true
+                }
+                return .Reply(oidc_cookie_or_json_response(st, resp_body, use_cookie, parsed_rt, secure_cookie, cors))
+            }
+            if st == 400u16 || st == 401u16 {
+                // Another concurrent tab/request may have just rotated this exact refresh_token.
+                let cached_after = runtime.with { mut rt => rt.lookup_oidc_refresh_grace(key_hash.clone(), now_ms) }
+                if cached_after is .Some(entry) {
+                    return .Reply(oidc_cookie_or_json_response(
+                        200u16,
+                        entry.resp_json,
+                        use_cookie,
+                        entry.new_refresh_token,
+                        secure_cookie,
+                        cors,
+                    ))
+                }
+                if use_cookie {
+                    return .Reply(
+                        json_response(st, resp_body, cors)
+                            .with_header("Set-Cookie", build_oidc_clear_cookie(secure_cookie))
+                            .with_header("Cache-Control", "no-store")
+                            .with_header("Pragma", "no-cache")
+                    )
+                }
+            }
             return .Reply(
                 json_response(st, resp_body, cors)
+                    .with_header("Cache-Control", "no-store")
+                    .with_header("Pragma", "no-cache")
+            )
+        }
+
+        if meta.route_id == R_AUTH_OIDC_LOGOUT {
+            let (public_base, trust_proxy) = runtime.with { mut rt =>
+                (rt.config.public_base_url.clone(), rt.config.auth.trust_proxy_headers)
+            }
+            if !is_json_content_type(req) {
+                return .Reply(
+                    json_response(415u16, "{\"error\":\"unsupported_media_type\",\"message\":\"application/json Content-Type required\"}", cors)
+                        .with_header("Cache-Control", "no-store")
+                        .with_header("Pragma", "no-cache")
+                )
+            }
+            if !is_trusted_cookie_origin(req, public_base.clone(), cors.clone()) {
+                return .Reply(
+                    json_response(403u16, "{\"error\":\"forbidden_origin\",\"message\":\"Untrusted request origin for logout\"}", cors)
+                        .with_header("Cache-Control", "no-store")
+                        .with_header("Pragma", "no-cache")
+                )
+            }
+            let secure_cookie = should_use_secure_cookie(req, public_base, trust_proxy)
+            if parse_cookie_value(req.header("Cookie"), OIDC_REFRESH_COOKIE_NAME) is .Some(rt_val) {
+                let key_hash = sha256_base64url(rt_val)
+                let _ = runtime.with { mut rt =>
+                    rt.evict_oidc_refresh_grace(key_hash)
+                    true
+                }
+            }
+            return .Reply(
+                json_response(200u16, "{\"ok\":true}", cors)
+                    .with_header("Set-Cookie", build_oidc_clear_cookie(secure_cookie))
                     .with_header("Cache-Control", "no-store")
                     .with_header("Pragma", "no-cache")
             )
@@ -7033,6 +7423,7 @@ priv fn handle_triage_http_request(
         if meta.route_id == R_AUTH_CONFIG
             || meta.route_id == R_AUTH_OIDC_EXCHANGE
             || meta.route_id == R_AUTH_OIDC_REFRESH
+            || meta.route_id == R_AUTH_OIDC_LOGOUT
             || meta.route_id == R_OAUTH_PR_META
             || meta.route_id == R_OAUTH_AS_META
             || meta.route_id == R_OAUTH_REGISTER

@@ -1,11 +1,12 @@
 /** Stored sign-in. Every credential is bound to the API address, and for OIDC the issuer, client, and mode. */
 import { ApiError, uuid } from "./http";
 import { tStatic } from "./i18n";
-import { exchangeModeOf, isTerminalOidcError, normalizeIssuer, refreshTokens, type OidcTokens } from "./oidc";
+import { exchangeModeOf, isTerminalOidcError, normalizeIssuer, refreshTokens } from "./oidc";
 import type { AuthConfig, TokenExchangeMode } from "./types";
 
 export const CREDENTIALS_KEY = "triage.credentials";
 const REFRESH_KEY = "triage.refresh";
+const SIGNED_OUT_KEY = "triage.signedOut";
 
 export interface SignIn {
   kind: "bearer" | "oidc";
@@ -15,8 +16,11 @@ export interface SignIn {
   /** Set for OIDC only. */
   issuer?: string;
   clientId?: string;
+  subject?: string;
   exchangeMode?: TokenExchangeMode;
   refreshToken?: string;
+  /** True when the server holds the refresh token in an HttpOnly cookie. */
+  refreshCookie?: boolean;
   expiresAtMs?: number;
   remember: boolean;
 }
@@ -81,6 +85,7 @@ function store({ refreshToken, ...saved }: Credentials) {
 
 export function saveSignIn(signIn: SignIn): string {
   epoch++;
+  localStorage.removeItem(SIGNED_OUT_KEY);
   const session = uuid();
   store({ ...signIn, session });
   return session;
@@ -89,6 +94,29 @@ export function saveSignIn(signIn: SignIn): string {
 export function clearCredentials() {
   epoch++;
   erase();
+}
+
+export function markSignedOut() {
+  localStorage.setItem(SIGNED_OUT_KEY, "1");
+}
+
+export function isSignedOut(): boolean {
+  return localStorage.getItem(SIGNED_OUT_KEY) === "1";
+}
+
+/**
+ * Signs out locally (setting a persistent sign-out marker so cold-boot cookie recovery cannot
+ * silently log the user back in) and serializes server-side cookie clearing under the cross-tab
+ * refresh lock so an in-flight refresh cannot race and re-issue a cookie afterwards.
+ */
+export async function signOutCredentials(origin: string, serverLogout?: () => Promise<boolean>): Promise<void> {
+  epoch++;
+  markSignedOut();
+  erase();
+  if (!serverLogout) return;
+  await withCrossTabRefreshLock(origin, async () => {
+    await serverLogout();
+  });
 }
 
 let refreshing: { session: string; result: Promise<string | null> } | null = null;
@@ -100,6 +128,16 @@ export interface CurrentTokenOptions {
   onSessionChanged?: () => void;
   /** Invoked when an OIDC token refresh succeeds and is committed to storage. */
   onRefreshed?: (session: string) => void;
+  /** Token that just received 401 from the API; forces a refresh unless another tab already rotated it. */
+  rejectedToken?: string;
+}
+
+export async function withCrossTabRefreshLock<T>(origin: string, fn: () => Promise<T>): Promise<T> {
+  const locks = typeof navigator !== "undefined" ? navigator.locks : undefined;
+  if (locks && typeof locks.request === "function") {
+    return locks.request(`triage.oidc.refresh:${origin}`, fn);
+  }
+  return fn();
 }
 
 /**
@@ -120,49 +158,70 @@ export async function currentToken(
   }
   if (!saved) return null;
   if (saved.kind === "oidc" && config && !isCredentialCompatible(saved, config)) {
+    if (options?.rejectedToken && saved.token === options.rejectedToken) return null;
     return saved.expiresAtMs !== undefined && saved.expiresAtMs <= Date.now() ? null : saved.token;
   }
+  const forced = Boolean(options?.rejectedToken && saved.token === options.rejectedToken);
   const expiring = saved.expiresAtMs !== undefined && saved.expiresAtMs - Date.now() < 60_000;
-  if (!expiring || !saved.refreshToken || !config) return saved.token;
+  const authoritativeMode = config ? exchangeModeOf(config) : undefined;
+  const hasCookieRefresh = saved.kind === "oidc" && authoritativeMode === "server" && saved.refreshCookie === true;
+  const canRefresh = Boolean(config) && (Boolean(saved.refreshToken) || hasCookieRefresh);
+  if ((!expiring && !forced) || !canRefresh || !config || !authoritativeMode) {
+    if (forced) return null;
+    return saved.token;
+  }
   if (refreshing?.session === saved.session) return refreshing.result;
 
   const started = epoch;
   // The session check also covers a sign-out in another tab, which this tab's epoch cannot see.
-  const isCurrent = () => epoch === started && readCredentials(origin)?.session === saved.session;
-  const authoritativeMode = exchangeModeOf(config);
+  const isCurrent = () => epoch === started && !isSignedOut() && readCredentials(origin)?.session === saved.session;
   const run = {
     session: saved.session,
-    result: refresh(config, saved.refreshToken, origin, authoritativeMode)
-      .then(
-        (next: OidcTokens) => {
-          if (!isCurrent()) return null;
-          store({
-            ...saved,
-            ...next,
-            clientId: config.client_id,
-            exchangeMode: authoritativeMode,
-            refreshToken: next.refreshToken ?? saved.refreshToken,
-          });
-          options?.onRefreshed?.(saved.session);
-          return next.token;
-        },
-        (error: unknown) => {
-          if (!isCurrent()) return null;
-          if (isTerminalOidcError(error)) {
-            clearCredentials();
-            return null;
-          }
-          // Transient connectivity/5xx error: preserve refreshToken. If the current token is already
-          // expired, fail transiently instead of sending it to `/api/*` where a 401 would wipe the session.
-          if (saved.expiresAtMs !== undefined && saved.expiresAtMs <= Date.now()) {
-            throw new ApiError(0, "unreachable", tStatic("http.unreachable"));
-          }
-          return saved.token;
-        },
-      )
-      .finally(() => {
-        if (refreshing === run) refreshing = null;
-      }),
+    result: withCrossTabRefreshLock(origin, async () => {
+      const latest = readCredentials(origin);
+      if (!isCurrent() || !latest) return null;
+      const latestFresh = latest.expiresAtMs === undefined || latest.expiresAtMs - Date.now() >= 60_000;
+      if (latest.token !== saved.token && latestFresh && latest.token !== options?.rejectedToken) {
+        options?.onRefreshed?.(latest.session);
+        return latest.token;
+      }
+      try {
+        const next = latest.subject !== undefined
+          ? await refresh(config, latest.refreshToken, origin, authoritativeMode, latest.subject)
+          : await refresh(config, latest.refreshToken, origin, authoritativeMode);
+        if (!isCurrent()) return null;
+        if (latest.subject && next.subject && next.subject !== latest.subject) {
+          clearCredentials();
+          return null;
+        }
+        const nextCookie = next.refreshCookie !== undefined ? next.refreshCookie : latest.refreshCookie;
+        store({
+          ...latest,
+          ...next,
+          clientId: config.client_id,
+          subject: next.subject ?? latest.subject,
+          exchangeMode: authoritativeMode,
+          refreshToken: nextCookie === true ? undefined : (next.refreshToken ?? latest.refreshToken),
+          refreshCookie: nextCookie,
+        });
+        options?.onRefreshed?.(latest.session);
+        return next.token;
+      } catch (error: unknown) {
+        if (!isCurrent()) return null;
+        if (isTerminalOidcError(error)) {
+          clearCredentials();
+          return null;
+        }
+        // Transient connectivity/5xx error: preserve refreshToken. If the current token is already
+        // expired or was just rejected with 401, fail transiently instead of sending it again.
+        if (forced || (latest.expiresAtMs !== undefined && latest.expiresAtMs <= Date.now())) {
+          throw new ApiError(0, "unreachable", tStatic("http.unreachable"));
+        }
+        return latest.token;
+      }
+    }).finally(() => {
+      if (refreshing === run) refreshing = null;
+    }),
   };
   refreshing = run;
   return run.result;

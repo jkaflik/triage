@@ -6,12 +6,15 @@ import {
   CREDENTIALS_KEY,
   currentToken,
   isCredentialCompatible,
+  isSignedOut,
   readCredentials,
   saveSignIn,
+  signOutCredentials,
+  withCrossTabRefreshLock,
   type Credentials,
 } from "./credentials";
 import { ApiClient, ApiError, HttpTransport, type ConnectionState } from "./http";
-import { exchangeModeOf, finishSignIn, isCallback, normalizeIssuer, startSignIn } from "./oidc";
+import { exchangeModeOf, finishSignIn, isCallback, logoutServerSession, normalizeIssuer, refreshTokens, startSignIn } from "./oidc";
 import { getRole, hasScope, isAdmin, scopeName, type Scope } from "./permissions";
 import type { AuthConfig, Principal, PrincipalRole } from "./types";
 
@@ -63,6 +66,21 @@ export function reconcileIdentity(
     (previous.identity !== null && previous.identity !== nextIdentity);
   if (changed) queryClient.clear();
   return { changed, identity: nextIdentity };
+}
+
+/** True when a cross-tab `storage` event only reflects an ID-token refresh for the already-active session. */
+export function shouldIgnoreSameSessionStorageEvent(
+  eventKey: string | null,
+  active: { sessionId: string | null; origin: string | null },
+  nextOrigin: string,
+  nextCredentials: Credentials | null,
+): boolean {
+  return (
+    eventKey === CREDENTIALS_KEY &&
+    active.sessionId !== null &&
+    active.origin === nextOrigin &&
+    nextCredentials?.session === active.sessionId
+  );
 }
 
 /** Immediate UI transition when storage changes across tabs so stale admin UI never renders a single frame. */
@@ -182,9 +200,10 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   const lastConfigRef = useRef<AuthConfig | null>(null);
   const revalidatorRef = useRef<IdentityRevalidator | null>(null);
   const suppressAutoSsoRef = useRef(false);
-  const activeRef = useRef<{ sessionId: string | null; identity: string | null }>({
+  const activeRef = useRef<{ sessionId: string | null; identity: string | null; origin: string | null }>({
     sessionId: null,
     identity: null,
+    origin: null,
   });
 
   const disposeRevalidator = useCallback(() => {
@@ -208,13 +227,17 @@ export function SessionProvider({ children }: { children: ReactNode }) {
         const me = await client.query<Principal>("/api/auth/me");
         if (isStale()) return;
         const { identity } = reconcileIdentity(activeRef.current, { sessionId: "demo", me }, queryClient);
-        activeRef.current = { sessionId: "demo", identity };
+        activeRef.current = { sessionId: "demo", identity, origin: null };
         setState({ phase: "ready", client, me, sessionId: "demo" });
         return;
       }
 
       let config: AuthConfig | null = null;
-      const probeTransport = new HttpTransport(url, () => currentToken(origin, config));
+      const probeTransport = new HttpTransport(
+        url,
+        () => currentToken(origin, config),
+        (rejectedToken) => currentToken(origin, config, undefined, { rejectedToken }),
+      );
       const probe = new ApiClient(probeTransport, () => {});
       try {
         const answer = await probe.query<AuthConfig>("/api/auth/config");
@@ -257,6 +280,37 @@ export function SessionProvider({ children }: { children: ReactNode }) {
         saveSignIn({ ...bearer, kind: "bearer", origin });
       }
 
+      // Cold-boot recovery: if localStorage was cleared (or a fresh profile/tab has no ID token)
+      // and the user did not explicitly sign out, try restoring the session under the cross-tab lock.
+      if (
+        !bearer &&
+        !isSsoReturn &&
+        !suppressAutoSsoRef.current &&
+        !isSignedOut() &&
+        !readCredentials(origin) &&
+        config.enabled &&
+        exchangeModeOf(config) === "server"
+      ) {
+        try {
+          await withCrossTabRefreshLock(origin, async () => {
+            if (isStale() || isSignedOut() || readCredentials(origin)) return;
+            const tokens = await refreshTokens(config!, undefined, origin, "server");
+            if (isStale() || isSignedOut()) return;
+            saveSignIn({
+              ...tokens,
+              kind: "oidc",
+              origin,
+              issuer: normalizeIssuer(config!.issuer_url),
+              clientId: config!.client_id,
+              exchangeMode: "server",
+              remember: true,
+            });
+          });
+        } catch {
+          // No valid cookie session — proceed to normal /api/auth/me probe or sign-in screen.
+        }
+      }
+
       const activeCreds = readCredentials(origin);
       const sessionId = activeCreds?.session ?? null;
 
@@ -268,7 +322,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
           bootId.current++;
           disposeRevalidator();
           clearCredentials();
-          activeRef.current = { sessionId: null, identity: null };
+          activeRef.current = { sessionId: null, identity: null, origin: null };
           queryClient.clear();
           setState({ phase: "signin", config, problem: status === 403 ? "rejected" : "expired" });
         };
@@ -277,7 +331,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
           if (isStale()) return;
           bootId.current++;
           disposeRevalidator();
-          activeRef.current = { sessionId: null, identity: null };
+          activeRef.current = { sessionId: null, identity: null, origin: null };
           const nextCreds = readCredentials(origin);
           setState(nextStateForStorageChange(nextCreds, config));
           queryClient.clear();
@@ -286,10 +340,11 @@ export function SessionProvider({ children }: { children: ReactNode }) {
 
         // Bind the active client strictly to `sessionId` so it can never send another user's token.
         let revalidator: IdentityRevalidator | null = null;
-        const sessionTransport = new HttpTransport(url, async () => {
+        const getSessionToken = async (rejectedToken?: string) => {
           const token = await currentToken(origin, config, undefined, {
             expectedSession: sessionId ?? undefined,
             onSessionChanged,
+            rejectedToken,
             onRefreshed: (refreshedSession) => {
               if (!isStale() && refreshedSession === activeRef.current.sessionId) {
                 revalidator?.trigger();
@@ -298,18 +353,23 @@ export function SessionProvider({ children }: { children: ReactNode }) {
           });
           revalidator?.retryIfStale();
           return token;
-        });
+        };
+        const sessionTransport = new HttpTransport(
+          url,
+          () => getSessionToken(),
+          (rejectedToken) => getSessionToken(rejectedToken),
+        );
 
         const client = new ApiClient(sessionTransport, onDenied);
         const { identity } = reconcileIdentity(activeRef.current, { sessionId, me }, queryClient);
-        activeRef.current = { sessionId, identity };
+        activeRef.current = { sessionId, identity, origin };
 
         revalidator = createIdentityRevalidator({
           fetchMe: () => client.query<Principal>("/api/auth/me"),
           onSuccess: (nextMe) => {
             if (isStale() || sessionId !== activeRef.current.sessionId) return;
             const result = reconcileIdentity(activeRef.current, { sessionId, me: nextMe }, queryClient);
-            activeRef.current = { sessionId, identity: result.identity };
+            activeRef.current = { sessionId, identity: result.identity, origin };
             if (result.changed) {
               setState((prev) =>
                 prev.phase === "ready" && prev.sessionId === sessionId ? { ...prev, me: nextMe } : prev,
@@ -329,7 +389,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
           return;
         }
         clearCredentials();
-        activeRef.current = { sessionId: null, identity: null };
+        activeRef.current = { sessionId: null, identity: null, origin: null };
         queryClient.clear();
         const isNew = Boolean(bearer) || isSsoReturn;
         setState({
@@ -352,12 +412,19 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     const onStorage = (event: StorageEvent) => {
       if (event.key !== null && event.key !== CREDENTIALS_KEY && event.key !== BASE_URL_KEY) return;
+      const nextBaseUrl = readBaseUrl();
+      const nextOrigin = apiOrigin(nextBaseUrl);
+      const nextCreds = readCredentials(nextOrigin);
+      // Same-session token refresh in a sibling tab updates the ID token in localStorage without
+      // changing the active session — keep current UI intact and revalidate permissions in background.
+      if (shouldIgnoreSameSessionStorageEvent(event.key, activeRef.current, nextOrigin, nextCreds)) {
+        revalidatorRef.current?.trigger();
+        return;
+      }
       bootId.current++;
       disposeRevalidator();
-      const nextBaseUrl = readBaseUrl();
       setBaseUrlState(nextBaseUrl);
-      activeRef.current = { sessionId: null, identity: null };
-      const nextCreds = readCredentials(apiOrigin(nextBaseUrl));
+      activeRef.current = { sessionId: null, identity: null, origin: null };
       suppressAutoSsoRef.current = !nextCreds;
       // Immediately leave `"ready"` before clearing queries and re-bootstrapping so stale UI never renders.
       setState(nextStateForStorageChange(nextCreds, lastConfigRef.current));
@@ -384,7 +451,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
         suppressAutoSsoRef.current = false;
         sessionStorage.setItem(DEMO_KEY, "1");
         disposeRevalidator();
-        activeRef.current = { sessionId: null, identity: null };
+        activeRef.current = { sessionId: null, identity: null, origin: null };
         setState({ phase: "boot" });
         queryClient.clear();
         void boot();
@@ -393,12 +460,16 @@ export function SessionProvider({ children }: { children: ReactNode }) {
         suppressAutoSsoRef.current = true;
         sessionStorage.removeItem(DEMO_KEY);
         disposeRevalidator();
-        clearCredentials();
-        activeRef.current = { sessionId: null, identity: null };
+        const cfg = lastConfigRef.current;
+        const origin = apiOrigin(readBaseUrl());
+        const serverLogout = cfg?.enabled && exchangeModeOf(cfg) === "server" ? () => logoutServerSession(origin) : undefined;
+        activeRef.current = { sessionId: null, identity: null, origin: null };
         setState(nextStateForStorageChange(null, lastConfigRef.current));
         queryClient.clear();
         if (window.location.search) window.history.replaceState(null, "", window.location.pathname + window.location.hash);
-        void boot();
+        void signOutCredentials(origin, serverLogout).finally(() => {
+          void boot();
+        });
       },
       setBaseUrl: (url: string) => {
         const clean = url.trim().replace(/\/+$/, "");
@@ -409,7 +480,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
         sessionStorage.removeItem(DEMO_KEY);
         disposeRevalidator();
         setBaseUrlState(clean);
-        activeRef.current = { sessionId: null, identity: null };
+        activeRef.current = { sessionId: null, identity: null, origin: null };
         setState({ phase: "boot" });
         queryClient.clear();
         void boot();

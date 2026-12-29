@@ -377,6 +377,8 @@ test "MCP OAuth 2.1 Dynamic Client Registration, explicit consent, RFC 7636 S256
             assert header_val(r_tok, "Cache-Control") == .Some("no-store")
             let tok_resp = std.json.decode<OAuthTokenResponse>(body_str(r_tok))?
             assert tok_resp.access_token.starts_with("triage_at_")
+            assert tok_resp.refresh_token.starts_with("triage_rt_")
+            assert body_str(r_as).contains("\"refresh_token\"")
 
             // 6. Code replay fails; OAuth Bearer token works on /mcp; OAuth Bearer CANNOT re-authorize new OAuth clients!
             let r_replay = srv.call(
@@ -393,6 +395,69 @@ test "MCP OAuth 2.1 Dynamic Client Registration, explicit consent, RFC 7636 S256
             )
             assert r_mcp.status == 200u16
             assert body_str(r_mcp).contains("incidents_list")
+
+            // 7. Refresh token grant rotates refresh_token, issues a working access_token, rejects wrong client_id / widened scope / replay (and revokes whole family on replay!)
+            let r_rt_bad_client = srv.call(
+                http.TestReq.post("/oauth/token")
+                    .header("Content-Type", "application/json")
+                    .body_json("{\"grant_type\":\"refresh_token\",\"refresh_token\":\"${tok_resp.refresh_token}\",\"client_id\":\"other-client\"}")
+            )
+            assert r_rt_bad_client.status == 400u16
+
+            let r_rt_wide = srv.call(
+                http.TestReq.post("/oauth/token")
+                    .header("Content-Type", "application/json")
+                    .body_json("{\"grant_type\":\"refresh_token\",\"refresh_token\":\"${tok_resp.refresh_token}\",\"client_id\":\"${reg.client_id}\",\"scope\":\"admin\"}")
+            )
+            assert r_rt_wide.status == 400u16
+            assert body_str(r_rt_wide).contains("invalid_scope")
+
+            let r_rt_ok = srv.call(
+                http.TestReq.post("/oauth/token")
+                    .header("Content-Type", "application/json")
+                    .body_json("{\"grant_type\":\"refresh_token\",\"refresh_token\":\"${tok_resp.refresh_token}\",\"client_id\":\"${reg.client_id}\",\"scope\":\"incidents:read\"}")
+            )
+            assert r_rt_ok.status == 200u16
+            assert header_val(r_rt_ok, "Cache-Control") == .Some("no-store")
+            let rt_resp = std.json.decode<OAuthTokenResponse>(body_str(r_rt_ok))?
+            assert rt_resp.access_token.starts_with("triage_at_")
+            assert rt_resp.access_token != tok_resp.access_token
+            assert rt_resp.refresh_token.starts_with("triage_rt_")
+            assert rt_resp.refresh_token != tok_resp.refresh_token
+            assert rt_resp.scope == "incidents:read"
+
+            // Rotated access token works on /mcp
+            let r_mcp2 = srv.call(
+                http.TestReq.post("/mcp")
+                    .bearer(rt_resp.access_token)
+                    .body_json("{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/list\"}")
+            )
+            assert r_mcp2.status == 200u16
+            assert body_str(r_mcp2).contains("incidents_list")
+
+            // Replaying the rotated-out refresh token must fail AND revoke the active successor in the same family
+            let r_rt_replay = srv.call(
+                http.TestReq.post("/oauth/token")
+                    .header("Content-Type", "application/json")
+                    .body_json("{\"grant_type\":\"refresh_token\",\"refresh_token\":\"${tok_resp.refresh_token}\",\"client_id\":\"${reg.client_id}\"}")
+            )
+            assert r_rt_replay.status == 400u16
+
+            let r_rt_successor_after_replay = srv.call(
+                http.TestReq.post("/oauth/token")
+                    .header("Content-Type", "application/json")
+                    .body_json("{\"grant_type\":\"refresh_token\",\"refresh_token\":\"${rt_resp.refresh_token}\",\"client_id\":\"${reg.client_id}\"}")
+            )
+            assert r_rt_successor_after_replay.status == 400u16
+
+            // Client registered with grant_types=["authorization_code"] only does NOT get refresh_token
+            let r_reg_code_only = srv.call(
+                http.TestReq.post("/oauth/register")
+                    .body_json("{\"client_name\":\"Code Only\",\"redirect_uris\":[\"http://127.0.0.1:43124/cb\"],\"grant_types\":[\"authorization_code\"]}")
+            )
+            assert r_reg_code_only.status == 201u16
+            let reg_code_only = std.json.decode<OAuthRegisterResponse>(body_str(r_reg_code_only))?
+            assert reg_code_only.grant_types == ["authorization_code"]
 
             let r_redelegate = srv.call(
                 http.TestReq.get(auth_url).bearer(tok_resp.access_token)
@@ -1351,6 +1416,201 @@ test "API-to-relay OIDC exchange and refresh forward credentials, payloads, and 
                 .Empty => "",
             }
             assert rf_body.contains("\"refresh_token\":\"rt-new-1\"")
+        }
+    }
+}
+
+test "OIDC HttpOnly cookie session mode hides refresh_token from JS, supports 30s grace cache, and clears on logout" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-oidc-cookie-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+        let cfg = test_config(db_path)
+        cfg.public_base_url = "https://triage.example.com"
+        cfg.auth.cors_allowed_origin = "https://console.example.com"
+        cfg.auth.oidc.enabled = true
+        cfg.auth.oidc.token_exchange_mode = "server"
+        cfg.auth.oidc.verify_relay_url = "http://127.0.0.1:8091"
+        cfg.apns_relay_auth_token = "relay-internal-secret"
+        let rt = Runtime.open(cfg)?
+        let shared = std.sync.Mutex.new(move rt)
+        defer {
+            let inner = std.sync.Mutex.into_inner(move shared)
+            Runtime.close(move inner)
+        }
+
+        let stub_cfg = http.ClientStubConfig {
+            routes: [
+                http.StubRoute {
+                    method: .Some(.Post),
+                    matcher: .Exact { path: "/v1/oidc/exchange" },
+                    reply: .Ok {
+                        status: 200u16,
+                        headers: http.ClientHeaders.new(),
+                        body: std.bytes.of_str("{\"id_token\":\"hdr.pay.sig1\",\"refresh_token\":\"rt-cookie-1\",\"expires_in\":300,\"token_type\":\"Bearer\"}"),
+                    },
+                },
+                http.StubRoute {
+                    method: .Some(.Post),
+                    matcher: .Exact { path: "/v1/oidc/refresh" },
+                    reply: .Ok {
+                        status: 200u16,
+                        headers: http.ClientHeaders.new(),
+                        body: std.bytes.of_str("{\"id_token\":\"hdr.pay.sig2\",\"refresh_token\":\"rt-cookie-2\",\"expires_in\":300,\"token_type\":\"Bearer\"}"),
+                    },
+                },
+            ],
+            chunk_size: 0u64,
+            default_reply: .None,
+        }
+
+        provide {
+            http.Client.Stub(move stub_cfg),
+            http.SseHub.None,
+            std.tasks.PoolTasks,
+            PrometheusQueryState.Empty,
+            TriageExchange(shared),
+        } {
+            let srv = http.TestServer.new()?
+
+            // 1. CSRF guards: untrusted Origin -> 403, non-JSON Content-Type -> 415, conflicting cookie+body -> 400
+            let r_bad_origin = srv.call(
+                http.TestReq.post("/api/auth/oidc/refresh")
+                    .header("Content-Type", "application/json")
+                    .header("Origin", "https://evil.example.com")
+                    .header("Cookie", "triage_refresh=rt-cookie-1")
+                    .body_json("{\"session_mode\":\"cookie\"}")
+            )
+            assert r_bad_origin.status == 403u16
+
+            let r_bad_ct = srv.call(
+                http.TestReq.post("/api/auth/oidc/logout")
+                    .header("Content-Type", "text/plain")
+                    .header("Origin", "https://triage.example.com")
+                    .body_bytes(std.bytes.of_str("{}"))
+            )
+            assert r_bad_ct.status == 415u16
+
+            let r_conflict = srv.call(
+                http.TestReq.post("/api/auth/oidc/refresh")
+                    .header("Content-Type", "application/json")
+                    .header("Origin", "https://triage.example.com")
+                    .header("Cookie", "triage_refresh=rt-cookie-1")
+                    .body_json("{\"session_mode\":\"cookie\",\"refresh_token\":\"rt-other\"}")
+            )
+            assert r_conflict.status == 400u16
+
+            // 2. Exchange in cookie mode sets HttpOnly+Secure cookie and strips refresh_token from JSON
+            let r_ex = srv.call(
+                http.TestReq.post("/api/auth/oidc/exchange")
+                    .header("Content-Type", "application/json")
+                    .header("Origin", "https://triage.example.com")
+                    .body_json("{\"code\":\"code-xyz\",\"code_verifier\":\"ver-123\",\"redirect_uri\":\"https://triage.example.com/\",\"nonce\":\"nonce-abc\",\"session_mode\":\"cookie\"}")
+            )
+            assert r_ex.status == 200u16
+            assert header_val(r_ex, "Access-Control-Allow-Credentials") == .Some("true")
+            assert body_str(r_ex).contains("\"id_token\":\"hdr.pay.sig1\"")
+            assert body_str(r_ex).contains("\"refresh_cookie\":true")
+            assert !body_str(r_ex).contains("rt-cookie-1")
+            let set_cookie_1 = header_val(r_ex, "Set-Cookie") ?? ""
+            assert set_cookie_1.contains("triage_refresh=rt-cookie-1")
+            assert set_cookie_1.contains("HttpOnly")
+            assert set_cookie_1.contains("SameSite=Lax")
+            assert set_cookie_1.contains("Path=/api/auth/oidc")
+            assert set_cookie_1.contains("Secure")
+
+            // 3. Cookie refresh reads Cookie header without JSON refresh_token, rotates Set-Cookie, and strips JSON refresh_token
+            let r_rf1 = srv.call(
+                http.TestReq.post("/api/auth/oidc/refresh")
+                    .header("Content-Type", "application/json")
+                    .header("Origin", "https://console.example.com")
+                    .header("Cookie", "other=1; triage_refresh=rt-cookie-1")
+                    .body_json("{\"session_mode\":\"cookie\"}")
+            )
+            assert r_rf1.status == 200u16
+            assert body_str(r_rf1).contains("\"id_token\":\"hdr.pay.sig2\"")
+            assert body_str(r_rf1).contains("\"refresh_cookie\":true")
+            assert !body_str(r_rf1).contains("rt-cookie-2")
+            let set_cookie_2 = header_val(r_rf1, "Set-Cookie") ?? ""
+            assert set_cookie_2.contains("triage_refresh=rt-cookie-2")
+
+            // 4. Second refresh with the SAME old token hits 30s grace cache (no extra relay call!)
+            let r_rf_grace_cookie = srv.call(
+                http.TestReq.post("/api/auth/oidc/refresh")
+                    .header("Content-Type", "application/json")
+                    .header("Origin", "https://triage.example.com")
+                    .header("Cookie", "triage_refresh=rt-cookie-1")
+                    .body_json("{\"session_mode\":\"cookie\"}")
+            )
+            assert r_rf_grace_cookie.status == 200u16
+            assert body_str(r_rf_grace_cookie).contains("\"id_token\":\"hdr.pay.sig2\"")
+            assert (header_val(r_rf_grace_cookie, "Set-Cookie") ?? "").contains("triage_refresh=rt-cookie-2")
+
+            // Also works for iOS/JSON clients retrying a dropped refresh response
+            let r_rf_grace_json = srv.call(
+                http.TestReq.post("/api/auth/oidc/refresh")
+                    .header("Content-Type", "application/json")
+                    .body_json("{\"refresh_token\":\"rt-cookie-1\"}")
+            )
+            assert r_rf_grace_json.status == 200u16
+            assert body_str(r_rf_grace_json).contains("\"refresh_token\":\"rt-cookie-2\"")
+            assert header_val(r_rf_grace_json, "Set-Cookie") is .None
+
+            // Only 2 upstream relay calls total so far (1 exchange + 1 refresh; 2 grace hits avoided relay)
+            assert http.ClientStubCtrl.requests().len() == 2u64
+
+            // 5. Logout with the ACTUAL rotated cookie (rt-cookie-2) clears the cookie AND transitively evicts rt-cookie-1 -> rt-cookie-2 from grace cache!
+            let r_logout = srv.call(
+                http.TestReq.post("/api/auth/oidc/logout")
+                    .header("Content-Type", "application/json")
+                    .header("Origin", "https://triage.example.com")
+                    .header("Cookie", "triage_refresh=rt-cookie-2")
+                    .body_json("{}")
+            )
+            assert r_logout.status == 200u16
+            let clear_hdr = header_val(r_logout, "Set-Cookie") ?? ""
+            assert clear_hdr.contains("triage_refresh=;")
+            assert clear_hdr.contains("Max-Age=0")
+            assert clear_hdr.contains("HttpOnly")
+            assert clear_hdr.contains("Secure")
+
+            // Retrying rt-cookie-1 after logout of rt-cookie-2 must miss grace cache and hit relay (3rd call)
+            let r_after_logout = srv.call(
+                http.TestReq.post("/api/auth/oidc/refresh")
+                    .header("Content-Type", "application/json")
+                    .body_json("{\"refresh_token\":\"rt-cookie-1\"}")
+            )
+            assert r_after_logout.status == 200u16
+            assert http.ClientStubCtrl.requests().len() == 3u64
+
+            // 6. Secure flag stays true even with spoofed X-Forwarded-Proto: http when public_base_url is HTTPS
+            let r_spoofed = srv.call(
+                http.TestReq.post("/api/auth/oidc/logout")
+                    .header("Content-Type", "application/json")
+                    .header("Origin", "https://triage.example.com")
+                    .header("X-Forwarded-Proto", "http")
+                    .header("Host", "localhost:8080")
+                    .body_json("{}")
+            )
+            assert r_spoofed.status == 200u16
+            assert (header_val(r_spoofed, "Set-Cookie") ?? "").contains("Secure")
+
+            // 7. Verified loopback HTTP omits Secure ONLY when public_base_url is not HTTPS
+            let _ = shared.with { mut rt =>
+                rt.config.public_base_url = "http://localhost:8080"
+                true
+            }
+            let r_local = srv.call(
+                http.TestReq.post("/api/auth/oidc/logout")
+                    .header("Content-Type", "application/json")
+                    .header("Origin", "http://localhost:8080")
+                    .header("Host", "localhost:8080")
+                    .body_json("{}")
+            )
+            assert r_local.status == 200u16
+            let local_hdr = header_val(r_local, "Set-Cookie") ?? ""
+            assert local_hdr.contains("HttpOnly")
+            assert !local_hdr.contains("Secure")
         }
     }
 }

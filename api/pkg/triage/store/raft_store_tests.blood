@@ -2968,7 +2968,7 @@ test "AI profile MCP keys replicate, rotate, cascade delete and snapshot round-t
         let store_dst = Store.open(db_dst)?
         defer { Store.close(move store_dst) }
 
-        assert CURRENT_SCHEMA_VERSION == 11
+        assert CURRENT_SCHEMA_VERSION == 12
         let mig11 = query_sql(
             mut store_src.db,
             "SELECT name FROM schema_migrations WHERE version = 11",
@@ -3142,18 +3142,19 @@ test "v10 database migrates cleanly to v11 and creates ai_profile_mcp_keys" {
             })?
         }
 
-        // Simulate a v10 database by removing the v11 table and migration record.
+        // Simulate a v10 database by removing post-v10 tables and migration records.
         {
             let db = bsqlite.Database.open_rw(db_path)?
             defer { bsqlite.Database.close(move db) }
             let _ = db.exec("DROP TABLE IF EXISTS ai_profile_mcp_keys")?
-            let _ = db.exec("DELETE FROM schema_migrations WHERE version = 11")?
+            let _ = db.exec("DROP TABLE IF EXISTS oauth_refresh_tokens")?
+            let _ = db.exec("DELETE FROM schema_migrations WHERE version >= 11")?
         }
 
         {
             let store = Store.open(db_path)?
             defer { Store.close(move store) }
-            assert store.applied_schema_version()? == 11
+            assert store.applied_schema_version()? == CURRENT_SCHEMA_VERSION
             let m11 = query_sql(
                 mut store.db,
                 "SELECT name FROM schema_migrations WHERE version = 11",
@@ -3161,6 +3162,13 @@ test "v10 database migrates cleanly to v11 and creates ai_profile_mcp_keys" {
             )?
             assert m11.len() == 1u64
             assert col_str(m11, 0u64, 0u64)? == "v11_ai_mcp_keys"
+            let m12 = query_sql(
+                mut store.db,
+                "SELECT name FROM schema_migrations WHERE version = 12",
+                [],
+            )?
+            assert m12.len() == 1u64
+            assert col_str(m12, 0u64, 0u64)? == "v12_oauth_refresh_tokens"
             assert store.get_ai_profile("prof-v10")? is .Some(_)
             let tbl = query_sql(
                 mut store.db,
@@ -3189,5 +3197,165 @@ test "v10 database migrates cleanly to v11 and creates ai_profile_mcp_keys" {
             assert store.get_ai_profile_mcp_key("prof-v10")? is .Some(_)
             assert store.get_ai_profile_mcp_key_by_hash("placeholder-hash-v10")? is .Some(_)
         }
+    }
+}
+
+test "v12 oauth_refresh_tokens atomic Raft rotation, replay rejection, and snapshot restore" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-v12-oauth-rt-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_src = dir.join("src.db")?
+        let db_dst = dir.join("dst.db")?
+
+        let src = Store.open(db_src)?
+        defer { Store.close(move src) }
+        let dst = Store.open(db_dst)?
+        defer { Store.close(move dst) }
+
+        // 1. Store auth code via Raft entry 1
+        assert src.apply_raft_entry_outcome(1u64, TxnPlan {
+            id: "code-1",
+            kind: "oauth_authorize",
+            oauth_auth_code: .Some(OAuthCodeRecord {
+                code_hash: "code-hash-v12",
+                client_id: "client-1",
+                redirect_uri: "http://127.0.0.1:43123/cb",
+                code_challenge: "ch",
+                code_challenge_method: "S256",
+                actor: "alice@example.com",
+                subject: "sub-alice",
+                email: "alice@example.com",
+                groups: ["ops"],
+                scopes: ["incidents:read", "incidents:write"],
+                expires_at_ms: 999_999,
+                consumed: false,
+            }),
+            replicated_now_ms: 1_000,
+            ..TxnPlan {}
+        })? == RaftEntryApplyOutcome.Applied
+
+        // 2. Redeem auth code for access + refresh token via Raft entry 2
+        assert src.apply_raft_entry_outcome(2u64, TxnPlan {
+            id: "tok-1",
+            kind: "oauth_token",
+            oauth_access_token: .Some(OAuthAccessTokenRecord {
+                token_hash: "at-hash-1",
+                client_id: "client-1",
+                actor: "alice@example.com",
+                subject: "sub-alice",
+                email: "alice@example.com",
+                groups: ["ops"],
+                scopes: ["incidents:read", "incidents:write"],
+                expires_at_ms: 3_601_000,
+                revoked: false,
+            }),
+            oauth_refresh_token: .Some(OAuthRefreshTokenRecord {
+                token_hash: "rt-hash-1",
+                family_id: "fam-1",
+                client_id: "client-1",
+                actor: "alice@example.com",
+                subject: "sub-alice",
+                email: "alice@example.com",
+                groups: ["ops"],
+                scopes: ["incidents:read", "incidents:write"],
+                expires_at_ms: 2_592_001_000,
+                absolute_expires_at_ms: 7_776_001_000,
+                revoked: false,
+            }),
+            delete_entity: .Some("oauth_auth_code"),
+            delete_id: .Some("code-hash-v12"),
+            replicated_now_ms: 1_000,
+            ..TxnPlan {}
+        })? == RaftEntryApplyOutcome.Applied
+        assert src.get_oauth_refresh_token("rt-hash-1")? is .Some(_)
+
+        // 3. Rotate refresh token via Raft entry 3
+        assert src.apply_raft_entry_outcome(3u64, TxnPlan {
+            id: "rt-rot-1",
+            kind: "oauth_refresh",
+            oauth_access_token: .Some(OAuthAccessTokenRecord {
+                token_hash: "at-hash-2",
+                client_id: "client-1",
+                actor: "alice@example.com",
+                subject: "sub-alice",
+                email: "alice@example.com",
+                groups: ["ops"],
+                scopes: ["incidents:read"],
+                expires_at_ms: 3_602_000,
+                revoked: false,
+            }),
+            oauth_refresh_token: .Some(OAuthRefreshTokenRecord {
+                token_hash: "rt-hash-2",
+                family_id: "fam-1",
+                client_id: "client-1",
+                actor: "alice@example.com",
+                subject: "sub-alice",
+                email: "alice@example.com",
+                groups: ["ops"],
+                scopes: ["incidents:read"],
+                expires_at_ms: 2_592_002_000,
+                absolute_expires_at_ms: 7_776_001_000,
+                revoked: false,
+            }),
+            delete_entity: .Some("oauth_refresh_token"),
+            delete_id: .Some("rt-hash-1"),
+            replicated_now_ms: 2_000,
+            ..TxnPlan {}
+        })? == RaftEntryApplyOutcome.Applied
+        let .Some(rt1_after) = src.get_oauth_refresh_token("rt-hash-1")? else { assert false; return }
+        assert rt1_after.revoked
+        let .Some(rt2_after) = src.get_oauth_refresh_token("rt-hash-2")? else { assert false; return }
+        assert !rt2_after.revoked
+
+        // 4. Replaying already-rotated refresh token fails atomically with OAuthRefreshConsumed, inserts nothing,
+        //    AND revokes the active successor (rt-hash-2) in the same token family!
+        assert src.apply_raft_entry_outcome(4u64, TxnPlan {
+            id: "rt-rot-replay",
+            kind: "oauth_refresh",
+            oauth_access_token: .Some(OAuthAccessTokenRecord {
+                token_hash: "at-hash-bad",
+                client_id: "client-1",
+                actor: "alice@example.com",
+                subject: "sub-alice",
+                email: "alice@example.com",
+                groups: ["ops"],
+                scopes: ["incidents:read"],
+                expires_at_ms: 3_603_000,
+                revoked: false,
+            }),
+            oauth_refresh_token: .Some(OAuthRefreshTokenRecord {
+                token_hash: "rt-hash-bad",
+                family_id: "fam-1",
+                client_id: "client-1",
+                actor: "alice@example.com",
+                subject: "sub-alice",
+                email: "alice@example.com",
+                groups: ["ops"],
+                scopes: ["incidents:read"],
+                expires_at_ms: 2_592_003_000,
+                absolute_expires_at_ms: 7_776_001_000,
+                revoked: false,
+            }),
+            delete_entity: .Some("oauth_refresh_token"),
+            delete_id: .Some("rt-hash-1"),
+            replicated_now_ms: 3_000,
+            ..TxnPlan {}
+        })? == RaftEntryApplyOutcome.OAuthRefreshConsumed
+        assert src.get_oauth_access_token("at-hash-bad")? is .None
+        assert src.get_oauth_refresh_token("rt-hash-bad")? is .None
+        let .Some(rt2_revoked) = src.get_oauth_refresh_token("rt-hash-2")? else { assert false; return }
+        assert rt2_revoked.revoked
+
+        // 5. Snapshot + restore preserves oauth_refresh_tokens, family_id, and revocation flags
+        let snap = src.export_logical_snapshot(4u64, 1u64, 4_000)?
+        dst.install_logical_snapshot(snap)?
+        let .Some(dst_rt1) = dst.get_oauth_refresh_token("rt-hash-1")? else { assert false; return }
+        assert dst_rt1.revoked
+        assert dst_rt1.family_id == "fam-1"
+        let .Some(dst_rt2) = dst.get_oauth_refresh_token("rt-hash-2")? else { assert false; return }
+        assert dst_rt2.revoked
+        assert dst_rt2.family_id == "fam-1"
+        assert dst_rt2.absolute_expires_at_ms == 7_776_001_000
+        assert dst_rt2.scopes == ["incidents:read"]
     }
 }

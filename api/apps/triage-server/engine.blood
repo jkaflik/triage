@@ -242,6 +242,98 @@ pub struct PendingMonitorCommitEvent {
     pub created_count: u64,
 }
 
+@derive(Eq)
+pub struct OidcRefreshGraceEntry {
+    pub key_hash: str,
+    pub next_key_hash: str,
+    pub resp_json: str,
+    pub new_refresh_token: str,
+    pub expires_at_ms: i64,
+}
+
+priv const OIDC_REFRESH_GRACE_TTL_MS: i64 = 30_000
+priv const OIDC_REFRESH_GRACE_MAX_ENTRIES: u64 = 128u64
+
+pub fn Runtime.lookup_oidc_refresh_grace(mut rt: Runtime, key_hash: str, now_ms: i64) -> Option<OidcRefreshGraceEntry> {
+    let kept: Vec<OidcRefreshGraceEntry> = []
+    let found: Option<OidcRefreshGraceEntry> = .None
+    for i in 0..rt.oidc_refresh_grace.len() {
+        let e = rt.oidc_refresh_grace[i].clone()
+        if e.expires_at_ms > now_ms {
+            if e.key_hash == key_hash && found is .None {
+                found = .Some(e.clone())
+            }
+            kept.push(e)
+        }
+    }
+    rt.oidc_refresh_grace = kept
+    found
+}
+
+pub fn Runtime.store_oidc_refresh_grace(
+    mut rt: Runtime,
+    key_hash: str,
+    next_key_hash: str,
+    resp_json: str,
+    new_refresh_token: str,
+    now_ms: i64,
+) {
+    let kept: Vec<OidcRefreshGraceEntry> = []
+    for i in 0..rt.oidc_refresh_grace.len() {
+        let e = rt.oidc_refresh_grace[i].clone()
+        if e.expires_at_ms > now_ms && e.key_hash != key_hash {
+            kept.push(e)
+        }
+    }
+    if kept.len() >= OIDC_REFRESH_GRACE_MAX_ENTRIES {
+        let trimmed: Vec<OidcRefreshGraceEntry> = []
+        let start = kept.len() - (OIDC_REFRESH_GRACE_MAX_ENTRIES - 1u64)
+        for i in start..kept.len() {
+            trimmed.push(kept[i].clone())
+        }
+        kept = trimmed
+    }
+    kept.push(OidcRefreshGraceEntry {
+        key_hash: key_hash.clone(),
+        next_key_hash: next_key_hash.clone(),
+        resp_json: resp_json.clone(),
+        new_refresh_token: new_refresh_token.clone(),
+        expires_at_ms: now_ms + OIDC_REFRESH_GRACE_TTL_MS,
+    })
+    rt.oidc_refresh_grace = kept
+}
+
+/// Evicts any grace entry matching `key_hash` as either predecessor or rotated successor,
+/// transitively clearing the rotation chain so logout invalidates the grace window immediately.
+pub fn Runtime.evict_oidc_refresh_grace(mut rt: Runtime, key_hash: str) {
+    let tainted: Vec<str> = [key_hash.clone()]
+    let changed = true
+    while changed {
+        changed = false
+        for i in 0..rt.oidc_refresh_grace.len() {
+            let e = rt.oidc_refresh_grace[i].clone()
+            let hit_old = tainted.contains(e.key_hash)
+            let hit_new = !e.next_key_hash.is_empty() && tainted.contains(e.next_key_hash)
+            if hit_old && !e.next_key_hash.is_empty() && !tainted.contains(e.next_key_hash) {
+                tainted.push(e.next_key_hash)
+                changed = true
+            }
+            if hit_new && !tainted.contains(e.key_hash) {
+                tainted.push(e.key_hash)
+                changed = true
+            }
+        }
+    }
+    let kept: Vec<OidcRefreshGraceEntry> = []
+    for i in 0..rt.oidc_refresh_grace.len() {
+        let e = rt.oidc_refresh_grace[i].clone()
+        if !tainted.contains(e.key_hash) && !tainted.contains(e.next_key_hash) {
+            kept.push(e)
+        }
+    }
+    rt.oidc_refresh_grace = kept
+}
+
 /// Core stateful runtime owning the SQLite store, escalation scheduler, and dispatch hooks.
 pub linear struct Runtime {
     pub store: triage.store.Store,
@@ -304,6 +396,7 @@ pub linear struct Runtime {
     pub ai_last_raft_proposal: Option<(u64, u64)>,
     pub recent_dispatches: Vec<DispatchedNotification>,
     pub callback_log: Vec<triage.core.SourceCallback>,
+    pub oidc_refresh_grace: Vec<OidcRefreshGraceEntry>,
     pub cluster: ClusterRuntime,
 }
 
@@ -437,6 +530,7 @@ pub fn Runtime.open(config: RuntimeConfig) -> Runtime needs { std.sys.Fs, std.sy
         ai_last_raft_proposal: .None,
         recent_dispatches: [],
         callback_log: [],
+        oidc_refresh_grace: [],
         cluster,
     }
     rt.sync_raft_metrics()
@@ -444,7 +538,7 @@ pub fn Runtime.open(config: RuntimeConfig) -> Runtime needs { std.sys.Fs, std.sy
 }
 
 pub fn Runtime.close(move rt: Runtime) needs { std.sys.Fs } {
-    let Runtime { store, config: _, metrics: m, seq: _, last_heartbeat_ms: _, last_sse_keepalive_ms: _, mqtt_connected: _, mqtt_session_id: _, mqtt_config_gen: _, mqtt_config_dirty: _, monitors_config_dirty: _, monitors_config_ver: _, monitors_leader_active: _, mqtt_leader_active: _, active_mqtt_broker: _, active_mqtt_topic_prefix: _, discover_in_flight: _, frigate_available: _, frigate_session_profile: _, pending_mqtt_acks: _, pending_mqtt_commit_acks: _, queued_mqtt_msgs: _, queued_monitor_results: _, pending_monitor_commit_events: _, ticker_prefer_monitors: _, piped_conns: _, blocked_pipe_conns: _, pending_sse: _, pending_auto_briefs: _, pending_auto_brief_events: _, pending_auto_brief_jobs: _, ai_briefs_in_flight: _, ai_worker_in_flight: _, ai_control_in_flight: _, active_ai_work_ids: _, in_flight_ai_incidents: _, active_idem_leases: _, oauth_refresh_in_flight: _, ai_commit_events: _, ai_commit_artifacts: _, ai_commit_approvals: _, ai_commit_audit: _, ai_commit_extra_audits: _, ai_commit_profile_mutated: _, ai_commit_profile_clear_oauth: _, ai_commit_profile_invalidate_sessions: _, ai_commit_profile_expected_gen: _, ai_commit_profile_staged: _, ai_commit_oauth_token_staged: _, ai_commit_oauth_state_staged: _, ai_commit_incident_mutated: _, ai_commit_incident_id: _, ai_commit_session_staged: _, ai_commit_session_delete: _, ai_commit_generation_staged: _, ai_commit_generation_expected: _, ai_commit_approvals_expired_incident: _, ai_last_raft_proposal: _, recent_dispatches: _, callback_log: _, cluster: _ } = rt
+    let Runtime { store, config: _, metrics: m, seq: _, last_heartbeat_ms: _, last_sse_keepalive_ms: _, mqtt_connected: _, mqtt_session_id: _, mqtt_config_gen: _, mqtt_config_dirty: _, monitors_config_dirty: _, monitors_config_ver: _, monitors_leader_active: _, mqtt_leader_active: _, active_mqtt_broker: _, active_mqtt_topic_prefix: _, discover_in_flight: _, frigate_available: _, frigate_session_profile: _, pending_mqtt_acks: _, pending_mqtt_commit_acks: _, queued_mqtt_msgs: _, queued_monitor_results: _, pending_monitor_commit_events: _, ticker_prefer_monitors: _, piped_conns: _, blocked_pipe_conns: _, pending_sse: _, pending_auto_briefs: _, pending_auto_brief_events: _, pending_auto_brief_jobs: _, ai_briefs_in_flight: _, ai_worker_in_flight: _, ai_control_in_flight: _, active_ai_work_ids: _, in_flight_ai_incidents: _, active_idem_leases: _, oauth_refresh_in_flight: _, ai_commit_events: _, ai_commit_artifacts: _, ai_commit_approvals: _, ai_commit_audit: _, ai_commit_extra_audits: _, ai_commit_profile_mutated: _, ai_commit_profile_clear_oauth: _, ai_commit_profile_invalidate_sessions: _, ai_commit_profile_expected_gen: _, ai_commit_profile_staged: _, ai_commit_oauth_token_staged: _, ai_commit_oauth_state_staged: _, ai_commit_incident_mutated: _, ai_commit_incident_id: _, ai_commit_session_staged: _, ai_commit_session_delete: _, ai_commit_generation_staged: _, ai_commit_generation_expected: _, ai_commit_approvals_expired_incident: _, ai_last_raft_proposal: _, recent_dispatches: _, callback_log: _, oidc_refresh_grace: _, cluster: _ } = rt
     triage.store.Store.close(move store)
     ServerMetrics.close(move m)
 }

@@ -24,6 +24,8 @@ export const isTerminalOidcError = (error: unknown): boolean =>
 export interface OidcTokens {
   token: string;
   refreshToken?: string;
+  refreshCookie?: boolean;
+  subject?: string;
   expiresAtMs?: number;
 }
 
@@ -49,6 +51,7 @@ interface TokenResponse {
   id_token?: string;
   access_token?: string;
   refresh_token?: string;
+  refresh_cookie?: boolean;
   expires_in?: number;
   token_type?: string;
   error?: string;
@@ -58,6 +61,7 @@ interface TokenResponse {
 
 interface IdTokenClaims {
   iss?: unknown;
+  sub?: unknown;
   aud?: unknown;
   azp?: unknown;
   nonce?: unknown;
@@ -208,8 +212,8 @@ function validateAudience(claims: IdTokenClaims, clientId: string): boolean {
 function validateIdToken(
   idToken: string,
   config: AuthConfig,
-  options: { nonce?: string; strict: boolean },
-): { exp?: number } {
+  options: { nonce?: string; expectedSubject?: string; strict: boolean },
+): { exp?: number; sub?: string } {
   const claims = parseClaims(idToken);
   if (!claims) throw new OidcError("terminal", tStatic("oidc.nonceMismatch"));
   if (options.nonce !== undefined && claims.nonce !== options.nonce) {
@@ -230,32 +234,43 @@ function validateIdToken(
       throw new OidcError("terminal", tStatic("oidc.tokenExpired"));
     }
   }
-  return { exp: typeof claims.exp === "number" ? claims.exp : undefined };
+  const sub = typeof claims.sub === "string" && claims.sub.trim() ? claims.sub.trim() : undefined;
+  if (options.expectedSubject !== undefined && sub !== options.expectedSubject) {
+    throw new OidcError("terminal", tStatic("oidc.differentServer"));
+  }
+  return { exp: typeof claims.exp === "number" ? claims.exp : undefined, sub };
 }
 
 function extractTokens(
   body: TokenResponse,
   config: AuthConfig,
-  options: { nonce?: string; strict: boolean; fallbackRefreshToken?: string },
+  options: { nonce?: string; expectedSubject?: string; strict: boolean; fallbackRefreshToken?: string },
 ): OidcTokens {
   const rawIdToken = typeof body.id_token === "string" ? body.id_token.trim() : "";
   const requireIdToken = options.strict || options.nonce !== undefined;
 
-  let idClaims: { exp?: number } | undefined;
+  let idClaims: { exp?: number; sub?: string } | undefined;
   if (requireIdToken) {
     if (!rawIdToken) throw new OidcError("terminal", tStatic("oidc.noIdToken"));
-    idClaims = validateIdToken(rawIdToken, config, { nonce: options.nonce, strict: options.strict });
+    idClaims = validateIdToken(rawIdToken, config, {
+      nonce: options.nonce,
+      expectedSubject: options.expectedSubject,
+      strict: options.strict,
+    });
   } else if (rawIdToken) {
-    idClaims = validateIdToken(rawIdToken, config, { strict: false });
+    idClaims = validateIdToken(rawIdToken, config, { expectedSubject: options.expectedSubject, strict: false });
   }
 
   // Server mode strictly uses the validated ID token; never fall back to an unvalidated access_token.
   const token = options.strict ? rawIdToken : rawIdToken || (typeof body.access_token === "string" ? body.access_token.trim() : "");
   if (!token) throw new OidcError("terminal", tStatic("oidc.noToken"));
   const exp = idClaims?.exp;
+  const refreshCookie = typeof body.refresh_cookie === "boolean" ? body.refresh_cookie : undefined;
   return {
     token,
-    refreshToken: body.refresh_token || options.fallbackRefreshToken,
+    refreshToken: refreshCookie === true ? undefined : body.refresh_token || options.fallbackRefreshToken,
+    refreshCookie,
+    subject: idClaims?.sub,
     expiresAtMs: exp ? exp * 1000 : body.expires_in ? Date.now() + body.expires_in * 1000 : undefined,
   };
 }
@@ -273,7 +288,7 @@ function errorMessageFromText(text: string, fallback: string): string {
 async function requestDirectTokens(
   config: AuthConfig,
   params: Record<string, string>,
-  options: { nonce?: string; fallbackRefreshToken?: string } = {},
+  options: { nonce?: string; expectedSubject?: string; fallbackRefreshToken?: string } = {},
 ): Promise<OidcTokens> {
   const doc = await discover(config);
   const res = await fetchBodyWithTimeout(doc.token_endpoint!, {
@@ -299,13 +314,14 @@ async function requestServerTokens(
   path: string,
   payload: Record<string, string>,
   fallbackError: string,
-  options: { nonce?: string; fallbackRefreshToken?: string } = {},
+  options: { nonce?: string; expectedSubject?: string; fallbackRefreshToken?: string } = {},
 ): Promise<OidcTokens> {
   requireSecureRelay(origin);
   const cleanOrigin = origin.replace(/\/+$/, "");
   const res = await fetchBodyWithTimeout(`${cleanOrigin}${path}`, {
     method: "POST",
     redirect: "error",
+    credentials: "include",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
   });
@@ -321,27 +337,52 @@ async function requestServerTokens(
   return extractTokens(body, config, { ...options, strict: true });
 }
 
+export async function logoutServerSession(origin: string): Promise<boolean> {
+  if (!isSecureUrl(origin)) return false;
+  const cleanOrigin = origin.replace(/\/+$/, "");
+  try {
+    const res = await fetchBodyWithTimeout(
+      `${cleanOrigin}/api/auth/oidc/logout`,
+      {
+        method: "POST",
+        redirect: "error",
+        credentials: "include",
+        headers: { "Content-Type": "application/json" },
+        body: "{}",
+      },
+      5_000,
+    );
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
 export async function refreshTokens(
   config: AuthConfig,
-  refreshToken: string,
+  refreshToken: string | undefined,
   origin?: string,
   exchangeMode: TokenExchangeMode = exchangeModeOf(config),
+  expectedSubject?: string,
 ): Promise<OidcTokens> {
   if (exchangeMode === "server") {
     const targetOrigin = origin || (typeof window !== "undefined" ? window.location.origin : "");
+    const payload: Record<string, string> = { session_mode: "cookie" };
+    if (refreshToken) payload.refresh_token = refreshToken;
     return requestServerTokens(
       config,
       targetOrigin,
       "/api/auth/oidc/refresh",
-      { refresh_token: refreshToken },
+      payload,
       tStatic("oidc.refreshFailed"),
-      { fallbackRefreshToken: refreshToken },
+      { fallbackRefreshToken: refreshToken, expectedSubject },
     );
   }
+  if (!refreshToken) throw new OidcError("terminal", tStatic("oidc.refreshFailed"));
   return requestDirectTokens(
     config,
     { grant_type: "refresh_token", refresh_token: refreshToken },
-    { fallbackRefreshToken: refreshToken },
+    { fallbackRefreshToken: refreshToken, expectedSubject },
   );
 }
 
@@ -379,6 +420,7 @@ export async function finishSignIn(config: AuthConfig, origin: string): Promise<
         code_verifier: pending.verifier,
         redirect_uri: redirectUri(),
         nonce: pending.nonce,
+        session_mode: "cookie",
       },
       tStatic("oidc.exchangeFailed"),
       { nonce: pending.nonce },
