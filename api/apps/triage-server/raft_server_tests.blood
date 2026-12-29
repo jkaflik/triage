@@ -2068,3 +2068,168 @@ test "3-node Raft cluster replicates AI profile CRUD and escalation path ai_conf
         assert rt2.store.get_incident_ai_generation("inc-ai-sse-ha")? == 3
     }
 }
+
+test "3-node Raft cluster replicates oauth_consents atomically and falls back to leader for unapplied bearer tokens" {
+    let leader_principal = Principal {
+        actor: "alice@example.com",
+        subject: "https://idp.example.com|alice",
+        email: "alice@example.com",
+        groups: ["triage-admins"],
+        scopes: [.IncidentsRead, .IncidentsWrite, .Admin],
+        role: "admin",
+        auth_method: "oauth_bearer",
+    }
+    let leader_principal_json = std.json.encode(leader_principal.clone())
+    let stub = http.ClientStubConfig {
+        routes: [
+            http.StubRoute {
+                method: .Some(.Post),
+                matcher: .Exact { path: "/internal/raft/forward" },
+                reply: .Ok {
+                    status: 200u16,
+                    headers: http.ClientHeaders.new(),
+                    body: std.bytes.of_str(leader_principal_json),
+                },
+            },
+        ],
+        chunk_size: 0u64,
+        default_reply: .None,
+    }
+    provide { std.sys.Host, http.Client.Stub(move stub) } {
+        let dir = std.r#test.TempDir.with_prefix("triage-raft-oauth-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let peers = raft_test_peers()
+        let rt1 = Runtime.open(raft_test_config(dir.join("n1.db")?, 1u64, peers.clone(), "cluster-secret", 2_000u64))?
+        defer { Runtime.close(move rt1) }
+        let rt3 = Runtime.open(raft_test_config(dir.join("n3.db")?, 3u64, peers.clone(), "cluster-secret", 2_000u64))?
+        defer { Runtime.close(move rt3) }
+        let rt2_raw = Runtime.open(raft_test_config(dir.join("n2.db")?, 2u64, peers, "cluster-secret", 2_000u64))?
+        let mtx2 = std.sync.Mutex.new(move rt2_raw)
+        defer {
+            let r2 = std.sync.Mutex.into_inner(move mtx2)
+            Runtime.close(move r2)
+        }
+
+        let t0 = current_wall_ms() + 1_000
+        rt1.raft_tick(t0 + 1_000)
+        mtx2.with { mut rt2 => pump_round3(mut rt1, mut rt2, mut rt3, t0 + 1_050) }
+        rt1.raft_tick(t0 + 1_200)
+        mtx2.with { mut rt2 => pump_round3(mut rt1, mut rt2, mut rt3, t0 + 1_250) }
+        assert rt1.raft_is_leader()
+
+        // 1. Register an OAuth client via Raft and replicate to all 3 nodes.
+        let (reg_st, reg_body, reg_plan_opt) = handle_oauth_register_staged(
+            mut rt1,
+            "{\"client_name\":\"Test MCP\",\"redirect_uris\":[\"http://127.0.0.1:19876/callback\"]}",
+            t0 + 1_200,
+        )
+        assert reg_st == 201u16
+        assert reg_plan_opt.is_some()
+        if reg_plan_opt is .Some(reg_plan) {
+            assert rt1.propose_raft_plan_tracked(reg_plan, t0 + 1_200).is_some()
+        }
+        mtx2.with { mut rt2 => pump_round3(mut rt1, mut rt2, mut rt3, t0 + 1_210) }
+        mtx2.with { mut rt2 => pump_round3(mut rt1, mut rt2, mut rt3, t0 + 1_220) }
+        let reg_resp = std.json.decode<OAuthRegisterResponse>(reg_body)?
+
+        // 2. Stage OAuth consent prompt (must NOT write to local SQLite before Raft apply).
+        let oidc_user = Principal {
+            actor: "alice@example.com",
+            subject: "https://idp.example.com|alice",
+            email: "alice@example.com",
+            groups: ["triage-admins"],
+            scopes: [.IncidentsRead, .IncidentsWrite, .Admin],
+            role: "admin",
+            auth_method: "oidc_jwt",
+        }
+        let q = "client_id=${reg_resp.client_id}&redirect_uri=http%3A%2F%2F127.0.0.1%3A19876%2Fcallback&response_type=code&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256&state=xyz"
+        let (p_st, p_body, p_plan_opt) = handle_oauth_authorize_prompt_staged(mut rt1, oidc_user.clone(), q, t0 + 1_300)
+        assert p_st == 200u16
+        let challenge = std.json.decode<OAuthConsentChallenge>(p_body)?
+        assert rt1.store.get_oauth_consent(challenge.consent_nonce.clone(), oidc_user.owner_key())?.is_none()
+        assert p_plan_opt.is_some()
+        if p_plan_opt is .Some(p_plan) {
+            assert rt1.propose_raft_plan_tracked(p_plan, t0 + 1_300).is_some()
+        }
+        // Immediate commit broadcast means 2 pumps replicate to both followers without waiting for heartbeat!
+        mtx2.with { mut rt2 => pump_round3(mut rt1, mut rt2, mut rt3, t0 + 1_305) }
+        mtx2.with { mut rt2 => pump_round3(mut rt1, mut rt2, mut rt3, t0 + 1_310) }
+        assert rt1.store.get_oauth_consent(challenge.consent_nonce.clone(), oidc_user.owner_key())?.is_some()
+        let rt2_has_consent = mtx2.with { mut rt2 =>
+            (try { rt2.store.get_oauth_consent(challenge.consent_nonce.clone(), oidc_user.owner_key())? } catch {
+                triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => .None,
+            }).is_some()
+        }
+        assert rt2_has_consent
+        assert rt3.store.get_oauth_consent(challenge.consent_nonce.clone(), oidc_user.owner_key())?.is_some()
+
+        // 3. Stage OAuth consent decision (must consume consent atomically in Raft and reject replay & legacy nonces).
+        let (legacy_st, _, _, legacy_plan) = handle_oauth_authorize_decision_staged(
+            mut rt1,
+            oidc_user.clone(),
+            .Some("application/json"),
+            "{\"consent_nonce\":\"triage_consent_legacy_unreplicated\",\"decision\":\"approve\"}",
+            t0 + 1_390,
+        )
+        assert legacy_st == 400u16
+        assert legacy_plan.is_none()
+
+        let dec_json = "{\"consent_nonce\":\"${challenge.consent_nonce}\",\"decision\":\"approve\"}"
+        let (d_st, d_loc_opt, _, d_plan_opt) = handle_oauth_authorize_decision_staged(
+            mut rt1,
+            oidc_user.clone(),
+            .Some("application/json"),
+            dec_json,
+            t0 + 1_400,
+        )
+        assert d_st == 302u16
+        assert d_loc_opt.is_some()
+        // Consent is still unconsumed locally until Raft commits!
+        assert rt1.store.get_oauth_consent(challenge.consent_nonce.clone(), oidc_user.owner_key())?.is_some()
+        assert d_plan_opt.is_some()
+        let saved_d_plan = d_plan_opt.clone()
+        if d_plan_opt is .Some(d_plan) {
+            assert rt1.propose_raft_plan_tracked(d_plan, t0 + 1_400).is_some()
+        }
+        mtx2.with { mut rt2 => pump_round3(mut rt1, mut rt2, mut rt3, t0 + 1_405) }
+        mtx2.with { mut rt2 => pump_round3(mut rt1, mut rt2, mut rt3, t0 + 1_410) }
+        assert rt1.store.get_oauth_consent(challenge.consent_nonce.clone(), oidc_user.owner_key())?.is_none()
+        let rt2_cleared = mtx2.with { mut rt2 =>
+            (try { rt2.store.get_oauth_consent(challenge.consent_nonce.clone(), oidc_user.owner_key())? } catch {
+                triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => .None,
+            }).is_none()
+        }
+        assert rt2_cleared
+        // Competing replay of the same consent decision plan MUST fail with PreconditionFailed!
+        if saved_d_plan is .Some(replay_plan) {
+            let replay_prop = rt1.propose_raft_plan_tracked(replay_plan, t0 + 1_420)
+            assert replay_prop.is_some()
+            if replay_prop is .Some((ridx, rterm)) {
+                mtx2.with { mut rt2 => pump_round3(mut rt1, mut rt2, mut rt3, t0 + 1_425) }
+                mtx2.with { mut rt2 => pump_round3(mut rt1, mut rt2, mut rt3, t0 + 1_430) }
+                assert rt1.cluster.recent_waiter_outcomes.lookup(ridx) == .Some((rterm, .PreconditionFailed))
+            }
+        }
+
+        // 4. Follower missing a newly issued `triage_at_*` or `tr_mcp_*` token locally falls back to leader via `auth_verify_bearer`!
+        let resolved = auth_request_from_headers(
+            mtx2,
+            .Some("triage_at_brand_new_unreplicated_token"),
+            .None,
+            .None,
+            .None,
+            t0 + 1_500,
+        )?
+        assert resolved.actor == "alice@example.com"
+        assert resolved.auth_method == "oauth_bearer"
+        let resolved_mcp = auth_request_from_headers(
+            mtx2,
+            .Some("tr_mcp_brand_new_unreplicated_key"),
+            .None,
+            .None,
+            .None,
+            t0 + 1_500,
+        )?
+        assert resolved_mcp.actor == "alice@example.com"
+    }
+}

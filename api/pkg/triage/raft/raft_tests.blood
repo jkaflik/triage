@@ -2237,3 +2237,93 @@ test "delayed higher-term vote reply preserves election holdoff and restart enfo
     assert restart_granted_after_expiry
     assert restarted.status().current_term == 2u64
 }
+
+test "leader commit advance immediately broadcasts AppendEntries with leader_commit to all peers" {
+    let leader = RaftNode.new(cfg3(1u64), 0)
+    let _ = leader.step(.Tick { now_ms: 5_000 })
+    let _ = leader.step(.Message {
+        from: 2u64,
+        msg: .RequestVoteReply(RequestVoteResp {
+            term: 0u64,
+            voter_id: 2u64,
+            vote_granted: true,
+            pre_vote: true,
+        }),
+    })
+    let _ = leader.step(.Message {
+        from: 2u64,
+        msg: .RequestVoteReply(RequestVoteResp {
+            term: 1u64,
+            voter_id: 2u64,
+            vote_granted: true,
+            pre_vote: false,
+        }),
+    })
+    assert leader.is_leader()
+
+    let _ = leader.step(.Propose { kind: "oauth_token", payload_json: "{}" })
+    let last_idx = leader.status().last_log_index
+    assert last_idx >= 2u64
+    assert leader.commit_index() == 0u64
+
+    // Follower 2 ACKs up to last_idx -> quorum commits immediately and MUST broadcast
+    // AppendEntries with leader_commit == last_idx to BOTH peer 2 and peer 3 in the same step
+    // without waiting for heartbeat_ms!
+    let reply_effs = leader.step(.Message {
+        from: 2u64,
+        msg: .AppendEntriesReply(AppendEntriesResp {
+            term: 1u64,
+            follower_id: 2u64,
+            success: true,
+            match_index: last_idx,
+            conflict_term: 0u64,
+            conflict_index: 0u64,
+            read_round: 1u64,
+        }),
+    })
+    assert leader.commit_index() == last_idx
+    let sent_2: u64 = 0u64
+    let sent_3: u64 = 0u64
+    for e in reply_effs {
+        if e is .Send { to, msg: .AppendEntries(ae) } {
+            if to == 2u64 && ae.leader_commit == last_idx {
+                sent_2 = sent_2 + 1u64
+            }
+            if to == 3u64 && ae.leader_commit == last_idx {
+                sent_3 = sent_3 + 1u64
+            }
+        }
+    }
+    assert sent_2 == 1u64
+    assert sent_3 == 1u64
+
+    // Sustained commits faster than heartbeat_ms across multiple quorum timeouts MUST keep
+    // advancing read_round so `fresh_quorum_ack` stays true and `quorum_lost` stays false!
+    let t: i64 = 5_000
+    for _ in 0..20u64 {
+        t = t + 200
+        let _ = leader.step(.Tick { now_ms: t })
+        let prop_effs = leader.step(.Propose { kind: "oauth_token", payload_json: "{}" })
+        let prop_round: u64 = 0u64
+        for e in prop_effs {
+            if e is .Send { to: 2u64, msg: .AppendEntries(ae) } {
+                prop_round = ae.read_round
+            }
+        }
+        let next_idx = leader.status().last_log_index
+        let _ = leader.step(.Message {
+            from: 2u64,
+            msg: .AppendEntriesReply(AppendEntriesResp {
+                term: 1u64,
+                follower_id: 2u64,
+                success: true,
+                match_index: next_idx,
+                conflict_term: 0u64,
+                conflict_index: 0u64,
+                read_round: prop_round,
+            }),
+        })
+        assert leader.status().fresh_quorum_ack
+        assert !leader.status().quorum_lost
+    }
+}

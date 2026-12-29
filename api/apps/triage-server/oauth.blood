@@ -711,6 +711,89 @@ pub fn handle_oauth_authorize_prompt(
     (200u16, std.json.encode(challenge))
 }
 
+/// Cluster-aware Step 1 of MCP OAuth 2.1 Authorization (`GET /oauth/authorize`):
+/// stages `oauth_consent` into a Raft `TxnPlan` without mutating SQLite locally before commit.
+pub fn handle_oauth_authorize_prompt_staged(
+    mut rt: Runtime,
+    principal: Principal,
+    query_str: str,
+    now_ms: i64,
+) -> (u16, str, Option<triage.store.TxnPlan>) needs { std.sys.Fs, std.sys.Random } {
+    if !rt.config.cluster.enabled {
+        let (st, rb) = handle_oauth_authorize_prompt(mut rt, principal, query_str, now_ms)
+        return (st, rb, .None)
+    }
+    if principal.auth_method == "oauth_bearer" || principal.auth_method == "ai_mcp_key" {
+        return (403u16, "{\"error\":\"access_denied\",\"error_description\":\"Delegated OAuth tokens cannot authorize new OAuth clients\"}", .None)
+    }
+
+    let params = parse_form_urlencoded(query_str)
+    let client_id = params.lookup("client_id") ?? ""
+    let redirect_uri = params.lookup("redirect_uri") ?? ""
+    let response_type = params.lookup("response_type") ?? ""
+    let code_challenge = params.lookup("code_challenge") ?? ""
+    let code_challenge_method = params.lookup("code_challenge_method") ?? ""
+    let state = params.lookup("state") ?? ""
+    let requested_scope = params.lookup("scope") ?? ""
+
+    if response_type != "code" {
+        return (400u16, "{\"error\":\"unsupported_response_type\",\"error_description\":\"Only response_type=code is supported\"}", .None)
+    }
+    if code_challenge.trim().is_empty() || code_challenge_method != "S256" {
+        return (400u16, "{\"error\":\"invalid_request\",\"error_description\":\"PKCE S256 code_challenge is required\"}", .None)
+    }
+
+    let client_opt = try { rt.store.get_oauth_client(client_id)? } catch {
+        e => return (500u16, "{\"error\":\"server_error\",\"error_description\":\"$e\"}", .None),
+    }
+    let .Some(client) = client_opt else {
+        return (400u16, "{\"error\":\"invalid_client\",\"error_description\":\"Unknown client_id\"}", .None)
+    }
+    if !client.redirect_uris.contains(redirect_uri) {
+        return (400u16, "{\"error\":\"invalid_redirect_uri\",\"error_description\":\"redirect_uri does not match registered client\"}", .None)
+    }
+
+    let granted_scopes = intersect_oauth_scopes(requested_scope, client.scope, principal)
+    if granted_scopes.is_empty() {
+        return (403u16, "{\"error\":\"invalid_scope\",\"error_description\":\"No mutually permitted scopes between client and user\"}", .None)
+    }
+
+    let nonce = try { random_token_hex("triage_rconsent_", 24u64)? } catch {
+        std.os.Errno { .. } => return (500u16, "{\"error\":\"server_error\",\"error_description\":\"OS entropy unavailable\"}", .None),
+    }
+    let rec = triage.store.OAuthConsentRecord {
+        nonce: nonce.clone(),
+        client_id: client.client_id.clone(),
+        redirect_uri: redirect_uri.clone(),
+        code_challenge,
+        code_challenge_method,
+        state,
+        actor: principal.actor.clone(),
+        subject: principal.owner_key(),
+        email: principal.email.clone(),
+        groups: principal.groups.clone(),
+        scopes: granted_scopes.clone(),
+        expires_at_ms: now_ms + 300_000,
+        consumed: false,
+    }
+    let challenge = OAuthConsentChallenge {
+        consent_nonce: nonce.clone(),
+        client_id: client.client_id,
+        client_name: client.client_name,
+        redirect_uri,
+        scopes: granted_scopes,
+        actor: principal.actor.clone(),
+    }
+    let plan = triage.store.TxnPlan {
+        id: "oauth_consent:${nonce}",
+        kind: "oauth_consent",
+        oauth_consent: .Some(rec),
+        replicated_now_ms: now_ms,
+        ..triage.store.TxnPlan {}
+    }
+    (200u16, std.json.encode(challenge), .Some(plan))
+}
+
 /// Step 2 of MCP OAuth 2.1 Authorization (`POST /oauth/authorize`):
 /// Requires explicit user approval (`decision == "approve"`) presenting the actor-bound one-time `consent_nonce`.
 /// Issues a short-lived authorization code (stored hashed at rest) and redirects with URL-encoded `state`.
@@ -832,7 +915,10 @@ pub fn handle_oauth_authorize_decision_staged(
     if dec.consent_nonce.trim().is_empty() {
         return (400u16, .None, "{\"error\":\"invalid_request\",\"error_description\":\"consent_nonce is required\"}", .None)
     }
-    let consent_opt = try { rt.store.consume_oauth_consent(dec.consent_nonce.trim(), principal.owner_key())? } catch {
+    if !dec.consent_nonce.trim().starts_with("triage_rconsent_") {
+        return (400u16, .None, "{\"error\":\"invalid_request\",\"error_description\":\"Invalid, mismatched, or expired consent_nonce\"}", .None)
+    }
+    let consent_opt = try { rt.store.get_oauth_consent(dec.consent_nonce.trim(), principal.owner_key())? } catch {
         e => return (500u16, .None, "{\"error\":\"server_error\",\"error_description\":\"$e\"}", .None),
     }
     let .Some(consent) = consent_opt else {
@@ -849,7 +935,16 @@ pub fn handle_oauth_authorize_decision_staged(
         } else {
             "${consent.redirect_uri}${sep}error=access_denied&state=${encoded_state}"
         }
-        return (302u16, .Some(deny_loc), "", .None)
+        let deny_plan = triage.store.TxnPlan {
+            id: "oauth_consent_deny:${consent.nonce}",
+            kind: "oauth_authorize_deny",
+            delete_entity: .Some("oauth_consent"),
+            delete_id: .Some(consent.nonce.clone()),
+            delete_secondary_id: .Some(consent.subject.clone()),
+            replicated_now_ms: now_ms,
+            ..triage.store.TxnPlan {}
+        }
+        return (302u16, .Some(deny_loc), "", .Some(deny_plan))
     }
     let code = try { random_token_hex("triage_code_", 24u64)? } catch {
         std.os.Errno { .. } => return (500u16, .None, "{\"error\":\"server_error\",\"error_description\":\"OS entropy unavailable\"}", .None),
@@ -862,7 +957,7 @@ pub fn handle_oauth_authorize_decision_staged(
         code_challenge: consent.code_challenge,
         code_challenge_method: consent.code_challenge_method,
         actor: consent.actor,
-        subject: consent.subject,
+        subject: consent.subject.clone(),
         email: consent.email,
         groups: consent.groups,
         scopes: consent.scopes,
@@ -878,6 +973,9 @@ pub fn handle_oauth_authorize_decision_staged(
         id: "oauth_code:${code_hash}",
         kind: "oauth_authorize",
         oauth_auth_code: .Some(code_rec),
+        delete_entity: .Some("oauth_consent"),
+        delete_id: .Some(consent.nonce),
+        delete_secondary_id: .Some(consent.subject),
         replicated_now_ms: now_ms,
         ..triage.store.TxnPlan {}
     }

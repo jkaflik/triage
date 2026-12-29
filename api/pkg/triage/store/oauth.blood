@@ -130,7 +130,7 @@ pub fn Store.save_oauth_consent(mut store: Store, rec: OAuthConsentRecord) needs
     )?
 }
 
-pub fn Store.consume_oauth_consent(mut store: Store, nonce: str, subject: str) -> Option<OAuthConsentRecord> needs { std.sys.Fs } fails { Error } {
+pub fn Store.get_oauth_consent(mut store: Store, nonce: str, subject: str) -> Option<OAuthConsentRecord> needs { std.sys.Fs } fails { Error } {
     let rows = query_sql(
         mut store.db,
         "SELECT nonce, client_id, redirect_uri, code_challenge, code_challenge_method, state, actor, subject, email, groups_json, scopes_json, expires_at_ms, consumed FROM oauth_consents WHERE nonce = ? AND subject != '' AND subject = ?",
@@ -150,14 +150,6 @@ pub fn Store.consume_oauth_consent(mut store: Store, nonce: str, subject: str) -
     let scopes: Vec<str> = try { std.json.decode<Vec<str>>(scopes_raw)? } catch {
         std.json.Bad { .. } => fail Error.Decode("invalid oauth_consents scopes_json"),
     }
-    let changed = exec_params(
-        mut store.db,
-        "UPDATE oauth_consents SET consumed = 1 WHERE nonce = ? AND subject != '' AND subject = ? AND consumed = 0",
-        [val_text(nonce), val_text(subject)],
-    )?
-    if changed == 0 {
-        return .None
-    }
     .Some(OAuthConsentRecord {
         nonce: col_str(rows, 0u64, 0u64)?,
         client_id: col_str(rows, 0u64, 1u64)?,
@@ -171,6 +163,70 @@ pub fn Store.consume_oauth_consent(mut store: Store, nonce: str, subject: str) -
         groups,
         scopes,
         expires_at_ms: col_i64_req(rows, 0u64, 11u64)?,
+        consumed: false,
+    })
+}
+
+pub fn Store.consume_oauth_consent(mut store: Store, nonce: str, subject: str) -> Option<OAuthConsentRecord> needs { std.sys.Fs } fails { Error } {
+    let rec_opt = try {
+        store.db.transaction_immediate { mut tx =>
+            let rows = tx.query_params(
+                "SELECT nonce, client_id, redirect_uri, code_challenge, code_challenge_method, state, actor, subject, email, groups_json, scopes_json, expires_at_ms, consumed FROM oauth_consents WHERE nonce = ? AND subject != '' AND subject = ?",
+                [val_text(nonce.clone()), val_text(subject.clone())],
+            )?
+            if rows.is_empty() {
+                return Option.None
+            }
+            if cell_i64(rows, 0u64, 12u64) != 0 {
+                return Option.None
+            }
+            let changed = tx.exec_params(
+                "UPDATE oauth_consents SET consumed = 1 WHERE nonce = ? AND subject != '' AND subject = ? AND consumed = 0",
+                [val_text(nonce.clone()), val_text(subject.clone())],
+            )?
+            if changed == 0 {
+                return Option.None
+            }
+            Option.Some((
+                cell_str(rows, 0u64, 0u64),
+                cell_str(rows, 0u64, 1u64),
+                cell_str(rows, 0u64, 2u64),
+                cell_str(rows, 0u64, 3u64),
+                cell_str(rows, 0u64, 4u64),
+                cell_str(rows, 0u64, 5u64),
+                cell_str(rows, 0u64, 6u64),
+                cell_str(rows, 0u64, 7u64),
+                cell_str(rows, 0u64, 8u64),
+                cell_str(rows, 0u64, 9u64),
+                cell_str(rows, 0u64, 10u64),
+                cell_i64(rows, 0u64, 11u64),
+            ))
+        }?
+    } catch {
+        e => fail Error.Db(bsqlite.error_text(e)),
+    }
+    let .Some(r) = rec_opt else {
+        return .None
+    }
+    let groups: Vec<str> = try { std.json.decode<Vec<str>>(r.9)? } catch {
+        std.json.Bad { .. } => fail Error.Decode("invalid oauth_consents groups_json"),
+    }
+    let scopes: Vec<str> = try { std.json.decode<Vec<str>>(r.10)? } catch {
+        std.json.Bad { .. } => fail Error.Decode("invalid oauth_consents scopes_json"),
+    }
+    .Some(OAuthConsentRecord {
+        nonce: r.0,
+        client_id: r.1,
+        redirect_uri: r.2,
+        code_challenge: r.3,
+        code_challenge_method: r.4,
+        state: r.5,
+        actor: r.6,
+        subject: r.7,
+        email: r.8,
+        groups,
+        scopes,
+        expires_at_ms: r.11,
         consumed: true,
     })
 }

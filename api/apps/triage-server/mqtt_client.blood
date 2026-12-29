@@ -439,10 +439,11 @@ priv fn suppress_active_frigate_incidents(
     mut rt: Runtime,
     profile_state: str,
     now_ms: i64,
-) needs { std.sys.Fs } {
+) -> bool needs { std.sys.Fs } {
     let active_incs = try { rt.store.list_new_incidents_by_source("frigate", "default")? } catch {
-        triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => [],
+        triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => return false,
     }
+    let all_ok = true
     for inc in active_incs {
         let sup_sig = triage.core.Signal {
             source_type: "frigate",
@@ -457,13 +458,47 @@ priv fn suppress_active_frigate_incidents(
             occurred_at_ms: now_ms,
             is_test: false,
         }
-        let _ = try {
-            let _ = rt.ingest_signal(sup_sig, now_ms, false, 1u32)?
-            true
-        } catch {
-            triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => false,
+        if rt.config.cluster.enabled {
+            let staged: Option<(IngestOutcome, Option<triage.store.TxnPlan>, Vec<LiveEvent>)> = try {
+                Option.Some(rt.stage_signal_for_raft(sup_sig, now_ms, false, 1u32)?)
+            } catch {
+                triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => .None,
+            }
+            let ok = match staged {
+                .Some((_, .Some(plan), sse_evs)) => match rt.propose_raft_plan_tracked(plan, now_ms) {
+                    .Some((idx, term)) => {
+                        if !sse_evs.is_empty() {
+                            rt.pending_monitor_commit_events.push(PendingMonitorCommitEvent {
+                                index: idx,
+                                term,
+                                sse_events: sse_evs,
+                                signals_count: 0u64,
+                                created_count: 0u64,
+                            })
+                        }
+                        true
+                    },
+                    .None => false,
+                },
+                .Some((_, .None, _)) => true,
+                .None => false,
+            }
+            if !ok {
+                all_ok = false
+            }
+        } else {
+            let ok = try {
+                let _ = rt.ingest_signal(sup_sig, now_ms, false, 1u32)?
+                true
+            } catch {
+                triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => false,
+            }
+            if !ok {
+                all_ok = false
+            }
         }
     }
+    all_ok
 }
 
 /// Processes a raw MQTT 3.1.1 frame (from the native TCP subscriber or `/webhooks/mqtt-frame`):
@@ -508,12 +543,14 @@ pub fn handle_mqtt_wire_frame(
                 // Never activate a disarmed profile while Frigate availability is explicitly offline.
                 let effective_state = if rt.frigate_available == "offline" { "unknown" } else { profile_state.clone() }
                 let (saved, cache) = persist_frigate_profile_state(mut rt, profile_topic, effective_state, now_ms)
+                let sup_ok = true
                 if saved && enabled && fcfg.require_alarm_armed && rt.frigate_available != "offline" {
                     if !is_frigate_armed_fail_safe(.Some(cache), fcfg.disarmed_profiles, now_ms, fcfg.alarm_cache_max_stale_ms) {
-                        suppress_active_frigate_incidents(mut rt, profile_state, now_ms)
+                        sup_ok = suppress_active_frigate_incidents(mut rt, profile_state, now_ms)
                     }
                 }
-                return (saved, if saved { ack } else { [] })
+                let ok = saved && sup_ok
+                return (ok, if ok { ack } else { [] })
             }
 
             if topic == avail_topic {
@@ -528,12 +565,14 @@ pub fn handle_mqtt_wire_frame(
                     // If a retained profile arrived before "online" in this session, activate it now.
                     if rt.frigate_session_profile is .Some(prof) {
                         let (saved, cache) = persist_frigate_profile_state(mut rt, profile_topic, prof.clone(), now_ms)
+                        let sup_ok = true
                         if saved && enabled && fcfg.require_alarm_armed {
                             if !is_frigate_armed_fail_safe(.Some(cache), fcfg.disarmed_profiles, now_ms, fcfg.alarm_cache_max_stale_ms) {
-                                suppress_active_frigate_incidents(mut rt, prof, now_ms)
+                                sup_ok = suppress_active_frigate_incidents(mut rt, prof, now_ms)
                             }
                         }
-                        return (saved, if saved { ack } else { [] })
+                        let ok = saved && sup_ok
+                        return (ok, if ok { ack } else { [] })
                     }
                 }
                 return (true, ack)

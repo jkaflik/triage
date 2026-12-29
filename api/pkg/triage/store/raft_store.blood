@@ -171,6 +171,7 @@ pub struct TxnPlan {
     pub effect_fences: Vec<EffectFenceRecord> = [],
     pub effect_ledger: Vec<EffectLedgerRecord> = [],
     pub oauth_client: Option<OAuthClientRecord> = .None,
+    pub oauth_consent: Option<OAuthConsentRecord> = .None,
     pub oauth_auth_code: Option<OAuthCodeRecord> = .None,
     pub oauth_access_token: Option<OAuthAccessTokenRecord> = .None,
     pub oauth_refresh_token: Option<OAuthRefreshTokenRecord> = .None,
@@ -220,6 +221,7 @@ pub struct LogicalSnapshotPayload {
     pub effect_fences: Vec<EffectFenceRecord> = [],
     pub effect_ledger: Vec<EffectLedgerRecord> = [],
     pub oauth_clients: Vec<OAuthClientRecord> = [],
+    pub oauth_consents: Vec<OAuthConsentRecord> = [],
     pub oauth_auth_codes: Vec<OAuthCodeRecord> = [],
     pub oauth_access_tokens: Vec<OAuthAccessTokenRecord> = [],
     pub oauth_refresh_tokens: Vec<OAuthRefreshTokenRecord> = [],
@@ -1022,6 +1024,27 @@ priv fn upsert_oauth_client_tx(mut tx: bsqlite.Database, c: OAuthClientRecord) n
     )?
 }
 
+priv fn upsert_oauth_consent_tx(mut tx: bsqlite.Database, rec: OAuthConsentRecord) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = tx.exec_params(
+        "INSERT OR REPLACE INTO oauth_consents (nonce, client_id, redirect_uri, code_challenge, code_challenge_method, state, actor, subject, email, groups_json, scopes_json, expires_at_ms, consumed) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            val_text(rec.nonce),
+            val_text(rec.client_id),
+            val_text(rec.redirect_uri),
+            val_text(rec.code_challenge),
+            val_text(rec.code_challenge_method),
+            val_text(rec.state),
+            val_text(rec.actor),
+            val_text(rec.subject),
+            val_text(rec.email),
+            val_text(std.json.encode(rec.groups)),
+            val_text(std.json.encode(rec.scopes)),
+            val_i64(rec.expires_at_ms),
+            val_bool(rec.consumed),
+        ],
+    )?
+}
+
 priv fn upsert_oauth_code_tx(mut tx: bsqlite.Database, rec: OAuthCodeRecord) needs { std.sys.Fs } fails { bsqlite.Error } {
     let _ = tx.exec_params(
         "INSERT OR REPLACE INTO oauth_codes (code_hash, client_id, redirect_uri, code_challenge, code_challenge_method, actor, subject, email, groups_json, scopes_json, expires_at_ms, consumed) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -1605,8 +1628,35 @@ priv fn apply_plan_in_tx(mut tx: bsqlite.Database, idx: u64, plan: TxnPlan) -> A
     if plan.oauth_client.clone() is .Some(c) {
         upsert_oauth_client_tx(mut tx, c)?
     }
+    if plan.oauth_consent.clone() is .Some(consent) {
+        upsert_oauth_consent_tx(mut tx, consent)?
+        if plan.replicated_now_ms > 0 {
+            let _ = tx.exec_params(
+                "DELETE FROM oauth_consents WHERE expires_at_ms < ?",
+                [val_i64(plan.replicated_now_ms - 3_600_000)],
+            )?
+        }
+    }
+    let oauth_consent_consumed = false
+    if plan.delete_entity.clone() is .Some("oauth_consent") {
+        if plan.delete_id.clone() is .Some(nonce) {
+            let subject = match plan.delete_secondary_id.clone() {
+                .Some(s) => s,
+                .None => "",
+            }
+            let changed = tx.exec_params(
+                "UPDATE oauth_consents SET consumed = 1 WHERE nonce = ? AND subject != '' AND subject = ? AND consumed = 0",
+                [val_text(nonce), val_text(subject)],
+            )?
+            if changed == 0 {
+                oauth_consent_consumed = true
+            }
+        }
+    }
     if plan.oauth_auth_code.clone() is .Some(code) {
-        upsert_oauth_code_tx(mut tx, code)?
+        if !oauth_consent_consumed {
+            upsert_oauth_code_tx(mut tx, code)?
+        }
     }
     let oauth_code_consumed = false
     let oauth_refresh_consumed = false
@@ -1832,6 +1882,9 @@ priv fn apply_plan_in_tx(mut tx: bsqlite.Database, idx: u64, plan: TxnPlan) -> A
         "INSERT INTO raft_meta (id, applied_index) VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET applied_index = excluded.applied_index",
         [val_i64(idx.to_i64())],
     )?
+    if oauth_consent_consumed {
+        return ApplyOutcome.PreconditionFailed
+    }
     if oauth_code_consumed {
         return ApplyOutcome.OAuthCodeConsumed
     }
@@ -2355,6 +2408,41 @@ priv fn load_oauth_clients_for_snapshot(mut db: bsqlite.Database) -> Vec<OAuthCl
     out
 }
 
+priv fn load_oauth_consents_for_snapshot(mut db: bsqlite.Database) -> Vec<OAuthConsentRecord> needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(
+        mut db,
+        "SELECT nonce, client_id, redirect_uri, code_challenge, code_challenge_method, state, actor, subject, email, groups_json, scopes_json, expires_at_ms, consumed FROM oauth_consents ORDER BY nonce ASC",
+        [],
+    )?
+    let out: Vec<OAuthConsentRecord> = []
+    for i in 0..rows.len() {
+        let groups_raw = col_str(rows, i, 9u64)?
+        let groups: Vec<str> = try { std.json.decode<Vec<str>>(groups_raw)? } catch {
+            std.json.Bad { .. } => fail Error.Decode("invalid oauth_consents groups_json"),
+        }
+        let scopes_raw = col_str(rows, i, 10u64)?
+        let scopes: Vec<str> = try { std.json.decode<Vec<str>>(scopes_raw)? } catch {
+            std.json.Bad { .. } => fail Error.Decode("invalid oauth_consents scopes_json"),
+        }
+        out.push(OAuthConsentRecord {
+            nonce: col_str(rows, i, 0u64)?,
+            client_id: col_str(rows, i, 1u64)?,
+            redirect_uri: col_str(rows, i, 2u64)?,
+            code_challenge: col_str(rows, i, 3u64)?,
+            code_challenge_method: col_str(rows, i, 4u64)?,
+            state: col_str(rows, i, 5u64)?,
+            actor: col_str(rows, i, 6u64)?,
+            subject: col_str(rows, i, 7u64)?,
+            email: col_str(rows, i, 8u64)?,
+            groups,
+            scopes,
+            expires_at_ms: col_i64_req(rows, i, 11u64)?,
+            consumed: col_bool(rows, i, 12u64),
+        })
+    }
+    out
+}
+
 priv fn load_oauth_auth_codes_for_snapshot(mut db: bsqlite.Database) -> Vec<OAuthCodeRecord> needs { std.sys.Fs } fails { Error } {
     let rows = query_sql(
         mut db,
@@ -2621,6 +2709,7 @@ pub fn Store.export_logical_snapshot(
     let effect_fences = load_effect_fences_for_snapshot(mut store.db)?
     let effect_ledger = load_effect_ledger_for_snapshot(mut store.db)?
     let oauth_clients = load_oauth_clients_for_snapshot(mut store.db)?
+    let oauth_consents = load_oauth_consents_for_snapshot(mut store.db)?
     let oauth_auth_codes = load_oauth_auth_codes_for_snapshot(mut store.db)?
     let oauth_access_tokens = load_oauth_access_tokens_for_snapshot(mut store.db)?
     let oauth_refresh_tokens = load_oauth_refresh_tokens_for_snapshot(mut store.db)?
@@ -2655,6 +2744,7 @@ pub fn Store.export_logical_snapshot(
         effect_fences,
         effect_ledger,
         oauth_clients,
+        oauth_consents,
         oauth_auth_codes,
         oauth_access_tokens,
         oauth_refresh_tokens,
@@ -2742,6 +2832,7 @@ pub fn Store.install_logical_snapshot_checked(
             let _ = tx.exec("DELETE FROM local_effect_fences")?
             let _ = tx.exec("DELETE FROM effect_ledger")?
             let _ = tx.exec("DELETE FROM oauth_clients")?
+            let _ = tx.exec("DELETE FROM oauth_consents")?
             let _ = tx.exec("DELETE FROM oauth_codes")?
             let _ = tx.exec("DELETE FROM oauth_access_tokens")?
             let _ = tx.exec("DELETE FROM oauth_refresh_tokens")?
@@ -2860,6 +2951,10 @@ pub fn Store.install_logical_snapshot_checked(
             for i in 0..payload.oauth_clients.len() {
                 let client = payload.oauth_clients[i].clone()
                 upsert_oauth_client_tx(mut tx, client)?
+            }
+            for i in 0..payload.oauth_consents.len() {
+                let consent = payload.oauth_consents[i].clone()
+                upsert_oauth_consent_tx(mut tx, consent)?
             }
             for i in 0..payload.oauth_auth_codes.len() {
                 let code = payload.oauth_auth_codes[i].clone()

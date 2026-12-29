@@ -663,9 +663,9 @@ priv fn send_append_for_peer(mut node: RaftNode, peer: u64, mut effects: Vec<Raf
     })
 }
 
-priv fn advance_leader_commit(mut node: RaftNode, mut effects: Vec<RaftEffect>) {
+priv fn advance_leader_commit(mut node: RaftNode, mut effects: Vec<RaftEffect>) -> bool {
     if node.role != .Leader {
-        return
+        return false
     }
     let quorum = quorum_for(node)
     let last_idx = log_last_index(node)
@@ -693,7 +693,15 @@ priv fn advance_leader_commit(mut node: RaftNode, mut effects: Vec<RaftEffect>) 
     }
     if best > node.commit_index {
         commit_to(mut node, best, mut effects)
+        node.heartbeat_round = node.heartbeat_round + 1u64
+        for p in node.peers {
+            if p != node.config.node_id {
+                send_append_for_peer(mut node, p, mut effects)
+            }
+        }
+        return true
     }
+    false
 }
 
 // ---------------------------------------------------------------------------
@@ -1077,8 +1085,8 @@ priv fn handle_append_reply(
         }
         let desired_next = if new_match + 1u64 > old_next { new_match + 1u64 } else { old_next }
         node.next_index.insert(peer, desired_next)
-        advance_leader_commit(mut node, mut effects)
-        if desired_next <= log_last_index(node) || desired_next <= node.snapshot_index {
+        let committed = advance_leader_commit(mut node, mut effects)
+        if !committed && (desired_next <= log_last_index(node) || desired_next <= node.snapshot_index) {
             send_append_for_peer(mut node, peer, mut effects)
         }
     } else {
@@ -1255,8 +1263,8 @@ priv fn handle_install_snapshot_reply(
         let new_match = if reported > old_match { reported } else { old_match }
         node.match_index.insert(peer, new_match)
         node.next_index.insert(peer, new_match + 1u64)
-        advance_leader_commit(mut node, mut effects)
-        if new_match + 1u64 <= log_last_index(node) {
+        let committed = advance_leader_commit(mut node, mut effects)
+        if !committed && new_match + 1u64 <= log_last_index(node) {
             send_append_for_peer(mut node, peer, mut effects)
         }
     } else {
@@ -1440,6 +1448,12 @@ priv fn handle_tick(mut node: RaftNode, mut effects: Vec<RaftEffect>) {
 // ---------------------------------------------------------------------------
 // Public driving API
 // ---------------------------------------------------------------------------
+
+pub fn RaftNode.sync_clock(mut node: RaftNode, now_ms: i64) {
+    if now_ms > node.now_ms {
+        node.now_ms = now_ms
+    }
+}
 
 pub fn RaftNode.step(mut node: RaftNode, ev: RaftEvent) -> Vec<RaftEffect> {
     let effects: Vec<RaftEffect> = []
