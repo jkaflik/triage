@@ -5,6 +5,7 @@ import { exchangeModeOf, isTerminalOidcError, normalizeIssuer, refreshTokens } f
 import type { AuthConfig, TokenExchangeMode } from "./types";
 
 export const CREDENTIALS_KEY = "triage.credentials";
+export const TOKEN_REFRESH_MARGIN_MS = 60_000;
 const REFRESH_KEY = "triage.refresh";
 const SIGNED_OUT_KEY = "triage.signedOut";
 
@@ -162,7 +163,7 @@ export async function currentToken(
     return saved.expiresAtMs !== undefined && saved.expiresAtMs <= Date.now() ? null : saved.token;
   }
   const forced = Boolean(options?.rejectedToken && saved.token === options.rejectedToken);
-  const expiring = saved.expiresAtMs !== undefined && saved.expiresAtMs - Date.now() < 60_000;
+  const expiring = saved.expiresAtMs !== undefined && saved.expiresAtMs - Date.now() < TOKEN_REFRESH_MARGIN_MS;
   const authoritativeMode = config ? exchangeModeOf(config) : undefined;
   const hasCookieRefresh = saved.kind === "oidc" && authoritativeMode === "server" && saved.refreshCookie === true;
   const canRefresh = Boolean(config) && (Boolean(saved.refreshToken) || hasCookieRefresh);
@@ -180,7 +181,7 @@ export async function currentToken(
     result: withCrossTabRefreshLock(origin, async () => {
       const latest = readCredentials(origin);
       if (!isCurrent() || !latest) return null;
-      const latestFresh = latest.expiresAtMs === undefined || latest.expiresAtMs - Date.now() >= 60_000;
+      const latestFresh = latest.expiresAtMs === undefined || latest.expiresAtMs - Date.now() >= TOKEN_REFRESH_MARGIN_MS;
       if (latest.token !== saved.token && latestFresh && latest.token !== options?.rejectedToken) {
         options?.onRefreshed?.(latest.session);
         return latest.token;

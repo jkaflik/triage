@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { useSyncExternalStore, type ReactNode } from "react";
+import { Component, lazy, Suspense, useSyncExternalStore, type ReactNode } from "react";
 import { Toaster } from "sonner";
 import { Link, Redirect, Route, Router, Switch } from "wouter";
 import { useHashLocation } from "wouter/use-hash-location";
@@ -9,19 +9,72 @@ import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
 import { ApiError } from "@/lib/http";
 import { LocaleProvider, useI18n } from "@/lib/i18n";
+import { extractOAuthAuthorizeQuery } from "@/lib/oauth-route";
 import { SessionProvider, useIsAdmin, useSession } from "@/lib/session";
-import { ContactsPage } from "@/pages/contacts";
-import { DestinationsPage } from "@/pages/destinations";
-import { IncidentPage } from "@/pages/incident";
 import { IncidentsPage } from "@/pages/incidents";
-import { extractOAuthAuthorizeQuery, OAuthAuthorizePage } from "@/pages/oauth-authorize";
-import { PathPage, PathsPage } from "@/pages/paths";
-import { RoutingPage } from "@/pages/routing";
 import { SignInPage } from "@/pages/sign-in";
-import { SimulatorPage } from "@/pages/simulator";
-import { SourceDetailPage, SourceMonitorPage, SourceNewPage, SourcesPage } from "@/pages/sources";
-import { AuditPage, OperationsPage, SettingsPage } from "@/pages/system";
-import { TemplatesPage } from "@/pages/templates";
+
+const ContactsPage = lazy(() => import("@/pages/contacts").then((m) => ({ default: m.ContactsPage })));
+const DestinationsPage = lazy(() => import("@/pages/destinations").then((m) => ({ default: m.DestinationsPage })));
+const IncidentPage = lazy(() => import("@/pages/incident").then((m) => ({ default: m.IncidentPage })));
+const OAuthAuthorizePage = lazy(() => import("@/pages/oauth-authorize").then((m) => ({ default: m.OAuthAuthorizePage })));
+const PathPage = lazy(() => import("@/pages/paths").then((m) => ({ default: m.PathPage })));
+const PathsPage = lazy(() => import("@/pages/paths").then((m) => ({ default: m.PathsPage })));
+const RoutingPage = lazy(() => import("@/pages/routing").then((m) => ({ default: m.RoutingPage })));
+const SimulatorPage = lazy(() => import("@/pages/simulator").then((m) => ({ default: m.SimulatorPage })));
+const SourceDetailPage = lazy(() => import("@/pages/sources").then((m) => ({ default: m.SourceDetailPage })));
+const SourceMonitorPage = lazy(() => import("@/pages/sources").then((m) => ({ default: m.SourceMonitorPage })));
+const SourceNewPage = lazy(() => import("@/pages/sources").then((m) => ({ default: m.SourceNewPage })));
+const SourcesPage = lazy(() => import("@/pages/sources").then((m) => ({ default: m.SourcesPage })));
+const AuditPage = lazy(() => import("@/pages/system").then((m) => ({ default: m.AuditPage })));
+const OperationsPage = lazy(() => import("@/pages/system").then((m) => ({ default: m.OperationsPage })));
+const SettingsPage = lazy(() => import("@/pages/system").then((m) => ({ default: m.SettingsPage })));
+const TemplatesPage = lazy(() => import("@/pages/templates").then((m) => ({ default: m.TemplatesPage })));
+
+function RouteFallback() {
+  const { t } = useI18n();
+  return (
+    <div className="grid min-h-[40vh] place-items-center" role="status" aria-label={t("common.loading")}>
+      <Spinner className="size-5 text-muted-foreground" />
+    </div>
+  );
+}
+
+function RouteErrorView() {
+  const { t } = useI18n();
+  return (
+    <Page>
+      <Panel>
+        <EmptyState
+          title={t("http.unreachable")}
+          action={
+            <Button variant="outline" onClick={() => window.location.reload()}>
+              {t("common.tryAgain")}
+            </Button>
+          }
+        />
+      </Panel>
+    </Page>
+  );
+}
+
+class RouteErrorBoundary extends Component<{ resetKey: string; children: ReactNode }, { failed: boolean }> {
+  state = { failed: false };
+
+  static getDerivedStateFromError(): { failed: boolean } {
+    return { failed: true };
+  }
+
+  componentDidUpdate(prevProps: { resetKey: string }) {
+    if (this.state.failed && prevProps.resetKey !== this.props.resetKey) {
+      this.setState({ failed: false });
+    }
+  }
+
+  render() {
+    return this.state.failed ? <RouteErrorView /> : this.props.children;
+  }
+}
 
 const queryClient = new QueryClient({
   defaultOptions: {
@@ -96,11 +149,25 @@ function Screens() {
     );
   }
   if (oauthQuery !== null) {
-    return <OAuthAuthorizePage rawQuery={oauthQuery} />;
+    return (
+      <RouteErrorBoundary resetKey={hash}>
+        <Suspense
+          fallback={
+            <div className="grid min-h-dvh place-items-center" role="status" aria-label={t("common.loading")}>
+              <Spinner className="size-5 text-muted-foreground" />
+            </div>
+          }
+        >
+          <OAuthAuthorizePage rawQuery={oauthQuery} />
+        </Suspense>
+      </RouteErrorBoundary>
+    );
   }
   return (
     <Shell>
-      <Switch>
+      <RouteErrorBoundary resetKey={hash}>
+        <Suspense fallback={<RouteFallback />}>
+          <Switch>
         <Route path="/">
           <Redirect to="/incidents" replace />
         </Route>
@@ -216,7 +283,9 @@ function Screens() {
             </Panel>
           </Page>
         </Route>
-      </Switch>
+        </Switch>
+        </Suspense>
+      </RouteErrorBoundary>
     </Shell>
   );
 }

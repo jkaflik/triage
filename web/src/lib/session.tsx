@@ -10,6 +10,7 @@ import {
   readCredentials,
   saveSignIn,
   signOutCredentials,
+  TOKEN_REFRESH_MARGIN_MS,
   withCrossTabRefreshLock,
   type Credentials,
 } from "./credentials";
@@ -22,6 +23,45 @@ export const BASE_URL_KEY = "triage.baseUrl";
 const DEMO_KEY = "triage.demo";
 
 export const readBaseUrl = () => localStorage.getItem(BASE_URL_KEY) ?? "";
+
+let prefetchedConfig: { url: string; promise: Promise<AuthConfig> } | null = null;
+
+/**
+ * Starts fetching `/api/auth/config` before React mounts so network I/O overlaps
+ * with bundle hydration and optional lazy locale loading.
+ */
+export function prefetchAuthConfig(): void {
+  if (typeof window === "undefined") return;
+  try {
+    if (new URLSearchParams(window.location.search).has("demo") || sessionStorage.getItem(DEMO_KEY)) return;
+  } catch {
+    return;
+  }
+  const url = readBaseUrl();
+  if (prefetchedConfig?.url === url) return;
+  const transport = new HttpTransport(url, async () => null);
+  const client = new ApiClient(transport, () => {});
+  const promise = client.query<AuthConfig>("/api/auth/config");
+  // Prevent unhandled rejection if boot() never consumes this prefetch or consumes a different URL.
+  promise.catch(() => {});
+  prefetchedConfig = { url, promise };
+}
+
+function takePrefetchedAuthConfig(url: string): Promise<AuthConfig> | null {
+  if (prefetchedConfig && prefetchedConfig.url === url) {
+    const { promise } = prefetchedConfig;
+    prefetchedConfig = null;
+    return promise;
+  }
+  prefetchedConfig = null;
+  return null;
+}
+
+function canSpeculateMe(saved: Credentials | null): saved is Credentials {
+  if (!saved?.token) return false;
+  if (saved.kind === "bearer") return true;
+  return saved.expiresAtMs !== undefined && saved.expiresAtMs - Date.now() >= TOKEN_REFRESH_MARGIN_MS;
+}
 
 export type SignInProblem = "unreachable" | "expired" | "rejected" | "sso";
 
@@ -239,8 +279,22 @@ export function SessionProvider({ children }: { children: ReactNode }) {
         (rejectedToken) => currentToken(origin, config, undefined, { rejectedToken }),
       );
       const probe = new ApiClient(probeTransport, () => {});
+
+      const isSsoReturn = isCallback();
+      const preSaved = !bearer && !isSsoReturn ? readCredentials(origin) : null;
+      const configPromise = takePrefetchedAuthConfig(url) ?? probe.query<AuthConfig>("/api/auth/config");
+
+      // When a non-expiring token is already stored, fire `/api/auth/me` in parallel with
+      // `/api/auth/config` to eliminate a full round-trip on returning visits.
+      // The result is only accepted after `config` confirms the credential is still compatible.
+      const speculativeMePromise: Promise<Principal | null> | null = canSpeculateMe(preSaved)
+        ? new ApiClient(new HttpTransport(url, async () => preSaved.token), () => {})
+            .query<Principal>("/api/auth/me")
+            .catch(() => null)
+        : null;
+
       try {
-        const answer = await probe.query<AuthConfig>("/api/auth/config");
+        const answer = await configPromise;
         if (isStale()) return;
         config = answer;
         lastConfigRef.current = answer;
@@ -250,12 +304,17 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       }
 
       const saved = readCredentials(origin);
+      const preSavedCompatible = Boolean(
+        preSaved &&
+          saved &&
+          saved.session === preSaved.session &&
+          isCredentialCompatible(preSaved, config),
+      );
       if (saved && !isCredentialCompatible(saved, config)) {
         clearCredentials();
         queryClient.clear();
       }
 
-      const isSsoReturn = isCallback();
       if (isSsoReturn) {
         try {
           const tokens = await finishSignIn(config, origin);
@@ -315,7 +374,28 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       const sessionId = activeCreds?.session ?? null;
 
       try {
-        const me = await probe.query<Principal>("/api/auth/me");
+        let speculativeMe: Principal | null = null;
+        if (
+          preSavedCompatible &&
+          speculativeMePromise &&
+          preSaved &&
+          activeCreds?.session === preSaved.session &&
+          activeCreds.token === preSaved.token &&
+          canSpeculateMe(activeCreds)
+        ) {
+          const candidate = await speculativeMePromise;
+          if (isStale()) return;
+          const latestCreds = readCredentials(origin);
+          if (
+            candidate &&
+            latestCreds?.session === preSaved.session &&
+            latestCreds.token === preSaved.token &&
+            canSpeculateMe(latestCreds)
+          ) {
+            speculativeMe = candidate;
+          }
+        }
+        const me = speculativeMe ?? (await probe.query<Principal>("/api/auth/me"));
         if (isStale()) return;
         const onDenied = (status: number) => {
           if (isStale()) return;

@@ -7,6 +7,7 @@ import {
   LOCALE_STORAGE_KEY,
   pluralCategory,
   readLocalePreference,
+  registerLocaleDictionary,
   resolveLocale,
   translate,
   translatePlural,
@@ -14,6 +15,8 @@ import {
 } from "./index";
 import { operationDescription, operationLabel, OPERATIONS_COPY } from "./operations";
 import { pl } from "./pl";
+
+registerLocaleDictionary("pl", pl);
 
 function memoryStorage() {
   const items = new Map<string, string>();
@@ -204,6 +207,14 @@ describe("translation dictionary parity and hygiene", () => {
       expect(operationDescription(op.operation_id, "en", "")).not.toBe("");
       expect(operationDescription(op.operation_id, "pl", "")).not.toBe("");
     }
+  });
+
+  it("falls back to English before lazily loading the Polish dictionary on demand", async () => {
+    vi.resetModules();
+    const fresh = await import("./index");
+    expect(fresh.translate("pl", "channel.to", { channel: "SMS", names: "Alicja" })).toBe("SMS to Alicja");
+    await expect(fresh.loadLocale("pl")).resolves.toBeUndefined();
+    expect(fresh.translate("pl", "channel.to", { channel: "SMS", names: "Alicja" })).toBe("SMS do: Alicja");
   });
 
   it("uses only unmistakably synthetic phone examples (public open-source hygiene)", () => {

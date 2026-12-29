@@ -36,17 +36,7 @@ const SCOPE_DESCRIPTIONS: Record<string, TranslationKey> = {
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
 const ALLOWED_NATIVE_SCHEMES = new Set(["triage:", "opencode:", "cursor:"]);
 
-/**
- * Extracts the raw query string when `window.location.hash` points to `#/oauth/authorize`.
- * Returns `null` for any other route.
- */
-export function extractOAuthAuthorizeQuery(hash: string): string | null {
-  const normalized = hash.replace(/^#/, "");
-  const qIndex = normalized.indexOf("?");
-  const rawPath = (qIndex >= 0 ? normalized.slice(0, qIndex) : normalized).replace(/\/+$/, "");
-  if (rawPath !== "/oauth/authorize" && rawPath !== "oauth/authorize") return null;
-  return qIndex >= 0 ? normalized.slice(qIndex + 1) : "";
-}
+export { extractOAuthAuthorizeQuery } from "@/lib/oauth-route";
 
 /**
  * Mirrors server-side OAuth 2.1 callback policy (`api/apps/triage-server/oauth.blood`):

@@ -1,6 +1,5 @@
 import { createContext, use, useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import { en, type TranslationDict, type TranslationKey } from "./en";
-import { pl } from "./pl";
 
 export type Locale = "en" | "pl";
 export type LocalePreference = "system" | Locale;
@@ -8,9 +7,33 @@ export type { TranslationDict, TranslationKey };
 
 export const LOCALE_STORAGE_KEY = "triage.locale";
 
-const DICTIONARIES: Record<Locale, TranslationDict> = { en, pl };
+const DICTIONARIES: Partial<Record<Locale, TranslationDict>> = { en };
+const LOCALE_LOADERS = new Map<Locale, Promise<void>>();
 const BCP47: Record<Locale, string> = { en: "en-US", pl: "pl-PL" };
 const NUMBER_FORMATS = new Map<Locale, Intl.NumberFormat>();
+
+/** Registers a locale dictionary synchronously (used by `loadLocale` and unit tests). */
+export function registerLocaleDictionary(locale: Locale, dict: TranslationDict): void {
+  DICTIONARIES[locale] = dict;
+}
+
+/** Lazily loads the dictionary for `locale` if not already loaded. English is always bundled. */
+export function loadLocale(locale: Locale): Promise<void> {
+  if (DICTIONARIES[locale]) return Promise.resolve();
+  let pending = LOCALE_LOADERS.get(locale);
+  if (!pending) {
+    pending = (async () => {
+      if (locale === "pl") {
+        const mod = await import("./pl");
+        DICTIONARIES.pl = mod.pl;
+      }
+    })().finally(() => {
+      LOCALE_LOADERS.delete(locale);
+    });
+    LOCALE_LOADERS.set(locale, pending);
+  }
+  return pending;
+}
 
 function formatInterpolatedNumber(locale: Locale, value: number): string {
   let fmt = NUMBER_FORMATS.get(locale);
@@ -89,7 +112,7 @@ export function translate(
   key: TranslationKey,
   vars?: Record<string, string | number>,
 ): string {
-  const template = DICTIONARIES[locale][key] ?? en[key];
+  const template = DICTIONARIES[locale]?.[key] ?? en[key];
   if (!vars) return template;
   return template.replace(/\{(\w+)\}/g, (match, name: string) => {
     if (!Object.prototype.hasOwnProperty.call(vars, name)) return match;
@@ -152,6 +175,7 @@ const I18nContext = createContext<I18nContextValue | null>(null);
 export function LocaleProvider({ children }: { children: ReactNode }) {
   const [preference, setPreferenceState] = useState<LocalePreference>(readLocalePreference);
   const [browserLocale, setBrowserLocale] = useState<Locale>(() => detectBrowserLocale());
+  const [dictVersion, setDictVersion] = useState(0);
 
   useEffect(() => {
     if (typeof window === "undefined") return;
@@ -161,6 +185,22 @@ export function LocaleProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const locale: Locale = preference === "system" ? browserLocale : preference;
+
+  useEffect(() => {
+    let cancelled = false;
+    if (!DICTIONARIES[locale]) {
+      void loadLocale(locale)
+        .then(() => {
+          if (!cancelled) setDictVersion((v) => v + 1);
+        })
+        .catch(() => {
+          // Keep English fallback when a lazy locale chunk fails to load.
+        });
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [locale]);
 
   useEffect(() => {
     setActiveLocale(locale);
@@ -176,8 +216,11 @@ export function LocaleProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const t = useCallback(
-    (key: TranslationKey, vars?: Record<string, string | number>) => translate(locale, key, vars),
-    [locale],
+    (key: TranslationKey, vars?: Record<string, string | number>) => {
+      void dictVersion;
+      return translate(locale, key, vars);
+    },
+    [locale, dictVersion],
   );
 
   const tp = useCallback(
@@ -185,8 +228,11 @@ export function LocaleProvider({ children }: { children: ReactNode }) {
       count: number,
       keys: { one: TranslationKey; few: TranslationKey; many: TranslationKey },
       vars?: Record<string, string | number>,
-    ) => translatePlural(locale, count, keys, vars),
-    [locale],
+    ) => {
+      void dictVersion;
+      return translatePlural(locale, count, keys, vars);
+    },
+    [locale, dictVersion],
   );
 
   const value = useMemo<I18nContextValue>(
