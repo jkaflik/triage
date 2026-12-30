@@ -105,6 +105,8 @@ class AdvisorTests(unittest.TestCase):
         self.answer = HttpResponse(503, b'{"error":"ai_worker_busy"}')
         self.assertEqual(self.capture(60_000)["advisor"]["deferred"], 1)
         self.assertEqual(advice_status(self.db)["advisors"][0]["requested"], 0)
+        self.answer = HttpResponse(503, b'{"error":"oauth_refresh_busy"}')
+        self.assertEqual(self.capture(75_000)["advisor"]["deferred"], 1)
         self.answer = HttpResponse(503, b'{"error":"unavailable"}')
         self.assertEqual(self.capture(90_000)["advisor"]["failed"], 1)
         self.assertEqual(self.capture(120_000)["advisor"]["requested"], 0)

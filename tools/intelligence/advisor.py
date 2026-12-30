@@ -68,7 +68,7 @@ def _predict(transport, url, token, model, evidence):
     ))
     if response.status == 503:
         detail = response.json()
-        if isinstance(detail, dict) and detail.get("error") == "ai_worker_busy":
+        if isinstance(detail, dict) and detail.get("error") in ("ai_worker_busy", "oauth_refresh_busy"):
             raise WorkerBusy
     if response.status != 200:
         raise HttpClientError("Decision unavailable")

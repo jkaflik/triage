@@ -54,7 +54,7 @@ The observer reserves a call per model and alert lifetime before network I/O.
 It starts at most 12 calls per poll, stops starting calls after 30 seconds or
 the first failure, and enforces a shared UTC daily reservation limit per journal
 (`--decision-daily-limit`, default 450, range 1–500). Failed and interrupted
-calls consume reservations. An explicit `ai_worker_busy` rejection before
+calls consume reservations. An explicit `ai_worker_busy` or `oauth_refresh_busy` rejection before
 dispatch can be retried on the next poll. This is a client limit; use provider account limits
 for a hard spending cap. No decision or failure changes paging.
 
