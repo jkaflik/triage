@@ -1,0 +1,277 @@
+namespace triage.store
+
+priv fn retention_ids(mut store: Store, sql: str) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(mut store.db, sql, [])?
+    let ids: Vec<str> = []
+    for i in 0..rows.len() {
+        ids.push(col_str(rows, i, 0u64)?)
+    }
+    ids
+}
+
+priv const RETENTION_AUDIT_IDS: str = "SELECT id FROM audit_log ORDER BY id"
+priv const RETENTION_IDEMPOTENCY_IDS: str =
+    "SELECT actor || '/' || operation_id || '/' || key FROM idempotency_keys ORDER BY actor, operation_id, key"
+priv const RETENTION_ARTIFACT_IDS: str = "SELECT id FROM ai_artifacts ORDER BY id"
+priv const RETENTION_EFFECT_IDS: str = "SELECT idempotency_key FROM effect_ledger ORDER BY idempotency_key"
+
+test "retention audit age and row cap share a deletion budget" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-retention-audit-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let store = Store.open(dir.join("triage.db")?)?
+        defer { Store.close(move store) }
+
+        exec_sql(
+            mut store.db,
+            "INSERT INTO audit_log
+                (id, operation_id, actor, scope, target_id, outcome, detail_json, created_at_ms)
+             VALUES
+                ('old-c', 'op', 'actor', 'scope', '', 'ok', '{}', 100),
+                ('old-b', 'op', 'actor', 'scope', '', 'ok', '{}', 100),
+                ('old-a', 'op', 'actor', 'scope', '', 'ok', '{}', 100),
+                ('boundary', 'op', 'actor', 'scope', '', 'ok', '{}', 500),
+                ('middle-a', 'op', 'actor', 'scope', '', 'ok', '{}', 600),
+                ('middle-b', 'op', 'actor', 'scope', '', 'ok', '{}', 650),
+                ('newest', 'op', 'actor', 'scope', '', 'ok', '{}', 900)",
+        )?
+
+        let policy = RetentionPolicy {
+            audit_log_max_age_ms: 500,
+            audit_log_max_rows: 2u64,
+            max_deletes_per_table: 2u64,
+        }
+        assert store.prune_replicated_state(policy, 1_000)?.audit_log_deleted == 2u64
+        assert retention_ids(mut store, RETENTION_AUDIT_IDS)? == ["boundary", "middle-a", "middle-b", "newest", "old-c"]
+        assert store.prune_replicated_state(policy, 1_000)?.audit_log_deleted == 2u64
+        assert retention_ids(mut store, RETENTION_AUDIT_IDS)? == ["middle-a", "middle-b", "newest"]
+        assert store.prune_replicated_state(policy, 1_000)?.audit_log_deleted == 1u64
+        assert retention_ids(mut store, RETENTION_AUDIT_IDS)? == ["middle-b", "newest"]
+        assert store.prune_replicated_state(policy, 1_000)?.total_deleted() == 0u64
+
+        store.append_audit(AuditEntry {
+            id: "another-old", operation_id: "op", actor: "actor", scope: "scope", created_at_ms: 100,
+        })?
+        assert store.prune_replicated_state(policy, 1_000)?.audit_log_deleted == 1u64
+        assert retention_ids(mut store, RETENTION_AUDIT_IDS)? == ["middle-b", "newest"]
+    }
+}
+
+test "retention keeps idempotency keys and leases at their separate cutoffs" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-retention-idempotency-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let store = Store.open(dir.join("triage.db")?)?
+        defer { Store.close(move store) }
+
+        exec_sql(
+            mut store.db,
+            "INSERT INTO idempotency_keys
+                (actor, operation_id, key, request_hash, response_json, status_code, created_at_ms)
+             VALUES
+                ('actor', 'op', 'old-completed', 'hash', '{}', 201, 499),
+                ('actor', 'op', 'keep-completed', 'hash', '{}', 409, 500),
+                ('actor', 'op', 'old-lease', 'hash', '{}', 0, 899),
+                ('actor', 'op', 'keep-lease', 'hash', '{}', 0, 900)",
+        )?
+        let policy = RetentionPolicy { idempotency_max_age_ms: 500, idempotency_lease_max_age_ms: 100 }
+
+        let stats = store.prune_replicated_state(policy, 1_000)?
+        assert stats == RetentionPruneStats { idempotency_keys_deleted: 2u64 }
+        assert retention_ids(mut store, RETENTION_IDEMPOTENCY_IDS)? == ["actor/op/keep-completed", "actor/op/keep-lease"]
+    }
+}
+
+priv fn insert_retention_incident(mut store: Store, id: str, status: str) needs { std.sys.Fs } fails { Error } {
+    let _ = exec_params(
+        mut store.db,
+        "INSERT INTO incidents
+            (id, source_type, source_id, correlation_key, title, summary, severity, status, activity_state,
+             requires_ack, is_test, dry_run, time_scale, attributes_json, evidence_refs_json, signal_count,
+             created_at_ms, updated_at_ms, last_signal_at_ms)
+         VALUES (?, 'test', 'default', ?, 'Example incident', '', 'high', ?, 'active',
+                 0, 0, 0, 1, '{}', '[]', 1, 0, 0, 0)",
+        [val_text(id), val_text(id), val_text(status)],
+    )?
+}
+
+test "retention removes stale empty artifacts and preserves the latest ready artifact per terminal incident and kind" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-retention-artifacts-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let store = Store.open(dir.join("triage.db")?)?
+        defer { Store.close(move store) }
+
+        insert_retention_incident(mut store, "inc-resolved", "resolved")?
+        insert_retention_incident(mut store, "inc-false-alarm", "false_alarm")?
+        insert_retention_incident(mut store, "inc-new", "new")?
+        insert_retention_incident(mut store, "inc-acked", "acked")?
+        exec_sql(
+            mut store.db,
+            "INSERT INTO ai_artifacts
+                (id, incident_id, kind, status, content_markdown, created_at_ms, updated_at_ms)
+             VALUES
+                ('stale-empty', 'inc-new', 'brief', 'running', '', 100, 899),
+                ('keep-running-recent', 'inc-new', 'brief', 'running', '', 100, 900),
+                ('keep-running-content', 'inc-new', 'brief', 'running', 'partial', 100, 101),
+                ('keep-active-new', 'inc-new', 'brief', 'failed', '', 100, 100),
+                ('keep-active-acked', 'inc-acked', 'brief', 'failed', '', 100, 100),
+                ('old-brief', 'inc-resolved', 'brief', 'ready', 'older brief', 100, 300),
+                ('z-early-created-brief', 'inc-resolved', 'brief', 'ready', 'earlier brief', 100, 350),
+                ('a-tied-brief', 'inc-resolved', 'brief', 'ready', 'same times', 200, 350),
+                ('keep-resolved-brief', 'inc-resolved', 'brief', 'ready', 'final brief', 200, 350),
+                ('old-resolved-failed', 'inc-resolved', 'brief', 'failed', '', 100, 499),
+                ('keep-resolved-recent', 'inc-resolved', 'brief', 'failed', '', 300, 500),
+                ('keep-resolved-summary', 'inc-resolved', 'summary', 'ready', 'final summary', 100, 200),
+                ('old-false-alarm', 'inc-false-alarm', 'brief', 'ready', 'older brief', 100, 200),
+                ('keep-false-alarm-brief', 'inc-false-alarm', 'brief', 'ready', 'final brief', 100, 300)",
+        )?
+
+        let policy = RetentionPolicy { ai_artifact_stale_running_ms: 100, ai_artifact_max_age_ms: 500 }
+        let stats = store.prune_replicated_state(policy, 1_000)?
+        assert stats == RetentionPruneStats { ai_artifacts_deleted: 6u64 }
+        assert retention_ids(mut store, RETENTION_ARTIFACT_IDS)? == [
+            "keep-active-acked", "keep-active-new", "keep-false-alarm-brief", "keep-resolved-brief",
+            "keep-resolved-recent", "keep-resolved-summary", "keep-running-content", "keep-running-recent",
+        ]
+    }
+}
+
+test "retention expires old terminal effects while preserving in-flight and recent rows" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-retention-effects-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let store = Store.open(dir.join("triage.db")?)?
+        defer { Store.close(move store) }
+
+        exec_sql(
+            mut store.db,
+            "INSERT INTO effect_ledger
+                (idempotency_key, ns, incident_id, term, epoch, state, response_json, updated_at_ms, canonical)
+             VALUES
+                ('old-completed', 'notify', 'inc-1', 1, 1, 'completed', '{}', 100, 1),
+                ('old-failed', 'notify', 'inc-1', 1, 1, 'failed', '{}', 499, 1),
+                ('keep-in-flight', 'notify', 'inc-1', 1, 1, 'in_flight', '{}', 100, 1),
+                ('keep-local-noncanonical', 'notify', 'inc-1', 1, 1, 'completed', '{}', 100, 0),
+                ('keep-recent', 'notify', 'inc-1', 1, 1, 'completed', '{}', 500, 1)",
+        )?
+        let stats = store.prune_replicated_state(RetentionPolicy { effect_ledger_max_age_ms: 500 }, 1_000)?
+        assert stats == RetentionPruneStats { effect_ledger_deleted: 2u64 }
+        assert retention_ids(mut store, RETENTION_EFFECT_IDS)? == ["keep-in-flight", "keep-local-noncanonical", "keep-recent"]
+    }
+}
+
+priv fn insert_tied_retention_rows(mut store: Store, ids: [str]) needs { std.sys.Fs } fails { Error } {
+    insert_retention_incident(mut store, "inc-resolved", "resolved")?
+    for id in ids {
+        let _ = exec_params(
+            mut store.db,
+            "INSERT INTO audit_log
+                (id, operation_id, actor, scope, target_id, outcome, detail_json, created_at_ms)
+             VALUES (?, 'op', 'actor', 'scope', '', 'ok', '{}', 100)",
+            [val_text(id)],
+        )?
+        let _ = exec_params(
+            mut store.db,
+            "INSERT INTO idempotency_keys
+                (actor, operation_id, key, request_hash, response_json, status_code, created_at_ms)
+             VALUES ('actor', 'op', ?, 'hash', '{}', 200, 100)",
+            [val_text(id)],
+        )?
+        let _ = exec_params(
+            mut store.db,
+            "INSERT INTO ai_artifacts (id, incident_id, kind, status, created_at_ms, updated_at_ms)
+             VALUES (?, 'inc-resolved', 'brief', 'failed', 100, 100)",
+            [val_text(id)],
+        )?
+        let _ = exec_params(
+            mut store.db,
+            "INSERT INTO effect_ledger
+                (idempotency_key, ns, incident_id, term, epoch, state, response_json, updated_at_ms)
+             VALUES (?, 'notify', 'inc-resolved', 1, 1, 'completed', '{}', 100)",
+            [val_text(id)],
+        )?
+    }
+    exec_sql(
+        mut store.db,
+        "INSERT INTO ai_artifacts (id, incident_id, kind, status, created_at_ms, updated_at_ms)
+         VALUES ('stale-running', 'inc-resolved', 'brief', 'running', 150, 150)",
+    )?
+}
+
+priv fn insert_tied_retention_keys(mut store: Store) needs { std.sys.Fs } fails { Error } {
+    exec_sql(
+        mut store.db,
+        "INSERT INTO idempotency_keys
+            (actor, operation_id, key, request_hash, response_json, status_code, created_at_ms)
+         VALUES
+            ('actor', 'other-op', 'a', 'hash', '{}', 200, 100),
+            ('other-actor', 'first-op', 'a', 'hash', '{}', 200, 100)",
+    )?
+}
+
+test "retention deterministically prunes tied rows even when replicas have different rowids" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-retention-replicas-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let first = Store.open(dir.join("first.db")?)?
+        defer { Store.close(move first) }
+        let second = Store.open(dir.join("second.db")?)?
+        defer { Store.close(move second) }
+
+        insert_tied_retention_keys(mut first)?
+        insert_tied_retention_rows(mut first, ["a", "b", "c"])?
+        insert_tied_retention_rows(mut second, ["c", "b", "a"])?
+        insert_tied_retention_keys(mut second)?
+
+        let policy = RetentionPolicy {
+            audit_log_max_age_ms: 500,
+            idempotency_max_age_ms: 500,
+            ai_artifact_stale_running_ms: 500,
+            ai_artifact_max_age_ms: 500,
+            effect_ledger_max_age_ms: 500,
+            max_deletes_per_table: 2u64,
+        }
+        let first_stats = first.prune_replicated_state(policy, 1_000)?
+        let second_stats = second.prune_replicated_state(policy, 1_000)?
+        assert first_stats == second_stats
+        assert first_stats == RetentionPruneStats {
+            audit_log_deleted: 2u64, idempotency_keys_deleted: 2u64,
+            ai_artifacts_deleted: 2u64, effect_ledger_deleted: 2u64,
+        }
+        assert first_stats.total_deleted() == 8u64
+
+        let audit = retention_ids(mut first, RETENTION_AUDIT_IDS)?
+        let idempotency = retention_ids(mut first, RETENTION_IDEMPOTENCY_IDS)?
+        let artifacts = retention_ids(mut first, RETENTION_ARTIFACT_IDS)?
+        let effects = retention_ids(mut first, RETENTION_EFFECT_IDS)?
+        assert audit == ["c"]
+        assert idempotency == ["actor/op/c", "actor/other-op/a", "other-actor/first-op/a"]
+        assert artifacts == ["b", "c"]
+        assert effects == ["c"]
+        assert retention_ids(mut second, RETENTION_AUDIT_IDS)? == audit
+        assert retention_ids(mut second, RETENTION_IDEMPOTENCY_IDS)? == idempotency
+        assert retention_ids(mut second, RETENTION_ARTIFACT_IDS)? == artifacts
+        assert retention_ids(mut second, RETENTION_EFFECT_IDS)? == effects
+    }
+}
+
+test "retention leaves state alone with a nonpositive time or zero deletion budget" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-retention-disabled-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let store = Store.open(dir.join("triage.db")?)?
+        defer { Store.close(move store) }
+        insert_tied_retention_rows(mut store, ["a", "b", "c"])?
+
+        let row_cap = RetentionPolicy { audit_log_max_rows: 1u64 }
+        assert store.prune_replicated_state(row_cap, 0)? == RetentionPruneStats {}
+        assert store.prune_replicated_state(row_cap, -1)? == RetentionPruneStats {}
+        let no_budget = RetentionPolicy { audit_log_max_rows: 1u64, max_deletes_per_table: 0u64 }
+        assert store.prune_replicated_state(no_budget, 100_000_000_000)? == RetentionPruneStats {}
+        assert retention_ids(mut store, RETENTION_AUDIT_IDS)? == ["a", "b", "c"]
+        assert retention_ids(mut store, RETENTION_IDEMPOTENCY_IDS)?.len() == 3u64
+        assert retention_ids(mut store, RETENTION_ARTIFACT_IDS)?.len() == 4u64
+        assert retention_ids(mut store, RETENTION_EFFECT_IDS)?.len() == 3u64
+    }
+}

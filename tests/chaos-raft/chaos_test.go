@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -899,5 +900,130 @@ func TestChaos_HardeningInvariants_PreQuorumReject_AuthAndForwarding(t *testing.
 		if ids["uncommitted-isolated-contact"] {
 			t.Fatalf("C1 VIOLATION: rejected isolated-leader write appeared on node %d after heal!", id)
 		}
+	}
+}
+
+// TestChaos_LargeMultiChunkSnapshotTransferAndCatchUp exercises real-binary multi-chunk
+// (>512 KiB, >=3 chunks of 256 KiB) NDJSON snapshot compaction and transfer over
+// POST /internal/raft/snapshot/chunk after a follower is killed, wiped, and restarted.
+func TestChaos_LargeMultiChunkSnapshotTransferAndCatchUp(t *testing.T) {
+	h := NewClusterHarness(t, ClusterOptions{SnapshotThreshold: 12})
+
+	leader, err := h.WaitForLeader(15 * time.Second)
+	if err != nil {
+		t.Fatalf("wait for leader: %v", err)
+	}
+	if _, err := h.WaitForQuorumConvergence(15 * time.Second); err != nil {
+		t.Fatalf("wait for quorum convergence: %v", err)
+	}
+	follower := pickFollower(t, h, leader)
+	t.Logf("leader=%d, killing follower=%d before large multi-chunk snapshot", leader, follower)
+
+	if err := h.KillNode(follower); err != nil {
+		t.Fatalf("kill follower %d: %v", follower, err)
+	}
+	if _, err := h.WaitForLeader(10 * time.Second); err != nil {
+		t.Fatalf("leader not stable after killing follower: %v", err)
+	}
+
+	// Create 26 templates with ~24 KiB body each (~624 KiB total > 2 * 256 KiB chunks).
+	const tplCount = 26
+	padding := strings.Repeat("chunk-payload-verification-0123456789abcdef-", 540)
+	for i := 0; i < tplCount; i++ {
+		tplID := fmt.Sprintf("tpl-chunk-%02d", i)
+		body := fmt.Sprintf("tpl-%02d:%s", i, padding)
+		resp, err := h.APICall(leader, http.MethodPost, "/api/templates", map[string]any{
+			"id":             tplID,
+			"name":           fmt.Sprintf("Chunk Template %02d", i),
+			"channel":        "IosPush",
+			"title_template": fmt.Sprintf("Alert %02d", i),
+			"body_template":  body,
+		}, fmt.Sprintf("chaos-multichunk-tpl-%d", i))
+		if err != nil {
+			t.Fatalf("create template %s on leader: %v", tplID, err)
+		}
+		if resp.Status != http.StatusOK && resp.Status != http.StatusCreated {
+			t.Fatalf("create template %s returned HTTP %d: %s", tplID, resp.Status, strings.TrimSpace(string(resp.Body)))
+		}
+	}
+
+	var snapshotIndex uint64
+	var snapFileSize int64
+	leaderDir := filepath.Dir(h.Nodes[leader].DBPath)
+	waitFor(t, 15*time.Second, "leader to compact multi-chunk NDJSON snapshot > 256 KiB", func() bool {
+		st, err := h.Status(leader)
+		if err != nil || st.SnapshotIndex == 0 {
+			return false
+		}
+		matches, err := filepath.Glob(filepath.Join(leaderDir, "raft_snapshot_*.ndjson"))
+		if err != nil || len(matches) == 0 {
+			return false
+		}
+		for _, m := range matches {
+			if fi, err := os.Stat(m); err == nil && fi.Size() > 262144 {
+				snapshotIndex = st.SnapshotIndex
+				snapFileSize = fi.Size()
+				return true
+			}
+		}
+		return false
+	})
+	t.Logf("leader compacted multi-chunk NDJSON snapshot at index=%d size=%d bytes", snapshotIndex, snapFileSize)
+
+	// Verify old snapshot files were pruned on leader (at most 1 .ndjson retained).
+	leaderSnaps, _ := filepath.Glob(filepath.Join(leaderDir, "raft_snapshot_*.ndjson"))
+	if len(leaderSnaps) > 1 {
+		t.Errorf("expected at most 1 retained snapshot file on leader, got %d: %v", len(leaderSnaps), leaderSnaps)
+	}
+
+	if err := h.WipeNodeDB(follower); err != nil {
+		t.Fatalf("wipe DB of killed follower %d: %v", follower, err)
+	}
+	if err := h.StartNode(follower); err != nil {
+		t.Fatalf("restart follower %d with wiped DB: %v", follower, err)
+	}
+	if err := h.waitHealthy(follower, 15*time.Second); err != nil {
+		t.Fatalf("restarted follower %d not healthy: %v\nlogs:\n%s", follower, err, h.Logs(follower))
+	}
+
+	waitFor(t, 25*time.Second, fmt.Sprintf("follower %d to install multi-chunk snapshot and converge", follower), func() bool {
+		st, err := h.Status(follower)
+		if err != nil || st.LastApplied < snapshotIndex || st.SnapshotIndex < snapshotIndex {
+			return false
+		}
+		resp, err := h.APICall(follower, http.MethodGet, "/api/templates", nil, "")
+		if err != nil || resp.Status != http.StatusOK {
+			return false
+		}
+		var items []map[string]any
+		if err := json.Unmarshal(resp.Body, &items); err != nil {
+			var wrap map[string]any
+			if err2 := json.Unmarshal(resp.Body, &wrap); err2 != nil {
+				return false
+			}
+			if raw, ok := wrap["items"].([]any); ok {
+				for _, r := range raw {
+					if m, ok := r.(map[string]any); ok {
+						items = append(items, m)
+					}
+				}
+			}
+		}
+		found := 0
+		for _, item := range items {
+			id, _ := item["id"].(string)
+			body, _ := item["body_template"].(string)
+			if strings.HasPrefix(id, "tpl-chunk-") && len(body) > 20000 {
+				found++
+			}
+		}
+		return found == tplCount
+	})
+
+	// Verify no staging .part files were left behind on follower.
+	followerDir := filepath.Dir(h.Nodes[follower].DBPath)
+	parts, _ := filepath.Glob(filepath.Join(followerDir, "*.part"))
+	if len(parts) > 0 {
+		t.Errorf("expected zero leftover .part staging files on follower, found: %v", parts)
 	}
 }

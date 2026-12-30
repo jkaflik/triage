@@ -1,0 +1,1007 @@
+namespace triage.store
+
+pub const SNAPSHOT_FORMAT_NDJSON_V1: str = "ndjson_v1"
+pub const SNAPSHOT_CHUNK_BYTES: u64 = 262_144u64
+pub const MAX_SNAPSHOT_BYTES: u64 = 268_435_456u64
+pub const MAX_SNAPSHOT_LINE_BYTES: u64 = 16_777_216u64
+priv const SNAPSHOT_IO_BYTES: u64 = 65_536u64
+priv const SNAPSHOT_BATCH_ROWS: u64 = 256u64
+
+@derive(Eq, Show, std.Json)
+pub struct StreamSnapshotFileMeta {
+    pub idx: u64,
+    pub term: u64,
+    pub state_hash: str,
+    pub total_bytes: u64,
+    pub format: str = "ndjson_v1",
+    pub created_at_ms: i64 = 0,
+}
+
+@derive(Copy)
+pub struct StreamingFnv1a {
+    priv value: u64,
+}
+
+pub fn StreamingFnv1a.new() -> StreamingFnv1a {
+    StreamingFnv1a { value: 14695981039346656037u64 }
+}
+
+pub fn StreamingFnv1a.update(mut h: StreamingFnv1a, bytes: [u8]) {
+    for byte in bytes {
+        h.value = (h.value ^ byte.to_u64()).wrapping_mul(1099511628211u64)
+    }
+}
+
+pub fn StreamingFnv1a.finish_hex(h: StreamingFnv1a) -> str {
+    let out = ""
+    for i in 0..16u64 {
+        out.push(hex_digit((h.value >> ((15u64 - i) * 4u64)) & 0xfu64))
+    }
+    out
+}
+
+@derive(std.Json)
+priv struct SnapshotStreamHeader {
+    format: str,
+    idx: u64,
+    term: u64,
+}
+
+priv struct SnapshotStreamWriter {
+    buffer: std.bytes.Bytes,
+    hash: StreamingFnv1a,
+    total_bytes: u64,
+}
+
+priv fn SnapshotStreamWriter.flush(mut writer: SnapshotStreamWriter, fd: std.os.Fd) needs { std.sys.Fs } fails { Error } {
+    if writer.buffer.is_empty() {
+        return
+    }
+    try {
+        std.sys.Fs.write_all(fd, writer.buffer.view_of())?
+    } catch {
+        std.sys.IoError { .. } => fail Error.Db("writing snapshot file failed"),
+    }
+    writer.hash.update(writer.buffer.view_of())
+    writer.total_bytes += writer.buffer.len()
+    writer.buffer.clear()
+}
+
+priv fn SnapshotStreamWriter.write_row(
+    mut writer: SnapshotStreamWriter,
+    fd: std.os.Fd,
+    table: str,
+    value: str,
+) needs { std.sys.Fs } fails { Error } {
+    writer.buffer.push_str("{\"t\":\"")
+    writer.buffer.push_str(table)
+    writer.buffer.push_str("\",\"v\":")
+    writer.buffer.push_str(value)
+    writer.buffer.push_str("}\n")
+    if writer.buffer.len() >= SNAPSHOT_IO_BYTES {
+        writer.flush(fd)?
+    }
+}
+
+// Keep the table order, row order and filters aligned with the logical snapshot.
+// The escalation_paths records embed the corresponding escalation_steps rows.
+priv fn write_snapshot_tables(
+    mut db: bsqlite.Database,
+    fd: std.os.Fd,
+    mut writer: SnapshotStreamWriter,
+) needs { std.sys.Fs } fails { Error } {
+    let id_key: Vec<(str, u64)> = [("id", 0u64)]
+    // Key columns share the order of the SQL sort, with their SELECT positions for the cursor.
+    let tables: Vec<(str, str, Vec<(str, u64)>)> = [
+        ("incidents", INCIDENT_SELECT_COLS, id_key.clone()),
+        ("incident_events", "id, incident_id, event_type, actor, message, payload_json, created_at_ms", id_key.clone()),
+        ("escalation_runs", "id, incident_id, escalation_path_id, status, current_step_index, next_step_due_at_ms, started_at_ms, updated_at_ms", id_key.clone()),
+        ("delivery_attempts", "id, incident_id, escalation_run_id, step_index, channel, contact_id, destination, template_id, cancel_template_id, is_cancel, status, rendered_text, error_message, created_at_ms, destination_id", id_key.clone()),
+        ("contacts", "id, name, role, phone, push_enabled, sms_enabled, is_external", id_key.clone()),
+        ("contact_groups", "id, name, member_contact_ids_json", id_key.clone()),
+        ("devices", "id, contact_id, owner_actor, name, platform, apns_token, environment, critical_alerts_enabled, live_activities_enabled, push_to_start_token, registered_at_ms, last_seen_at_ms", id_key.clone()),
+        ("message_templates", "id, name, channel, title_template, body_template, max_length", id_key.clone()),
+        ("escalation_paths", "id, name, description, ai_config_json", id_key.clone()),
+        ("routing_rules", "id, name, priority, enabled, source_type, min_severity, conditions_json, time_window_json, escalation_path_id, grace_window_sec, requires_ack, auto_resolve_on_clear", id_key.clone()),
+        ("sources_config", "source_type, source_id, enabled, config_json, updated_at_ms", [("source_type", 0u64), ("source_id", 1u64)]),
+        ("source_monitors", "id, source_type, source_id, name, enabled, interval_sec, for_consecutive, clear_after_misses, severity, title_template, summary_template, static_attributes_json, spec_json, updated_at_ms", [("source_type", 1u64), ("source_id", 2u64), ("id", 0u64)]),
+        ("source_states", "source_type, source_id, state_key, state_json, updated_at_ms", [("source_type", 0u64), ("source_id", 1u64), ("state_key", 2u64)]),
+        ("destinations", "id, kind, name, enabled, config_json, updated_at_ms", id_key.clone()),
+        ("user_profiles", "owner_key, actor, display_name, avatar_data_url, updated_at_ms", [("owner_key", 0u64)]),
+        ("ai_profiles", AI_PROFILE_COLS, id_key.clone()),
+        ("ai_profile_mcp_keys", AI_PROFILE_MCP_KEY_COLS, [("ai_profile_id", 1u64), ("id", 0u64)]),
+        ("ai_profile_oauth_tokens", AI_OAUTH_TOKEN_COLS, [("profile_id", 0u64)]),
+        ("ai_profile_oauth_states", "state, profile_id, code_verifier, redirect_uri, created_by, expires_at_ms", [("state", 0u64)]),
+        ("incident_ai_sessions", INCIDENT_AI_SESSION_COLS, [("incident_id", 0u64)]),
+        ("incident_ai_generations", "incident_id, generation, updated_at_ms", [("incident_id", 0u64)]),
+        ("ai_artifacts", AI_ARTIFACT_COLS, id_key.clone()),
+        ("ai_pending_approvals", AI_PENDING_APPROVAL_COLS, id_key.clone()),
+        ("idempotency_keys", "actor, operation_id, key, request_hash, response_json, status_code, created_at_ms", [("actor", 0u64), ("operation_id", 1u64), ("key", 2u64)]),
+        ("audit_log", "id, operation_id, actor, scope, target_id, idempotency_key, outcome, detail_json, created_at_ms", id_key.clone()),
+        ("effect_fences", "ns, incident_id, max_term, max_epoch", [("ns", 0u64), ("incident_id", 1u64)]),
+        ("effect_ledger", "idempotency_key, ns, incident_id, term, epoch, state, response_json, updated_at_ms, in_flight_expires_at_ms", [("idempotency_key", 0u64)]),
+        ("oauth_clients", "client_id, client_name, redirect_uris_json, grant_types_json, response_types_json, token_endpoint_auth_method, scope, issued_at_ms", [("client_id", 0u64)]),
+        ("oauth_consents", "nonce, client_id, redirect_uri, code_challenge, code_challenge_method, state, actor, subject, email, groups_json, scopes_json, expires_at_ms, consumed", [("nonce", 0u64)]),
+        ("oauth_codes", "code_hash, client_id, redirect_uri, code_challenge, code_challenge_method, actor, subject, email, groups_json, scopes_json, expires_at_ms, consumed", [("code_hash", 0u64)]),
+        ("oauth_access_tokens", "token_hash, client_id, actor, subject, email, groups_json, scopes_json, expires_at_ms, revoked", [("token_hash", 0u64)]),
+        ("oauth_refresh_tokens", "token_hash, family_id, client_id, actor, subject, email, groups_json, scopes_json, expires_at_ms, absolute_expires_at_ms, revoked", [("token_hash", 0u64)]),
+        ("minority_emergency_log", "id, incident_id, source_type, correlation_key, severity, title, dispatched_channels_json, created_at_ms, reconciled, origin_node_id", id_key.clone()),
+    ]
+    for (table, columns, key_columns) in tables {
+        let filter = match table {
+            "effect_fences" => " WHERE canonical = 1",
+            "effect_ledger" => " WHERE canonical = 1 AND state != 'in_flight'",
+            "minority_emergency_log" => " WHERE reconciled = 1",
+            _ => "",
+        }
+        let key_names: Vec<str> = []
+        let sort_columns: Vec<str> = []
+        let placeholders: Vec<str> = []
+        for (name, _) in key_columns {
+            key_names.push(name.clone())
+            sort_columns.push("$name ASC")
+            placeholders.push("?")
+        }
+        let predicate = if key_columns.len() == 1u64 {
+            "${key_names[0]} > ?"
+        } else {
+            "(${std.text.join(key_names, ", ")}) > (${std.text.join(placeholders, ", ")})"
+        }
+        let select = "SELECT $columns FROM $table$filter"
+        let order_and_limit = "ORDER BY ${std.text.join(sort_columns, ", ")} LIMIT ?"
+        let first_sql = "$select $order_and_limit"
+        let conjunction = if filter.is_empty() { "WHERE" } else { "AND" }
+        let next_sql = "$select $conjunction $predicate $order_and_limit"
+        let batch_limit = SNAPSHOT_BATCH_ROWS.to_i64()
+        let rows = query_sql(mut db, first_sql, [val_i64(batch_limit)])?
+        let params: Vec<bsqlite.OwnedVal> = []
+        while true {
+            for i in 0..rows.len() {
+                let value = encode_snapshot_row(mut db, table, rows, i)?
+                writer.write_row(fd, table, value)?
+            }
+            if rows.len() < SNAPSHOT_BATCH_ROWS {
+                break
+            }
+            let last = rows.len() - 1u64
+            params.clear()
+            for (_, column) in key_columns {
+                params.push(val_text(col_str(rows, last, column)?))
+            }
+            params.push(val_i64(batch_limit))
+            rows = query_sql(mut db, next_sql, params.view_of())?
+        }
+    }
+}
+
+priv fn snapshot_db_json<T: std.Json>(raw: str, column: str) -> T fails { Error } {
+    try {
+        std.json.decode<T>(raw)?
+    } catch {
+        std.json.Bad { .. } => fail Error.Decode("invalid $column"),
+    }
+}
+
+priv fn encode_snapshot_row(
+    mut db: bsqlite.Database,
+    table: str,
+    rows: bsqlite.RowSet,
+    i: u64,
+) -> str needs { std.sys.Fs } fails { Error } {
+    match table {
+        "incidents" => std.json.encode(decode_incident_row(rows, i)?),
+        "incident_events" => std.json.encode(triage.core.IncidentEvent {
+            id: col_str(rows, i, 0u64)?,
+            incident_id: col_str(rows, i, 1u64)?,
+            event_type: col_str(rows, i, 2u64)?,
+            actor: col_str(rows, i, 3u64)?,
+            message: col_str(rows, i, 4u64)?,
+            payload_json: col_str(rows, i, 5u64)?,
+            created_at_ms: col_i64_req(rows, i, 6u64)?,
+        }),
+        "escalation_runs" => std.json.encode(decode_escalation_run(rows, i)?),
+        "delivery_attempts" => {
+            let channel_text = col_str(rows, i, 4u64)?
+            let .Some(channel) = triage.core.channel_kind_from_str(channel_text) else {
+                fail Error.Decode("invalid channel: $channel_text")
+            }
+            let status_text = col_str(rows, i, 10u64)?
+            let .Some(status) = triage.core.delivery_status_from_str(status_text) else {
+                fail Error.Decode("invalid delivery status: $status_text")
+            }
+            std.json.encode(triage.core.DeliveryAttempt {
+                id: col_str(rows, i, 0u64)?,
+                incident_id: col_str(rows, i, 1u64)?,
+                escalation_run_id: col_str(rows, i, 2u64)?,
+                step_index: col_i64_req(rows, i, 3u64)?.to_u32(),
+                channel,
+                contact_id: col_str(rows, i, 5u64)?,
+                destination: col_str(rows, i, 6u64)?,
+                template_id: col_str(rows, i, 7u64)?,
+                cancel_template_id: col_opt_str(rows, i, 8u64),
+                destination_id: col_opt_str(rows, i, 14u64),
+                is_cancel: col_bool(rows, i, 9u64),
+                status,
+                rendered_text: col_str(rows, i, 11u64)?,
+                error_message: col_str(rows, i, 12u64)?,
+                created_at_ms: col_i64_req(rows, i, 13u64)?,
+            })
+        },
+        "contacts" => std.json.encode(triage.core.Contact {
+            id: col_str(rows, i, 0u64)?,
+            name: col_str(rows, i, 1u64)?,
+            role: col_str(rows, i, 2u64)?,
+            phone: col_str(rows, i, 3u64)?,
+            push_enabled: col_bool(rows, i, 4u64),
+            sms_enabled: col_bool(rows, i, 5u64),
+            is_external: col_bool(rows, i, 6u64),
+        }),
+        "contact_groups" => std.json.encode(triage.core.ContactGroup {
+            id: col_str(rows, i, 0u64)?,
+            name: col_str(rows, i, 1u64)?,
+            member_contact_ids: snapshot_db_json<Vec<str>>(col_str(rows, i, 2u64)?, "member_contact_ids_json")?,
+        }),
+        "devices" => std.json.encode(DeviceRecord {
+            id: col_str(rows, i, 0u64)?,
+            contact_id: col_str(rows, i, 1u64)?,
+            owner_actor: col_str(rows, i, 2u64)?,
+            name: col_str(rows, i, 3u64)?,
+            platform: col_str(rows, i, 4u64)?,
+            apns_token: col_str(rows, i, 5u64)?,
+            environment: col_str(rows, i, 6u64)?,
+            critical_alerts_enabled: col_bool(rows, i, 7u64),
+            live_activities_enabled: col_bool(rows, i, 8u64),
+            push_to_start_token: col_str(rows, i, 9u64)?,
+            registered_at_ms: col_i64_req(rows, i, 10u64)?,
+            last_seen_at_ms: col_i64_req(rows, i, 11u64)?,
+        }),
+        "message_templates" => {
+            let channel_text = col_str(rows, i, 2u64)?
+            let .Some(channel) = triage.core.channel_kind_from_str(channel_text) else {
+                fail Error.Decode("invalid template channel: $channel_text")
+            }
+            std.json.encode(triage.core.MessageTemplate {
+                id: col_str(rows, i, 0u64)?,
+                name: col_str(rows, i, 1u64)?,
+                channel,
+                title_template: col_str(rows, i, 3u64)?,
+                body_template: col_str(rows, i, 4u64)?,
+                max_length: col_i64_req(rows, i, 5u64)?.to_u64(),
+            })
+        },
+        "escalation_paths" => {
+            let id = col_str(rows, i, 0u64)?
+            let steps = load_escalation_steps(mut db, id)?
+            let ai_config: Option<triage.core.EscalationAiConfig> = match col_opt_str(rows, i, 3u64) {
+                .Some(raw) => .Some(snapshot_db_json<triage.core.EscalationAiConfig>(raw, "ai_config_json")?),
+                .None => .None,
+            }
+            std.json.encode(triage.core.EscalationPath {
+                id,
+                name: col_str(rows, i, 1u64)?,
+                description: col_str(rows, i, 2u64)?,
+                steps,
+                ai_config,
+            })
+        },
+        "routing_rules" => {
+            let min_severity: Option<triage.core.Severity> = match col_opt_str(rows, i, 5u64) {
+                .Some(s) => triage.core.severity_from_str(s),
+                .None => .None,
+            }
+            let time_window: Option<triage.core.TimeWindow> = match col_opt_str(rows, i, 7u64) {
+                .Some(raw) => .Some(snapshot_db_json<triage.core.TimeWindow>(raw, "time_window_json")?),
+                .None => .None,
+            }
+            std.json.encode(triage.core.RoutingRule {
+                id: col_str(rows, i, 0u64)?,
+                name: col_str(rows, i, 1u64)?,
+                priority: col_i64_req(rows, i, 2u64)?.to_i32(),
+                enabled: col_bool(rows, i, 3u64),
+                source_type: col_str(rows, i, 4u64)?,
+                min_severity,
+                conditions: snapshot_db_json<Vec<triage.core.AttributeCondition>>(col_str(rows, i, 6u64)?, "conditions_json")?,
+                time_window,
+                escalation_path_id: col_str(rows, i, 8u64)?,
+                grace_window_sec: col_i64_req(rows, i, 9u64)?.to_u64(),
+                requires_ack: col_bool(rows, i, 10u64),
+                auto_resolve_on_clear: col_bool(rows, i, 11u64),
+            })
+        },
+        "sources_config" => std.json.encode(SourceConfigRecord {
+            source_type: col_str(rows, i, 0u64)?,
+            source_id: col_str(rows, i, 1u64)?,
+            enabled: col_bool(rows, i, 2u64),
+            config_json: col_str(rows, i, 3u64)?,
+            updated_at_ms: col_i64_req(rows, i, 4u64)?,
+        }),
+        "source_monitors" => std.json.encode(SourceMonitorRecord {
+            id: col_str(rows, i, 0u64)?,
+            source_type: col_str(rows, i, 1u64)?,
+            source_id: col_str(rows, i, 2u64)?,
+            name: col_str(rows, i, 3u64)?,
+            enabled: col_bool(rows, i, 4u64),
+            interval_sec: col_i64_req(rows, i, 5u64)?,
+            for_consecutive: col_i64_req(rows, i, 6u64)?,
+            clear_after_misses: col_i64_req(rows, i, 7u64)?,
+            severity: col_str(rows, i, 8u64)?,
+            title_template: col_str(rows, i, 9u64)?,
+            summary_template: col_str(rows, i, 10u64)?,
+            static_attributes_json: col_str(rows, i, 11u64)?,
+            spec_json: col_str(rows, i, 12u64)?,
+            updated_at_ms: col_i64_req(rows, i, 13u64)?,
+        }),
+        "source_states" => std.json.encode(SourceStateRecord {
+            source_type: col_str(rows, i, 0u64)?,
+            source_id: col_str(rows, i, 1u64)?,
+            state_key: col_str(rows, i, 2u64)?,
+            state_json: col_str(rows, i, 3u64)?,
+            updated_at_ms: col_i64_req(rows, i, 4u64)?,
+        }),
+        "destinations" => std.json.encode(DestinationRecord {
+            id: col_str(rows, i, 0u64)?,
+            kind: col_str(rows, i, 1u64)?,
+            name: col_str(rows, i, 2u64)?,
+            enabled: col_bool(rows, i, 3u64),
+            config_json: col_str(rows, i, 4u64)?,
+            updated_at_ms: col_i64_req(rows, i, 5u64)?,
+        }),
+        "user_profiles" => std.json.encode(UserProfileRecord {
+            owner_key: col_str(rows, i, 0u64)?,
+            actor: col_str(rows, i, 1u64)?,
+            display_name: col_str(rows, i, 2u64)?,
+            avatar_data_url: col_str(rows, i, 3u64)?,
+            updated_at_ms: col_i64_req(rows, i, 4u64)?,
+        }),
+        "ai_profiles" => std.json.encode(decode_ai_profile_row(rows, i)?),
+        "ai_profile_mcp_keys" => std.json.encode(decode_ai_profile_mcp_key_row(rows, i)?),
+        "ai_profile_oauth_tokens" => std.json.encode(triage.core.AiProfileOAuthToken {
+            profile_id: col_str(rows, i, 0u64)?,
+            access_token: col_str(rows, i, 1u64)?,
+            id_token: col_str(rows, i, 2u64)?,
+            refresh_token: col_str(rows, i, 3u64)?,
+            token_type: col_str(rows, i, 4u64)?,
+            expires_at_ms: col_i64_req(rows, i, 5u64)?,
+            updated_at_ms: col_i64_req(rows, i, 6u64)?,
+        }),
+        "ai_profile_oauth_states" => std.json.encode(triage.core.AiProfileOAuthState {
+            state: col_str(rows, i, 0u64)?,
+            profile_id: col_str(rows, i, 1u64)?,
+            code_verifier: col_str(rows, i, 2u64)?,
+            redirect_uri: col_str(rows, i, 3u64)?,
+            created_by: col_str(rows, i, 4u64)?,
+            expires_at_ms: col_i64_req(rows, i, 5u64)?,
+        }),
+        "incident_ai_sessions" => std.json.encode(decode_incident_ai_session_row(rows, i)?),
+        "incident_ai_generations" => std.json.encode(IncidentAiGenerationRecord {
+            incident_id: col_str(rows, i, 0u64)?,
+            generation: col_i64_req(rows, i, 1u64)?,
+            updated_at_ms: col_i64_req(rows, i, 2u64)?,
+        }),
+        "ai_artifacts" => std.json.encode(decode_ai_artifact_row(rows, i)?),
+        "ai_pending_approvals" => std.json.encode(decode_ai_pending_approval_row(rows, i)?),
+        "idempotency_keys" => std.json.encode(IdempotencyRecord {
+            actor: col_str(rows, i, 0u64)?,
+            operation_id: col_str(rows, i, 1u64)?,
+            key: col_str(rows, i, 2u64)?,
+            request_hash: col_str(rows, i, 3u64)?,
+            response_json: col_str(rows, i, 4u64)?,
+            status_code: col_i64_req(rows, i, 5u64)?,
+            created_at_ms: col_i64_req(rows, i, 6u64)?,
+        }),
+        "audit_log" => std.json.encode(AuditEntry {
+            id: col_str(rows, i, 0u64)?,
+            operation_id: col_str(rows, i, 1u64)?,
+            actor: col_str(rows, i, 2u64)?,
+            scope: col_str(rows, i, 3u64)?,
+            target_id: col_str(rows, i, 4u64)?,
+            idempotency_key: col_opt_str(rows, i, 5u64),
+            outcome: col_str(rows, i, 6u64)?,
+            detail_json: col_str(rows, i, 7u64)?,
+            created_at_ms: col_i64_req(rows, i, 8u64)?,
+        }),
+        "effect_fences" => std.json.encode(EffectFenceRecord {
+            ns: col_str(rows, i, 0u64)?,
+            incident_id: col_str(rows, i, 1u64)?,
+            max_term: col_i64_req(rows, i, 2u64)?.to_u64(),
+            max_epoch: col_i64_req(rows, i, 3u64)?.to_u64(),
+        }),
+        "effect_ledger" => std.json.encode(EffectLedgerRecord {
+            idempotency_key: col_str(rows, i, 0u64)?,
+            ns: col_str(rows, i, 1u64)?,
+            incident_id: col_str(rows, i, 2u64)?,
+            term: col_i64_req(rows, i, 3u64)?.to_u64(),
+            epoch: col_i64_req(rows, i, 4u64)?.to_u64(),
+            state: col_str(rows, i, 5u64)?,
+            response_json: col_str(rows, i, 6u64)?,
+            updated_at_ms: col_i64_req(rows, i, 7u64)?,
+            in_flight_expires_at_ms: col_i64_req(rows, i, 8u64)?,
+        }),
+        "oauth_clients" => std.json.encode(OAuthClientRecord {
+            client_id: col_str(rows, i, 0u64)?,
+            client_name: col_str(rows, i, 1u64)?,
+            redirect_uris: snapshot_db_json<Vec<str>>(col_str(rows, i, 2u64)?, "oauth_clients redirect_uris_json")?,
+            grant_types: snapshot_db_json<Vec<str>>(col_str(rows, i, 3u64)?, "oauth_clients grant_types_json")?,
+            response_types: snapshot_db_json<Vec<str>>(col_str(rows, i, 4u64)?, "oauth_clients response_types_json")?,
+            token_endpoint_auth_method: col_str(rows, i, 5u64)?,
+            scope: col_str(rows, i, 6u64)?,
+            issued_at_ms: col_i64_req(rows, i, 7u64)?,
+        }),
+        "oauth_consents" => std.json.encode(OAuthConsentRecord {
+            nonce: col_str(rows, i, 0u64)?,
+            client_id: col_str(rows, i, 1u64)?,
+            redirect_uri: col_str(rows, i, 2u64)?,
+            code_challenge: col_str(rows, i, 3u64)?,
+            code_challenge_method: col_str(rows, i, 4u64)?,
+            state: col_str(rows, i, 5u64)?,
+            actor: col_str(rows, i, 6u64)?,
+            subject: col_str(rows, i, 7u64)?,
+            email: col_str(rows, i, 8u64)?,
+            groups: snapshot_db_json<Vec<str>>(col_str(rows, i, 9u64)?, "oauth_consents groups_json")?,
+            scopes: snapshot_db_json<Vec<str>>(col_str(rows, i, 10u64)?, "oauth_consents scopes_json")?,
+            expires_at_ms: col_i64_req(rows, i, 11u64)?,
+            consumed: col_bool(rows, i, 12u64),
+        }),
+        "oauth_codes" => std.json.encode(OAuthCodeRecord {
+            code_hash: col_str(rows, i, 0u64)?,
+            client_id: col_str(rows, i, 1u64)?,
+            redirect_uri: col_str(rows, i, 2u64)?,
+            code_challenge: col_str(rows, i, 3u64)?,
+            code_challenge_method: col_str(rows, i, 4u64)?,
+            actor: col_str(rows, i, 5u64)?,
+            subject: col_str(rows, i, 6u64)?,
+            email: col_str(rows, i, 7u64)?,
+            groups: snapshot_db_json<Vec<str>>(col_str(rows, i, 8u64)?, "oauth_codes groups_json")?,
+            scopes: snapshot_db_json<Vec<str>>(col_str(rows, i, 9u64)?, "oauth_codes scopes_json")?,
+            expires_at_ms: col_i64_req(rows, i, 10u64)?,
+            consumed: col_bool(rows, i, 11u64),
+        }),
+        "oauth_access_tokens" => std.json.encode(OAuthAccessTokenRecord {
+            token_hash: col_str(rows, i, 0u64)?,
+            client_id: col_str(rows, i, 1u64)?,
+            actor: col_str(rows, i, 2u64)?,
+            subject: col_str(rows, i, 3u64)?,
+            email: col_str(rows, i, 4u64)?,
+            groups: snapshot_db_json<Vec<str>>(col_str(rows, i, 5u64)?, "oauth_access_tokens groups_json")?,
+            scopes: snapshot_db_json<Vec<str>>(col_str(rows, i, 6u64)?, "oauth_access_tokens scopes_json")?,
+            expires_at_ms: col_i64_req(rows, i, 7u64)?,
+            revoked: col_bool(rows, i, 8u64),
+        }),
+        "oauth_refresh_tokens" => std.json.encode(OAuthRefreshTokenRecord {
+            token_hash: col_str(rows, i, 0u64)?,
+            family_id: col_str(rows, i, 1u64)?,
+            client_id: col_str(rows, i, 2u64)?,
+            actor: col_str(rows, i, 3u64)?,
+            subject: col_str(rows, i, 4u64)?,
+            email: col_str(rows, i, 5u64)?,
+            groups: snapshot_db_json<Vec<str>>(col_str(rows, i, 6u64)?, "oauth_refresh_tokens groups_json")?,
+            scopes: snapshot_db_json<Vec<str>>(col_str(rows, i, 7u64)?, "oauth_refresh_tokens scopes_json")?,
+            expires_at_ms: col_i64_req(rows, i, 8u64)?,
+            absolute_expires_at_ms: col_i64_req(rows, i, 9u64)?,
+            revoked: col_bool(rows, i, 10u64),
+        }),
+        "minority_emergency_log" => std.json.encode(MinorityEmergencyRecord {
+            id: col_str(rows, i, 0u64)?,
+            incident_id: col_str(rows, i, 1u64)?,
+            source_type: col_str(rows, i, 2u64)?,
+            correlation_key: col_str(rows, i, 3u64)?,
+            severity: col_str(rows, i, 4u64)?,
+            title: col_str(rows, i, 5u64)?,
+            dispatched_channels_json: col_str(rows, i, 6u64)?,
+            created_at_ms: col_i64_req(rows, i, 7u64)?,
+            reconciled: col_bool(rows, i, 8u64),
+            origin_node_id: col_i64_req(rows, i, 9u64)?.to_u64(),
+        }),
+        _ => fail Error.Decode("unknown snapshot table: $table"),
+    }
+}
+
+pub fn Store.export_snapshot_ndjson_file(
+    mut store: Store,
+    path: str,
+    last_idx: u64,
+    last_term: u64,
+    now_ms: i64,
+) -> StreamSnapshotFileMeta needs { std.sys.Fs } fails { Error } {
+    let target = std.path.OsPath.from_str(path)
+    if target.file_name().is_none() || path.ends_with("/") {
+        fail Error.Db("invalid snapshot file path")
+    }
+    let tmp = "${path}.tmp"
+    // Keep an advisory lock on the temporary inode through publication. A retry
+    // can take over a partial file left behind by a terminated exporter.
+    let guard = try {
+        std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp), .ReadWriteCreateNoFollow, 0o600u32)?
+    } catch {
+        std.sys.IoError { .. } => fail Error.Db("opening snapshot temporary file failed"),
+    }
+    defer { let _ = std.sys.Fs.close(move guard) ?? () }
+    try {
+        std.sys.Fs.lock(guard, .ExclusiveNonBlocking)?
+        // A competing exporter may have renamed or removed this file between
+        // our open and lock. Do not write to the old inode or clean up its new path.
+        let opened = std.sys.Fs.stat_fd(guard)?
+        let named = std.sys.Fs.stat(tmp)?
+        if opened.file_id() != named.file_id() {
+            fail Error.Conflict("snapshot temporary file changed during open")
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .WouldBlock || kind == .NotFound {
+                fail Error.Conflict("snapshot temporary file is being published")
+            }
+            fail Error.Db("locking snapshot temporary file failed")
+        },
+        e => fail e,
+    }
+    let meta = {
+        errdefer { let _ = std.sys.Fs.remove(tmp) ?? () }
+        let fd = try {
+            std.sys.Fs.truncate(guard, 0u64)?
+            std.sys.Fs.open(tmp, .WriteOnlyNoFollow)?
+        } catch {
+            std.sys.IoError { .. } => fail Error.Db("preparing snapshot temporary file failed"),
+        }
+        let result = try write_snapshot_file(mut store.db, fd, last_idx, last_term, now_ms)
+        let closed = try std.sys.Fs.close(move fd)
+        let written = result?
+        try {
+            closed?
+            std.sys.Fs.rename(tmp, path)?
+        } catch {
+            std.sys.IoError { .. } => fail Error.Db("publishing snapshot file failed"),
+        }
+        written
+    }
+    let parent = std.path.parent(path) ?? "."
+    try {
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent))?
+    } catch {
+        std.sys.IoError { .. } => fail Error.Db("syncing snapshot directory failed"),
+    }
+    meta
+}
+
+priv fn write_snapshot_file(
+    mut db: bsqlite.Database,
+    fd: std.os.Fd,
+    idx: u64,
+    term: u64,
+    now_ms: i64,
+) -> StreamSnapshotFileMeta needs { std.sys.Fs } fails { Error } {
+    let writer = SnapshotStreamWriter {
+        buffer: std.bytes.Bytes.with_capacity(SNAPSHOT_IO_BYTES),
+        hash: StreamingFnv1a.new(),
+        total_bytes: 0u64,
+    }
+    let header = SnapshotStreamHeader { format: SNAPSHOT_FORMAT_NDJSON_V1, idx, term }
+    writer.write_row(fd, "__meta", std.json.encode(header))?
+    try {
+        db.transaction { mut tx =>
+            write_snapshot_tables(mut tx, fd, mut writer)?
+        }?
+    } catch {
+        Error.Db(msg) => fail Error.Db(msg),
+        Error.Decode(msg) => fail Error.Decode(msg),
+        Error.NotFound(msg) => fail Error.NotFound(msg),
+        Error.Conflict(msg) => fail Error.Conflict(msg),
+        e => fail Error.Db(bsqlite.error_text(e)),
+    }
+    writer.flush(fd)?
+    try {
+        std.sys.Fs.sync(fd, .Stable)?
+    } catch {
+        std.sys.IoError { .. } => fail Error.Db("syncing snapshot file failed"),
+    }
+    StreamSnapshotFileMeta {
+        idx,
+        term,
+        state_hash: writer.hash.finish_hex(),
+        total_bytes: writer.total_bytes,
+        created_at_ms: now_ms,
+    }
+}
+
+priv fn read_snapshot_at(
+    fd: std.os.Fd,
+    offset: u64,
+    max_bytes: u64,
+    mut into: std.bytes.Bytes,
+) -> u64 needs { std.sys.Fs } fails { Error } {
+    try {
+        std.sys.Fs.read_at(fd, offset, max_bytes, mut into)?
+    } catch {
+        std.sys.IoError { .. } => fail Error.Db("reading snapshot file failed"),
+    }
+}
+
+priv fn open_snapshot_file(path: str) -> std.os.Fd needs { std.sys.Fs } fails { Error } {
+    try {
+        std.sys.Fs.open(path, .Read)?
+    } catch {
+        std.sys.IoError { .. } => fail Error.Db("opening snapshot file failed"),
+    }
+}
+
+pub fn read_snapshot_fd_chunk(fd: std.os.Fd, offset: u64, max_bytes: u64) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    let bytes = std.bytes.Bytes.new()
+    let _ = read_snapshot_at(fd, offset, max_bytes, mut bytes)?
+    std.bytes.Bytes.into_vec(move bytes)
+}
+
+pub fn read_snapshot_file_chunk(path: str, offset: u64, max_bytes: u64) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    let fd = open_snapshot_file(path)?
+    defer { let _ = std.sys.Fs.close(move fd) ?? () }
+    read_snapshot_fd_chunk(fd, offset, max_bytes)?
+}
+
+pub fn write_snapshot_file_chunk(path: str, offset: u64, bytes: [u8]) needs { std.sys.Fs } fails { Error } {
+    let how = if offset == 0u64 { std.sys.OpenHow.ReadWriteCreateNoFollow } else { std.sys.OpenHow.ReadWriteNoFollow }
+    let fd = try {
+        std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), how, 0o600u32)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if offset > 0u64 && kind == .NotFound {
+                fail Error.Conflict("snapshot chunk offset gap")
+            }
+            fail Error.Db("opening snapshot chunk file failed")
+        },
+    }
+    try {
+        defer { std.sys.Fs.close(move fd)? }
+        std.sys.Fs.lock(fd, .Exclusive)?
+        if offset == 0u64 {
+            std.sys.Fs.truncate(fd, 0u64)?
+        } else {
+            let size = std.sys.Fs.size(fd)?
+            if size < offset {
+                fail Error.Conflict("snapshot chunk offset gap")
+            }
+            if size > offset {
+                std.sys.Fs.truncate(fd, offset)?
+            }
+        }
+        let _ = std.sys.Fs.write_at(fd, offset, bytes)?
+    } catch {
+        std.sys.IoError { .. } => fail Error.Db("writing snapshot chunk failed"),
+        e => fail e,
+    }
+}
+
+priv fn check_snapshot_size(size: u64) fails { Error } {
+    if size > MAX_SNAPSHOT_BYTES {
+        fail Error.Conflict("snapshot file exceeds maximum size")
+    }
+}
+
+priv fn check_snapshot_file_size(fd: std.os.Fd) needs { std.sys.Fs } fails { Error } {
+    let size = try {
+        std.sys.Fs.size(fd)?
+    } catch {
+        std.sys.IoError { .. } => fail Error.Db("reading snapshot file size failed"),
+    }
+    check_snapshot_size(size)?
+}
+
+pub fn verify_snapshot_ndjson_file(
+    path: str,
+    expected_idx: u64,
+    expected_term: u64,
+    expected_state_hash: str,
+) needs { std.sys.Fs } fails { Error } {
+    let fd = open_snapshot_file(path)?
+    defer { let _ = std.sys.Fs.close(move fd) ?? () }
+    check_snapshot_file_size(fd)?
+
+    let hash = StreamingFnv1a.new()
+    let buffer = std.bytes.Bytes.with_capacity(SNAPSHOT_IO_BYTES)
+    let header = std.bytes.Bytes.new()
+    let have_header = false
+    let line_bytes = 0u64
+    let offset = 0u64
+    while true {
+        buffer.clear()
+        let n = read_snapshot_at(fd, offset, SNAPSHOT_IO_BYTES, mut buffer)?
+        if n == 0u64 {
+            break
+        }
+        offset += n
+        check_snapshot_size(offset)?
+        let bytes = buffer.view_of()
+        hash.update(bytes)
+        let start = 0u64
+        for i in 0..n {
+            if bytes[i] == 10u8 {
+                if line_bytes + (i - start) > MAX_SNAPSHOT_LINE_BYTES {
+                    fail Error.Conflict("snapshot record exceeds maximum length")
+                }
+                if !have_header {
+                    header.push_bytes(bytes[start..i])
+                    try {
+                        std.bytes.validate_utf8(header.view_of())?
+                        let input = std.json.Cursor.new(header.view_of())
+                        let (table, value) = decode_snapshot_record(mut input)?
+                        verify_snapshot_header(table, value, expected_idx, expected_term)?
+                    } catch {
+                        std.Malformed { .. } => fail Error.Conflict("invalid NDJSON snapshot record"),
+                        Error.Decode(msg) => fail Error.Conflict(msg),
+                        e => fail e,
+                    }
+                    have_header = true
+                }
+                line_bytes = 0u64
+                start = i + 1u64
+            }
+        }
+        line_bytes += n - start
+        if line_bytes > MAX_SNAPSHOT_LINE_BYTES {
+            fail Error.Conflict("snapshot record exceeds maximum length")
+        }
+        if !have_header {
+            header.push_bytes(bytes[start..n])
+        }
+    }
+    if !have_header || line_bytes != 0u64 {
+        fail Error.Conflict("missing header or unterminated snapshot record")
+    }
+    if hash.finish_hex() != expected_state_hash {
+        fail Error.Conflict("snapshot state_hash verification failed")
+    }
+}
+
+priv fn verify_snapshot_file(fd: std.os.Fd, expected_state_hash: str) needs { std.sys.Fs } fails { Error } {
+    check_snapshot_file_size(fd)?
+    if expected_state_hash.trim().is_empty() {
+        fail Error.Conflict("snapshot state_hash verification failed")
+    }
+    let hash = StreamingFnv1a.new()
+    let buffer = std.bytes.Bytes.with_capacity(SNAPSHOT_IO_BYTES)
+    let offset = 0u64
+    while true {
+        buffer.clear()
+        let n = read_snapshot_at(fd, offset, SNAPSHOT_IO_BYTES, mut buffer)?
+        if n == 0u64 {
+            break
+        }
+        hash.update(buffer.view_of())
+        offset += n
+        check_snapshot_size(offset)?
+    }
+    if offset == 0u64 || hash.finish_hex() != expected_state_hash {
+        fail Error.Conflict("snapshot state_hash verification failed")
+    }
+}
+
+pub fn Store.install_snapshot_ndjson_file_checked(
+    mut store: Store,
+    path: str,
+    idx: u64,
+    term: u64,
+    expected_state_hash: str,
+    retain_matching_suffix: bool,
+    now_ms: i64,
+) needs { std.sys.Fs } fails { Error } {
+    let _ = now_ms
+    let fd = open_snapshot_file(path)?
+    defer { let _ = std.sys.Fs.close(move fd) ?? () }
+    verify_snapshot_file(fd, expected_state_hash)?
+
+    try {
+        store.db.transaction_immediate { mut tx =>
+            let meta = query_sql(mut tx, "SELECT applied_index FROM raft_meta WHERE id = 1", [])?
+            let applied_index = if meta.is_empty() { 0u64 } else { col_i64_req(meta, 0u64, 0u64)?.to_u64() }
+            if idx <= applied_index {
+                fail Error.Conflict("snapshot rollback rejected: snap.idx <= applied_index")
+            }
+            clear_snapshot_tables(mut tx)?
+            install_snapshot_rows(mut tx, fd, idx, term, expected_state_hash)?
+
+            if retain_matching_suffix {
+                let _ = tx.exec_params("DELETE FROM raft_log WHERE idx <= ?", [val_i64(idx.to_i64())])?
+            } else {
+                let _ = tx.exec("DELETE FROM raft_log")?
+            }
+            let _ = tx.exec("INSERT OR IGNORE INTO raft_meta (id) VALUES (1)")?
+            let _ = tx.exec_params(
+                "UPDATE raft_meta SET snapshot_index = ?, snapshot_term = ?, applied_index = ?, state_hash = ? WHERE id = 1",
+                [val_i64(idx.to_i64()), val_i64(term.to_i64()), val_i64(idx.to_i64()), val_text(expected_state_hash)],
+            )?
+            let _ = tx.exec("DELETE FROM raft_snapshots")?
+        }?
+    } catch {
+        Error.Db(msg) => fail Error.Db(msg),
+        Error.Decode(msg) => fail Error.Decode(msg),
+        Error.NotFound(msg) => fail Error.NotFound(msg),
+        Error.Conflict(msg) => fail Error.Conflict(msg),
+        e => fail Error.Db(bsqlite.error_text(e)),
+    }
+}
+
+priv fn clear_snapshot_tables(mut tx: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = tx.exec("DELETE FROM ai_pending_approvals")?
+    let _ = tx.exec("DELETE FROM ai_artifacts")?
+    let _ = tx.exec("DELETE FROM incident_ai_generations")?
+    let _ = tx.exec("DELETE FROM incident_ai_sessions")?
+    let _ = tx.exec("DELETE FROM ai_profile_oauth_states")?
+    let _ = tx.exec("DELETE FROM ai_profile_oauth_tokens")?
+    let _ = tx.exec("DELETE FROM ai_profile_mcp_keys")?
+    let _ = tx.exec("DELETE FROM ai_profiles")?
+    let _ = tx.exec("DELETE FROM delivery_attempts")?
+    let _ = tx.exec("DELETE FROM escalation_runs")?
+    let _ = tx.exec("DELETE FROM incident_events")?
+    let _ = tx.exec("DELETE FROM incidents")?
+    let _ = tx.exec("DELETE FROM escalation_steps")?
+    let _ = tx.exec("DELETE FROM escalation_paths")?
+    let _ = tx.exec("DELETE FROM routing_rules")?
+    let _ = tx.exec("DELETE FROM contacts")?
+    let _ = tx.exec("DELETE FROM contact_groups")?
+    let _ = tx.exec("DELETE FROM devices")?
+    let _ = tx.exec("DELETE FROM message_templates")?
+    let _ = tx.exec("DELETE FROM sources_config")?
+    let _ = tx.exec("DELETE FROM source_monitors")?
+    let _ = tx.exec("DELETE FROM source_states")?
+    let _ = tx.exec("DELETE FROM destinations")?
+    let _ = tx.exec("DELETE FROM user_profiles")?
+    let _ = tx.exec("DELETE FROM idempotency_keys")?
+    let _ = tx.exec("DELETE FROM audit_log")?
+    let _ = tx.exec("DELETE FROM effect_fences")?
+    let _ = tx.exec("DELETE FROM local_effect_fences")?
+    let _ = tx.exec("DELETE FROM effect_ledger")?
+    let _ = tx.exec("DELETE FROM oauth_clients")?
+    let _ = tx.exec("DELETE FROM oauth_consents")?
+    let _ = tx.exec("DELETE FROM oauth_codes")?
+    let _ = tx.exec("DELETE FROM oauth_access_tokens")?
+    let _ = tx.exec("DELETE FROM oauth_refresh_tokens")?
+    // Keep unreconciled local emergencies.
+    let _ = tx.exec("DELETE FROM minority_emergency_log WHERE reconciled = 1")?
+}
+
+priv fn install_snapshot_rows(
+    mut tx: bsqlite.Database,
+    fd: std.os.Fd,
+    idx: u64,
+    term: u64,
+    expected_state_hash: str,
+) needs { std.sys.Fs } fails { Error, bsqlite.Error } {
+    let buffer = std.bytes.Bytes.with_capacity(SNAPSHOT_IO_BYTES)
+    let line = std.bytes.Bytes.new()
+    let hash = StreamingFnv1a.new()
+    let offset = 0u64
+    let have_header = false
+    while true {
+        buffer.clear()
+        let n = read_snapshot_at(fd, offset, SNAPSHOT_IO_BYTES, mut buffer)?
+        if n == 0u64 {
+            break
+        }
+        offset += n
+        check_snapshot_size(offset)?
+        let bytes = buffer.view_of()
+        hash.update(bytes)
+        let start = 0u64
+        for i in 0..n {
+            if bytes[i] == 10u8 {
+                append_snapshot_line(mut line, bytes[start..i])?
+                install_snapshot_line(mut tx, line.view_of(), !have_header, idx, term)?
+                have_header = true
+                line.clear()
+                start = i + 1u64
+            }
+        }
+        append_snapshot_line(mut line, bytes[start..n])?
+    }
+    // Recheck the bytes applied in this transaction in case the file changed during install.
+    if hash.finish_hex() != expected_state_hash {
+        fail Error.Conflict("snapshot state_hash verification failed")
+    }
+    if !have_header || !line.is_empty() {
+        fail Error.Decode("missing header or unterminated snapshot record")
+    }
+}
+
+priv fn append_snapshot_line(mut line: std.bytes.Bytes, bytes: [u8]) fails { Error } {
+    if line.len() + bytes.len() > MAX_SNAPSHOT_LINE_BYTES {
+        fail Error.Decode("snapshot record exceeds maximum length")
+    }
+    line.push_bytes(bytes)
+}
+
+priv fn decode_snapshot_record(mut input: std.json.Cursor) -> (str, std.json.Cursor) fails { Error } {
+    try {
+        let .Some(record) = input.next_doc()? else {
+            fail Error.Decode("empty snapshot record")
+        }
+        if !input.at_end() {
+            fail Error.Decode("trailing data after snapshot record")
+        }
+        (record.field("t")?.as_str()?, record.field("v")?)
+    } catch {
+        std.json.Bad { .. } => fail Error.Decode("invalid NDJSON snapshot record"),
+        e => fail e,
+    }
+}
+
+priv fn verify_snapshot_header(table: str, value: std.json.Cursor, idx: u64, term: u64) fails { Error } {
+    if table != "__meta" {
+        fail Error.Decode("missing snapshot header")
+    }
+    let header = try {
+        value.decode<SnapshotStreamHeader>()?
+    } catch {
+        std.json.Bad { .. } => fail Error.Decode("invalid NDJSON snapshot record"),
+    }
+    if header.format != SNAPSHOT_FORMAT_NDJSON_V1 || header.idx != idx || header.term != term {
+        fail Error.Conflict("snapshot header does not match expected format, index or term")
+    }
+}
+
+priv fn install_snapshot_line(
+    mut tx: bsqlite.Database,
+    line: [u8],
+    first: bool,
+    idx: u64,
+    term: u64,
+) needs { std.sys.Fs } fails { Error, bsqlite.Error } {
+    try {
+        std.bytes.validate_utf8(line)?
+        let input = std.json.Cursor.new(line)
+        let (table, value) = decode_snapshot_record(mut input)?
+        if first {
+            verify_snapshot_header(table, value, idx, term)?
+        } else {
+            insert_snapshot_row(mut tx, table, value)?
+        }
+    } catch {
+        std.Malformed { .. } | std.json.Bad { .. } => fail Error.Decode("invalid NDJSON snapshot record"),
+        e => fail e,
+    }
+}
+
+priv fn insert_snapshot_row(
+    mut tx: bsqlite.Database,
+    table: str,
+    value: std.json.Cursor,
+) needs { std.sys.Fs } fails { Error, bsqlite.Error, std.json.Bad } {
+    match table {
+        "incidents" => upsert_incident_tx(mut tx, value.decode<triage.core.Incident>()?)?,
+        "incident_events" => insert_event_or_ignore_tx(mut tx, value.decode<triage.core.IncidentEvent>()?)?,
+        "escalation_runs" => upsert_escalation_run_tx(mut tx, value.decode<triage.core.EscalationRun>()?)?,
+        "delivery_attempts" => upsert_delivery_attempt_tx(mut tx, value.decode<triage.core.DeliveryAttempt>()?)?,
+        "contacts" => upsert_contact_tx(mut tx, value.decode<triage.core.Contact>()?, 0)?,
+        "contact_groups" => upsert_contact_group_tx(mut tx, value.decode<triage.core.ContactGroup>()?, 0)?,
+        "devices" => upsert_device_tx(mut tx, value.decode<DeviceRecord>()?)?,
+        "message_templates" => upsert_message_template_tx(mut tx, value.decode<triage.core.MessageTemplate>()?, 0)?,
+        "escalation_paths" => upsert_escalation_path_tx(mut tx, value.decode<triage.core.EscalationPath>()?, 0)?,
+        "routing_rules" => upsert_routing_rule_tx(mut tx, value.decode<triage.core.RoutingRule>()?, 0)?,
+        "sources_config" => upsert_source_config_tx(mut tx, value.decode<SourceConfigRecord>()?)?,
+        "source_monitors" => upsert_source_monitor_tx(mut tx, value.decode<SourceMonitorRecord>()?)?,
+        "source_states" => upsert_source_state_tx(mut tx, value.decode<SourceStateRecord>()?)?,
+        "destinations" => upsert_destination_tx(mut tx, value.decode<DestinationRecord>()?)?,
+        "user_profiles" => upsert_user_profile_tx(mut tx, value.decode<UserProfileRecord>()?)?,
+        "ai_profiles" => upsert_ai_profile_tx(mut tx, value.decode<triage.core.AiProfile>()?)?,
+        "ai_profile_mcp_keys" => upsert_ai_profile_mcp_key_tx(mut tx, value.decode<triage.core.AiProfileMcpKey>()?)?,
+        "ai_profile_oauth_tokens" => upsert_ai_profile_oauth_token_tx(mut tx, value.decode<triage.core.AiProfileOAuthToken>()?)?,
+        "ai_profile_oauth_states" => upsert_ai_profile_oauth_state_tx(mut tx, value.decode<triage.core.AiProfileOAuthState>()?)?,
+        "incident_ai_sessions" => upsert_incident_ai_session_tx(mut tx, value.decode<triage.core.IncidentAiSession>()?)?,
+        "incident_ai_generations" => upsert_incident_ai_generation_tx(mut tx, value.decode<IncidentAiGenerationRecord>()?)?,
+        "ai_artifacts" => upsert_ai_artifact_tx(mut tx, value.decode<triage.core.AiArtifact>()?)?,
+        "ai_pending_approvals" => upsert_ai_pending_approval_tx(mut tx, value.decode<triage.core.AiPendingApproval>()?)?,
+        "idempotency_keys" => insert_idempotency_or_ignore_tx(mut tx, value.decode<IdempotencyRecord>()?)?,
+        "audit_log" => insert_audit_or_ignore_tx(mut tx, value.decode<AuditEntry>()?)?,
+        "effect_fences" => upsert_effect_fence_tx(mut tx, value.decode<EffectFenceRecord>()?)?,
+        "effect_ledger" => upsert_effect_ledger_tx(mut tx, value.decode<EffectLedgerRecord>()?)?,
+        "oauth_clients" => upsert_oauth_client_tx(mut tx, value.decode<OAuthClientRecord>()?)?,
+        "oauth_consents" => upsert_oauth_consent_tx(mut tx, value.decode<OAuthConsentRecord>()?)?,
+        "oauth_codes" => upsert_oauth_code_tx(mut tx, value.decode<OAuthCodeRecord>()?)?,
+        "oauth_access_tokens" => upsert_oauth_access_token_tx(mut tx, value.decode<OAuthAccessTokenRecord>()?)?,
+        "oauth_refresh_tokens" => upsert_oauth_refresh_token_tx(mut tx, value.decode<OAuthRefreshTokenRecord>()?)?,
+        "minority_emergency_log" => {
+            let row = value.decode<MinorityEmergencyRecord>()?
+            if !row.reconciled {
+                fail Error.Decode("snapshot contains an unreconciled minority emergency")
+            }
+            upsert_minority_emergency_tx(mut tx, row)?
+        },
+        _ => fail Error.Decode("unknown snapshot table: $table"),
+    }
+}

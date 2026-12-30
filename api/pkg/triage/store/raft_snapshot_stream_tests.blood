@@ -1,0 +1,551 @@
+namespace triage.store
+
+test "snapshot_stream FNV-1a matches logical snapshots across chunk boundaries" {
+    let text = "snapshot\ncafé エラー\nwith delimiters: {}[]\"\n"
+    let bytes = std.bytes.of_str(text)
+    let hash = StreamingFnv1a.new()
+    assert hash.finish_hex() == fnv1a_hex("")
+    hash.update(bytes.view_of()[0u64..13u64])
+    hash.update([])
+    hash.update(bytes.view_of()[13u64..20u64])
+    hash.update(bytes.view_of()[20u64..bytes.len()])
+    assert hash.finish_hex() == fnv1a_hex(text)
+}
+
+priv fn seed_snapshot_stream_incident(mut store: Store) needs { std.sys.Fs } fails { Error } {
+    assert store.apply_raft_entry(1u64, TxnPlan {
+        incident: .Some(triage.core.Incident {
+            id: "incident",
+            source_type: "test",
+            source_id: "default",
+            correlation_key: "example",
+            title: "Snapshot incident",
+            summary: "First line\nRésumé",
+            severity: .Critical,
+            status: .Acked,
+            activity_state: .Live,
+            created_at_ms: 100,
+            updated_at_ms: 200,
+            last_signal_at_ms: 200,
+            acked_at_ms: .Some(200),
+        }),
+    })?
+}
+
+priv fn seed_snapshot_stream_tables(mut store: Store) needs { std.sys.Fs } fails { Error } {
+    seed_snapshot_stream_incident(mut store)?
+    let inserts = [
+        "INSERT INTO incident_events VALUES ('event', 'incident', 'incident_created', 'test', 'Created', '{}', 100)",
+        "INSERT INTO escalation_runs VALUES ('run', 'incident', 'path', 'active', 0, 300, 100, 200)",
+        "INSERT INTO delivery_attempts (id, incident_id, escalation_run_id, step_index, channel, contact_id, destination, template_id, is_cancel, status, rendered_text, error_message, created_at_ms, destination_id)
+         VALUES ('attempt', 'incident', 'run', 0, 'ios_push', 'contact', 'example', 'template', 0, 'sent', 'Delivered', '', 200, 'dest')",
+        "INSERT INTO contacts VALUES ('contact', 'Example Responder', 'owner', '', 1, 0, 0, 200)",
+        "INSERT INTO contact_groups VALUES ('group', 'Example Group', '[\"contact\"]', 200)",
+        "INSERT INTO devices (id, contact_id, name, platform, apns_token, environment, critical_alerts_enabled, live_activities_enabled, push_to_start_token, registered_at_ms, last_seen_at_ms, owner_actor)
+         VALUES ('device', 'contact', 'Example Device', 'ios', 'placeholder', 'sandbox', 1, 1, '', 100, 200, 'test')",
+        "INSERT INTO message_templates VALUES ('template', 'Example Template', 'ios_push', 'Title', 'Body', 400, 200)",
+        "INSERT INTO escalation_paths (id, name, description, updated_at_ms) VALUES ('path', 'Example Path', 'Description', 200)",
+        "INSERT INTO escalation_steps (escalation_path_id, step_index, delay_sec, channel, target_contact_ids_json, target_group_ids_json, template_id, on_delivery_error, destination_id)
+         VALUES ('path', 0, 60, 'ios_push', '[\"contact\"]', '[\"group\"]', 'template', 'advance_immediately', 'dest')",
+        "INSERT INTO routing_rules (id, name, priority, enabled, source_type, min_severity, conditions_json, escalation_path_id, grace_window_sec, requires_ack, updated_at_ms, auto_resolve_on_clear)
+         VALUES ('rule', 'Example Rule', 10, 1, 'test', 'critical', '[]', 'path', 60, 1, 200, 1)",
+        "INSERT INTO sources_config VALUES ('test', 'default', 1, '{}', 200)",
+        "INSERT INTO source_monitors VALUES ('monitor', 'test', 'default', 'Example Monitor', 1, 60, 2, 3, 'critical', 'Title', 'Summary', '{}', '{}', 200)",
+        "INSERT INTO source_states VALUES ('test', 'default', 'key', '{\"active\":true}', 200)",
+        "INSERT INTO destinations VALUES ('dest', 'hardware_sms', 'Example Destination', 1, '{}', 200)",
+        "INSERT INTO user_profiles VALUES ('owner', 'test', 'Example Profile', '', 200)",
+        "INSERT INTO ai_profiles (id, name, base_url, auth_mode, created_at_ms, updated_at_ms) VALUES ('profile', 'Example AI', 'https://example.com', 'oauth2_auth_code', 100, 200)",
+        "INSERT INTO ai_profile_mcp_keys VALUES ('key', 'profile', 'example', 'placeholder-hash', '[\"incidents:read\"]', 'triage', 'https://example.com/mcp', 100, 200)",
+        "INSERT INTO ai_profile_oauth_tokens (profile_id, access_token, updated_at_ms) VALUES ('profile', 'placeholder', 200)",
+        "INSERT INTO ai_profile_oauth_states VALUES ('state', 'profile', 'placeholder', 'https://example.com/cb', 'test', 300)",
+        "INSERT INTO incident_ai_sessions (incident_id, ai_profile_id, opencode_session_id, status, created_at_ms, updated_at_ms) VALUES ('incident', 'profile', 'session', 'idle', 100, 200)",
+        "INSERT INTO incident_ai_generations VALUES ('incident', 4, 200)",
+        "INSERT INTO ai_artifacts (id, incident_id, kind, status, content_markdown, created_at_ms, updated_at_ms) VALUES ('artifact', 'incident', 'brief', 'pending', 'Example brief', 100, 200)",
+        "INSERT INTO ai_pending_approvals (id, incident_id, opencode_session_id, opencode_request_id, kind, title, status, created_at_ms, updated_at_ms) VALUES ('approval', 'incident', 'session', 'request', 'permission', 'Example Approval', 'pending', 100, 200)",
+        "INSERT INTO idempotency_keys VALUES ('test', 'op', 'idem', 'placeholder-hash', '{}', 200, 200)",
+        "INSERT INTO audit_log VALUES ('audit', 'op', 'test', 'incidents:write', 'incident', 'idem', 'ok', '{}', 200)",
+        "INSERT INTO effect_fences VALUES ('ns', 'incident', 4, 5, 1)",
+        "INSERT INTO effect_fences VALUES ('source-local', 'incident', 2, 3, 0)",
+        "INSERT INTO effect_ledger (idempotency_key, ns, incident_id, term, epoch, state, response_json, updated_at_ms) VALUES ('effect', 'ns', 'incident', 4, 5, 'done', '{}', 200)",
+        "INSERT INTO effect_ledger (idempotency_key, ns, incident_id, term, epoch, state, response_json, updated_at_ms) VALUES ('in-flight', 'ns', 'incident', 4, 5, 'in_flight', '', 200)",
+        "INSERT INTO oauth_clients VALUES ('client', 'Example Client', '[\"https://example.com/cb\"]', '[\"authorization_code\"]', '[\"code\"]', 'none', 'incidents:read', 100)",
+        "INSERT INTO oauth_consents (nonce, client_id, redirect_uri, code_challenge, code_challenge_method, state, actor, email, groups_json, scopes_json, expires_at_ms, consumed, subject)
+         VALUES ('nonce', 'client', 'https://example.com/cb', 'challenge', 'S256', 'state', 'test', '', '[\"example\"]', '[\"incidents:read\"]', 300, 1, 'subject')",
+        "INSERT INTO oauth_codes (code_hash, client_id, redirect_uri, code_challenge, code_challenge_method, actor, email, groups_json, scopes_json, expires_at_ms, consumed, subject)
+         VALUES ('code-hash', 'client', 'https://example.com/cb', 'challenge', 'S256', 'test', '', '[\"example\"]', '[\"incidents:read\"]', 300, 1, 'subject')",
+        "INSERT INTO oauth_access_tokens (token_hash, client_id, actor, email, groups_json, scopes_json, expires_at_ms, revoked, subject)
+         VALUES ('access-hash', 'client', 'test', '', '[\"example\"]', '[\"incidents:read\"]', 300, 1, 'subject')",
+        "INSERT INTO oauth_refresh_tokens VALUES ('refresh-hash', 'family', 'client', 'test', 'subject', '', '[\"example\"]', '[\"incidents:read\"]', 300, 400, 1)",
+        "INSERT INTO minority_emergency_log VALUES ('reconciled', 'incident', 'test', 'example', 'critical', 'Reconciled', '[\"ios_push\"]', 200, 1, 4)",
+        "INSERT INTO minority_emergency_log VALUES ('source-local', 'incident', 'test', 'example', 'critical', 'Source local', '[]', 200, 0, 4)",
+    ]
+    for sql in inserts {
+        exec_sql(mut store.db, sql)?
+    }
+}
+
+test "snapshot_stream round trips all logical tables over small chunks" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-snapshot-stream-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let src = Store.open(dir.join("source.db")?)?
+        defer { Store.close(move src) }
+        let dst = Store.open(dir.join("destination.db")?)?
+        defer { Store.close(move dst) }
+        let source_file = dir.join("source.ndjson")?
+        let received_file = dir.join("received.ndjson")?
+        seed_snapshot_stream_tables(mut src)?
+        // A previous exporter may have died before it could publish or clean up.
+        write_snapshot_file_chunk("${source_file}.tmp", 0u64, [1u8, 2u8, 3u8])?
+        let snap = src.export_snapshot_ndjson_file(source_file, 12u64, 4u64, 500)?
+        assert snap.idx == 12u64 && snap.term == 4u64
+        assert snap.format == SNAPSHOT_FORMAT_NDJSON_V1 && snap.created_at_ms == 500
+        assert snap.state_hash.len() == 16u64
+        assert snap.total_bytes > 512u64
+        assert src.load_latest_raft_snapshot()? is .None
+        assert !std.sys.Fs.exists("${source_file}.tmp")?
+        let repeated = src.export_snapshot_ndjson_file(source_file, snap.idx, snap.term, 600)?
+        assert repeated.state_hash == snap.state_hash && repeated.total_bytes == snap.total_bytes
+        let expected = src.export_logical_snapshot(12u64, 4u64, 500)?
+
+        let offset = 0u64
+        while offset < snap.total_bytes {
+            let chunk = read_snapshot_file_chunk(source_file, offset, 512u64)?
+            assert chunk.len() > 0u64 && chunk.len() <= 512u64
+            write_snapshot_file_chunk(received_file, offset, chunk.view_of())?
+            offset += chunk.len()
+        }
+        assert offset == snap.total_bytes
+        assert read_snapshot_file_chunk(source_file, offset, 512u64)?.is_empty()
+        assert fnv1a_hex(std.sys.Fs.read_text(received_file)?) == snap.state_hash
+
+        // Existing local emergencies and hard state survive the install.
+        exec_sql(mut dst.db, "INSERT INTO minority_emergency_log VALUES ('destination-local', 'incident', 'test', 'local', 'critical', 'Destination local', '[]', 300, 0, 5)")?
+        exec_sql(mut dst.db, "INSERT INTO minority_emergency_log VALUES ('old-reconciled', 'incident', 'test', 'old', 'critical', 'Old history', '[]', 300, 1, 5)")?
+        exec_sql(mut dst.db, "INSERT INTO local_effect_fences VALUES ('old-scope', 1, 2, 300)")?
+        let _ = dst.export_logical_snapshot(1u64, 1u64, 300)?
+        dst.save_raft_hard_state(5u64, .Some(3u64), 1u64, 1u64, "old")?
+        dst.save_raft_fence_epoch(9u64)?
+        dst.append_raft_entries(1u64, [
+            RaftLogEntryRecord { idx: 1u64, term: 1u64, kind: "noop", payload_json: "{}" },
+            RaftLogEntryRecord { idx: 12u64, term: 4u64, kind: "noop", payload_json: "{}" },
+            RaftLogEntryRecord { idx: 13u64, term: 5u64, kind: "noop", payload_json: "{}" },
+        ])?
+        dst.install_snapshot_ndjson_file_checked(received_file, snap.idx, snap.term, snap.state_hash, true, 600)?
+        let meta = dst.load_raft_meta()?
+        assert meta == RaftMetaRecord {
+            current_term: 5u64, voted_for: .Some(3u64), snapshot_index: snap.idx, snapshot_term: snap.term,
+            applied_index: snap.idx, state_hash: snap.state_hash.clone(), fence_epoch: 9u64,
+        }
+        let log = dst.load_raft_entries(1u64)?
+        assert log.len() == 1u64 && log[0].idx == 13u64
+        assert dst.load_latest_raft_snapshot()? is .None
+        assert query_sql(mut dst.db, "SELECT scope FROM local_effect_fences", [])?.is_empty()
+        assert query_sql(mut dst.db, "SELECT ns FROM effect_fences WHERE canonical = 0", [])?.is_empty()
+        assert query_sql(mut dst.db, "SELECT idempotency_key FROM effect_ledger WHERE state = 'in_flight'", [])?.is_empty()
+        let locals = query_sql(mut dst.db, "SELECT id FROM minority_emergency_log WHERE reconciled = 0", [])?
+        assert locals.len() == 1u64 && col_str(locals, 0u64, 0u64)? == "destination-local"
+
+        // The legacy exporter inspects every replicated table, including embedded steps.
+        let actual = dst.export_logical_snapshot(12u64, 4u64, 600)?
+        assert actual.data_json == expected.data_json
+    }
+}
+
+test "snapshot_stream hash mismatch and rollback leave the destination untouched" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-snapshot-reject-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let src = Store.open(dir.join("source.db")?)?
+        defer { Store.close(move src) }
+        let dst = Store.open(dir.join("destination.db")?)?
+        defer { Store.close(move dst) }
+        let file = dir.join("snapshot.ndjson")?
+        let snap = src.export_snapshot_ndjson_file(file, 1u64, 2u64, 10)?
+        seed_snapshot_stream_incident(mut dst)?
+        let before = dst.load_raft_meta()?
+        let wrong_hash_rejected = try {
+            dst.install_snapshot_ndjson_file_checked(file, 2u64, snap.term, "0000000000000000", false, 20)?
+            false
+        } catch {
+            Error.Conflict(msg) => msg == "snapshot state_hash verification failed",
+            e => fail e,
+        }
+        assert wrong_hash_rejected
+        let empty_hash_rejected = try {
+            dst.install_snapshot_ndjson_file_checked(file, 2u64, snap.term, "", false, 20)?
+            false
+        } catch {
+            Error.Conflict(msg) => msg == "snapshot state_hash verification failed",
+            e => fail e,
+        }
+        assert empty_hash_rejected
+        let empty_file = dir.join("empty.ndjson")?
+        write_snapshot_file_chunk(empty_file, 0u64, [])?
+        let empty_file_rejected = try {
+            dst.install_snapshot_ndjson_file_checked(empty_file, 2u64, snap.term, fnv1a_hex(""), false, 20)?
+            false
+        } catch {
+            Error.Conflict(msg) => msg == "snapshot state_hash verification failed",
+            e => fail e,
+        }
+        assert empty_file_rejected
+        let rollback_rejected = try {
+            dst.install_snapshot_ndjson_file_checked(file, snap.idx, snap.term, snap.state_hash, false, 20)?
+            false
+        } catch {
+            Error.Conflict(msg) => msg == "snapshot rollback rejected: snap.idx <= applied_index",
+            e => fail e,
+        }
+        assert rollback_rejected
+        assert dst.load_raft_meta()? == before
+        assert dst.get_incident("incident")? is .Some(_)
+    }
+}
+
+test "snapshot_stream malformed NDJSON with a valid hash rolls back the transaction" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-snapshot-malformed-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let dst = Store.open(dir.join("destination.db")?)?
+        defer { Store.close(move dst) }
+        seed_snapshot_stream_incident(mut dst)?
+        let before = dst.load_raft_meta()?
+        let file = dir.join("malformed.ndjson")?
+        let header = "{\"t\":\"__meta\",\"v\":{\"format\":\"ndjson_v1\",\"idx\":2,\"term\":1}}"
+        let local = MinorityEmergencyRecord {
+            id: "local", incident_id: "incident", source_type: "test", correlation_key: "example",
+            severity: "critical", title: "Not reconciled",
+        }
+        let local_row = std.json.encode(local)
+        let invalid = [
+            ("$header\n{\"t\":\"unknown\",\"v\":{}}\n", Error.Decode("unknown snapshot table: unknown")),
+            ("$header", Error.Decode("missing header or unterminated snapshot record")),
+            ("{\"t\":\"unknown\",\"v\":{}}\n", Error.Decode("missing snapshot header")),
+            ("{\"t\":\"__meta\",\"v\":{\"format\":\"ndjson_v1\",\"idx\":2,\"term\":3}}\n",
+                Error.Conflict("snapshot header does not match expected format, index or term")),
+            ("$header\n{\"t\":\"minority_emergency_log\",\"v\":$local_row}\n",
+                Error.Decode("snapshot contains an unreconciled minority emergency")),
+        ]
+        for sample in invalid {
+            let bytes = std.bytes.of_str(sample.0)
+            write_snapshot_file_chunk(file, 0u64, bytes.view_of())?
+            let rejected = try {
+                dst.install_snapshot_ndjson_file_checked(file, 2u64, 1u64, fnv1a_hex(sample.0), false, 20)?
+                false
+            } catch {
+                e => e == sample.1,
+            }
+            assert rejected
+            assert dst.load_raft_meta()? == before
+            assert dst.get_incident("incident")? is .Some(_)
+        }
+    }
+}
+
+test "snapshot_stream rejects chunk gaps and replaces the tail on retry" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-snapshot-chunks-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let file = dir.join("chunks.ndjson")?
+        write_snapshot_file_chunk(file, 0u64, [1u8, 2u8, 3u8])?
+        let gap_rejected = try {
+            write_snapshot_file_chunk(file, 4u64, [4u8])?
+            false
+        } catch {
+            Error.Conflict(msg) => msg == "snapshot chunk offset gap",
+            e => fail e,
+        }
+        assert gap_rejected
+        assert read_snapshot_file_chunk(file, 0u64, 32u64)? == [1u8, 2u8, 3u8]
+        write_snapshot_file_chunk(file, 3u64, [4u8, 5u8])?
+        write_snapshot_file_chunk(file, 3u64, [4u8, 5u8])?
+        assert read_snapshot_file_chunk(file, 0u64, 32u64)? == [1u8, 2u8, 3u8, 4u8, 5u8]
+        write_snapshot_file_chunk(file, 3u64, [6u8])?
+        assert read_snapshot_file_chunk(file, 2u64, 32u64)? == [3u8, 6u8]
+        write_snapshot_file_chunk(file, 0u64, [7u8])?
+        assert read_snapshot_file_chunk(file, 0u64, 32u64)? == [7u8]
+    }
+}
+
+test "snapshot_stream verifies the file hash and metadata before install" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-snapshot-verify-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let src = Store.open(dir.join("source.db")?)?
+        defer { Store.close(move src) }
+        seed_snapshot_stream_incident(mut src)?
+        let path = dir.join("snapshot.ndjson")?
+        let snap = src.export_snapshot_ndjson_file(path, 12u64, 4u64, 50)?
+        verify_snapshot_ndjson_file(path, snap.idx, snap.term, snap.state_hash)?
+
+        for (idx, term) in [(13u64, 4u64), (12u64, 5u64)] {
+            let rejected = try {
+                verify_snapshot_ndjson_file(path, idx, term, snap.state_hash)?
+                false
+            } catch {
+                Error.Conflict(msg) => msg == "snapshot header does not match expected format, index or term",
+                e => fail e,
+            }
+            assert rejected
+        }
+
+        // Change just the closing brace of the last row, leaving the header and newline intact.
+        {
+            let fd = std.sys.Fs.open(path, .ReadWrite)?
+            defer { std.sys.Fs.close(move fd)? }
+            assert std.sys.Fs.write_at(fd, snap.total_bytes - 2u64, [93u8])? == 1u64
+        }
+        let corrupt_rejected = try {
+            verify_snapshot_ndjson_file(path, snap.idx, snap.term, snap.state_hash)?
+            false
+        } catch {
+            Error.Conflict(msg) => msg == "snapshot state_hash verification failed",
+            e => fail e,
+        }
+        assert corrupt_rejected
+
+        let malformed = [
+            "{\"t\":\"__meta\",\"v\":{\"format\":\"ndjson_v1\",\"idx\":12,\"term\":}}\n",
+            "{\"t\":\"__meta\",\"v\":{\"format\":\"ndjson_v1\",\"idx\":12}}\n",
+            "{\"t\":\"incidents\",\"v\":{\"format\":\"ndjson_v1\",\"idx\":12,\"term\":4}}\n",
+        ]
+        for sample in malformed {
+            std.sys.write_text(path, sample)?
+            let rejected = try {
+                verify_snapshot_ndjson_file(path, snap.idx, snap.term, fnv1a_hex(sample))?
+                false
+            } catch {
+                Error.Conflict(_) => true,
+                e => fail e,
+            }
+            assert rejected
+        }
+    }
+}
+
+test "snapshot_stream reads remaining chunks from the open descriptor after unlink" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-snapshot-unlink-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let path = dir.join("snapshot.ndjson")?
+        write_snapshot_file_chunk(path, 0u64, [1u8, 2u8, 3u8, 4u8, 5u8])?
+        let fd = std.sys.Fs.open(path, .Read)?
+        defer { std.sys.Fs.close(move fd)? }
+        assert read_snapshot_fd_chunk(fd, 0u64, 2u64)? == [1u8, 2u8]
+        std.sys.Fs.remove(path)?
+        assert !std.sys.Fs.exists(path)?
+        assert read_snapshot_fd_chunk(fd, 2u64, 2u64)? == [3u8, 4u8]
+        assert read_snapshot_fd_chunk(fd, 4u64, 2u64)? == [5u8]
+        assert read_snapshot_fd_chunk(fd, 5u64, 2u64)?.is_empty()
+    }
+}
+
+test "snapshot_stream rejects files and records over their byte limits" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-snapshot-limits-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let dst = Store.open(dir.join("destination.db")?)?
+        defer { Store.close(move dst) }
+        seed_snapshot_stream_incident(mut dst)?
+        let before = dst.load_raft_meta()?
+        let path = dir.join("snapshot.ndjson")?
+        let header = "{\"t\":\"__meta\",\"v\":{\"format\":\"ndjson_v1\",\"idx\":2,\"term\":1}}\n"
+        let header_bytes = std.bytes.of_str(header)
+        std.sys.write_text(path, header)?
+        let fd = std.sys.Fs.open(path, .ReadWrite)?
+        defer { std.sys.Fs.close(move fd)? }
+        // The second line is zero-filled, spans many chunks and has no newline.
+        std.sys.Fs.truncate(fd, header_bytes.len() + MAX_SNAPSHOT_LINE_BYTES + 1u64)?
+        let hash = StreamingFnv1a.new()
+        hash.update(header_bytes.view_of())
+        let zeros = Vec.filled(SNAPSHOT_IO_BYTES, 0u8)
+        for _ in 0u64..(MAX_SNAPSHOT_LINE_BYTES / SNAPSHOT_IO_BYTES) {
+            hash.update(zeros.view_of())
+        }
+        hash.update([0u8])
+        let state_hash = hash.finish_hex()
+        let long_line_verify = try {
+            verify_snapshot_ndjson_file(path, 2u64, 1u64, state_hash)?
+            false
+        } catch {
+            Error.Conflict(msg) => msg == "snapshot record exceeds maximum length",
+            e => fail e,
+        }
+        assert long_line_verify
+        let long_line_install = try {
+            dst.install_snapshot_ndjson_file_checked(path, 2u64, 1u64, state_hash, false, 20)?
+            false
+        } catch {
+            Error.Decode(msg) => msg == "snapshot record exceeds maximum length",
+            e => fail e,
+        }
+        assert long_line_install
+
+        std.sys.Fs.truncate(fd, MAX_SNAPSHOT_BYTES + 1u64)?
+        let large_file_verify = try {
+            verify_snapshot_ndjson_file(path, 2u64, 1u64, state_hash)?
+            false
+        } catch {
+            Error.Conflict(msg) => msg == "snapshot file exceeds maximum size",
+            e => fail e,
+        }
+        assert large_file_verify
+        let large_file_install = try {
+            dst.install_snapshot_ndjson_file_checked(path, 2u64, 1u64, state_hash, false, 20)?
+            false
+        } catch {
+            Error.Conflict(msg) => msg == "snapshot file exceeds maximum size",
+            e => fail e,
+        }
+        assert large_file_install
+        assert dst.load_raft_meta()? == before
+        assert dst.get_incident("incident")? is .Some(_)
+    }
+}
+
+test "snapshot_stream export removes its temporary file when publish fails" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-snapshot-export-failure-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let src = Store.open(dir.join("source.db")?)?
+        defer { Store.close(move src) }
+        let path = dir.join("existing-directory")?
+        std.sys.Fs.make_dir_all(path)?
+        let rejected = try {
+            let _ = src.export_snapshot_ndjson_file(path, 1u64, 1u64, 10)?
+            false
+        } catch {
+            Error.Db(msg) => msg == "publishing snapshot file failed",
+            e => fail e,
+        }
+        assert rejected
+        assert std.sys.Fs.exists(path)?
+        assert !std.sys.Fs.exists("${path}.tmp")?
+    }
+}
+
+test "snapshot_stream leaves a concurrent export's temporary file alone" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-snapshot-export-lock-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let src = Store.open(dir.join("source.db")?)?
+        defer { Store.close(move src) }
+        let path = dir.join("snapshot.ndjson")?
+        let tmp = "${path}.tmp"
+        write_snapshot_file_chunk(tmp, 0u64, [1u8, 2u8, 3u8])?
+        let fd = std.sys.Fs.open(tmp, .ReadWrite)?
+        defer { std.sys.Fs.close(move fd)? }
+        std.sys.Fs.lock(fd, .Exclusive)?
+        let rejected = try {
+            let _ = src.export_snapshot_ndjson_file(path, 1u64, 1u64, 10)?
+            false
+        } catch {
+            Error.Conflict(_) => true,
+            e => fail e,
+        }
+        assert rejected
+        assert read_snapshot_file_chunk(tmp, 0u64, 32u64)? == [1u8, 2u8, 3u8]
+        assert !std.sys.Fs.exists(path)?
+    }
+}
+
+test "snapshot_stream exports several batches and installs a row spanning read buffers" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-snapshot-batches-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let src = Store.open(dir.join("source.db")?)?
+        defer { Store.close(move src) }
+        let dst = Store.open(dir.join("destination.db")?)?
+        defer { Store.close(move dst) }
+        seed_snapshot_stream_incident(mut src)?
+        let long_content = ""
+        for i in 0u64..5_000u64 {
+            long_content.push("Example résumé\n")
+        }
+        for i in 0u64..320u64 {
+            let content = if i == 300u64 { long_content.clone() } else { "Artifact $i\n" }
+            src.upsert_ai_artifact(triage.core.AiArtifact {
+                id: "artifact-$i", incident_id: "incident", kind: .Brief, content_markdown: content,
+                created_at_ms: i.to_i64(), updated_at_ms: i.to_i64(),
+            })?
+        }
+        let file = dir.join("snapshot.ndjson")?
+        let snap = src.export_snapshot_ndjson_file(file, 5u64, 2u64, 10)?
+        assert snap.total_bytes > SNAPSHOT_IO_BYTES * 2u64
+        verify_snapshot_ndjson_file(file, snap.idx, snap.term, snap.state_hash)?
+        dst.append_raft_entries(1u64, [
+            RaftLogEntryRecord { idx: 1u64, term: 1u64, kind: "noop", payload_json: "{}" },
+            RaftLogEntryRecord { idx: 6u64, term: 2u64, kind: "noop", payload_json: "{}" },
+        ])?
+        dst.install_snapshot_ndjson_file_checked(file, snap.idx, snap.term, snap.state_hash, false, 20)?
+        assert dst.load_raft_entries(1u64)?.is_empty()
+        let expected = load_ai_artifacts_for_snapshot(mut src.db)?
+        let actual = load_ai_artifacts_for_snapshot(mut dst.db)?
+        assert expected.len() == 320u64
+        assert actual == expected
+    }
+}
+
+test "snapshot_stream preserves exact single and composite key order across pages" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-snapshot-keyset-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let src = Store.open(dir.join("source.db")?)?
+        defer { Store.close(move src) }
+        let dst = Store.open(dir.join("destination.db")?)?
+        defer { Store.close(move dst) }
+        src.db.transaction_immediate { mut tx =>
+            for i in 0u64..1_025u64 {
+                insert_audit_or_ignore_tx(mut tx, AuditEntry {
+                    id: "audit-${1_024u64 - i}", operation_id: "example", actor: "admin",
+                    scope: "incidents:write", created_at_ms: i.to_i64(),
+                })?
+            }
+            for actor in ["operator", "admin", ""] {
+                for operation_id in ["update", "create"] {
+                    for i in 0u64..100u64 {
+                        insert_idempotency_or_ignore_tx(mut tx, IdempotencyRecord {
+                            actor: actor.clone(), operation_id: operation_id.clone(), key: "key-${99u64 - i}",
+                            request_hash: "example-hash", response_json: "{}", created_at_ms: i.to_i64(),
+                        })?
+                    }
+                }
+            }
+        }?
+        let audit = load_audit_for_snapshot(mut src.db)?
+        let idempotency = load_idempotency_for_snapshot(mut src.db)?
+        assert audit.len() == 1_025u64
+        assert idempotency.len() == 600u64
+
+        let path = dir.join("snapshot.ndjson")?
+        let snap = src.export_snapshot_ndjson_file(path, 10u64, 2u64, 20)?
+        let text = std.sys.Fs.read_text(path)?
+        let audit_index = 0u64
+        let idempotency_index = 0u64
+        for line in text.lines() {
+            let bytes = std.bytes.of_str(line)
+            let input = std.json.Cursor.new(bytes.view_of())
+            let (table, row) = decode_snapshot_record(mut input)?
+            match table {
+                "audit_log" => {
+                    assert audit_index < audit.len()
+                    assert row.decode<AuditEntry>()? == audit[audit_index]
+                    audit_index += 1u64
+                },
+                "idempotency_keys" => {
+                    assert idempotency_index < idempotency.len()
+                    assert row.decode<IdempotencyRecord>()? == idempotency[idempotency_index]
+                    idempotency_index += 1u64
+                },
+                _ => assert table == "__meta",
+            }
+        }
+        assert audit_index == audit.len()
+        assert idempotency_index == idempotency.len()
+
+        dst.install_snapshot_ndjson_file_checked(path, snap.idx, snap.term, snap.state_hash, false, 30)?
+        assert load_audit_for_snapshot(mut dst.db)? == audit
+        assert load_idempotency_for_snapshot(mut dst.db)? == idempotency
+    }
+}

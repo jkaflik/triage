@@ -116,6 +116,7 @@ priv const R_RAFT_STATUS: u32 = 141u32
 priv const R_RAFT_FORWARD: u32 = 142u32
 priv const R_RAFT_RECONCILE_MINORITY: u32 = 143u32
 priv const R_RAFT_SSE_RELAY: u32 = 144u32
+priv const R_RAFT_SNAPSHOT_CHUNK: u32 = 145u32
 
 priv const R_AI_PROFILES_LIST: u32 = 200u32
 priv const R_AI_PROFILES_GET: u32 = 201u32
@@ -819,6 +820,12 @@ pub fn register_triage_routes_with_cluster(
             "/internal/raft/snapshot",
             R_RAFT_SNAPSHOT,
             http.BodyPlan.Worker { max_bytes: .Some(67_108_864u64) },
+        )?
+        b.add_with_plan(
+            .Post,
+            "/internal/raft/snapshot/chunk",
+            R_RAFT_SNAPSHOT_CHUNK,
+            http.BodyPlan.Worker { max_bytes: .Some(triage.store.SNAPSHOT_CHUNK_BYTES) },
         )?
         b.add(.Get, "/internal/raft/status", R_RAFT_STATUS)?
         add_maybe_worker(mut b, .Post, "/internal/raft/forward", R_RAFT_FORWARD, true)?
@@ -5302,6 +5309,9 @@ pub layer TriageClusterWorker(
             let p0 = req.param(0u64) ?? ""
             return execute_frigate_snapshot_worker(meta.route_id, p0, cors)
         }
+        if meta.route_id == R_RAFT_SNAPSHOT_CHUNK {
+            return std.sync.Shared.with(runtime, |mtx| handle_raft_snapshot_chunk(mtx, req, cors))
+        }
         // Ephemeral live AI SSE relay frames and Raft InstallSnapshot RPCs are handled off ProposalGate
         // so streaming tokens and follower snapshot installs never queue behind state-dependent proposals.
         if meta.route_id == R_RAFT_SSE_RELAY || meta.route_id == R_RAFT_SNAPSHOT {
@@ -5833,6 +5843,161 @@ pub layer TriageClusterExchange(runtime: view std.sync.Shared<std.sync.Mutex<Run
             PrometheusQueryState.drop_job(meta.request_id)
         }
     }
+}
+
+priv struct RaftSnapshotChunkHeaders {
+    term: u64,
+    idx: u64,
+    last_term: u64,
+    state_hash: str,
+    offset: u64,
+    total: u64,
+    done: bool,
+}
+
+priv fn raft_header_u64(req: http.Request, name: str) -> Option<u64> {
+    let .Some(raw) = req.header(name) else { return .None }
+    try { Option.Some(std.num.parse_u64(raw.trim())?) } catch { std.Malformed { .. } | std.Overflow => .None }
+}
+
+priv fn raft_snapshot_chunk_headers(req: http.Request) -> Option<RaftSnapshotChunkHeaders> {
+    let .Some(term) = raft_header_u64(req, "X-Triage-Snapshot-Term") else { return .None }
+    let .Some(idx) = raft_header_u64(req, "X-Triage-Snapshot-Index") else { return .None }
+    let .Some(last_term) = raft_header_u64(req, "X-Triage-Snapshot-Last-Term") else { return .None }
+    let .Some(offset) = raft_header_u64(req, "X-Triage-Snapshot-Offset") else { return .None }
+    let .Some(total) = raft_header_u64(req, "X-Triage-Snapshot-Total") else { return .None }
+    let .Some(state_hash) = req.header("X-Triage-Snapshot-Hash") else { return .None }
+    let done = match req.header("X-Triage-Snapshot-Done") {
+        .Some("1") => true,
+        .Some("0") => false,
+        _ => return .None,
+    }
+    let format = req.header("X-Triage-Snapshot-Format") ?? ""
+    let count = req.body_bytes().len()
+    if format != triage.store.SNAPSHOT_FORMAT_NDJSON_V1 || term == 0u64 || idx == 0u64
+        || term > std.i64.MAX.to_u64() || idx > std.i64.MAX.to_u64()
+        || last_term == 0u64 || last_term > term || state_hash.len() != 16u64
+        || total > triage.store.MAX_SNAPSHOT_BYTES || offset >= total || count == 0u64
+        || count > triage.store.SNAPSHOT_CHUNK_BYTES || count > total - offset
+        || done != (count == total - offset)
+    {
+        return .None
+    }
+    for i in 0u64..state_hash.len() {
+        let c = state_hash.byte(i)
+        if !(c >= 48u8 && c <= 57u8) && !(c >= 97u8 && c <= 102u8) {
+            return .None
+        }
+    }
+    .Some(RaftSnapshotChunkHeaders { term, idx, last_term, state_hash, offset, total, done })
+}
+
+priv fn handle_raft_snapshot_chunk(
+    runtime: view std.sync.Mutex<Runtime>,
+    req: http.Request,
+    cors: str,
+) -> http.Outcome needs { RaftOutboundQueue, std.sys.Fs, std.sys.Clock } {
+    let from = raft_header_u64(req, "X-Triage-Node-Id") ?? 0u64
+    let (enabled, from_ok, db_path) = runtime.with { mut rt =>
+        (
+            rt.config.cluster.enabled,
+            from > 0u64 && rt.is_cluster_member(from) && verify_cluster_peer_auth(rt.config.cluster, from, req.bearer()),
+            rt.config.db_path.clone(),
+        )
+    }
+    if !enabled {
+        return .Reply(json_response(404u16, "{\"error\":\"not_found\",\"message\":\"Cluster mode is disabled\"}", cors))
+    }
+    if !from_ok {
+        return .Reply(json_response(
+            403u16,
+            "{\"error\":\"forbidden\",\"message\":\"Raft RPC sender does not match authenticated cluster member\"}",
+            cors,
+        ))
+    }
+    let .Some(chunk) = raft_snapshot_chunk_headers(req) else {
+        return .Reply(json_response(400u16, "{\"error\":\"invalid_input\",\"message\":\"Invalid Raft snapshot chunk headers or length\"}", cors))
+    }
+    let part_path = raft_snapshot_incoming_path(db_path, from, chunk.idx, chunk.term)
+    let dir = raft_snapshot_dir(db_path)
+    let prefix = "raft_snapshot_incoming_${from}_"
+    // Keep retries from replacing the staging file between the final write and
+    // install. This lock is per peer and independent of the runtime mutex.
+    let lock_path = std.path.join(dir, "raft_snapshot_incoming_${from}.lock")
+    let storage_error = "{\"error\":\"storage_fault\",\"message\":\"Raft snapshot staging failed\"}"
+    let conflict_error = "{\"error\":\"conflict\",\"message\":\"Raft snapshot chunk must be retried\"}"
+    let guard = try {
+        std.sys.Fs.open_mode_os(std.path.OsPath.from_str(lock_path), .ReadWriteCreateNoFollow, 0o600u32)?
+    } catch {
+        std.sys.IoError { .. } => return .Reply(json_response(500u16, storage_error, cors)),
+    }
+    defer { let _ = std.sys.Fs.close(move guard) ?? () }
+    try {
+        std.sys.Fs.lock(guard, .ExclusiveNonBlocking)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .WouldBlock {
+                return .Reply(json_response(409u16, conflict_error, cors))
+            }
+            return .Reply(json_response(500u16, storage_error, cors))
+        },
+    }
+    if chunk.offset == 0u64 {
+        // A sender may abandon a partial transfer when its leader compacts again.
+        let entries = std.sys.Fs.list(dir) ?? []
+        for entry in entries {
+            if entry.kind == .File && entry.name.starts_with(prefix) && entry.name.ends_with(".ndjson.part") {
+                let old_path = std.path.join(dir, entry.name)
+                if old_path != part_path {
+                    let _ = std.sys.Fs.remove(old_path) ?? ()
+                }
+            }
+        }
+    }
+    try {
+        triage.store.write_snapshot_file_chunk(part_path, chunk.offset, req.body_bytes())?
+    } catch {
+        triage.store.Error.Conflict(_) => return .Reply(json_response(409u16, conflict_error, cors)),
+        triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) => return .Reply(json_response(500u16, storage_error, cors)),
+    }
+    if !chunk.done {
+        return .Reply(json_response(200u16, "{\"ok\":true}", cors))
+    }
+    let size_ok = try {
+        std.sys.Fs.stat(part_path)?.len == chunk.total
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !size_ok {
+        let _ = std.sys.Fs.remove(part_path) ?? ()
+        return .Reply(json_response(409u16, conflict_error, cors))
+    }
+    let verified = try {
+        triage.store.verify_snapshot_ndjson_file(part_path, chunk.idx, chunk.last_term, chunk.state_hash)?
+        true
+    } catch {
+        triage.store.Error.Conflict(_) | triage.store.Error.Decode(_) | triage.store.Error.Db(_) | triage.store.Error.NotFound(_) => false,
+    }
+    if !verified {
+        let _ = std.sys.Fs.remove(part_path) ?? ()
+        return .Reply(json_response(409u16, conflict_error, cors))
+    }
+    let raft_now_ms = current_raft_mono_ms()
+    let (reply, more_out, ctx, has_fault) = runtime.with { mut rt =>
+        let rep = rt.handle_raft_snapshot_file_rpc(from, chunk.term, chunk.idx, chunk.last_term, chunk.state_hash, part_path, raft_now_ms)
+        (rep, rt.take_pending_outbound(), rt.cluster_context(), rt.cluster.storage_fault.is_some())
+    }
+    if has_fault {
+        return .Reply(apply_cluster_headers(json_response(
+            500u16,
+            "{\"error\":\"storage_fault\",\"message\":\"Raft durable persistence failed\"}",
+            cors,
+        ), ctx))
+    }
+    if !more_out.is_empty() {
+        RaftOutboundQueue.enqueue(more_out)
+    }
+    .Reply(apply_cluster_headers(json_response(200u16, std.json.encode(reply), cors), ctx))
 }
 
 priv fn handle_raft_internal_http_routes(
@@ -7657,6 +7822,9 @@ priv fn handle_triage_http_request(
             })
             return .Reply(json_response(if ready { 200u16 } else { 503u16 }, body, cors))
         }
+        if meta.route_id == R_RAFT_SNAPSHOT_CHUNK {
+            return handle_raft_snapshot_chunk(runtime, req, cors)
+        }
         if meta.route_id == R_RAFT_VOTE
             || meta.route_id == R_RAFT_APPEND
             || meta.route_id == R_RAFT_SNAPSHOT
@@ -8661,6 +8829,24 @@ pub layer TriageTicker(
                 }
             } else {
                 .None
+            }
+            if rt.config.retention_enabled
+                && rt.config.retention_interval_ms > 0
+                && (rt.last_retention_prune_ms == 0 || now_ms.saturating_sub(rt.last_retention_prune_ms) >= rt.config.retention_interval_ms)
+            {
+                if !rt.config.cluster.enabled {
+                    let _ = rt.store.prune_replicated_state(rt.config.retention, now_ms) ?? triage.store.RetentionPruneStats {}
+                    rt.last_retention_prune_ms = now_ms
+                } else if can_propose_ticker && rt.raft_log_caught_up() && rt.can_run_escalations() {
+                    let plan = triage.store.TxnPlan {
+                        kind: "retention_prune",
+                        retention_prune: .Some(rt.config.retention),
+                        replicated_now_ms: now_ms,
+                    }
+                    if rt.propose_raft_plan_tracked(plan, now_ms).is_some() {
+                        rt.last_retention_prune_ms = now_ms
+                    }
+                }
             }
             let outbound_rpcs = rt.take_pending_outbound()
             let should_keepalive = (now_ms - rt.last_sse_keepalive_ms) >= 15_000

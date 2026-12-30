@@ -196,6 +196,248 @@ priv fn pump_round3(
     }
 }
 
+priv fn deliver_rpcs_to_online_peer(mut source: Runtime, mut peer: Runtime, now_ms: i64) needs { std.sys.Fs } {
+    let rpcs = source.take_pending_outbound()
+    for rpc in rpcs {
+        if rpc.to_node_id == peer.config.cluster.node_id {
+            if peer.handle_raft_rpc(rpc.from_node_id, rpc.msg, now_ms) is .Some(reply) {
+                let _ = source.handle_raft_rpc(rpc.to_node_id, reply, now_ms)
+            }
+        }
+    }
+}
+
+priv fn raft_test_snapshot_chunk_request(req: http.ClientRequest) -> http.Request fails { http.Rejected } {
+    let .Bytes { data } = req.body else {
+        fail http.Rejected { status: 400u16, at: 0u64 }
+    }
+    let rx = std.bytes.Bytes.new()
+    rx.push_str("POST /internal/raft/snapshot/chunk HTTP/1.1\r\nHost: example.com\r\n")
+    for header in req.headers.entries() {
+        rx.push_str("${header.name}: ")
+        rx.push_bytes(header.value)
+        rx.push_str("\r\n")
+    }
+    rx.push_str("Content-Length: ${data.len()}\r\n\r\n")
+    let end = rx.len()
+    let head = http.parse_head(rx.view_of(), end)?
+    rx.push_bytes(data)
+    http.Request {
+        head,
+        body_span: std.bytes.Span { off: end.to_u32(), len: data.len().to_u32() },
+        rx,
+    }
+}
+
+test "Raft compacts to one NDJSON file and chunk installation converges a lagging follower" {
+    provide { std.sys.Host, RaftOutboundQueue.Noop, http.Client.Stub(http.ClientStubConfig {}) } {
+        let dir = std.r#test.TempDir.with_prefix("triage-raft-snapshot-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let peers = raft_test_peers()
+        let leader_dir = dir.join("leader")?
+        let follower_dir = dir.join("follower")?
+        std.sys.Fs.make_dir_all(leader_dir)?
+        std.sys.Fs.make_dir_all(follower_dir)?
+        let leader_db = std.path.join(leader_dir, "triage.db")
+        let follower_db = std.path.join(follower_dir, "triage.db")
+        let cfg = raft_test_config(leader_db, 1u64, peers, "cluster-secret", 60_000u64)
+        cfg.cluster.snapshot_threshold = 2u64
+        let leader = Runtime.open(cfg)?
+        defer { Runtime.close(move leader) }
+        let online = Runtime.open(raft_test_config(dir.join("online.db")?, 2u64, peers, "cluster-secret", 60_000u64))?
+        defer { Runtime.close(move online) }
+        let lagging = Runtime.open(raft_test_config(follower_db, 3u64, peers, "cluster-secret", 60_000u64))?
+        let now = current_wall_ms() + 1_000
+        leader.raft_tick(now)
+        pump_round3(mut leader, mut online, mut lagging, now + 50)
+        pump_round3(mut leader, mut online, mut lagging, now + 250)
+        assert leader.can_accept_mutations()
+        let follower = std.sync.Mutex.new(move lagging)
+        defer { Runtime.close(std.sync.Mutex.into_inner(move follower)) }
+
+        let first = raft_seed_plan("snapshot-first", now)
+        let text = ""
+        for _ in 0u64..2_500u64 {
+            text.push("test snapshot row carries enough bytes to span two raw chunks ")
+        }
+        first.source_state = .Some(triage.store.SourceStateRecord {
+            source_type: "rafttest", source_id: "default", state_key: "first", state_json: text.clone(), updated_at_ms: now,
+        })
+        assert leader.propose_raft_plan(first, now + 300)
+        for _ in 0u64..4u64 {
+            deliver_rpcs_to_online_peer(mut leader, mut online, now + 300)
+            deliver_rpcs_to_online_peer(mut online, mut leader, now + 300)
+        }
+        let old = leader.store.load_raft_meta()?
+        assert old.snapshot_index >= 2u64
+        let old_path = raft_snapshot_path(leader_db, old.snapshot_index, old.snapshot_term)
+        assert std.sys.Fs.exists(old_path)?
+
+        let next = raft_seed_plan("snapshot-next", now)
+        next.source_state = .Some(triage.store.SourceStateRecord {
+            source_type: "rafttest", source_id: "default", state_key: "next", state_json: text, updated_at_ms: now,
+        })
+        assert leader.propose_raft_plan(next, now + 400)
+        assert leader.propose_raft_plan(raft_seed_plan("snapshot-last", now), now + 400)
+        for _ in 0u64..4u64 {
+            deliver_rpcs_to_online_peer(mut leader, mut online, now + 400)
+            deliver_rpcs_to_online_peer(mut online, mut leader, now + 400)
+        }
+        let meta = leader.store.load_raft_meta()?
+        assert meta.snapshot_index > old.snapshot_index
+        assert meta.snapshot_index == meta.applied_index
+        assert !std.sys.Fs.exists(old_path)?
+        assert leader.store.load_raft_entries(1u64)?.is_empty()
+        assert leader.store.load_latest_raft_snapshot()?.is_none()
+
+        let _ = leader.take_pending_outbound()
+        leader.drive_raft_effects([.RequestSnapshotForPeer { to: 3u64, snapshot_index: meta.snapshot_index }], now + 450)
+        let rpcs = leader.take_pending_outbound()
+        assert rpcs.len() == 1u64
+        let rpc = rpcs[0]
+        assert rpc.to_node_id == 3u64
+        let .InstallSnapshot(snapshot) = rpc.msg else {
+            assert false
+            return
+        }
+        let .Some(path) = rpc.snapshot_file_path else {
+            assert false
+            return
+        }
+        assert snapshot.data_json.is_empty()
+        assert snapshot.state_hash == meta.state_hash
+        assert path == raft_snapshot_path(leader_db, meta.snapshot_index, meta.snapshot_term)
+        assert rpc.snapshot_total_bytes > triage.store.SNAPSHOT_CHUNK_BYTES
+        let part_path = raft_snapshot_incoming_path(follower_db, 1u64, snapshot.last_included_index, snapshot.term)
+
+        let expected = triage.raft.RaftMessage.InstallSnapshotReply(triage.raft.InstallSnapshotResp {
+            term: snapshot.term,
+            follower_id: 3u64,
+            success: true,
+            match_index: meta.snapshot_index,
+            applied_index: meta.snapshot_index,
+        })
+        let reply_body = std.json.encode(Option.Some(expected.clone()))
+        http.ClientStubCtrl.set_default_reply(.Some(.Ok { status: 200u16, body: std.bytes.of_str(reply_body) }))
+        let .Some(sent) = send_single_outbound_raft_rpc(rpc) else {
+            assert false
+            return
+        }
+        assert sent.from_node_id == 3u64
+        assert sent.msg == expected
+        let chunks = http.ClientStubCtrl.requests()
+        assert chunks.len() == 2u64
+        assert chunks[0].method == .Post
+        assert chunks[0].url == "${rpc.to_url}/internal/raft/snapshot/chunk"
+        assert chunks[0].headers.get("Content-Type") == .Some("application/octet-stream")
+        let out_of_order = raft_test_snapshot_chunk_request(chunks[1])?
+        let .Reply(gap) = handle_raft_snapshot_chunk(follower, out_of_order, "") else {
+            assert false
+            return
+        }
+        assert gap.status == 409u16
+        assert !std.sys.Fs.exists(part_path)?
+
+        for i in 0u64..chunks.len() {
+            let req = raft_test_snapshot_chunk_request(chunks[i])?
+            let .Reply(response) = handle_raft_snapshot_chunk(follower, req, "") else {
+                assert false
+                return
+            }
+            assert response.status == 200u16
+            if i == 0u64 {
+                assert std.sys.Fs.stat(part_path)?.len == triage.store.SNAPSHOT_CHUNK_BYTES
+            } else {
+                let .Text(body) = response.body else {
+                    assert false
+                    return
+                }
+                assert std.json.decode<Option<triage.raft.RaftMessage>>(body)? == .Some(expected.clone())
+            }
+        }
+        assert !std.sys.Fs.exists(part_path)?
+        follower.with { mut rt =>
+            assert rt.cluster.storage_fault.is_none()
+            let installed = rt.store.load_raft_meta()?
+            assert installed.applied_index == meta.snapshot_index
+            assert installed.state_hash == meta.state_hash
+            let exported = rt.store.export_snapshot_ndjson_file(dir.join("follower-check.ndjson")?, installed.snapshot_index, installed.snapshot_term, now)?
+            assert exported.state_hash == snapshot.state_hash
+        }
+    }
+}
+
+priv fn raft_test_retention_audit(id: str, created_at_ms: i64) -> triage.store.AuditEntry {
+    triage.store.AuditEntry {
+        id: id.clone(), operation_id: "test_op", actor: "tester", scope: "test", created_at_ms,
+    }
+}
+
+test "Raft retention prunes the same bounded stale rows on three replicas" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-raft-retention-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let peers = raft_test_peers()
+        let a = Runtime.open(raft_test_config(dir.join("a.db")?, 1u64, peers, "cluster-secret", 60_000u64))?
+        defer { Runtime.close(move a) }
+        let b = Runtime.open(raft_test_config(dir.join("b.db")?, 2u64, peers, "cluster-secret", 60_000u64))?
+        defer { Runtime.close(move b) }
+        let c = Runtime.open(raft_test_config(dir.join("c.db")?, 3u64, peers, "cluster-secret", 60_000u64))?
+        defer { Runtime.close(move c) }
+        let now = current_wall_ms() + 1_000
+        a.raft_tick(now)
+        pump_round3(mut a, mut b, mut c, now + 50)
+        pump_round3(mut a, mut b, mut c, now + 250)
+        assert a.can_accept_mutations()
+
+        let stale = triage.store.IdempotencyRecord {
+            key: "stale", operation_id: "test_op", actor: "tester", request_hash: "test", response_json: "{}",
+            created_at_ms: now - 2_000,
+        }
+        let fresh = triage.store.IdempotencyRecord { key: "fresh", created_at_ms: now - 1_000, ..stale.clone() }
+        assert a.propose_raft_plan(triage.store.TxnPlan {
+            kind: "seed",
+            idempotency: .Some(stale),
+            extra_audits: [
+                raft_test_retention_audit("old-c", now - 2_000),
+                raft_test_retention_audit("old-b", now - 2_000),
+                raft_test_retention_audit("old-a", now - 2_000),
+                raft_test_retention_audit("boundary", now - 1_000),
+            ],
+            replicated_now_ms: now,
+        }, now + 300)
+        assert a.propose_raft_plan(triage.store.TxnPlan {
+            kind: "seed", idempotency: .Some(fresh.clone()), replicated_now_ms: now,
+        }, now + 300)
+        pump_round3(mut a, mut b, mut c, now + 350)
+        pump_round3(mut a, mut b, mut c, now + 450)
+        assert a.store.list_audit(10u64)?.len() == 4u64
+        assert b.store.list_audit(10u64)?.len() == 4u64
+        assert c.store.list_audit(10u64)?.len() == 4u64
+
+        let policy = triage.store.RetentionPolicy {
+            audit_log_max_age_ms: 1_000, idempotency_max_age_ms: 1_000, max_deletes_per_table: 2u64,
+        }
+        assert a.propose_raft_plan(triage.store.TxnPlan {
+            kind: "retention_prune", retention_prune: .Some(policy), replicated_now_ms: now,
+        }, now + 500)
+        pump_round3(mut a, mut b, mut c, now + 550)
+        pump_round3(mut a, mut b, mut c, now + 650)
+
+        let remaining = a.store.list_audit(10u64)?
+        assert remaining.len() == 2u64
+        assert remaining[0].id == "boundary" && remaining[1].id == "old-c"
+        assert b.store.list_audit(10u64)? == remaining
+        assert c.store.list_audit(10u64)? == remaining
+        assert a.store.get_idempotency("tester", "test_op", "stale")?.is_none()
+        assert b.store.get_idempotency("tester", "test_op", "stale")?.is_none()
+        assert c.store.get_idempotency("tester", "test_op", "stale")?.is_none()
+        assert a.store.get_idempotency("tester", "test_op", "fresh")? == .Some(fresh.clone())
+        assert b.store.get_idempotency("tester", "test_op", "fresh")? == .Some(fresh.clone())
+        assert c.store.get_idempotency("tester", "test_op", "fresh")? == .Some(fresh)
+    }
+}
+
 priv fn leader_escalation_exercise(
     mut rt: Runtime,
     now_ms: i64,

@@ -52,6 +52,9 @@ pub struct RuntimeConfig {
     pub enable_stream_pipe: bool = false,
     pub simulate_push_failure: bool = false,
     pub cluster: ClusterConfig = ClusterConfig {},
+    pub retention_enabled: bool = false,
+    pub retention: triage.store.RetentionPolicy = triage.store.RetentionPolicy {},
+    pub retention_interval_ms: i64 = 3_600_000,
 }
 
 /// Outbound SSE event queued by the runtime and fanned out through `http.SseHub`.
@@ -342,6 +345,7 @@ pub linear struct Runtime {
     pub seq: u64,
     pub last_heartbeat_ms: i64,
     pub last_sse_keepalive_ms: i64,
+    pub last_retention_prune_ms: i64 = 0,
     pub mqtt_connected: bool,
     pub mqtt_session_id: u64,
     pub mqtt_config_gen: u64,
@@ -459,6 +463,8 @@ pub fn Runtime.open(config: RuntimeConfig) -> Runtime needs { std.sys.Fs, std.sy
     let store = triage.store.Store.open(config.db_path)?
     if !config.cluster.enabled {
         bootstrap_env_ai_profile(mut store, config.ai_bootstrap)
+    } else {
+        cleanup_stale_snapshot_scratch_files(config.db_path)
     }
     let mono_ms = current_raft_mono_ms()
     let cluster = try {
@@ -538,7 +544,7 @@ pub fn Runtime.open(config: RuntimeConfig) -> Runtime needs { std.sys.Fs, std.sy
 }
 
 pub fn Runtime.close(move rt: Runtime) needs { std.sys.Fs } {
-    let Runtime { store, config: _, metrics: m, seq: _, last_heartbeat_ms: _, last_sse_keepalive_ms: _, mqtt_connected: _, mqtt_session_id: _, mqtt_config_gen: _, mqtt_config_dirty: _, monitors_config_dirty: _, monitors_config_ver: _, monitors_leader_active: _, mqtt_leader_active: _, active_mqtt_broker: _, active_mqtt_topic_prefix: _, discover_in_flight: _, frigate_available: _, frigate_session_profile: _, pending_mqtt_acks: _, pending_mqtt_commit_acks: _, queued_mqtt_msgs: _, queued_monitor_results: _, pending_monitor_commit_events: _, ticker_prefer_monitors: _, piped_conns: _, blocked_pipe_conns: _, pending_sse: _, pending_auto_briefs: _, pending_auto_brief_events: _, pending_auto_brief_jobs: _, ai_briefs_in_flight: _, ai_worker_in_flight: _, ai_control_in_flight: _, active_ai_work_ids: _, in_flight_ai_incidents: _, active_idem_leases: _, oauth_refresh_in_flight: _, ai_commit_events: _, ai_commit_artifacts: _, ai_commit_approvals: _, ai_commit_audit: _, ai_commit_extra_audits: _, ai_commit_profile_mutated: _, ai_commit_profile_clear_oauth: _, ai_commit_profile_invalidate_sessions: _, ai_commit_profile_expected_gen: _, ai_commit_profile_staged: _, ai_commit_oauth_token_staged: _, ai_commit_oauth_state_staged: _, ai_commit_incident_mutated: _, ai_commit_incident_id: _, ai_commit_session_staged: _, ai_commit_session_delete: _, ai_commit_generation_staged: _, ai_commit_generation_expected: _, ai_commit_approvals_expired_incident: _, ai_last_raft_proposal: _, recent_dispatches: _, callback_log: _, oidc_refresh_grace: _, cluster: _ } = rt
+    let Runtime { store, config: _, metrics: m, seq: _, last_heartbeat_ms: _, last_sse_keepalive_ms: _, last_retention_prune_ms: _, mqtt_connected: _, mqtt_session_id: _, mqtt_config_gen: _, mqtt_config_dirty: _, monitors_config_dirty: _, monitors_config_ver: _, monitors_leader_active: _, mqtt_leader_active: _, active_mqtt_broker: _, active_mqtt_topic_prefix: _, discover_in_flight: _, frigate_available: _, frigate_session_profile: _, pending_mqtt_acks: _, pending_mqtt_commit_acks: _, queued_mqtt_msgs: _, queued_monitor_results: _, pending_monitor_commit_events: _, ticker_prefer_monitors: _, piped_conns: _, blocked_pipe_conns: _, pending_sse: _, pending_auto_briefs: _, pending_auto_brief_events: _, pending_auto_brief_jobs: _, ai_briefs_in_flight: _, ai_worker_in_flight: _, ai_control_in_flight: _, active_ai_work_ids: _, in_flight_ai_incidents: _, active_idem_leases: _, oauth_refresh_in_flight: _, ai_commit_events: _, ai_commit_artifacts: _, ai_commit_approvals: _, ai_commit_audit: _, ai_commit_extra_audits: _, ai_commit_profile_mutated: _, ai_commit_profile_clear_oauth: _, ai_commit_profile_invalidate_sessions: _, ai_commit_profile_expected_gen: _, ai_commit_profile_staged: _, ai_commit_oauth_token_staged: _, ai_commit_oauth_state_staged: _, ai_commit_incident_mutated: _, ai_commit_incident_id: _, ai_commit_session_staged: _, ai_commit_session_delete: _, ai_commit_generation_staged: _, ai_commit_generation_expected: _, ai_commit_approvals_expired_incident: _, ai_last_raft_proposal: _, recent_dispatches: _, callback_log: _, oidc_refresh_grace: _, cluster: _ } = rt
     triage.store.Store.close(move store)
     ServerMetrics.close(move m)
 }

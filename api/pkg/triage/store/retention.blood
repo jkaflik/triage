@@ -1,0 +1,195 @@
+namespace triage.store
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct RetentionPolicy {
+    pub audit_log_max_age_ms: i64 = 2_592_000_000,
+    pub audit_log_max_rows: u64 = 50_000u64,
+    pub idempotency_max_age_ms: i64 = 604_800_000,
+    pub idempotency_lease_max_age_ms: i64 = 3_600_000,
+    pub ai_artifact_stale_running_ms: i64 = 3_600_000,
+    pub ai_artifact_max_age_ms: i64 = 2_592_000_000,
+    pub effect_ledger_max_age_ms: i64 = 604_800_000,
+    pub max_deletes_per_table: u64 = 2_000u64,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct RetentionPruneStats {
+    pub audit_log_deleted: u64 = 0u64,
+    pub idempotency_keys_deleted: u64 = 0u64,
+    pub ai_artifacts_deleted: u64 = 0u64,
+    pub effect_ledger_deleted: u64 = 0u64,
+}
+
+pub fn RetentionPruneStats.total_deleted(s: RetentionPruneStats) -> u64 {
+    s.audit_log_deleted + s.idempotency_keys_deleted + s.ai_artifacts_deleted + s.effect_ledger_deleted
+}
+
+priv fn prune_audit_log(
+    mut tx: bsqlite.Database,
+    policy: RetentionPolicy,
+    now_ms: i64,
+    budget: i64,
+) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let deleted: i64 = 0
+    if policy.audit_log_max_age_ms > 0 {
+        deleted = tx.exec_params(
+            "DELETE FROM audit_log WHERE rowid IN (
+                SELECT rowid FROM audit_log
+                WHERE created_at_ms < ?
+                ORDER BY created_at_ms ASC, id ASC LIMIT ?
+            )",
+            [val_i64(now_ms.saturating_sub(policy.audit_log_max_age_ms)), val_i64(budget)],
+        )?
+    }
+
+    if policy.audit_log_max_rows > 0u64 && deleted < budget {
+        let rows = tx.query_params("SELECT COUNT(*) FROM audit_log", [])?
+        let .Some(count) = col_i64(rows, 0u64, 0u64) else {
+            fail bsqlite.Error.Mismatch
+        }
+        if count.to_u64() > policy.audit_log_max_rows {
+            let excess = count - policy.audit_log_max_rows.to_i64()
+            let remaining = std.num.min(excess, budget - deleted)
+            deleted += tx.exec_params(
+                "DELETE FROM audit_log WHERE rowid IN (
+                    SELECT rowid FROM audit_log
+                    ORDER BY created_at_ms ASC, id ASC LIMIT ?
+                )",
+                [val_i64(remaining)],
+            )?
+        }
+    }
+    deleted
+}
+
+priv fn prune_ai_artifacts(
+    mut tx: bsqlite.Database,
+    policy: RetentionPolicy,
+    now_ms: i64,
+    budget: i64,
+) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let stale_running: i64 = if policy.ai_artifact_stale_running_ms > 0 {
+        tx.exec_params(
+            "DELETE FROM ai_artifacts WHERE rowid IN (
+                SELECT rowid FROM ai_artifacts
+                WHERE status = 'running' AND content_markdown = '' AND updated_at_ms < ?
+                ORDER BY updated_at_ms ASC, id ASC LIMIT ?
+            )",
+            [val_i64(now_ms.saturating_sub(policy.ai_artifact_stale_running_ms)), val_i64(budget)],
+        )?
+    } else {
+        0
+    }
+    if stale_running == budget {
+        return stale_running
+    }
+
+    // Keep the latest ready artifact even if a newer attempt did not finish.
+    let old_terminal: i64 = if policy.ai_artifact_max_age_ms > 0 {
+        tx.exec_params(
+            "DELETE FROM ai_artifacts WHERE rowid IN (
+                SELECT rowid FROM ai_artifacts
+                WHERE updated_at_ms < ?
+                    AND incident_id IN (SELECT id FROM incidents WHERE status IN ('resolved', 'false_alarm'))
+                    AND rowid NOT IN (
+                        SELECT artifact_rowid FROM (
+                            SELECT rowid AS artifact_rowid, ROW_NUMBER() OVER (
+                                PARTITION BY incident_id, kind
+                                ORDER BY updated_at_ms DESC, created_at_ms DESC, id DESC
+                            ) AS ready_rank
+                            FROM ai_artifacts WHERE status = 'ready'
+                        ) AS ranked_ready
+                        WHERE ready_rank = 1
+                    )
+                ORDER BY updated_at_ms ASC, id ASC LIMIT ?
+            )",
+            [val_i64(now_ms.saturating_sub(policy.ai_artifact_max_age_ms)), val_i64(budget - stale_running)],
+        )?
+    } else {
+        0
+    }
+    stale_running + old_terminal
+}
+
+/// Prune within the caller's transaction using only the supplied time. The
+/// primary-key tie-breaks keep each bounded batch identical on all replicas.
+pub fn prune_replicated_state_tx(
+    mut tx: bsqlite.Database,
+    policy: RetentionPolicy,
+    now_ms: i64,
+) -> RetentionPruneStats needs { std.sys.Fs } fails { bsqlite.Error } {
+    if now_ms <= 0 || policy.max_deletes_per_table == 0u64 {
+        return RetentionPruneStats {}
+    }
+
+    // SQLite interprets a negative LIMIT as unlimited.
+    let budget = std.num.min(policy.max_deletes_per_table, std.i64.MAX.to_u64()).to_i64()
+    let audit_log_deleted = prune_audit_log(mut tx, policy, now_ms, budget)?
+    let idempotency_keys_deleted: i64 = if policy.idempotency_max_age_ms > 0 && policy.idempotency_lease_max_age_ms > 0 {
+        tx.exec_params(
+            "DELETE FROM idempotency_keys WHERE rowid IN (
+                SELECT rowid FROM idempotency_keys
+                WHERE (status_code != 0 AND created_at_ms < ?) OR (status_code = 0 AND created_at_ms < ?)
+                ORDER BY created_at_ms ASC, actor ASC, operation_id ASC, key ASC LIMIT ?
+            )",
+            [
+                val_i64(now_ms.saturating_sub(policy.idempotency_max_age_ms)),
+                val_i64(now_ms.saturating_sub(policy.idempotency_lease_max_age_ms)),
+                val_i64(budget),
+            ],
+        )?
+    } else if policy.idempotency_max_age_ms > 0 {
+        tx.exec_params(
+            "DELETE FROM idempotency_keys WHERE rowid IN (
+                SELECT rowid FROM idempotency_keys
+                WHERE status_code != 0 AND created_at_ms < ?
+                ORDER BY created_at_ms ASC, actor ASC, operation_id ASC, key ASC LIMIT ?
+            )",
+            [val_i64(now_ms.saturating_sub(policy.idempotency_max_age_ms)), val_i64(budget)],
+        )?
+    } else if policy.idempotency_lease_max_age_ms > 0 {
+        tx.exec_params(
+            "DELETE FROM idempotency_keys WHERE rowid IN (
+                SELECT rowid FROM idempotency_keys
+                WHERE status_code = 0 AND created_at_ms < ?
+                ORDER BY created_at_ms ASC, actor ASC, operation_id ASC, key ASC LIMIT ?
+            )",
+            [val_i64(now_ms.saturating_sub(policy.idempotency_lease_max_age_ms)), val_i64(budget)],
+        )?
+    } else {
+        0
+    }
+    let ai_artifacts_deleted = prune_ai_artifacts(mut tx, policy, now_ms, budget)?
+    let effect_ledger_deleted: i64 = if policy.effect_ledger_max_age_ms > 0 {
+        tx.exec_params(
+            "DELETE FROM effect_ledger WHERE rowid IN (
+                SELECT rowid FROM effect_ledger
+                WHERE canonical = 1 AND state != 'in_flight' AND updated_at_ms < ?
+                ORDER BY updated_at_ms ASC, idempotency_key ASC LIMIT ?
+            )",
+            [val_i64(now_ms.saturating_sub(policy.effect_ledger_max_age_ms)), val_i64(budget)],
+        )?
+    } else {
+        0
+    }
+    RetentionPruneStats {
+        audit_log_deleted: audit_log_deleted.to_u64(),
+        idempotency_keys_deleted: idempotency_keys_deleted.to_u64(),
+        ai_artifacts_deleted: ai_artifacts_deleted.to_u64(),
+        effect_ledger_deleted: effect_ledger_deleted.to_u64(),
+    }
+}
+
+pub fn Store.prune_replicated_state(
+    mut store: Store,
+    policy: RetentionPolicy,
+    now_ms: i64,
+) -> RetentionPruneStats needs { std.sys.Fs } fails { Error } {
+    try {
+        store.db.transaction_immediate { mut tx =>
+            prune_replicated_state_tx(mut tx, policy, now_ms)?
+        }?
+    } catch {
+        e => fail Error.Db(bsqlite.error_text(e)),
+    }
+}
