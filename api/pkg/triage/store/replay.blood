@@ -1,0 +1,303 @@
+namespace triage.store
+
+/// Hard upper bound on events returned per `Store.replay_events` call.
+pub const REPLAY_MAX_EVENTS_HARD_CAP: u64 = 10_000u64
+
+/// Hard upper bound on cumulative UTF-8 byte length across returned event string fields
+/// (`id`, `incident_id`, `event_type`, `actor`, `message`, `payload_json`) per replay call.
+pub const REPLAY_MAX_TOTAL_BYTES: u64 = 8u64 * 1024u64 * 1024u64
+
+/// Recorded sent/failed outcomes for one production incident. Includes failures
+/// before dispatch, such as a contact with no device. No receipt is implied.
+@derive(Eq, Show, std.Json)
+pub struct ReplayDeliveryCount {
+    pub alert_id: str,
+    pub attempts: u64 = 0u64,
+    pub first_at_ms: Option<i64> = .None,
+}
+
+/// Consistent single-snapshot result of a history replay query.
+@derive(Eq, Show)
+pub struct ReplaySnapshot {
+    pub events: Vec<triage.core.IncidentEvent> = [],
+    pub truncated: bool = false,
+    pub delivery_counts: Option<Vec<ReplayDeliveryCount>> = .None,
+}
+
+priv const REPLAY_META_SQL: str = "SELECT
+    created_at_ms,
+    commit_seq,
+    octet_length(id) + octet_length(incident_id) + octet_length(event_type)
+      + octet_length(actor) + octet_length(message) + octet_length(payload_json)
+FROM incident_replay_events_v
+WHERE incident_created_at_ms BETWEEN ? AND ?
+  AND created_at_ms BETWEEN ? AND ?
+ORDER BY created_at_ms ASC, commit_seq ASC
+LIMIT ?"
+
+priv const REPLAY_FETCH_SQL: str = "SELECT
+    id, incident_id, event_type, actor, message, payload_json, created_at_ms
+FROM incident_replay_events_v
+WHERE incident_created_at_ms BETWEEN ? AND ?
+  AND created_at_ms BETWEEN ? AND ?
+  AND (created_at_ms < ? OR (created_at_ms = ? AND commit_seq <= ?))
+ORDER BY created_at_ms ASC, commit_seq ASC
+LIMIT ?"
+
+priv const REPLAY_DELIVERY_COUNTS_SQL: str = "WITH cohort AS (
+    SELECT DISTINCT incident_id, incident_created_at_ms
+    FROM (
+        SELECT incident_id, incident_created_at_ms
+        FROM incident_replay_events_v
+        WHERE incident_created_at_ms BETWEEN ? AND ?
+          AND created_at_ms BETWEEN ? AND ?
+          AND (created_at_ms < ? OR (created_at_ms = ? AND commit_seq <= ?))
+        ORDER BY created_at_ms ASC, commit_seq ASC
+        LIMIT ?
+    )
+)
+SELECT
+    c.incident_id,
+    COUNT(da.id),
+    MIN(da.created_at_ms)
+FROM cohort c
+LEFT JOIN delivery_attempts da
+    ON da.incident_id = c.incident_id
+   AND da.is_cancel = 0
+   AND da.status IN ('sent', 'failed')
+   AND da.created_at_ms >= c.incident_created_at_ms
+   AND da.created_at_ms <= ?
+GROUP BY c.incident_id
+ORDER BY c.incident_id ASC"
+
+/// Deterministically replays committed, replay-eligible incident events for non-test,
+/// non-dry-run incidents whose creation timestamp lies within `[from_ms, until_ms]` (inclusive).
+///
+/// Only events in that interval are returned, ordered strictly by
+/// `(created_at_ms ASC, commit_seq ASC)` so same-millisecond commits retain commit order.
+/// Returns `(events, truncated)`. Both result row count and cumulative UTF-8 payload bytes
+/// are bounded; when a limit or byte cap is reached, replay stops strictly before the
+/// overflowing event so no event is ever silently skipped.
+pub fn Store.replay_events(
+    mut store: Store,
+    from_ms: i64,
+    until_ms: i64,
+    max_events: u64,
+) -> (Vec<triage.core.IncidentEvent>, bool) needs { std.sys.Fs } fails { Error } {
+    let snap = replay_snapshot_with_budget(
+        mut store,
+        from_ms,
+        until_ms,
+        max_events,
+        REPLAY_MAX_TOTAL_BYTES,
+        false,
+    )?
+    (snap.events, snap.truncated)
+}
+
+/// Same bounded, single-snapshot history replay as `Store.replay_events`, optionally
+/// reading privacy-safe production delivery attempt counts (`sent` / `failed`, non-cancel,
+/// non-test, non-dry-run, created between the incident's `created_at_ms` and `until_ms`
+/// inclusive) in the exact same SQLite read transaction.
+///
+/// When `include_delivery_counts` is `false` or the event prefix is truncated,
+/// `delivery_counts` is `.None`.
+pub fn Store.replay_events_snapshot(
+    mut store: Store,
+    from_ms: i64,
+    until_ms: i64,
+    max_events: u64,
+    include_delivery_counts: bool,
+) -> ReplaySnapshot needs { std.sys.Fs } fails { Error } {
+    replay_snapshot_with_budget(
+        mut store,
+        from_ms,
+        until_ms,
+        max_events,
+        REPLAY_MAX_TOTAL_BYTES,
+        include_delivery_counts,
+    )?
+}
+
+priv fn replay_events_with_budget(
+    mut store: Store,
+    from_ms: i64,
+    until_ms: i64,
+    max_events: u64,
+    max_bytes: u64,
+) -> (Vec<triage.core.IncidentEvent>, bool) needs { std.sys.Fs } fails { Error } {
+    let snap = replay_snapshot_with_budget(mut store, from_ms, until_ms, max_events, max_bytes, false)?
+    (snap.events, snap.truncated)
+}
+
+priv fn replay_snapshot_with_budget(
+    mut store: Store,
+    from_ms: i64,
+    until_ms: i64,
+    max_events: u64,
+    max_bytes: u64,
+    include_delivery_counts: bool,
+) -> ReplaySnapshot needs { std.sys.Fs } fails { Error } {
+    if from_ms > until_ms {
+        return ReplaySnapshot {
+            events: [],
+            truncated: false,
+            delivery_counts: if include_delivery_counts { .Some([]) } else { .None },
+        }
+    }
+    let effective_limit = if max_events > REPLAY_MAX_EVENTS_HARD_CAP {
+        REPLAY_MAX_EVENTS_HARD_CAP
+    } else {
+        max_events
+    }
+    let fetch_limit = effective_limit + 1u64
+
+    let (meta, maybe_rows, maybe_delivery_rows, truncated): (
+        bsqlite.RowSet,
+        Option<bsqlite.RowSet>,
+        Option<bsqlite.RowSet>,
+        bool,
+    ) = try {
+        store.db.transaction { mut tx =>
+            let meta_rows = tx.query_params(
+                REPLAY_META_SQL,
+                [
+                    val_i64(from_ms),
+                    val_i64(until_ms),
+                    val_i64(from_ms),
+                    val_i64(until_ms),
+                    val_i64(fetch_limit.to_i64()),
+                ],
+            )?
+            let accepted: u64 = 0u64
+            let total_bytes: u64 = 0u64
+            let is_truncated = false
+            let last_ts: i64 = 0
+            let last_seq: i64 = 0
+
+            for i in 0..meta_rows.len() {
+                if accepted >= effective_limit {
+                    is_truncated = true
+                    break
+                }
+                let row_bytes_i64 = col_i64(meta_rows, i, 2u64) ?? -1
+                if row_bytes_i64 < 0 {
+                    // Defer structured decode error to outer block after tx completes.
+                    return (meta_rows, Option.None, Option.None, false)
+                }
+                let row_bytes = row_bytes_i64.to_u64()
+                if row_bytes > max_bytes - total_bytes {
+                    is_truncated = true
+                    break
+                }
+                let .Some(ts_val) = col_i64(meta_rows, i, 0u64) else {
+                    return (meta_rows, Option.None, Option.None, false)
+                }
+                let .Some(seq_val) = col_i64(meta_rows, i, 1u64) else {
+                    return (meta_rows, Option.None, Option.None, false)
+                }
+                last_ts = ts_val
+                last_seq = seq_val
+                total_bytes += row_bytes
+                accepted += 1u64
+            }
+
+            if accepted == 0u64 {
+                return (meta_rows, Option.None, Option.None, is_truncated)
+            }
+
+            let fetched = tx.query_params(
+                REPLAY_FETCH_SQL,
+                [
+                    val_i64(from_ms),
+                    val_i64(until_ms),
+                    val_i64(from_ms),
+                    val_i64(until_ms),
+                    val_i64(last_ts),
+                    val_i64(last_ts),
+                    val_i64(last_seq),
+                    val_i64(accepted.to_i64()),
+                ],
+            )?
+            let deliveries: Option<bsqlite.RowSet> = if include_delivery_counts && !is_truncated {
+                .Some(tx.query_params(
+                    REPLAY_DELIVERY_COUNTS_SQL,
+                    [
+                        val_i64(from_ms),
+                        val_i64(until_ms),
+                        val_i64(from_ms),
+                        val_i64(until_ms),
+                        val_i64(last_ts),
+                        val_i64(last_ts),
+                        val_i64(last_seq),
+                        val_i64(accepted.to_i64()),
+                        val_i64(until_ms),
+                    ],
+                )?)
+            } else {
+                .None
+            }
+            (meta_rows, Option.Some(fetched), deliveries, is_truncated)
+        }?
+    } catch {
+        e => fail Error.Db(bsqlite.error_text(e)),
+    }
+
+    // Validate meta columns if early-exited above with invalid types.
+    for i in 0..meta.len() {
+        let _ = col_i64_req(meta, i, 0u64)?
+        let _ = col_i64_req(meta, i, 1u64)?
+        let b = col_i64_req(meta, i, 2u64)?
+        if b < 0 {
+            fail Error.Decode("negative replay event byte size at row ${i}")
+        }
+    }
+
+    let out: Vec<triage.core.IncidentEvent> = []
+    if maybe_rows is .Some(rows) {
+        for i in 0..rows.len() {
+            out.push(triage.core.IncidentEvent {
+                id: col_str(rows, i, 0u64)?,
+                incident_id: col_str(rows, i, 1u64)?,
+                event_type: col_str(rows, i, 2u64)?,
+                actor: col_str(rows, i, 3u64)?,
+                message: col_str(rows, i, 4u64)?,
+                payload_json: col_str(rows, i, 5u64)?,
+                created_at_ms: col_i64_req(rows, i, 6u64)?,
+            })
+        }
+    }
+
+    let delivery_counts: Option<Vec<ReplayDeliveryCount>> = if !include_delivery_counts || truncated {
+        .None
+    } else if maybe_delivery_rows is .Some(drows) {
+        let counts: Vec<ReplayDeliveryCount> = []
+        for i in 0..drows.len() {
+            let alert_id = col_str(drows, i, 0u64)?
+            let attempts_i64 = col_i64_req(drows, i, 1u64)?
+            if attempts_i64 < 0 {
+                fail Error.Decode("negative replay delivery count at row ${i}")
+            }
+            let attempts = attempts_i64.to_u64()
+            let first_at_ms: Option<i64> = if attempts == 0u64 {
+                .None
+            } else {
+                .Some(col_i64_req(drows, i, 2u64)?)
+            }
+            counts.push(ReplayDeliveryCount {
+                alert_id,
+                attempts,
+                first_at_ms,
+            })
+        }
+        .Some(counts)
+    } else {
+        .Some([])
+    }
+
+    ReplaySnapshot {
+        events: out,
+        truncated,
+        delivery_counts,
+    }
+}

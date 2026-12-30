@@ -1,0 +1,423 @@
+namespace triage.server
+
+/// Half-open validity intervals, supplied with the request, never attached
+/// to production incidents. The same pod name can move to another node.
+@derive(Eq, Show, std.Json)
+struct Placement {
+    source_id: str,
+    cluster: str,
+    r#namespace: str,
+    kind: str,
+    name: str,
+    node: str,
+    from_ms: i64,
+    until_ms: i64,
+}
+
+/// Names the cluster behind one Prometheus that adds no cluster label.
+@derive(Eq, Show, std.Json)
+struct SingleCluster {
+    source_id: str,
+    cluster: str,
+    prometheus: str,
+}
+
+@derive(Eq, Show, std.Json)
+struct ReplayRequest {
+    scenario: str = "history",
+    from_ms: Option<i64> = .None,
+    until_ms: Option<i64> = .None,
+    include_delivery_counts: bool = false,
+    topology: Vec<Placement> = [],
+    overrides: Vec<triage.core.ReplayOverride> = [],
+    policy: triage.core.ReplayPolicy = triage.core.ReplayPolicy {},
+    single_cluster: Option<SingleCluster> = .None,
+    correlate_pending: bool = false,
+}
+
+@derive(Eq, Show, std.Json)
+struct ReplayHistoryResponse {
+    @std.Json(flatten)
+    report: triage.core.ReplayReport,
+    delivery_counts: Option<Vec<triage.store.ReplayDeliveryCount>> = .None,
+}
+
+pub fn replay_schema() -> str {
+    "{
+        \"type\":\"object\",
+        \"properties\":{
+            \"scenario\":{\"type\":\"string\",\"enum\":[\"history\",\"node_loss\",\"missing_topology\",\"independent_critical\",\"impact_change\"]},
+            \"from_ms\":{\"type\":\"integer\",\"minimum\":0},
+            \"until_ms\":{\"type\":\"integer\",\"minimum\":0},
+            \"include_delivery_counts\":{\"type\":\"boolean\",\"default\":false,\"description\":\"Live history only. Count recorded sent and failed outcomes, including failures before dispatch. Null counts for incomplete history.\"},
+            \"single_cluster\":{\"type\":\"object\",\"description\":\"History only. Names the cluster of Alertmanager alerts that have no cluster label. Both source_id and the prometheus label must match exactly. An existing cluster label is never replaced.\",
+                \"required\":[\"source_id\",\"cluster\",\"prometheus\"],\"properties\":{
+                    \"source_id\":{\"type\":\"string\",\"minLength\":1},\"cluster\":{\"type\":\"string\",\"minLength\":1},\"prometheus\":{\"type\":\"string\",\"minLength\":1}}},
+            \"correlate_pending\":{\"type\":\"boolean\",\"default\":false,\"description\":\"History only. Also group a repeat of the same active firing (fingerprint and start time), and symptoms with verified placement whose first page is still pending when their node failure arrives. Critical alerts are never grouped this way.\"},
+            \"overrides\":{\"type\":\"array\",\"maxItems\":256,\"items\":{\"type\":\"object\",
+                \"required\":[\"alert_id\",\"group_id\"],\"properties\":{\"alert_id\":{\"type\":\"string\"},\"group_id\":{\"type\":\"string\"}}}},
+            \"policy\":{\"type\":\"object\",\"properties\":{
+                \"mode\":{\"type\":\"string\",\"enum\":[\"Conservative\",\"Balanced\",\"Aggressive\"]},
+                \"warning_ms\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":300000},
+                \"high_ms\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":300000},
+                \"window_ms\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":604800000},
+                \"persistence_ms\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":86400000},
+                \"impact_threshold\":{\"type\":\"integer\",\"minimum\":0}
+            }},
+            \"topology\":{\"type\":\"array\",\"maxItems\":4096,\"items\":{\"type\":\"object\",
+                \"required\":[\"source_id\",\"cluster\",\"namespace\",\"kind\",\"name\",\"node\",\"from_ms\",\"until_ms\"],
+                \"properties\":{
+                    \"source_id\":{\"type\":\"string\"},\"cluster\":{\"type\":\"string\"},
+                    \"namespace\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"},\"node\":{\"type\":\"string\"},
+                    \"kind\":{\"type\":\"string\",\"enum\":[\"pod\",\"daemonset\",\"deployment\",\"statefulset\"]},
+                    \"from_ms\":{\"type\":\"integer\"},\"until_ms\":{\"type\":\"integer\"}
+                }
+            }}
+        }
+    }"
+}
+
+priv fn valid_replay_request(req: ReplayRequest) -> bool {
+    let p = req.policy
+    if p.warning_ms < 0 || p.warning_ms > 300_000 || p.high_ms < 0 || p.high_ms > 300_000
+        || p.window_ms < 1 || p.window_ms > 604_800_000 || p.persistence_ms < 1 || p.persistence_ms > 86_400_000
+        || req.topology.len() > 4096 || req.overrides.len() > 256 {
+        return false
+    }
+    if req.single_cluster is .Some(only) {
+        if only.source_id.trim().is_empty() || only.cluster.trim().is_empty() || only.prometheus.trim().is_empty() {
+            return false
+        }
+    }
+    for edge in req.topology {
+        if edge.from_ms < 0 || edge.from_ms >= edge.until_ms || edge.until_ms > 253_402_300_799_999
+            || edge.until_ms - edge.from_ms > 604_800_000 || edge.cluster.trim().is_empty() || edge.source_id.trim().is_empty()
+            || edge.r#namespace.trim().is_empty() || edge.node.trim().is_empty() || edge.name.trim().is_empty()
+            || (edge.kind != "pod" && edge.kind != "daemonset" && edge.kind != "deployment" && edge.kind != "statefulset") {
+            return false
+        }
+    }
+    true
+}
+
+priv fn kube_resource(name: str) -> str {
+    match name {
+        "KubeletInstanceUnreachable" | "KubeNodeUnreachable" | "KubeNodeNotReady" => "node",
+        "KubePodNotReady" => "pod",
+        "KubeDaemonSetRolloutStuck" | "KubeDaemonSetMisScheduled" => "daemonset",
+        "KubeDeploymentReplicasMismatch" => "deployment",
+        "KubeStatefulSetReplicasMismatch" => "statefulset",
+        _ => "",
+    }
+}
+
+priv fn placement_at(edges: Vec<Placement>, sig: triage.core.Signal, kind: str, at_ms: i64) -> str {
+    let cluster = sig.attributes.lookup("cluster") ?? ""
+    let ns = sig.attributes.lookup("namespace") ?? ""
+    let name = sig.attributes.lookup(kind) ?? ""
+    if cluster.trim().is_empty() || ns.trim().is_empty() || name.trim().is_empty() { return "" }
+    let node = sig.attributes.lookup("node") ?? ""
+    for edge in edges {
+        if at_ms < edge.from_ms || at_ms >= edge.until_ms || edge.source_id != sig.source_id
+            || edge.cluster != cluster || edge.kind != kind || edge.r#namespace != ns || edge.name != name {
+            continue
+        }
+        // Conflicting evidence must abstain, independent of edge order.
+        if !node.is_empty() && node != edge.node { return "" }
+        node = edge.node.clone()
+    }
+    node
+}
+
+/// How long topology keeps the workload on this node without a gap or a
+/// conflict. Zero if no placement covers at_ms. Expects edges by from_ms.
+priv fn placed_until(ordered: Vec<Placement>, sig: triage.core.Signal, kind: str, node: str, at_ms: i64) -> i64 {
+    if node.is_empty() { return 0 }
+    let cluster = sig.attributes.lookup("cluster") ?? ""
+    let ns = sig.attributes.lookup("namespace") ?? ""
+    let name = sig.attributes.lookup(kind) ?? ""
+    let end = at_ms
+    for edge in ordered {
+        if edge.from_ms > end { break }
+        if edge.until_ms <= at_ms || edge.source_id != sig.source_id || edge.cluster != cluster
+            || edge.kind != kind || edge.r#namespace != ns || edge.name != name {
+            continue
+        }
+        if edge.node != node {
+            end = edge.from_ms
+            break
+        }
+        end = std.num.max(end, edge.until_ms)
+    }
+    if end > at_ms { end } else { 0 }
+}
+
+/// Identifies one firing across incidents. Without a real fingerprint the
+/// adapter falls back to shared names, which must not link anything.
+priv fn alert_lifetime(sig: triage.core.Signal) -> str {
+    let fingerprint = sig.attributes.lookup("fingerprint") ?? ""
+    let starts_at = sig.attributes.lookup("alertmanager_starts_at") ?? ""
+    if sig.source_type != "alertmanager" || fingerprint.len() != 16 || starts_at.trim().is_empty()
+        || starts_at.starts_with("0001-01-01") {
+        return ""
+    }
+    for i in 0u64..fingerprint.len() {
+        let c = fingerprint.byte(i)
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return "" }
+    }
+    "${fingerprint}@${starts_at}"
+}
+
+/// Pass ordered placements only to opt in to correlate_pending.
+priv fn replay_observation(
+    ev: triage.core.IncidentEvent, edges: Vec<Placement>,
+    single_cluster: Option<SingleCluster>, ordered: Option<Vec<Placement>>,
+) -> Option<triage.core.Observation> {
+    let fact = triage.core.Observation { id: ev.incident_id.clone(), at_ms: ev.created_at_ms }
+    match ev.event_type {
+        "incident_acked" => return .Some(triage.core.Observation { kind: .Ack, ..fact }),
+        "incident_resolved" | "incident_false_alarm" | "auto_suppressed" | "signal_clear_quiet" | "signal_clear_resolved" => {
+            return .Some(triage.core.Observation { kind: .Clear, ..fact })
+        },
+        "signal_suppress_late" => return .None,
+        _ => {},
+    }
+    let sig = try { std.json.decode<triage.core.Signal>(ev.payload_json)? } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    if sig.is_test { return .None }
+    if single_cluster is .Some(only) {
+        if sig.source_type == "alertmanager" && !sig.attributes.contains("cluster")
+            && sig.source_id == only.source_id && sig.attributes.lookup("prometheus") == .Some(only.prometheus.clone()) {
+            sig.attributes.insert("cluster", only.cluster.clone())
+        }
+    }
+    let kind = if sig.source_type == "alertmanager" {
+        kube_resource(sig.attributes.lookup("alertname") ?? sig.title.clone())
+    } else { "" }
+    let cluster = sig.attributes.lookup("cluster") ?? ""
+    let ns = sig.attributes.lookup("namespace") ?? ""
+    let name = sig.attributes.lookup(kind) ?? ""
+    let resource = if kind == "node" && !name.is_empty() { "node/${name}" }
+        else if !kind.is_empty() && !name.is_empty() { "${ns}/${kind}/${name}" }
+        else { sig.source_type.clone() }
+    let role: triage.core.CausalRole = if kind == "node" { .Cause }
+        else if !kind.is_empty() { .Effect } else { .Independent }
+    let node = match role {
+        .Cause => name.clone(),
+        .Effect => placement_at(edges, sig, kind, ev.created_at_ms),
+        .Independent => "",
+    }
+    let lifetime = ""
+    let node_until_ms: i64 = 0
+    if ordered is .Some(by_start) {
+        lifetime = alert_lifetime(sig)
+        if role == .Effect { node_until_ms = placed_until(by_start, sig, kind, node, ev.created_at_ms) }
+    }
+    .Some(triage.core.Observation {
+        kind: if ev.event_type == "incident_created" { .Open } else { .Update },
+        title: sig.title.clone(),
+        severity: sig.severity,
+        source_id: sig.source_id.clone(),
+        scope: cluster,
+        responder: sig.attributes.lookup("team") ?? sig.attributes.lookup("receiver") ?? "",
+        impact: sig.attributes.lookup("impact") ?? "",
+        resource, role, node, lifetime, node_until_ms,
+        ..fact
+    })
+}
+
+priv fn parse_replay(params: str, now_ms: i64) -> Result<ReplayRequest, OperationResult> {
+    let request = try { std.json.decode<ReplayRequest>(params)? } catch {
+        std.json.Bad { .. } => return .Err(err_result(400u16, "invalid_input", "Invalid replay parameters")),
+    }
+    if !valid_replay_request(request) {
+        return .Err(err_result(400u16, "invalid_input", "Invalid policy, topology interval or single_cluster"))
+    }
+    match request.scenario {
+        "node_loss" | "missing_topology" | "independent_critical" | "impact_change" => {
+            if !request.topology.is_empty() || request.from_ms.is_some() || request.until_ms.is_some() {
+                return .Err(err_result(400u16, "invalid_input", "Synthetic scenarios have a fixed clock and topology"))
+            }
+            if request.include_delivery_counts {
+                return .Err(err_result(400u16, "invalid_input", "Delivery counts are only available for live database history replays"))
+            }
+            if request.single_cluster.is_some() || request.correlate_pending {
+                return .Err(err_result(400u16, "invalid_input", "single_cluster and correlate_pending are only available for history"))
+            }
+            return .Ok(request)
+        },
+        "history" => {},
+        _ => return .Err(err_result(400u16, "invalid_input", "Unknown replay scenario")),
+    }
+    let until_ms = request.until_ms ?? now_ms
+    if until_ms < 0 || until_ms > 253_402_300_799_999 {
+        return .Err(err_result(400u16, "invalid_input", "Invalid replay cutoff"))
+    }
+    let from_ms = request.from_ms ?? std.num.max(0, until_ms - 86_400_000)
+    if from_ms < 0 || from_ms > until_ms || until_ms - from_ms > 604_800_000 {
+        return .Err(err_result(400u16, "invalid_input", "Choose an ordered window of up to seven days"))
+    }
+    .Ok(ReplayRequest { from_ms: .Some(from_ms), until_ms: .Some(until_ms), ..request })
+}
+
+priv fn project_history(
+    request: ReplayRequest,
+    events: Vec<triage.core.IncidentEvent>,
+    truncated: bool,
+    snapshot_counts: Option<Vec<triage.store.ReplayDeliveryCount>>,
+) -> OperationResult {
+    let from_ms = request.from_ms ?? 0
+    let until_ms = request.until_ms ?? 0
+    let facts: Vec<triage.core.Observation> = []
+    let incomplete = truncated
+    let previous = from_ms
+    let ordered: Option<Vec<Placement>> = .None
+    if request.correlate_pending {
+        let edges = request.topology.clone()
+        edges.sort_by { a, b =>
+            if a.from_ms < b.from_ms { .Less } else if a.from_ms > b.from_ms { .Greater } else { .Equal }
+        }
+        ordered = .Some(edges)
+    }
+    for event in events {
+        if event.created_at_ms < from_ms || event.created_at_ms > until_ms { continue }
+        if event.created_at_ms < previous {
+            return err_result(400u16, "invalid_input", "Event timestamps must be nondecreasing")
+        }
+        previous = event.created_at_ms
+        // The offline CLI can receive an unfiltered event export.
+        let tag = event.event_type
+        if tag.starts_with("signal_ignored") || tag == "signal_suppress_late" || tag == "signal_clear_partial"
+            || tag == "signal_clear_unmatched_event" { continue }
+        if !tag.starts_with("signal_") && tag != "incident_created" && tag != "incident_acked"
+            && tag != "auto_suppressed" && tag != "incident_resolved" && tag != "incident_false_alarm" { continue }
+        let .Some(fact) = replay_observation(event, request.topology, request.single_cluster, ordered) else {
+            incomplete = true
+            break
+        }
+        facts.push(fact)
+    }
+    // Never simulate past an event we couldn't read: it could be an ACK or CLEAR.
+    let cutoff = if !incomplete { until_ms }
+        else if facts.is_empty() { from_ms }
+        else { facts[facts.len() - 1].at_ms }
+    let result = triage.core.replay_correlated(
+        facts, "history", from_ms, cutoff, request.policy, request.overrides, request.correlate_pending,
+    )
+    result.truncated = incomplete
+    let delivery_counts: Option<Vec<triage.store.ReplayDeliveryCount>> = if !request.include_delivery_counts {
+        .None
+    } else if incomplete {
+        .None
+    } else if snapshot_counts is .Some(raw_counts) {
+        let by_id: Map<str, triage.store.ReplayDeliveryCount> = Map.new()
+        for item in raw_counts {
+            by_id.insert(item.alert_id.clone(), item.clone())
+        }
+        let aligned: Vec<triage.store.ReplayDeliveryCount> = []
+        for alert in result.alerts {
+            // The SQL left join already supplies explicit zeroes.
+            let .Some(entry) = by_id.lookup(alert.id) else {
+                return checked_report_with_counts(request, result, .None)
+            }
+            aligned.push(entry)
+        }
+        .Some(aligned)
+    } else {
+        .None
+    }
+    checked_report_with_counts(request, result, delivery_counts)
+}
+
+priv fn checked_report(request: ReplayRequest, result: triage.core.ReplayReport) -> OperationResult {
+    checked_report_with_counts(request, result, .None)
+}
+
+priv fn checked_report_with_counts(
+    request: ReplayRequest,
+    result: triage.core.ReplayReport,
+    delivery_counts: Option<Vec<triage.store.ReplayDeliveryCount>>,
+) -> OperationResult {
+    if result.overrides.len() != request.overrides.len() {
+        return err_result(400u16, "invalid_input", "Use one override per alert: split a grouped member or accept a current suggestion")
+    }
+    if request.include_delivery_counts {
+        return ok_json(200u16, ReplayHistoryResponse {
+            report: result.clone(),
+            delivery_counts: delivery_counts.clone(),
+        })
+    }
+    ok_json(200u16, result)
+}
+
+pub fn run_intelligence_replay(
+    mut store: triage.store.Store, params: str, now_ms: i64,
+) -> OperationResult needs { std.sys.Fs } fails { triage.store.Error } {
+    let request = match parse_replay(params, now_ms) {
+        .Ok(r) => r,
+        .Err(e) => return e,
+    }
+    if request.scenario != "history" {
+        return checked_report(request, triage.core.replay_scenario_with_overrides(request.scenario, request.policy, request.overrides))
+    }
+    let snap = store.replay_events_snapshot(
+        request.from_ms ?? 0,
+        request.until_ms ?? 0,
+        1024u64,
+        request.include_delivery_counts,
+    )?
+    project_history(request, snap.events, snap.truncated, snap.delivery_counts)
+}
+
+@derive(std.Json)
+struct OfflineEvents {
+    events: Vec<triage.core.IncidentEvent>,
+}
+
+priv fn offline_report_params(params: str) -> OperationResult {
+    let request = match parse_replay(params, -1) {
+        .Ok(r) => r,
+        .Err(e) => return e,
+    }
+    if request.include_delivery_counts {
+        return err_result(400u16, "invalid_input", "Delivery counts are only available for live database history replays")
+    }
+    if request.scenario != "history" {
+        return checked_report(request, triage.core.replay_scenario_with_overrides(request.scenario, request.policy, request.overrides))
+    }
+    let input = try { std.json.decode<OfflineEvents>(params)? } catch {
+        std.json.Bad { .. } => return err_result(400u16, "invalid_input", "Offline history requires events and until_ms"),
+    }
+    if input.events.len() > 10_000 {
+        return err_result(400u16, "invalid_input", "Use at most 10000 events")
+    }
+    project_history(request, input.events, false, .None)
+}
+
+priv fn offline_report(args: Vec<str>) -> OperationResult needs { std.sys.Stdio } {
+    if args.len() != 2 {
+        return err_result(400u16, "usage", "Use --replay node_loss|missing_topology|independent_critical|impact_change or --replay - < request.json")
+    }
+    let params = if args[1] == "-" {
+        try { std.sys.Stdio.read_all_bytes(8_388_608u64)?.to_str()? } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } =>
+                return err_result(400u16, "invalid_input", "Expected up to 8 MiB of UTF-8 JSON"),
+        }
+    } else {
+        std.json.encode(ReplayRequest { scenario: args[1].clone() })
+    }
+    offline_report_params(params)
+}
+
+pub fn replay_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
+    let result = offline_report(args)
+    if result.status != 200u16 {
+        std.sys.Stdio.eprintln(result.body_json)
+        return 2u8
+    }
+    try { std.sys.Stdio.write_out("${result.body_json}\n")? } catch {
+        std.sys.IoError { .. } => return 1u8,
+    }
+    0u8
+}

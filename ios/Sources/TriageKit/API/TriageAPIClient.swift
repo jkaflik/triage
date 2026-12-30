@@ -252,6 +252,25 @@ public struct TriageAPIClient: Sendable {
         }
     }
 
+    // MARK: Replay
+
+    /// Asks what intelligent triage would have made of past or made-up alerts. A `POST` that only reads: it
+    /// pages nobody and changes nothing, so it carries no `Idempotency-Key` and may be repeated freely.
+    ///
+    /// - Parameter period: Counts for ``ReplayScenario/history`` only.
+    public func replayIntelligence(
+        _ scenario: ReplayScenario, period: ReplayPeriod = .day, now: Date = .now
+    ) async throws -> IncidentReplay {
+        let window = scenario == .history ? period.window(until: now) : nil
+        var request = URLRequest(url: server.url(path: ["api", "ops", "intelligence_replay"]), timeoutInterval: timeout)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONEncoder().encode(
+            ReplayBody(scenario: scenario, fromMs: window?.from, untilMs: window?.until)
+        )
+        return try decode(await send(request, authenticated: true))
+    }
+
     // MARK: Incident AI
 
     public func fetchIncidentAiBrief(incidentID: String) async throws -> IncidentAiBriefView {
@@ -360,6 +379,16 @@ public struct TriageAPIClient: Sendable {
     private struct NoteBody: Encodable, Sendable {
         let note: String
         init(_ note: String) { self.note = note }
+    }
+    private struct ReplayBody: Encodable, Sendable {
+        let scenario: ReplayScenario
+        let fromMs: Int64?
+        let untilMs: Int64?
+        enum CodingKeys: String, CodingKey {
+            case scenario
+            case fromMs = "from_ms"
+            case untilMs = "until_ms"
+        }
     }
     private struct TestPushBody: Encodable, Sendable { let critical: Bool }
     private struct SilenceBody: Encodable, Sendable {

@@ -26,6 +26,7 @@ import { partitionIncidentAttributes } from "@/lib/incident-attributes";
 import { hasPromqlTrigger } from "@/lib/promql";
 import { refreshIncident, storeIncident, useCommand, useDirectory, useIncident, useOperations, useRules, useTimeline, useTroubleshootUrl } from "@/lib/queries";
 import { useCan, useIsAdmin } from "@/lib/session";
+import { drillPath } from "@/lib/simulator";
 import type { FalseAlarmResult, Incident, IncidentDetail } from "@/lib/types";
 import { useAck } from "./incidents";
 
@@ -618,7 +619,7 @@ function IncidentView({ detail }: { detail: IncidentDetail }) {
           </SideSection>
           {admin && incident.is_test && (
             <Button variant="outline" asChild>
-              <Link href={`/simulator/${incident.id}`}>
+              <Link href={drillPath(incident.id)}>
                 <PlayIcon data-icon="inline-start" />
                 {t("incident.openInSimulator")}
               </Link>

@@ -42,16 +42,37 @@ jobs:
           tar -xzf /tmp/blood.tar.gz -C "$HOME/.blood"
           echo "$HOME/.blood" >> "$GITHUB_PATH"
 
-      - name: Check, test, lint, and build
+      - name: Check, test, and build
         working-directory: api
         run: |
           blood --version
           blood pkg fetch
           blood check
           blood test
-          blood lint
           blood build triage.server.main -o /tmp/triage-server
           /tmp/triage-server --version
+
+      - name: Replay, topology and offline shadow checks
+        env:
+          TRIAGE_REPLAY_BIN: /tmp/triage-server
+        run: |
+          python3 -B -m unittest tools.intelligence.test_integration tools.intelligence.test_shadow tools.intelligence.test_prom_shadow
+          python3 -B -m unittest discover -s tools/intelligence/topology/tests
+          python3 -B -m unittest discover -s tools/intelligence/bench/tests
+
+      - name: Lint Blood
+        working-directory: api
+        run: blood lint
+
+  shadow-observer:
+    name: Shadow observer image
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and verify the offline entrypoint
+        run: |
+          docker build -f deploy/Dockerfile.shadow-observer -t triage-shadow:ci .
+          docker run --rm --read-only --network=none --cap-drop=ALL triage-shadow:ci --help
 
   sidecars:
     name: Go sidecars (apns-relay & watchdog)
@@ -143,6 +164,11 @@ jobs:
           helm lint deploy/chart/triage
           helm template triage deploy/chart/triage >/dev/null
           helm template triage deploy/chart/triage --set apnsRelay.enabled=true --set ingress.enabled=true --set serviceMonitor.enabled=true --set networkPolicy.enabled=true >/dev/null
+          helm template triage deploy/chart/triage \
+            --set shadowObserver.enabled=true,shadowObserver.cluster=example,shadowObserver.includeDeliveryCounts=true \
+            --set shadowObserver.image.repository=example.com/observer,shadowObserver.image.tag=sample \
+            --set shadowObserver.triage.url=https://triage.example.com,shadowObserver.prometheus.url=https://prometheus.example.com \
+            --set shadowObserver.triage.tokenSecret.name=observer,shadowObserver.triage.tokenSecret.key=token >/dev/null
           helm lint deploy/chart/triage-watchdog
           helm template watchdog deploy/chart/triage-watchdog >/dev/null
           helm template watchdog deploy/chart/triage-watchdog --set apnsRelay.enabled=true --set ingress.enabled=true --set serviceMonitor.enabled=true >/dev/null

@@ -242,6 +242,10 @@ const OPERATIONS_EN = {
     label: "Fast-forward drills",
     description: "Advance and run due escalations strictly for simulator test incidents (is_test=true).",
   },
+  intelligence_replay: {
+    label: "Replay intelligent triage",
+    description: "Simulate alert grouping and paging over history or a synthetic scenario. Read-only: nothing is sent or changed.",
+  },
 } as const satisfies Record<string, OperationCopy>;
 
 export type KnownOperationId = keyof typeof OPERATIONS_EN;
@@ -482,6 +486,10 @@ const OPERATIONS_PL: Record<KnownOperationId, OperationCopy> = {
   test_incidents_tick: {
     label: "Przewinięcie czasu ćwiczeń",
     description: "Przesuwa czas i wykonuje zaplanowane kroki wyłącznie dla incydentów testowych (is_test=true).",
+  },
+  intelligence_replay: {
+    label: "Odtworzenie inteligentnego triage'u",
+    description: "Symuluje grupowanie alertów i powiadomienia na danych historycznych lub syntetycznych. Tylko odczyt: niczego nie wysyła ani nie zmienia.",
   },
 };
 

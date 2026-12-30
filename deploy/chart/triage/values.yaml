@@ -24,6 +24,10 @@ cluster:
   # procedure in docs/ha-raft.md (Cluster Sizing & Membership Changes).
   # Must be odd and >= 3 unless allowUnsafeReplicas is true (testing only).
   replicas: 3
+  # Optional lower bound on StatefulSet ordinals updated by a staged rollout.
+  rollingUpdatePartition: 0
+  # Optional pre-start tasks such as verifying an offline SQLite backup.
+  initContainers: []
   # Safety guardrails: only set these to true for ephemeral testing.
   allowUnsafeReplicas: false
   allowEphemeralPersistence: false
@@ -146,3 +150,92 @@ securityContext:
   capabilities:
     drop:
       - ALL
+
+# Optional PromQL-only shadow observer (Stages 1-3).
+# Runs as a separate singleton Deployment with no Service, no Kubernetes API
+# access, no RBAC, and its own durable SQLite journal volume.
+shadowObserver:
+  enabled: false
+  # Must be explicitly set when enabled (repository plus tag or sha256 digest).
+  image:
+    repository: ""
+    tag: ""
+    digest: ""
+    pullPolicy: IfNotPresent
+  # Required Triage cluster label value passed via --cluster.
+  cluster: ""
+  # Triage signal source ID passed via --source-id.
+  sourceId: "default"
+  # Observation parameters passed directly to python3 -B -m tools.intelligence.shadow.
+  windowMinutes: 60
+  everySeconds: 300
+  stepSeconds: 60
+  # Empty queries the whole cluster; otherwise emits repeated --namespace flags.
+  namespaces: []
+  # Opt-in flag to pass --include-delivery-counts.
+  includeDeliveryCounts: false
+  correlatePending: false
+  triage:
+    # Required HTTPS base URL when enabled (e.g. https://triage.example.com).
+    url: ""
+    # Required existing Secret containing the Triage API bearer token.
+    tokenSecret:
+      name: ""
+      key: ""
+  prometheus:
+    # Required HTTPS base URL when enabled (e.g. https://prometheus.example.com).
+    url: ""
+    # Cluster label name in Prometheus metrics passed via --prom-cluster-label.
+    clusterLabel: "cluster"
+    # Opt in only for a dedicated Prometheus without cluster labels.
+    singleCluster: false
+    # Exact Alertmanager `prometheus` label for an explicit missing-cluster binding.
+    alertPrometheus: ""
+    # Opt in only on a trusted network, with no Prometheus credentials.
+    serviceHttp: false
+    # Limit discovery to pod placement and phase (two queries per chunk).
+    podsOnly: false
+    # Optional existing Secret containing the Prometheus bearer token.
+    # If either name or key is set, both must be set.
+    tokenSecret:
+      name: ""
+      key: ""
+  # Durable storage for the private 0600 shadow SQLite journal.
+  # When enabled, either set existingClaim or leave persistence.enabled=true.
+  persistence:
+    enabled: true
+    existingClaim: ""
+    accessMode: ReadWriteOnce
+    size: 1Gi
+    storageClassName: ""
+    subPath: ""
+    mountPath: /var/lib/triage-shadow
+  resources:
+    requests:
+      cpu: 25m
+      memory: 64Mi
+    limits:
+      memory: 512Mi
+  # Always constrained to kubernetes.io/os: linux.
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  podAnnotations: {}
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 10001
+    runAsGroup: 10001
+    fsGroup: 10001
+    # Keep existing 0600 shadow journal permissions intact across restarts.
+    fsGroupChangePolicy: OnRootMismatch
+    seccompProfile:
+      type: RuntimeDefault
+  securityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    runAsNonRoot: true
+    runAsUser: 10001
+    runAsGroup: 10001
+    capabilities:
+      drop:
+        - ALL

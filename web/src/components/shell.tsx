@@ -13,6 +13,7 @@ import {
   SendIcon,
   Settings2Icon,
   UsersIcon,
+  WaypointsIcon,
   type LucideIcon,
 } from "lucide-react";
 import { useEffect, useMemo, useState, type ReactNode } from "react";
@@ -27,6 +28,7 @@ import type { ConnectionState } from "@/lib/http";
 import { useI18n, type TranslationKey } from "@/lib/i18n";
 import { resolveActorProfile, useCappedIncidents, useIncidents, useLiveUpdates, useProfiles } from "@/lib/queries";
 import { ConnectionContext, useApi, useConnection, useIsAdmin, useSession } from "@/lib/session";
+import { DRILLS, REPLAY, SIMULATOR } from "@/lib/simulator";
 
 interface NavItem {
   href: string;
@@ -44,7 +46,6 @@ const NAV: NavGroup[] = [
   {
     items: [
       { href: "/incidents", labelKey: "nav.incidents", icon: ActivityIcon },
-      { href: "/simulator", labelKey: "nav.simulator", icon: FlaskConicalIcon, adminOnly: true },
     ],
   },
   {
@@ -61,6 +62,7 @@ const NAV: NavGroup[] = [
     items: [
       { href: "/sources", labelKey: "nav.sources", icon: PlugIcon, adminOnly: true },
       { href: "/destinations", labelKey: "nav.destinations", icon: SendIcon, adminOnly: true },
+      { href: SIMULATOR, labelKey: "nav.simulator", icon: FlaskConicalIcon },
       { href: "/audit", labelKey: "nav.audit", icon: ScrollTextIcon, adminOnly: true },
       { href: "/operations", labelKey: "nav.operations", icon: BlocksIcon, adminOnly: true },
       { href: "/settings", labelKey: "nav.settings", icon: Settings2Icon },
@@ -72,8 +74,7 @@ function useVisibleNav(): NavGroup[] {
   const admin = useIsAdmin();
   return useMemo(() => {
     if (admin) return NAV;
-    const items = NAV.flatMap((g) => g.items.filter((item) => !item.adminOnly));
-    return [{ items }];
+    return NAV.map((g) => ({ ...g, items: g.items.filter((item) => !item.adminOnly) })).filter((g) => g.items.length);
   }, [admin]);
 }
 
@@ -202,6 +203,7 @@ function Sidebar({ onNavigate }: { onNavigate?: () => void }) {
 
 function CommandMenu({ open, onOpenChange }: { open: boolean; onOpenChange: (open: boolean) => void }) {
   const [, navigate] = useLocation();
+  const admin = useIsAdmin();
   const incidents = useIncidents().data ?? [];
   const nav = useVisibleNav();
   const { locale, t } = useI18n();
@@ -224,6 +226,18 @@ function CommandMenu({ open, onOpenChange }: { open: boolean; onOpenChange: (ope
               </CommandItem>
             );
           })}
+        </CommandGroup>
+        <CommandGroup heading={t("simulator.title")}>
+          {admin && (
+            <CommandItem value={t("simulator.drills")} onSelect={() => go(DRILLS)}>
+              <FlaskConicalIcon />
+              {t("simulator.drills")}
+            </CommandItem>
+          )}
+          <CommandItem value={t("replay.title")} onSelect={() => go(REPLAY)}>
+            <WaypointsIcon />
+            {t("replay.title")}
+          </CommandItem>
         </CommandGroup>
         <CommandGroup heading={t("shell.paletteIncidents")}>
           {incidents.slice(0, 50).map((i) => (

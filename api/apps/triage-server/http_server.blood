@@ -3015,10 +3015,18 @@ priv fn ai_worker_route_operation_id(route_id: u32) -> Option<str> {
     }
 }
 
-priv fn ai_worker_route_payload(route_id: u32, p0: str, p1: str, body: str) -> str {
+priv fn ai_model_list_params(req: http.Request, id: str) -> str {
+    std.json.encode(AiProfileModelsInput { id: id.clone(), model_type: url_decode_basic(query_param_str(req, "model_type") ?? "chat") })
+}
+
+priv fn ai_worker_route_payload(route_id: u32, req: http.Request) -> str {
+    let p0 = req.param(0u64) ?? ""
+    let p1 = req.param(1u64) ?? "default"
+    let body = req_body_str(req)
     match route_id {
         R_AI_PROFILES_PAIR | R_AI_PROFILES_MCP_SETUP | R_AI_PROFILES_OAUTH_START => inject_field_json(body, "id", p0),
-        R_AI_PROFILES_TEST | R_AI_PROFILES_AGENTS | R_AI_PROFILES_MODELS => "{\"id\":${std.json.encode(p0)}}",
+        R_AI_PROFILES_TEST | R_AI_PROFILES_AGENTS => "{\"id\":${std.json.encode(p0)}}",
+        R_AI_PROFILES_MODELS => ai_model_list_params(req, p0),
         R_AI_CONFIG_DRAFT | R_AI_SIM_SCENARIO | R_INCIDENTS_AI_CORRELATE => body.clone(),
         R_INCIDENTS_AI_BRIEF_REFRESH
         | R_INCIDENTS_AI_ANALYZE_EVIDENCE
@@ -3194,12 +3202,7 @@ priv fn handle_ai_route_with_runtime(
     now_ms: i64,
 ) -> http.Outcome needs { http.SseHub, http.Client, RaftOutboundQueue, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     let op_id = ai_worker_route_operation_id(route_id) ?? ""
-    let payload = ai_worker_route_payload(
-        route_id,
-        req.param(0u64) ?? "",
-        req.param(1u64) ?? "default",
-        req_body_str(req),
-    )
+    let payload = ai_worker_route_payload(route_id, req)
     let idem_key = req.header("Idempotency-Key")
     let (cluster_ctx, can_write) = runtime.with { mut rt => (rt.cluster_context(), rt.can_accept_mutations()) }
     if cluster_ctx.enabled && (!cluster_ctx.is_leader || !can_write) {
@@ -4294,12 +4297,7 @@ priv fn handle_ai_route_via_bridge(
     now_ms: i64,
 ) -> http.Outcome needs { http.SseHub, http.Client, tls.Tls, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
     let op_id = ai_worker_route_operation_id(route_id) ?? ""
-    let payload = ai_worker_route_payload(
-        route_id,
-        req.param(0u64) ?? "",
-        req.param(1u64) ?? "default",
-        req_body_str(req),
-    )
+    let payload = ai_worker_route_payload(route_id, req)
     let .Some(outcome) = execute_ai_op_outcome_via_bridge(
         sink,
         op_id,
@@ -5204,7 +5202,7 @@ priv fn handle_cluster_worker_ai_request(
         .None => req.param(0u64) ?? "",
     }
     let payload = if route_op.is_some() {
-        ai_worker_route_payload(meta.route_id, req.param(0u64) ?? "", req.param(1u64) ?? "default", req_body_str(req))
+        ai_worker_route_payload(meta.route_id, req)
     } else {
         req_body_str(req)
     }
@@ -7394,7 +7392,7 @@ priv fn handle_protected_mcp_and_ops_http_routes(
             let all_ops = list_operations()
             let visible: Vec<OperationSpec> = []
             for op in all_ops {
-                if principal.has_scope(op.required_scope) {
+                if op.permits(principal) {
                     visible.push(op.clone())
                 }
             }
@@ -7642,7 +7640,7 @@ priv fn handle_protected_mcp_and_ops_http_routes(
             R_AI_PROFILES_OAUTH_DISCONNECT => ("ai_profiles_oauth_disconnect", "{\"id\":${std.json.encode(p0)}}"),
             R_AI_PROFILES_TEST => ("ai_profiles_test", "{\"id\":${std.json.encode(p0)}}"),
             R_AI_PROFILES_AGENTS => ("ai_profiles_agents_list", "{\"id\":${std.json.encode(p0)}}"),
-            R_AI_PROFILES_MODELS => ("ai_profiles_models_list", "{\"id\":${std.json.encode(p0)}}"),
+            R_AI_PROFILES_MODELS => ("ai_profiles_models_list", ai_model_list_params(req, p0)),
             R_AI_CONFIG_DRAFT => ("ai_config_draft", req_body_str(req)),
             R_AI_SIM_SCENARIO => ("simulator_ai_scenario_generate", req_body_str(req)),
             R_INCIDENTS_AI_CORRELATE => ("incidents_ai_correlate", req_body_str(req)),

@@ -13,6 +13,11 @@ pub struct OperationSpec {
     pub worker_only: bool = false,
 }
 
+pub fn OperationSpec.permits(spec: OperationSpec, principal: Principal) -> bool {
+    principal.has_scope(spec.required_scope)
+        || (spec.operation_id == "intelligence_replay" && !spec.is_command && principal.has_scope(.IntelligenceReplay))
+}
+
 @derive(Eq, Show, std.Json)
 pub struct OperationResult {
     pub status: u16,
@@ -281,6 +286,15 @@ pub struct SourceMonitorKeyInput {
 pub fn list_operations() -> Vec<OperationSpec> {
     [
         // Incidents
+        OperationSpec {
+            operation_id: "intelligence_replay",
+            description: "Simulate paging for history or a synthetic cascade. History can include recorded delivery outcomes. No notifications or model calls.",
+            http_method: "POST",
+            http_path: "/api/ops/intelligence_replay",
+            required_scope: .IncidentsRead,
+            is_command: false,
+            input_schema_json: replay_schema(),
+        },
         OperationSpec {
             operation_id: "incidents_list",
             description: "List incidents filtered by optional status and test flag.",
@@ -967,12 +981,12 @@ pub fn list_operations() -> Vec<OperationSpec> {
         },
         OperationSpec {
             operation_id: "ai_profiles_models_list",
-            description: "List available chat models exposed by the target OpenCode instance.",
+            description: "List available OpenCode models across providers by model_type (chat by default, or decision).",
             http_method: "GET",
             http_path: "/api/ai/profiles/:id/models",
             required_scope: .ConfigRead,
             is_command: false,
-            input_schema_json: "{\"type\":\"object\",\"required\":[\"id\"],\"properties\":{\"id\":{\"type\":\"string\"}}}",
+            input_schema_json: "{\"type\":\"object\",\"required\":[\"id\"],\"properties\":{\"id\":{\"type\":\"string\"},\"model_type\":{\"type\":\"string\",\"enum\":[\"chat\",\"decision\"],\"default\":\"chat\"}}}",
         },
         // Incident AI Workflows (T7.1 - T7.6)
         OperationSpec {
@@ -1457,7 +1471,7 @@ pub fn begin_operation(
         return .Reply(err_result(404u16, "unknown_operation", "Unknown operation_id: ${operation_id}"))
     }
 
-    if !principal.has_scope(spec.required_scope) {
+    if !spec.permits(principal) {
         if !rt.config.cluster.enabled {
             let _ = try {
                 rt.store.append_audit(triage.store.AuditEntry {
@@ -2028,7 +2042,7 @@ pub fn execute_operation_staged(
         return .Immediate(err_result(404u16, "unknown_operation", "Unknown operationId: ${operation_id}"))
     }
 
-    if !principal.has_scope(spec.required_scope) {
+    if !spec.permits(principal) {
         if !rt.config.cluster.enabled {
             let _ = try {
                 rt.store.append_audit(triage.store.AuditEntry {
@@ -3622,6 +3636,12 @@ priv fn dispatch_op_inner(
     now_ms: i64,
 ) -> (OperationResult, str) needs { std.sys.Fs, http.Client, std.sys.Clock, std.sys.Random } fails { triage.store.Error } {
     match operation_id {
+        "intelligence_replay" => {
+            if principal.auth_method == "ai_mcp_key" {
+                return (err_result(403u16, "forbidden", "Replay requires a user incident reader"), "")
+            }
+            (run_intelligence_replay(mut rt.store, params_json, now_ms)?, "")
+        },
         "incidents_list" => {
             let input = try { std.json.decode<IncidentsListInput>(params_json)? } catch {
                 std.json.Bad { .. } => return (err_result(400u16, "invalid_input", "Invalid JSON for incidents_list"), ""),
@@ -5013,10 +5033,13 @@ priv fn dispatch_op_inner(
             (ok_json(200u16, res), input.id)
         },
         "ai_profiles_models_list" => {
-            let input = try { std.json.decode<DeleteByIdInput>(params_json)? } catch {
+            let input = try { std.json.decode<AiProfileModelsInput>(params_json)? } catch {
                 std.json.Bad { .. } => return (err_result(400u16, "invalid_input", "Invalid JSON for ai_profiles_models_list"), ""),
             }
-            let res = try { ai_list_profile_models(mut rt, input.id.clone(), now_ms)? } catch {
+            if input.model_type != "chat" && input.model_type != "decision" {
+                return (err_result(400u16, "invalid_input", "Expected chat or decision"), input.id)
+            }
+            let res = try { ai_list_profile_models(mut rt, input.id.clone(), input.model_type == "decision", now_ms)? } catch {
                 err => return (ai_err_to_op(err), input.id),
             }
             (ok_json(200u16, res), input.id)

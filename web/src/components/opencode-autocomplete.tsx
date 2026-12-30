@@ -4,6 +4,7 @@ import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type R
 import { Field, FieldDescription, FieldError, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { Popover, PopoverAnchor, PopoverContent } from "@/components/ui/popover";
+import { useI18n } from "@/lib/i18n";
 import type { OpenCodeAgentInfo, OpenCodeModelInfo } from "@/lib/types";
 
 export interface OpenCodeAutocompleteOption {
@@ -180,6 +181,7 @@ export function OpenCodeAutocompleteField({
   toggleLabel,
   afterInput,
 }: OpenCodeAutocompleteFieldProps) {
+  const { tp } = useI18n();
   const [open, setOpen] = useState(false);
   const [activeIndex, setActiveIndex] = useState(-1);
   const listboxId = useId();
@@ -282,17 +284,18 @@ export function OpenCodeAutocompleteField({
     ? ""
     : loading && options.length === 0
       ? loadingLabel
-      : !hasProfile && options.length === 0
-        ? noProfileLabel
-        : loadError && options.length === 0
-          ? errorLabel
+      : loadError && options.length === 0
+        ? errorLabel
+        : !hasProfile && options.length === 0
+          ? noProfileLabel
           : flatOptions.length === 0
             ? emptyLabel
-            : `${flatOptions.length} ${flatOptions.length === 1 ? "option" : "options"} available`;
+            : tp(flatOptions.length, { one: "opencodeField.optionsOne", few: "opencodeField.optionsFew", many: "opencodeField.optionsMany" });
 
   return (
     <Field data-invalid={Boolean(error)} data-disabled={disabled}>
       <FieldLabel htmlFor={id}>{label}</FieldLabel>
+      {error && <FieldError id={feedbackId}>{error}</FieldError>}
       <Popover open={isOpen} onOpenChange={setOpen}>
         <PopoverAnchor asChild>
           <div className="relative">
@@ -321,8 +324,11 @@ export function OpenCodeAutocompleteField({
               }}
               onKeyDown={handleKeyDown}
               className={cn(
-                "bg-card font-mono text-[0.8125rem]",
-                hasAdornmentClear ? "pr-14" : "pr-8",
+                // Below 16px iOS zooms the page when the field gets focus.
+                "bg-card font-mono text-[0.8125rem] max-sm:h-11 max-sm:text-base",
+                hasAdornmentClear
+                  ? loading ? "pr-20 max-sm:pr-28" : "pr-14 max-sm:pr-24"
+                  : loading ? "pr-14 max-sm:pr-18" : "pr-8 max-sm:pr-12",
               )}
             />
             <div className="absolute inset-y-0 right-1 flex items-center gap-0.5">
@@ -342,7 +348,7 @@ export function OpenCodeAutocompleteField({
                     onChange("");
                     inputRef.current?.focus();
                   }}
-                  className="grid size-6 place-items-center rounded-sm text-muted-foreground hover:bg-muted hover:text-foreground"
+                  className="grid size-6 place-items-center rounded-sm text-muted-foreground hover:bg-muted hover:text-foreground max-sm:size-10"
                 >
                   <XIcon className="size-3.5" aria-hidden="true" />
                 </button>
@@ -357,7 +363,7 @@ export function OpenCodeAutocompleteField({
                   setOpen((prev) => !prev);
                   inputRef.current?.focus();
                 }}
-                className="grid size-6 place-items-center rounded-sm text-muted-foreground hover:bg-muted hover:text-foreground disabled:pointer-events-none disabled:opacity-40"
+                className="grid size-6 place-items-center rounded-sm text-muted-foreground hover:bg-muted hover:text-foreground disabled:pointer-events-none disabled:opacity-40 max-sm:size-10"
               >
                 <ChevronDownIcon
                   className={cn("size-3.5 transition-transform", isOpen && "rotate-180")}
@@ -389,10 +395,10 @@ export function OpenCodeAutocompleteField({
                 <Loader2Icon className="size-3.5 animate-spin" aria-hidden="true" />
                 {loadingLabel}
               </p>
-            ) : !hasProfile && options.length === 0 ? (
-              <p className="px-2.5 py-2 text-xs text-muted-foreground">{noProfileLabel}</p>
             ) : loadError && options.length === 0 ? (
               <p className="px-2.5 py-2 text-xs text-muted-foreground">{errorLabel}</p>
+            ) : !hasProfile && options.length === 0 ? (
+              <p className="px-2.5 py-2 text-xs text-muted-foreground">{noProfileLabel}</p>
             ) : flatOptions.length === 0 ? (
               <p className="px-2.5 py-2 text-xs text-muted-foreground">{emptyLabel}</p>
             ) : (
@@ -466,11 +472,7 @@ export function OpenCodeAutocompleteField({
         {liveAnnouncement}
       </span>
       {afterInput}
-      {error ? (
-        <FieldError id={feedbackId}>{error}</FieldError>
-      ) : (
-        description && <FieldDescription id={feedbackId}>{description}</FieldDescription>
-      )}
+      {!error && description && <FieldDescription id={feedbackId}>{description}</FieldDescription>}
     </Field>
   );
 }
@@ -485,21 +487,18 @@ export function OpenCodeAgentField({
 > & {
   agents: readonly OpenCodeAgentInfo[];
 }) {
+  const { t } = useI18n();
   const options = useMemo(() => buildAgentOptions(agents), [agents]);
   return (
     <OpenCodeAutocompleteField
       {...props}
       options={options}
-      loadingLabel="Loading agents from OpenCode…"
-      noProfileLabel="Save or select an OpenCode profile to load agents — or type an agent name."
-      errorLabel="Couldn't load agents from OpenCode — you can still type any agent name."
-      emptyLabel={
-        options.length === 0
-          ? "No agents reported by OpenCode — type any agent name."
-          : "No matching OpenCode agents — keep typing to use a custom agent."
-      }
-      clearLabel={`Clear ${props.label.toLowerCase()}`}
-      toggleLabel={`Show OpenCode agents for ${props.label.toLowerCase()}`}
+      loadingLabel={t("opencodeField.agentsLoading")}
+      noProfileLabel={t("opencodeField.agentsNoProfile")}
+      errorLabel={t("opencodeField.agentsFailed")}
+      emptyLabel={t(options.length === 0 ? "opencodeField.agentsEmpty" : "opencodeField.agentsNoMatch")}
+      clearLabel={t("opencodeField.clear", { field: props.label.toLowerCase() })}
+      toggleLabel={t("opencodeField.showAgents", { field: props.label.toLowerCase() })}
     />
   );
 }
@@ -516,7 +515,10 @@ export function OpenCodeModelField({
   "options" | "emptyLabel" | "noProfileLabel" | "loadingLabel" | "errorLabel" | "clearLabel" | "toggleLabel" | "afterInput"
 > & {
   models: readonly OpenCodeModelInfo[];
+  /** Says why there is no list, when a missing profile is not the whole story. */
+  noProfileLabel?: string;
 }) {
+  const { t } = useI18n();
   const options = useMemo(() => buildModelOptions(models, props.value), [models, props.value]);
 
   const { selectedModel, activeVariant } = useMemo(() => {
@@ -533,22 +535,22 @@ export function OpenCodeModelField({
     selectedModel && selectedModel.variants.length > 0 && !props.disabled ? (
       <div
         role="group"
-        aria-label={`${props.label} variant`}
+        aria-label={t("opencodeField.variantAria", { field: props.label })}
         className="flex flex-wrap items-center gap-1 pt-0.5"
       >
-        <span className="mr-0.5 text-[11px] text-muted-foreground">Variant:</span>
+        <span className="mr-0.5 text-[11px] text-muted-foreground">{t("opencodeField.variant")}</span>
         <button
           type="button"
           aria-pressed={activeVariant === ""}
           onClick={() => props.onChange(selectedModel.id)}
           className={cn(
-            "rounded-sm border px-1.5 py-0.5 text-[11px] transition-colors",
+            "rounded-sm border px-1.5 py-0.5 text-[11px] transition-colors max-sm:min-h-9 max-sm:px-3 max-sm:text-sm",
             activeVariant === ""
               ? "border-foreground/40 bg-foreground text-background"
               : "border-border bg-card text-muted-foreground hover:border-foreground/30 hover:text-foreground",
           )}
         >
-          Default
+          {t("opencodeField.variantDefault")}
         </button>
         {selectedModel.variants.map((variant) => {
           const pressed = activeVariant === variant;
@@ -559,7 +561,7 @@ export function OpenCodeModelField({
               aria-pressed={pressed}
               onClick={() => props.onChange(`${selectedModel.id}#${variant}`)}
               className={cn(
-                "rounded-sm border px-1.5 py-0.5 font-mono text-[11px] transition-colors",
+                "rounded-sm border px-1.5 py-0.5 font-mono text-[11px] transition-colors max-sm:min-h-9 max-sm:px-3 max-sm:text-sm",
                 pressed
                   ? "border-foreground/40 bg-foreground text-background"
                   : "border-border bg-card text-muted-foreground hover:border-foreground/30 hover:text-foreground",
@@ -577,16 +579,12 @@ export function OpenCodeModelField({
       {...props}
       options={options}
       afterInput={variantPicker}
-      loadingLabel="Loading models from OpenCode…"
-      noProfileLabel="Save or select an OpenCode profile to load models — or type provider/model."
-      errorLabel="Couldn't load models from OpenCode — you can still type provider/model."
-      emptyLabel={
-        options.length === 0
-          ? "No models reported by OpenCode — type provider/model."
-          : "No matching OpenCode models — keep typing to use a custom model."
-      }
-      clearLabel={`Clear ${props.label.toLowerCase()}`}
-      toggleLabel={`Show OpenCode models for ${props.label.toLowerCase()}`}
+      loadingLabel={t("opencodeField.modelsLoading")}
+      noProfileLabel={props.noProfileLabel ?? t("opencodeField.modelsNoProfile")}
+      errorLabel={t("opencodeField.modelsFailed")}
+      emptyLabel={t(options.length === 0 ? "opencodeField.modelsEmpty" : "opencodeField.modelsNoMatch")}
+      clearLabel={t("opencodeField.clear", { field: props.label.toLowerCase() })}
+      toggleLabel={t("opencodeField.showModels", { field: props.label.toLowerCase() })}
     />
   );
 }

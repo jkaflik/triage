@@ -1,0 +1,41 @@
+# syntax=docker/dockerfile:1
+
+FROM python:3.12-slim AS filter
+
+WORKDIR /src
+COPY tools/intelligence/ /src/tools/intelligence/
+
+# Copy only runtime Python modules; exclude tests, fixtures, bytecode,
+# SQLite files, docs, and dotfiles even if built without BuildKit dockerignore.
+RUN set -eu; \
+    mkdir -p /out/tools/intelligence; \
+    find tools/intelligence -type f -name '*.py' \
+      ! -path '*/tests/*' \
+      ! -path '*/fixtures/*' \
+      ! -path '*/__pycache__/*' \
+      ! -name 'test_*.py' \
+      ! -name '*_test.py' \
+      ! -path '*/.*' \
+      -exec cp --parents -t /out/ {} +; \
+    find /out/tools -type d -exec chmod 0755 {} +; \
+    find /out/tools -type f -exec chmod 0644 {} +
+
+FROM python:3.12-slim AS runtime
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1
+
+RUN set -eu; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends ca-certificates; \
+    rm -rf /var/lib/apt/lists/*; \
+    groupadd --system --gid 10001 triage; \
+    useradd --system --uid 10001 --gid 10001 --home-dir /var/lib/triage-shadow --create-home triage; \
+    chmod 0700 /var/lib/triage-shadow
+
+WORKDIR /app
+COPY --from=filter --chown=root:root /out/tools /app/tools
+
+USER 10001:10001
+
+ENTRYPOINT ["python3", "-B", "-m", "tools.intelligence.shadow"]

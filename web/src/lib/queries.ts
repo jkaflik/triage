@@ -2,8 +2,10 @@ import { useMutation, useQueries, useQuery, useQueryClient, type QueryClient } f
 import { useEffect } from "react";
 import { toast } from "sonner";
 import { severityLabel } from "./format";
-import type { ApiClient, ConnectionState } from "./http";
+import { serverNow, type ApiClient, type ConnectionState } from "./http";
 import { tStatic } from "./i18n";
+import { replayBody, type ReplayOverride, type ReplayPlacement, type ReplayRange, type ReplayResult, type ReplayScenario } from "./intelligence";
+import type { ModelType } from "./model-trial";
 import { useApi, useCan, useConnection, type Scope } from "./session";
 import type {
   AiArtifact,
@@ -69,9 +71,13 @@ export const keys = {
     ["source-monitor", sourceType, sourceId, monitorId] as const,
   clickhouseIncident: (id: string, refresh: boolean) => ["incident-clickhouse", id, refresh] as const,
   clickHouseSchema: (sourceId: string, database = "") => ["clickhouse-schema", sourceId, database] as const,
+  /** `topology` is a number standing in for the file, so its contents never become a key. */
+  intelligenceReplay: (scenario: ReplayScenario, range: ReplayRange, topology: number, trial: ReplayTrial | null) =>
+    ["intelligence-replay", scenario, range, topology, trial] as const,
   aiProfiles: ["ai-profiles"] as const,
   aiProfileAgents: (id: string) => ["ai-profile-agents", id] as const,
   aiProfileModels: (id: string) => ["ai-profile-models", id] as const,
+  aiProfileModelsOfType: (id: string, modelType: ModelType) => ["ai-profile-models", id, modelType] as const,
   incidentAiBrief: (id: string) => ["incident-ai-brief", id] as const,
   incidentAiSession: (id: string) => ["incident-ai-session", id] as const,
   incidentAiApprovals: (id: string) => ["incident-ai-approvals", id] as const,
@@ -132,6 +138,40 @@ const detailQuery = (client: ApiClient, id: string, connection: ConnectionState)
 export function useIncident(id: string) {
   const { client } = useApi();
   return useQuery(detailQuery(client, id, useConnection()));
+}
+
+/** An imported file. It lives in memory only. */
+export interface ReplayTopology {
+  id: number;
+  name: string;
+  placements: ReplayPlacement[];
+}
+
+export interface ReplayTrial {
+  /** Start of the replay the changes were made on. */
+  from_ms: number;
+  overrides: ReplayOverride[];
+}
+
+/** A read-only simulation. It never polls, so results do not shift while someone reads them. */
+export function useIntelligenceReplay(scenario: ReplayScenario, range: ReplayRange, topology: ReplayTopology | null = null, trial: ReplayTrial | null = null) {
+  const { client } = useApi();
+  // Synthetic scenarios ignore the period, so they share one cache entry.
+  const period: ReplayRange = scenario === "history" ? range : { kind: "24h" };
+  const placements = scenario === "history" ? topology : null;
+  const queryKey = keys.intelligenceReplay(scenario, period, placements?.id ?? 0, trial);
+  const base = JSON.stringify(queryKey.slice(0, 4));
+  return useQuery({
+    queryKey,
+    queryFn: () =>
+      client.read<ReplayResult>("intelligence_replay", replayBody(scenario, period, serverNow(), placements?.placements, trial)),
+    // A trial change redraws the same replay, so the previous answer stays up until the next arrives.
+    placeholderData: (previous: ReplayResult | undefined, query) =>
+      query && JSON.stringify(query.queryKey.slice(0, 4)) === base ? previous : undefined,
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
+  });
 }
 
 /** Details for several incidents, keyed by id. Lists use it to show who is paged next. */
@@ -786,6 +826,21 @@ export function useAiProfileModels(profileId: string | null) {
     queryKey: keys.aiProfileModels(trimmed),
     queryFn: () => client.query<AiProfileModelsOutput>(`/api/ai/profiles/${encodeURIComponent(trimmed)}/models`),
     enabled: canRead && !demo && Boolean(trimmed),
+    staleTime: 60_000,
+    retry: false,
+  });
+}
+
+/** Lists one type of model from every provider connected to an OpenCode profile. Same limits as `useAiProfileModels`. */
+export function useAiProfileModelsOfType(profileId: string | null, modelType: ModelType) {
+  const { client, demo } = useApi();
+  const canRead = useCan("config:read");
+  const id = profileId?.trim() ?? "";
+  return useQuery({
+    queryKey: keys.aiProfileModelsOfType(id, modelType),
+    refetchOnWindowFocus: false,
+    queryFn: () => client.read<AiProfileModelsOutput>("ai_profiles_models_list", { id, model_type: modelType }),
+    enabled: canRead && !demo && Boolean(id),
     staleTime: 60_000,
     retry: false,
   });

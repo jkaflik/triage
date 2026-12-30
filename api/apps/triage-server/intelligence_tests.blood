@@ -1,0 +1,647 @@
+namespace triage.server
+
+priv fn replay_signal(key: str, title: str) -> triage.core.Signal {
+    let attrs: Map<str, str> = Map.new()
+    attrs.insert("cluster", "cluster-a")
+    attrs.insert("namespace", "demo")
+    if title == "KubePodNotReady" {
+        attrs.insert("pod", "web-1")
+    } else {
+        attrs.insert("node", "worker-a")
+    }
+    triage.core.Signal {
+        source_type: "alertmanager", source_id: "am",
+        correlation_key: key.clone(), kind: .Trigger, severity: .Warning,
+        title: title.clone(), attributes: attrs,
+    }
+}
+
+test "intelligence replay: real journal, exclusive topology validity, conflict, cutoff and clear" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-replay-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let rt = Runtime.open(test_config(dir.join("triage.db")?))?
+        defer { Runtime.close(move rt) }
+        let root = replay_signal("n", "KubeNodeNotReady")
+        let pod = replay_signal("p", "KubePodNotReady")
+        let _ = rt.ingest_signal(root, 1_000, false, 1u32)?
+        let _ = rt.ingest_signal(pod, 2_000, false, 1u32)?
+        let _ = rt.ingest_signal(triage.core.Signal { is_test: true, ..root.clone() }, 3_000, true, 1u32)?
+        let _ = rt.ingest_signal(triage.core.Signal { kind: .Clear, ..pod.clone() }, 40_000, false, 1u32)?
+        let before = rt.store.list_incidents(.None, true, 10u64)?
+        let blind = run_intelligence_replay(mut rt.store, "{}", 39_999)?
+        let first = std.json.decode<triage.core.ReplayReport>(blind.body_json)?
+        assert first.alert_count == 2 && first.incident_count == 2 && first.initial_pages == 2
+        assert first.alerts[1].suggested_group_id == .Some(first.alerts[0].id.clone())
+        let edge = "{\"source_id\":\"am\",\"cluster\":\"cluster-a\",\"namespace\":\"demo\",\"kind\":\"pod\",\"name\":\"web-1\",\"node\":\"worker-a\",\"from_ms\":2000,\"until_ms\":3000}"
+        let request = "{\"scenario\":\"history\",\"topology\":[${edge}]}"
+        let confirmed = run_intelligence_replay(mut rt.store, request, 39_999)?
+        assert confirmed.status == 200u16
+        let joined = std.json.decode<triage.core.ReplayReport>(confirmed.body_json)?
+        assert joined.groups.len() == 1 && joined.alert_count == 2
+        assert joined.groups[0].active_count == 2 && joined.pages.len() == 1
+        assert joined.pages[0].at_ms == 31_000
+        assert joined.alerts[1].node == "worker-a"
+        let cleared = run_intelligence_replay(mut rt.store, request, 40_000)?
+        let after = std.json.decode<triage.core.ReplayReport>(cleared.body_json)?
+        assert after.groups[0].active_count == 1 && !after.alerts[1].active
+        let other = edge.replace("worker-a", "worker-b")
+        for invalid_link in [
+            request.replace("2000", "2001"),
+            request.replace("2000", "1000").replace("3000", "2000"),
+            request.replace("cluster-a", "cluster-b"),
+            request.replace("demo", "other"),
+            request.replace("\"am\"", "\"other\""),
+            "{\"topology\":[${edge},${other}]}",
+        ] {
+            let response = run_intelligence_replay(mut rt.store, invalid_link, 39_999)?
+            let report = std.json.decode<triage.core.ReplayReport>(response.body_json)?
+            assert report.incident_count == 2 && report.initial_pages == 2
+        }
+        assert rt.store.list_incidents(.None, true, 10u64)? == before
+    }
+}
+
+test "intelligence replay: HTTP and MCP expose one bounded read-only operation" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-shadow-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let rt = Runtime.open(test_config(dir.join("triage.db")?))?
+        let mtx = std.sync.Mutex.new(move rt)
+        defer {
+            let inner = std.sync.Mutex.into_inner(move mtx)
+            Runtime.close(move inner)
+        }
+        provide {
+            http.DnsLookup,
+            http.ClientFetch(http.ClientFetchConfig { allow_http: false, allow_private_ips: false }),
+            http.SseHub.None,
+            std.tasks.PoolTasks,
+            PrometheusQueryState.Empty,
+            TriageExchange(mtx),
+        } {
+            let srv = http.TestServer.new()?
+            let path = "/api/ops/intelligence_replay"
+            let input = "{\"scenario\":\"independent_critical\"}"
+            assert srv.call(http.TestReq.post(path).body_json(input)).status == 401u16
+            let result = srv.call(http.TestReq.post(path).bearer("tok-viewer").body_json(input))
+            assert result.status == 200u16
+            let report = std.json.decode<triage.core.ReplayReport>(body_str(result))?
+            assert report.alert_count == 42 && report.initial_pages == 2
+            assert report.missed_criticals == .Some(0)
+            let mcp = srv.call(
+                http.TestReq.post("/mcp").bearer("tok-viewer")
+                    .body_json("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"intelligence_replay\",\"arguments\":${input}}}")
+            )
+            assert mcp.status == 200u16 && body_str(mcp).contains("Payment certificate expired")
+            let manual = "{\"scenario\":\"node_loss\",\"overrides\":[{\"alert_id\":\"alert-2\",\"group_id\":\"alert-2\"}]}"
+            let split = srv.call(http.TestReq.post(path).bearer("tok-viewer").body_json(manual))
+            let separated = std.json.decode<triage.core.ReplayReport>(body_str(split))?
+            assert separated.initial_pages == 2 && separated.timeline[0].kind == "ack"
+            for bad in [
+                "{\"scenario\":\"node_loss\",\"overrides\":[{\"alert_id\":\"alert-2\",\"group_id\":\"alert-2\"},{\"alert_id\":\"alert-2\",\"group_id\":\"alert-2\"}]}",
+                manual.replace("alert-2", "alert-1"),
+                manual.replace("alert-2", "unknown"),
+                "{\"scenario\":\"unknown\"}", "{\"until_ms\":-1}", "{\"from_ms\":2,\"until_ms\":1}",
+                "{\"from_ms\":0,\"until_ms\":604800001}", "{\"policy\":{\"high_ms\":-1}}",
+                "{\"scenario\":\"impact_change\",\"from_ms\":1}", "{\"topology\":[{}]}",
+            ] {
+                assert srv.call(http.TestReq.post(path).bearer("tok-viewer").body_json(bad)).status == 400u16
+            }
+            let history = srv.call(http.TestReq.post(path).bearer("tok-viewer").body_json("{}"))
+            let empty = std.json.decode<triage.core.ReplayReport>(body_str(history))?
+            assert empty.alerts.is_empty() && empty.pages.is_empty()
+        }
+    }
+}
+
+priv fn ingest_created_id(outcome: IngestOutcome) -> str {
+    match outcome {
+        .Created(inc) => inc.id.clone(),
+        _ => "",
+    }
+}
+
+priv fn replay_test_attempt(
+    id: str,
+    incident_id: str,
+    step_index: u32,
+    channel: triage.core.ChannelKind,
+    is_cancel: bool,
+    status: triage.core.DeliveryStatus,
+    created_at_ms: i64,
+) -> triage.core.DeliveryAttempt {
+    triage.core.DeliveryAttempt {
+        id: id.clone(),
+        incident_id: incident_id.clone(),
+        escalation_run_id: if is_cancel { "cancel" } else { "run-${incident_id}" },
+        step_index,
+        channel,
+        contact_id: "private-contact",
+        destination: "private-destination",
+        template_id: "tpl-secret-sms",
+        cancel_template_id: .None,
+        destination_id: .Some("dest-secret-sms"),
+        is_cancel,
+        status,
+        rendered_text: "SECRET BODY PAYLOAD ${id}",
+        error_message: "SECRET GATEWAY ERR ${id}",
+        created_at_ms,
+    }
+}
+
+test "intelligence replay delivery_counts: live counts, zeroes, cutoffs, privacy, compatibility, and zero writes" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-replay-dc-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let rt = Runtime.open(test_config(dir.join("triage.db")?))?
+        defer { Runtime.close(move rt) }
+
+        // Pre-window production incident (created at 500 < from_ms=1_000).
+        let old_res = rt.ingest_signal(replay_signal("old", "KubeNodeNotReady"), 500, false, 1u32)?
+        // Production cohort incidents in [1_000, 20_000].
+        let root_res = rt.ingest_signal(replay_signal("n", "KubeNodeNotReady"), 1_000, false, 1u32)?
+        let pod_res = rt.ingest_signal(replay_signal("p", "KubePodNotReady"), 2_000, false, 1u32)?
+        let zero_res = rt.ingest_signal(replay_signal("z", "KubePodNotReady"), 2_500, false, 1u32)?
+        // Test and dry-run incidents inside window (must be excluded).
+        let test_res = rt.ingest_signal(
+            triage.core.Signal { is_test: true, ..replay_signal("t", "KubeNodeNotReady") },
+            3_000,
+            true,
+            1u32,
+        )?
+        let dry_inc = triage.core.Incident {
+            id: "inc-dry-run-only",
+            source_type: "alertmanager",
+            source_id: "am",
+            correlation_key: "ck-dry",
+            title: "DryRunAlert",
+            summary: "Dry run summary",
+            severity: .Warning,
+            status: .New,
+            activity_state: .Live,
+            is_test: false,
+            dry_run: true,
+            created_at_ms: 3_100,
+            updated_at_ms: 3_100,
+            last_signal_at_ms: 3_100,
+        }
+        rt.store.save_incident(dry_inc)?
+        rt.store.append_incident_event(triage.core.IncidentEvent {
+            id: "ev-dry-run-only",
+            incident_id: "inc-dry-run-only",
+            event_type: "incident_created",
+            actor: "system",
+            message: "dry run",
+            payload_json: std.json.encode(replay_signal("dry", "KubePodNotReady")),
+            created_at_ms: 3_100,
+        })?
+
+        let old_id = ingest_created_id(old_res)
+        let root_id = ingest_created_id(root_res)
+        let pod_id = ingest_created_id(pod_res)
+        let zero_id = ingest_created_id(zero_res)
+        let test_id = ingest_created_id(test_res)
+        assert !old_id.is_empty() && !root_id.is_empty() && !pod_id.is_empty() && !zero_id.is_empty() && !test_id.is_empty()
+
+        // Qualifying + excluded attempts on root_id.
+        rt.store.record_delivery_attempt(replay_test_attempt("d-pre", root_id, 0u32, .IosPush, false, .Sent, 999))?
+        // A recorded failure before dispatch is an outcome too.
+        rt.store.record_delivery_attempt(triage.core.DeliveryAttempt {
+            destination: "no-device",
+            error_message: "no registered iOS devices for contact",
+            ..replay_test_attempt("d-r1", root_id, 0u32, .IosPush, false, .Failed, 1_000)
+        })?
+        rt.store.record_delivery_attempt(replay_test_attempt("d-skip", root_id, 0u32, .IosPush, false, .SkippedDryRun, 1_100))?
+        rt.store.record_delivery_attempt(replay_test_attempt("d-canc-st", root_id, 0u32, .IosPush, false, .Cancelled, 1_110))?
+        rt.store.record_delivery_attempt(replay_test_attempt("d-pend", root_id, 0u32, .IosPush, false, .Pending, 1_120))?
+        rt.store.record_delivery_attempt(replay_test_attempt("d-canc", root_id, 0u32, .HardwareSms, true, .Sent, 1_130))?
+        rt.store.record_delivery_attempt(replay_test_attempt("d-r2", root_id, 1u32, .HardwareSms, false, .Sent, 1_500))?
+        rt.store.record_delivery_attempt(replay_test_attempt("d-r3", root_id, 2u32, .IosCritical, false, .Sent, 20_000))?
+        rt.store.record_delivery_attempt(replay_test_attempt("d-after", root_id, 3u32, .HardwareSms, false, .Sent, 20_001))?
+
+        // Only excluded attempts on pod_id.
+        rt.store.record_delivery_attempt(replay_test_attempt("d-p-dry", pod_id, 0u32, .IosPush, false, .SkippedDryRun, 2_100))?
+        rt.store.record_delivery_attempt(replay_test_attempt("d-p-canc", pod_id, 0u32, .HardwareSms, true, .Sent, 2_200))?
+        rt.store.record_delivery_attempt(replay_test_attempt("d-p-late", pod_id, 0u32, .IosPush, false, .Sent, 25_000))?
+
+        // Sent attempts on excluded incidents (pre-window, test, dry-run).
+        rt.store.record_delivery_attempt(replay_test_attempt("d-old", old_id, 0u32, .IosPush, false, .Sent, 1_500))?
+        rt.store.record_delivery_attempt(replay_test_attempt("d-test", test_id, 0u32, .IosPush, false, .Sent, 3_050))?
+        rt.store.record_delivery_attempt(replay_test_attempt("d-dry", "inc-dry-run-only", 0u32, .IosPush, false, .Sent, 3_150))?
+
+        let incidents_before = rt.store.list_incidents(.None, true, 50u64)?
+        let attempts_before = rt.store.list_delivery_attempts(root_id)?
+        let dispatches_before = rt.recent_dispatches.len()
+
+        // Default (omitted) and explicit false remain byte-compatible and omit delivery_counts.
+        let req_default = "{\"scenario\":\"history\",\"from_ms\":1000,\"until_ms\":20000}"
+        let req_false = "{\"scenario\":\"history\",\"from_ms\":1000,\"until_ms\":20000,\"include_delivery_counts\":false}"
+        let resp_default = run_intelligence_replay(mut rt.store, req_default, 20_000)?
+        let resp_false = run_intelligence_replay(mut rt.store, req_false, 20_000)?
+        assert resp_default.status == 200u16 && resp_false.status == 200u16
+        assert resp_default.body_json == resp_false.body_json
+        assert !resp_default.body_json.contains("\"delivery_counts\"")
+
+        // Opt-in live history returns top-level delivery_counts aligned 1:1 with alerts.
+        let req_true = "{\"scenario\":\"history\",\"from_ms\":1000,\"until_ms\":20000,\"include_delivery_counts\":true}"
+        let resp_true = run_intelligence_replay(mut rt.store, req_true, 20_000)?
+        assert resp_true.status == 200u16
+        let decoded = std.json.decode<ReplayHistoryResponse>(resp_true.body_json)?
+        assert !decoded.report.truncated
+        assert decoded.report.alerts.len() == 3u64
+        assert decoded.delivery_counts == .Some([
+            triage.store.ReplayDeliveryCount { alert_id: root_id.clone(), attempts: 3u64, first_at_ms: .Some(1_000) },
+            triage.store.ReplayDeliveryCount { alert_id: pod_id.clone(), attempts: 0u64, first_at_ms: .None },
+            triage.store.ReplayDeliveryCount { alert_id: zero_id.clone(), attempts: 0u64, first_at_ms: .None },
+        ])
+
+        // Privacy check: no PII/targets/payloads/errors/channels and strictly 3 keys per entry.
+        for forbidden in [
+            "private-contact", "private-destination", "no-device", "no registered iOS devices", "SECRET BODY PAYLOAD",
+            "SECRET GATEWAY ERR", "dest-secret-sms", "tpl-secret-sms",
+            "\"report\":", old_id.clone(), test_id.clone(), "inc-dry-run-only",
+        ] {
+            assert !resp_true.body_json.contains(forbidden)
+        }
+        let raw_val = std.json.decode<std.json.Value>(resp_true.body_json)?
+        let found_dc_array = false
+        if raw_val is .Object { keys, values } {
+            for i in 0..keys.len() {
+                if keys[i] == "delivery_counts" {
+                    if values[i] is .List { items } {
+                        found_dc_array = true
+                        assert items.len() == 3u64
+                        for j in 0..items.len() {
+                            if items[j] is .Object { keys: ikeys, .. } {
+                                assert ikeys.len() == 3u64
+                                let has_alert = false
+                                let has_attempts = false
+                                let has_first = false
+                                for k in 0..ikeys.len() {
+                                    if ikeys[k] == "alert_id" { has_alert = true }
+                                    if ikeys[k] == "attempts" { has_attempts = true }
+                                    if ikeys[k] == "first_at_ms" { has_first = true }
+                                }
+                                assert has_alert && has_attempts && has_first
+                            } else {
+                                assert false
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert found_dc_array
+
+        // Earlier cutoff 19_999 excludes the attempt at 20_000.
+        let req_cut = "{\"scenario\":\"history\",\"from_ms\":1000,\"until_ms\":19999,\"include_delivery_counts\":true}"
+        let resp_cut = run_intelligence_replay(mut rt.store, req_cut, 20_000)?
+        assert resp_cut.status == 200u16
+        let cut_dec = std.json.decode<ReplayHistoryResponse>(resp_cut.body_json)?
+        assert cut_dec.delivery_counts == .Some([
+            triage.store.ReplayDeliveryCount { alert_id: root_id.clone(), attempts: 2u64, first_at_ms: .Some(1_000) },
+            triage.store.ReplayDeliveryCount { alert_id: pod_id.clone(), attempts: 0u64, first_at_ms: .None },
+            triage.store.ReplayDeliveryCount { alert_id: zero_id.clone(), attempts: 0u64, first_at_ms: .None },
+        ])
+
+        // Empty window with include_delivery_counts=true returns empty array [] (not null).
+        let req_empty = "{\"scenario\":\"history\",\"from_ms\":50000,\"until_ms\":60000,\"include_delivery_counts\":true}"
+        let resp_empty = run_intelligence_replay(mut rt.store, req_empty, 60_000)?
+        assert resp_empty.status == 200u16
+        assert resp_empty.body_json.contains("\"delivery_counts\":[]")
+        let empty_dec = std.json.decode<ReplayHistoryResponse>(resp_empty.body_json)?
+        assert empty_dec.report.alerts.is_empty() && empty_dec.delivery_counts == .Some([])
+
+        // Zero writes and zero notification dispatches.
+        assert rt.store.list_incidents(.None, true, 50u64)? == incidents_before
+        assert rt.store.list_delivery_attempts(root_id)? == attempts_before
+        assert rt.recent_dispatches.len() == dispatches_before
+    }
+}
+
+test "intelligence replay delivery_counts: truncated or corrupt history returns null; synthetic and offline CLI reject" {
+    provide { std.sys.Host } {
+        // Case 1: Corrupt signal payload causes incomplete history -> delivery_counts is null.
+        {
+            let dir = std.r#test.TempDir.with_prefix("triage-replay-corrupt-")?
+            defer { std.r#test.TempDir.close(move dir)? }
+            let rt = Runtime.open(test_config(dir.join("triage.db")?))?
+            defer { Runtime.close(move rt) }
+
+            let root_res = rt.ingest_signal(replay_signal("n", "KubeNodeNotReady"), 1_000, false, 1u32)?
+            let root_id = ingest_created_id(root_res)
+            assert !root_id.is_empty()
+            rt.store.record_delivery_attempt(replay_test_attempt("d-1", root_id, 0u32, .IosPush, false, .Sent, 1_050))?
+            rt.store.append_incident_event(triage.core.IncidentEvent {
+                id: "ev-corrupt",
+                incident_id: root_id.clone(),
+                event_type: "signal_update",
+                actor: "system",
+                message: "corrupt",
+                payload_json: "{broken-json",
+                created_at_ms: 2_000,
+            })?
+
+            let req = "{\"scenario\":\"history\",\"from_ms\":1000,\"until_ms\":5000,\"include_delivery_counts\":true}"
+            let resp = run_intelligence_replay(mut rt.store, req, 5_000)?
+            assert resp.status == 200u16
+            assert resp.body_json.contains("\"truncated\":true")
+            assert resp.body_json.contains("\"delivery_counts\":null")
+            let dec = std.json.decode<ReplayHistoryResponse>(resp.body_json)?
+            assert dec.report.truncated && dec.delivery_counts.is_none()
+        }
+
+        // Case 2: 1024-event cohort cap truncation -> delivery_counts is null.
+        {
+            let dir = std.r#test.TempDir.with_prefix("triage-replay-1024-")?
+            defer { std.r#test.TempDir.close(move dir)? }
+            let rt = Runtime.open(test_config(dir.join("triage.db")?))?
+            defer { Runtime.close(move rt) }
+
+            let sig = replay_signal("n", "KubeNodeNotReady")
+            let sig_json = std.json.encode(sig.clone())
+            let root_res = rt.ingest_signal(sig, 1_000, false, 1u32)?
+            let root_id = ingest_created_id(root_res)
+            assert !root_id.is_empty()
+            rt.store.record_delivery_attempt(replay_test_attempt("d-1024", root_id, 0u32, .IosPush, false, .Sent, 1_010))?
+            for i in 0u64..1024u64 {
+                rt.store.append_incident_event(triage.core.IncidentEvent {
+                    id: "ev-fill-${i}",
+                    incident_id: root_id.clone(),
+                    event_type: "signal_update",
+                    actor: "system",
+                    message: "update",
+                    payload_json: sig_json.clone(),
+                    created_at_ms: 1_001 + i.to_i64(),
+                })?
+            }
+
+            let req = "{\"scenario\":\"history\",\"from_ms\":1000,\"until_ms\":5000,\"include_delivery_counts\":true}"
+            let resp = run_intelligence_replay(mut rt.store, req, 5_000)?
+            assert resp.status == 200u16
+            assert resp.body_json.contains("\"truncated\":true")
+            assert resp.body_json.contains("\"delivery_counts\":null")
+            let dec = std.json.decode<ReplayHistoryResponse>(resp.body_json)?
+            assert dec.report.truncated && dec.delivery_counts.is_none()
+        }
+
+        // Case 3: Synthetic scenarios reject include_delivery_counts=true; accept false.
+        {
+            let dir = std.r#test.TempDir.with_prefix("triage-replay-synth-")?
+            defer { std.r#test.TempDir.close(move dir)? }
+            let rt = Runtime.open(test_config(dir.join("triage.db")?))?
+            defer { Runtime.close(move rt) }
+
+            for sc in ["node_loss", "missing_topology", "independent_critical", "impact_change"] {
+                let rej = run_intelligence_replay(
+                    mut rt.store,
+                    "{\"scenario\":\"${sc}\",\"include_delivery_counts\":true}",
+                    10_000,
+                )?
+                assert rej.status == 400u16
+
+                let ok = run_intelligence_replay(
+                    mut rt.store,
+                    "{\"scenario\":\"${sc}\",\"include_delivery_counts\":false}",
+                    10_000,
+                )?
+                assert ok.status == 200u16
+                assert !ok.body_json.contains("\"delivery_counts\"")
+            }
+        }
+
+        // Case 4: Offline CLI cannot claim actual delivery counts.
+        let cli_hist_rej = offline_report_params(
+            "{\"scenario\":\"history\",\"until_ms\":1000,\"include_delivery_counts\":true,\"events\":[]}",
+        )
+        assert cli_hist_rej.status == 400u16
+        let cli_synth_rej = offline_report_params(
+            "{\"scenario\":\"node_loss\",\"include_delivery_counts\":true}",
+        )
+        assert cli_synth_rej.status == 400u16
+        let cli_hist_ok = offline_report_params(
+            "{\"scenario\":\"history\",\"until_ms\":1000,\"include_delivery_counts\":false,\"events\":[]}",
+        )
+        assert cli_hist_ok.status == 200u16
+        assert !cli_hist_ok.body_json.contains("\"delivery_counts\"")
+    }
+}
+
+test "intelligence replay delivery_counts: HTTP/MCP parity, schema, auth/scopes, and input validation" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-replay-http-dc-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let base = test_config(dir.join("triage.db")?)
+        let tokens = base.auth.tokens.clone()
+        tokens.push(TokenSpec { token: "tok-config-only", actor: "cfg-viewer", scopes: [.ConfigRead] })
+        let cfg = RuntimeConfig {
+            auth: AuthConfig { tokens, ..base.auth },
+            ..base
+        }
+        let inc_id = ""
+        let req_json = "{\"scenario\":\"history\",\"from_ms\":1000,\"until_ms\":5000,\"include_delivery_counts\":true}"
+        {
+            let rt_seed = Runtime.open(cfg.clone())?
+            defer { Runtime.close(move rt_seed) }
+            let inc_res = rt_seed.ingest_signal(replay_signal("n", "KubeNodeNotReady"), 1_000, false, 1u32)?
+            inc_id = ingest_created_id(inc_res)
+            assert !inc_id.is_empty()
+            rt_seed.store.record_delivery_attempt(replay_test_attempt("d-h1", inc_id, 0u32, .IosPush, false, .Sent, 1_050))?
+            rt_seed.store.record_delivery_attempt(replay_test_attempt("d-h2", inc_id, 1u32, .HardwareSms, false, .Failed, 1_200))?
+            rt_seed.store.record_delivery_attempt(replay_test_attempt("d-hc", inc_id, 1u32, .HardwareSms, true, .Sent, 1_250))?
+
+            // ai_mcp_key principal is rejected (403) even with IncidentsRead scope.
+            let ai_principal = Principal {
+                actor: "ai_mcp:prof-1",
+                subject: "ai_mcp:prof-1",
+                scopes: [.IncidentsRead],
+                auth_method: "ai_mcp_key",
+            }
+            provide {
+                http.DnsLookup,
+                http.ClientFetch(http.ClientFetchConfig { allow_http: false, allow_private_ips: false }),
+            } {
+                let ai_res = execute_operation(mut rt_seed, ai_principal, "intelligence_replay", req_json, .None, 5_000)
+                assert ai_res.status == 403u16
+            }
+        }
+
+        let rt = Runtime.open(cfg)?
+        let mtx = std.sync.Mutex.new(move rt)
+        defer {
+            let inner = std.sync.Mutex.into_inner(move mtx)
+            Runtime.close(move inner)
+        }
+        provide {
+            http.DnsLookup,
+            http.ClientFetch(http.ClientFetchConfig { allow_http: false, allow_private_ips: false }),
+            http.SseHub.None,
+            std.tasks.PoolTasks,
+            PrometheusQueryState.Empty,
+            TriageExchange(mtx),
+        } {
+            let srv = http.TestServer.new()?
+            let path = "/api/ops/intelligence_replay"
+
+            // Auth & scope checks on HTTP.
+            assert srv.call(http.TestReq.post(path).body_json(req_json)).status == 401u16
+            assert srv.call(http.TestReq.post(path).bearer("tok-config-only").body_json(req_json)).status == 403u16
+
+            // Scope check on MCP.
+            let mcp_denied = srv.call(
+                http.TestReq.post("/mcp").bearer("tok-config-only")
+                    .body_json("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"intelligence_replay\",\"arguments\":${req_json}}}"),
+            )
+            assert mcp_denied.status == 200u16 && body_str(mcp_denied).contains("error")
+
+            // Input validation: non-boolean include_delivery_counts rejected with 400.
+            for bad in [
+                "{\"scenario\":\"history\",\"include_delivery_counts\":\"true\"}",
+                "{\"scenario\":\"history\",\"include_delivery_counts\":1}",
+                "{\"scenario\":\"history\",\"include_delivery_counts\":null}",
+                "{\"scenario\":\"node_loss\",\"include_delivery_counts\":true}",
+            ] {
+                assert srv.call(http.TestReq.post(path).bearer("tok-viewer").body_json(bad)).status == 400u16
+            }
+
+            // HTTP response with include_delivery_counts=true.
+            let http_ok = srv.call(http.TestReq.post(path).bearer("tok-viewer").body_json(req_json))
+            assert http_ok.status == 200u16
+            let http_body = body_str(http_ok)
+            let http_dec = std.json.decode<ReplayHistoryResponse>(http_body)?
+            assert http_dec.delivery_counts == .Some([
+                triage.store.ReplayDeliveryCount { alert_id: inc_id.clone(), attempts: 2u64, first_at_ms: .Some(1_050) },
+            ])
+
+            // MCP tools/call returns identical delivery_counts payload.
+            let mcp_ok = srv.call(
+                http.TestReq.post("/mcp").bearer("tok-viewer")
+                    .body_json("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"intelligence_replay\",\"arguments\":${req_json}}}"),
+            )
+            assert mcp_ok.status == 200u16
+            let mcp_body = body_str(mcp_ok)
+            assert mcp_body.contains("\"text\":${json_escape_str(http_body)}")
+            assert !mcp_body.contains("private-contact")
+            assert !mcp_body.contains("private-destination")
+
+            // MCP tools/list exposes include_delivery_counts in intelligence_replay schema.
+            let tools_list = srv.call(
+                http.TestReq.post("/mcp").bearer("tok-viewer")
+                    .body_json("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\",\"params\":{}}"),
+            )
+            assert tools_list.status == 200u16
+            let list_body = body_str(tools_list)
+            assert list_body.contains("\"include_delivery_counts\"")
+            let schema_val = std.json.decode<std.json.Value>(replay_schema())?
+            assert schema_val is .Object { .. }
+        }
+    }
+}
+
+
+priv fn offline_event(id: str, at_ms: i64, sig: triage.core.Signal) -> triage.core.IncidentEvent {
+    triage.core.IncidentEvent {
+        id: "ev-${id}-${at_ms}", incident_id: id.clone(), event_type: "incident_created", actor: "source:alertmanager",
+        message: "", payload_json: std.json.encode(sig), created_at_ms: at_ms,
+    }
+}
+
+priv fn offline_body(events: Vec<triage.core.IncidentEvent>, extra: str) -> str {
+    let body = offline_report_params("{\"scenario\":\"history\",\"from_ms\":0,\"until_ms\":200000,\"events\":${std.json.encode(events)}${extra}}")
+    assert body.status == 200u16
+    body.body_json
+}
+
+priv const WEB_PLACEMENT: str = "{\"source_id\":\"am\",\"cluster\":\"cluster-a\",\"namespace\":\"demo\",\"kind\":\"pod\",\"name\":\"web-1\",\"node\":\"worker-a\",\"from_ms\":0,\"until_ms\":100000}"
+
+test "intelligence replay single_cluster: fills only a missing cluster on an exact source and prometheus match" {
+    let cause = replay_signal("n", "KubeNodeNotReady")
+    let pod = replay_signal("p", "KubePodNotReady")
+    let _ = cause.attributes.remove("cluster")
+    let _ = pod.attributes.remove("cluster")
+    cause.attributes.insert("prometheus", "monitoring/main")
+    pod.attributes.insert("prometheus", "monitoring/main")
+    let mapping = ",\"topology\":[${WEB_PLACEMENT}],\"single_cluster\":{\"source_id\":\"am\",\"cluster\":\"cluster-a\",\"prometheus\":\"monitoring/main\"}"
+    let events: Vec<triage.core.IncidentEvent> = [offline_event("n", 1_000, cause), offline_event("p", 2_000, pod)]
+    let mapped = std.json.decode<triage.core.ReplayReport>(offline_body(events, mapping))?
+    assert mapped.incident_count == 1 && mapped.alerts[1].node == "worker-a" && mapped.alerts[1].scope_slot == 1
+    let blind = std.json.decode<triage.core.ReplayReport>(offline_body(events, ",\"topology\":[${WEB_PLACEMENT}]"))?
+    assert blind.incident_count == 2 && blind.alerts[0].scope_slot == 0
+    for wrong in [
+        mapping.replace("monitoring/main", "monitoring/other"), mapping.replace("monitoring/main", "monitoring/main "),
+        mapping.replace("}],\"single_cluster\":{\"source_id\":\"am\"", "}],\"single_cluster\":{\"source_id\":\"AM\""),
+    ] {
+        let report = std.json.decode<triage.core.ReplayReport>(offline_body(events, wrong))?
+        assert report.incident_count == 2 && report.alerts[0].scope_slot == 0 && report.alerts[1].scope_slot == 0
+    }
+    // An explicit cluster stays, and other sources or missing labels are not inferred.
+    let explicit = pod.clone()
+    explicit.attributes.insert("cluster", "cluster-b")
+    let unlabeled = pod.clone()
+    let _ = unlabeled.attributes.remove("prometheus")
+    let foreign = triage.core.Signal { source_type: "other", ..pod.clone() }
+    let mixed: Vec<triage.core.IncidentEvent> = [
+        offline_event("n", 1_000, cause), offline_event("explicit", 2_000, explicit),
+        offline_event("unlabeled", 3_000, unlabeled), offline_event("foreign", 4_000, foreign),
+    ]
+    let kept = std.json.decode<triage.core.ReplayReport>(offline_body(mixed, mapping))?
+    assert kept.incident_count == 4 && kept.alerts[0].scope_slot == 1 && kept.alerts[1].scope_slot == 2
+    assert kept.alerts[2].scope_slot == 0 && kept.alerts[3].scope_slot == 0
+    for bad in [
+        "{\"source_id\":\"\",\"cluster\":\"c\",\"prometheus\":\"p\"}", "{\"source_id\":\"am\",\"cluster\":\" \",\"prometheus\":\"p\"}",
+        "{\"source_id\":\"am\",\"cluster\":\"c\",\"prometheus\":\"\"}", "{\"source_id\":\"am\",\"cluster\":\"c\"}",
+    ] {
+        assert offline_report_params("{\"until_ms\":1,\"events\":[],\"single_cluster\":${bad}}").status == 400u16
+    }
+}
+
+test "intelligence replay correlate_pending: opt-in, history only, verified placement and real fingerprints" {
+    let cause = replay_signal("n", "KubeNodeNotReady")
+    let pod = replay_signal("p", "KubePodNotReady")
+    let events: Vec<triage.core.IncidentEvent> = [offline_event("p", 1_000, pod), offline_event("n", 6_000, cause)]
+    let topology = ",\"topology\":[${WEB_PLACEMENT}]"
+    let plain = offline_body(events, topology)
+    assert plain == offline_body(events, "${topology},\"correlate_pending\":false,\"single_cluster\":null")
+    assert std.json.decode<triage.core.ReplayReport>(plain)?.incident_count == 2
+    let on = ",\"correlate_pending\":true"
+    let joined = std.json.decode<triage.core.ReplayReport>(offline_body(events, "${topology}${on}"))?
+    assert joined.incident_count == 1 && joined.alert_count == 2 && joined.pages.len() == 1 && joined.pages[0].at_ms == 31_000
+    // Adjacent intervals count as one. A gap, a move or no topology does not.
+    let head = WEB_PLACEMENT.replace("100000", "4000")
+    let tail = WEB_PLACEMENT.replace("\"from_ms\":0", "\"from_ms\":4000")
+    let adjacent = offline_body(events, ",\"topology\":[${tail},${head}]${on}")
+    assert std.json.decode<triage.core.ReplayReport>(adjacent)?.incident_count == 1
+    for weak in [
+        on.clone(), ",\"topology\":[${head}]${on}",
+        ",\"topology\":[${head},${tail.replace("4000", "4001")}]${on}",
+        ",\"topology\":[${WEB_PLACEMENT},${tail.replace("worker-a", "worker-b")}]${on}",
+    ] {
+        assert std.json.decode<triage.core.ReplayReport>(offline_body(events, weak))?.incident_count == 2
+    }
+
+    let disk = replay_signal("d", "DiskFull")
+    disk.attributes.insert("fingerprint", "00000000000000aa")
+    disk.attributes.insert("alertmanager_starts_at", "2026-01-01T00:00:00Z")
+    let repeats: Vec<triage.core.IncidentEvent> = [offline_event("d1", 1_000, disk), offline_event("d2", 90_000, disk)]
+    let once = std.json.decode<triage.core.ReplayReport>(offline_body(repeats, on))?
+    assert once.incident_count == 1 && once.alert_count == 2 && once.pages.len() == 1
+    for (key, value) in [
+        ("fingerprint", "group:DiskFull"), ("fingerprint", "zzzzzzzzzzzzzzzz"),
+        ("alertmanager_starts_at", ""), ("alertmanager_starts_at", "0001-01-01T00:00:00Z"),
+    ] {
+        let vague = disk.clone()
+        vague.attributes.insert(key.clone(), value.clone())
+        let apart: Vec<triage.core.IncidentEvent> = [offline_event("d1", 1_000, vague), offline_event("d2", 90_000, vague)]
+        assert offline_body(apart, on) == offline_body(apart, "")
+    }
+
+    for scenario in ["node_loss", "missing_topology", "independent_critical", "impact_change"] {
+        assert offline_report_params("{\"scenario\":\"${scenario}\"${on}}").status == 400u16
+        assert offline_report_params("{\"scenario\":\"${scenario}\",\"single_cluster\":{\"source_id\":\"a\",\"cluster\":\"b\",\"prometheus\":\"c\"}}").status == 400u16
+        assert offline_report_params("{\"scenario\":\"${scenario}\",\"correlate_pending\":false}").status == 200u16
+    }
+    assert offline_report_params("{\"until_ms\":1,\"events\":[],\"correlate_pending\":\"yes\"}").status == 400u16
+    let _ = std.json.decode<std.json.Value>(replay_schema())?
+    assert replay_schema().contains("\"single_cluster\"") && replay_schema().contains("\"correlate_pending\"")
+}

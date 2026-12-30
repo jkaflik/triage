@@ -1,0 +1,110 @@
+namespace triage.core
+
+/// Reproducible, fictional fault injection. Event times are receipt offsets,
+/// including two alerts immediately after the first page deadline.
+priv fn cascade_batch(
+    mut facts: Vec<Observation>, at_ms: i64, title: str, resource: str,
+    count: u64, confirmed: bool,
+) {
+    for _ in 0u64..count {
+        let n = facts.len() + 1
+        let cause = resource == "node"
+        facts.push(Observation {
+            id: "alert-${n}",
+            at_ms,
+            title: title.clone(),
+            severity: .Warning,
+            source_id: "demo",
+            scope: "cluster-a",
+            resource: if cause { "node/worker-a" } else { "demo/${resource}/workload-${n}" },
+            role: if cause { .Cause } else { .Effect },
+            node: if cause || confirmed { "worker-a" } else { "" },
+            responder: "platform",
+            impact: "cluster-availability",
+        })
+    }
+}
+
+pub fn cascade_scenario(name: str) -> Vec<Observation> {
+    let confirmed = name != "missing_topology"
+    let facts: Vec<Observation> = []
+    cascade_batch(mut facts, 0, "KubeletInstanceUnreachable", "node", 1, confirmed)
+    cascade_batch(mut facts, 14_722, "KubePodNotReady", "pod", 4, confirmed)
+    cascade_batch(mut facts, 14_866, "KubeDaemonSetMisScheduled", "daemonset", 1, confirmed)
+    cascade_batch(mut facts, 15_142, "KubePodNotReady", "pod", 7, confirmed)
+    cascade_batch(mut facts, 15_252, "KubeDaemonSetMisScheduled", "daemonset", 3, confirmed)
+    cascade_batch(mut facts, 15_846, "KubeDaemonSetRolloutStuck", "daemonset", 1, confirmed)
+    if name == "independent_critical" {
+        facts.push(Observation {
+            id: "payments",
+            at_ms: 20_000,
+            title: "Payment certificate expired",
+            resource: "service/payments",
+            severity: .Critical,
+            scope: "cluster-b",
+            responder: "payments",
+            impact: "transaction-availability",
+        })
+    }
+    cascade_batch(mut facts, 20_170, "KubeDaemonSetRolloutStuck", "daemonset", 3, confirmed)
+    cascade_batch(mut facts, 20_197, "KubePodNotReady", "pod", 5, confirmed)
+    cascade_batch(mut facts, 21_174, "KubeDeploymentReplicasMismatch", "deployment", 1, confirmed)
+    cascade_batch(mut facts, 21_237, "KubePodNotReady", "pod", 2, confirmed)
+    cascade_batch(mut facts, 22_736, "KubePodNotReady", "pod", 1, confirmed)
+    cascade_batch(mut facts, 23_169, "KubePodNotReady", "pod", 1, confirmed)
+    cascade_batch(mut facts, 30_003, "KubeNodeUnreachable", "node", 1, confirmed)
+    cascade_batch(mut facts, 30_021, "KubeNodeNotReady", "node", 1, confirmed)
+    facts.push(Observation { id: "alert-1", kind: .Ack, at_ms: 35_000 })
+    if name == "impact_change" {
+        facts.push(Observation {
+            id: "checkout",
+            at_ms: 80_000,
+            title: "Checkout unavailable",
+            severity: .Critical,
+            source_id: "demo",
+            scope: "cluster-a",
+            resource: "service/checkout",
+            role: .Effect,
+            node: "worker-a",
+            responder: "payments",
+            impact: "checkout-availability",
+        })
+    }
+    cascade_batch(mut facts, 284_715, "KubeDaemonSetRolloutStuck", "daemonset", 1, confirmed)
+    cascade_batch(mut facts, 302_829, "KubeDaemonSetRolloutStuck", "daemonset", 3, confirmed)
+    cascade_batch(mut facts, 620_744, "KubePodNotReady", "pod", 1, confirmed)
+    cascade_batch(mut facts, 715_419, "KubePodNotReady", "pod", 1, confirmed)
+    cascade_batch(mut facts, 884_718, "KubeStatefulSetReplicasMismatch", "statefulset", 1, confirmed)
+    cascade_batch(mut facts, 899_724, "KubeDeploymentReplicasMismatch", "deployment", 1, confirmed)
+    cascade_batch(mut facts, 900_013, "KubeStatefulSetReplicasMismatch", "statefulset", 1, confirmed)
+    facts
+}
+
+/// The generator knows which alert is unrelated and which critical
+/// observations must produce immediate pages. The reducer never sees labels.
+pub fn replay_scenario(name: str, policy: ReplayPolicy) -> ReplayReport {
+    replay_scenario_with_overrides(name, policy, [])
+}
+
+pub fn replay_scenario_with_overrides(name: str, policy: ReplayPolicy, overrides: Vec<ReplayOverride>) -> ReplayReport {
+    let facts = cascade_scenario(name)
+    let report = replay_with_overrides(facts, name, 0, 1_200_000, policy, overrides)
+    let missed: u64 = 0
+    let merged: u64 = 0
+    for alert in report.alerts {
+        if (alert.id == "payments") != (alert.group_id == "payments") {
+            merged += 1
+        }
+        if alert.severity == .Critical {
+            let covered = for page in report.pages {
+                if page.group_id == alert.group_id && page.at_ms == alert.started_at_ms && page.severity == .Critical {
+                    break true
+                }
+            } else { false }
+            if !covered { missed += 1 }
+        }
+    }
+    report.missed_criticals = .Some(missed)
+    report.false_merges = .Some(merged)
+    report
+}

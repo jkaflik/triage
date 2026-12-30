@@ -9,6 +9,10 @@ public struct IncidentListView: View {
     @ViewState private var filter: IncidentFilter = .active
     @ViewState private var showsSettings = false
     @ViewState private var showsSignIn = false
+    @ViewState private var showsReplay = false
+    /// One sheet has to be gone before the next can appear.
+    @ViewState private var signsInAfterReplay = false
+    @ScaledMetric(relativeTo: .body) private var iconScale = 1.0
     @ViewState private var confirmingFalseAlarm: Incident?
 
     public init(session: TriageSession, store: IncidentStore, push: PushRegistration, health: APIHealthMonitor) {
@@ -53,6 +57,11 @@ public struct IncidentListView: View {
         .sensoryFeedback(.success, trigger: store.completedActions)
         .sensoryFeedback(.warning, trigger: store.openCount(.active)) { $1 > $0 }
         .sheet(isPresented: $showsSettings) { SettingsView(session: session, push: push) }
+        .sheet(isPresented: $showsReplay, onDismiss: { if signsInAfterReplay { (signsInAfterReplay, showsSignIn) = (false, true) } }) {
+            IncidentReplayView(api: store.api, signIn: { (signsInAfterReplay, showsReplay) = (true, false) }) { session.open(incidentID: $0) }
+        }
+        // A real incident, whether tapped here or in a notification, must never open behind the simulation.
+        .onChange(of: session.path) { if !session.path.isEmpty { showsReplay = false } }
         .sheet(isPresented: $showsSignIn) { ReauthenticationView(session: session) }
         .falseAlarmConfirmation($confirmingFalseAlarm) { incident in
             Task { await store.perform(.falseAlarm, on: incident.id) }
@@ -68,22 +77,33 @@ public struct IncidentListView: View {
                     .lineLimit(1)
                     .minimumScaleFactor(0.75)
                 Spacer(minLength: 8)
-                Button { showsSettings = true } label: {
-                    Image(systemName: "gearshape")
-                        .font(.system(size: 17, weight: .medium))
-                        .foregroundStyle(TriageTheme.accentText)
-                        .frame(width: 38, height: 38)
-                        .background(TriageTheme.surfaceRaised, in: Circle())
-                        .overlay(Circle().strokeBorder(TriageTheme.border, lineWidth: 1))
+                HStack(spacing: 4) {
+                    headerButton(L("Triage replay"), symbol: "square.stack.3d.up") { showsReplay = true }
+                    headerButton(L("Settings"), symbol: "gearshape") { showsSettings = true }
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel(L("Settings"))
             }
             ConnectionStatus(
                 state: store.connection, isStopped: store.accessProblem != nil,
                 openCount: store.openCount(filter), hasLoaded: store.hasLoaded
             )
         }
+    }
+
+    private func headerButton(_ label: String, symbol: String, action: @escaping () -> Void) -> some View {
+        // Grows with the text, up to where the title would lose its place.
+        let scale = min(max(iconScale, 1), 1.4)
+        return Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: 17 * scale, weight: .medium))
+                .foregroundStyle(TriageTheme.accentText)
+                .frame(width: 38 * scale, height: 38 * scale)
+                .background(TriageTheme.surfaceRaised, in: Circle())
+                .overlay(Circle().strokeBorder(TriageTheme.border, lineWidth: 1))
+                .frame(minWidth: 44, minHeight: 44)
+                .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(label)
     }
 
     @ViewBuilder

@@ -1,0 +1,547 @@
+namespace triage.store
+
+priv fn mk_replay_incident(id: str, created_at_ms: i64, is_test: bool, dry_run: bool) -> triage.core.Incident {
+    triage.core.Incident {
+        id: id.clone(),
+        source_type: "alertmanager",
+        source_id: "default",
+        correlation_key: "ck-${id}",
+        title: "Incident ${id}",
+        summary: "Summary ${id}",
+        severity: .High,
+        status: .New,
+        activity_state: .Live,
+        is_test,
+        dry_run,
+        created_at_ms,
+        updated_at_ms: created_at_ms,
+        last_signal_at_ms: created_at_ms,
+    }
+}
+
+priv fn mk_replay_event(
+    id: str,
+    incident_id: str,
+    event_type: str,
+    created_at_ms: i64,
+    payload_json: str = "{}",
+) -> triage.core.IncidentEvent {
+    triage.core.IncidentEvent {
+        id: id.clone(),
+        incident_id: incident_id.clone(),
+        event_type: event_type.clone(),
+        actor: "system",
+        message: "msg-${id}",
+        payload_json: payload_json.clone(),
+        created_at_ms,
+    }
+}
+
+test "v13 replay schema objects exist, avoid payload duplication, and stay idempotent" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-replay-schema-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+
+        {
+            let store = Store.open(db_path)?
+            defer { Store.close(move store) }
+            assert CURRENT_SCHEMA_VERSION == 13
+            assert store.applied_schema_version()? == 13
+
+            let mig = query_sql(mut store.db, "SELECT name FROM schema_migrations WHERE version = 13", [])?
+            assert mig.len() == 1u64
+            assert col_str(mig, 0u64, 0u64)? == "v13_incident_replay_journal"
+
+            let tbl = query_sql(mut store.db, "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'incident_event_journal'", [])?
+            assert tbl.len() == 1u64
+            let vw = query_sql(mut store.db, "SELECT name FROM sqlite_master WHERE type = 'view' AND name = 'incident_replay_events_v'", [])?
+            assert vw.len() == 1u64
+            let trg = query_sql(mut store.db, "SELECT name FROM sqlite_master WHERE type = 'trigger' AND name = 'trg_incident_events_journal_ai'", [])?
+            assert trg.len() == 1u64
+            let idx1 = query_sql(mut store.db, "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_incidents_replay_window'", [])?
+            assert idx1.len() == 1u64
+            let idx2 = query_sql(mut store.db, "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_incident_event_journal_replay'", [])?
+            assert idx2.len() == 1u64
+
+            // Ensure journal does not duplicate payload, message, or actor columns.
+            assert !table_has_column(mut store.db, "incident_event_journal", "payload_json")?
+            assert !table_has_column(mut store.db, "incident_event_journal", "message")?
+            assert !table_has_column(mut store.db, "incident_event_journal", "actor")?
+
+            // Verify partial indexes are marked partial in index_list.
+            let inc_idxs = query_sql(mut store.db, "PRAGMA index_list(incidents)", [])?
+            let found_inc_partial = false
+            for i in 0..inc_idxs.len() {
+                if col_str(inc_idxs, i, 1u64)? == "idx_incidents_replay_window" {
+                    found_inc_partial = col_i64_req(inc_idxs, i, 4u64)? == 1
+                }
+            }
+            assert found_inc_partial
+
+            let j_idxs = query_sql(mut store.db, "PRAGMA index_list(incident_event_journal)", [])?
+            let found_j_partial = false
+            for i in 0..j_idxs.len() {
+                if col_str(j_idxs, i, 1u64)? == "idx_incident_event_journal_replay" {
+                    found_j_partial = col_i64_req(j_idxs, i, 4u64)? == 1
+                }
+            }
+            assert found_j_partial
+        }
+
+        // Reopen is idempotent.
+        {
+            let store = Store.open(db_path)?
+            defer { Store.close(move store) }
+            assert store.applied_schema_version()? == 13
+        }
+    }
+}
+
+test "v12 and legacy v6_byo_opencode_ai databases upgrade losslessly to v13 with backfilled replay order" {
+    provide { std.sys.Host } {
+        // Case 1: Upgrade from v12 with pre-existing events inserted in reversed ID order at same ms.
+        {
+            let dir = std.r#test.TempDir.with_prefix("triage-replay-mig-v12-")?
+            defer { std.r#test.TempDir.close(move dir)? }
+            let db_path = dir.join("v12.db")?
+
+            {
+                let s0 = Store.open(db_path)?
+                defer { Store.close(move s0) }
+                s0.save_incident(mk_replay_incident("inc-mig", 1_000, false, false))?
+                s0.append_incident_event(mk_replay_event("ev-z", "inc-mig", "incident_created", 1_000))?
+                s0.append_incident_event(mk_replay_event("ev-a", "inc-mig", "signal_trigger", 1_000))?
+                s0.append_incident_event(mk_replay_event("ev-ign", "inc-mig", "signal_ignored_terminal", 1_000))?
+            }
+            // Simulate a v12 DB before v13 existed.
+            {
+                let db = bsqlite.Database.open_rw(db_path)?
+                defer { bsqlite.Database.close(move db) }
+                let _ = db.exec("DROP VIEW IF EXISTS incident_replay_events_v")?
+                let _ = db.exec("DROP TRIGGER IF EXISTS trg_incident_events_journal_ai")?
+                let _ = db.exec("DROP TABLE IF EXISTS incident_event_journal")?
+                let _ = db.exec("DROP INDEX IF EXISTS idx_incidents_replay_window")?
+                let _ = db.exec("DELETE FROM schema_migrations WHERE version >= 13")?
+            }
+            {
+                let s1 = Store.open(db_path)?
+                defer { Store.close(move s1) }
+                assert s1.applied_schema_version()? == 13
+                let (evs, truncated) = s1.replay_events(1_000, 1_000, 10u64)?
+                assert !truncated
+                assert evs.len() == 2u64
+                assert evs[0].id == "ev-z"
+                assert evs[1].id == "ev-a"
+            }
+        }
+
+        // Case 2: Legacy v6_byo_opencode_ai branch also runs apply_v13 and backfills journal.
+        {
+            let dir = std.r#test.TempDir.with_prefix("triage-replay-mig-v6-")?
+            defer { std.r#test.TempDir.close(move dir)? }
+            let db_path = dir.join("legacy-v6.db")?
+
+            {
+                let s0 = Store.open(db_path)?
+                defer { Store.close(move s0) }
+                s0.save_incident(mk_replay_incident("inc-leg", 2_000, false, false))?
+                s0.append_incident_event(mk_replay_event("ev-leg-2", "inc-leg", "incident_created", 2_000))?
+                s0.append_incident_event(mk_replay_event("ev-leg-1", "inc-leg", "incident_acked", 2_000))?
+            }
+            {
+                let db = bsqlite.Database.open_rw(db_path)?
+                defer { bsqlite.Database.close(move db) }
+                let _ = db.exec("DROP VIEW IF EXISTS incident_replay_events_v")?
+                let _ = db.exec("DROP TRIGGER IF EXISTS trg_incident_events_journal_ai")?
+                let _ = db.exec("DROP TABLE IF EXISTS incident_event_journal")?
+                let _ = db.exec("DROP INDEX IF EXISTS idx_incidents_replay_window")?
+                let _ = db.exec("DROP TABLE IF EXISTS local_effect_fences")?
+                let _ = db.exec("DROP TABLE IF EXISTS effect_ledger")?
+                let _ = db.exec("DROP TABLE IF EXISTS effect_fences")?
+                let _ = db.exec("DROP TABLE IF EXISTS minority_emergency_log")?
+                let _ = db.exec("DROP TABLE IF EXISTS raft_snapshots")?
+                let _ = db.exec("DROP TABLE IF EXISTS raft_log")?
+                let _ = db.exec("DROP TABLE IF EXISTS raft_meta")?
+                let _ = db.exec("DELETE FROM schema_migrations WHERE version >= 6")?
+                let _ = db.exec("INSERT INTO schema_migrations (version, name, applied_at_ms) VALUES (6, 'v6_byo_opencode_ai', 0)")?
+            }
+            {
+                let s1 = Store.open(db_path)?
+                defer { Store.close(move s1) }
+                assert s1.applied_schema_version()? == 13
+                let m13 = query_sql(mut s1.db, "SELECT name FROM schema_migrations WHERE version = 13", [])?
+                assert m13.len() == 1u64 && col_str(m13, 0u64, 0u64)? == "v13_incident_replay_journal"
+                let (evs, truncated) = s1.replay_events(2_000, 2_000, 10u64)?
+                assert !truncated
+                assert evs.len() == 2u64
+                assert evs[0].id == "ev-leg-2"
+                assert evs[1].id == "ev-leg-1"
+            }
+        }
+    }
+}
+
+test "replay_events enforces window bounds, isolation, event filtering, and commit order" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-replay-filter-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+        let store = Store.open(db_path)?
+        defer { Store.close(move store) }
+
+        // Incidents at boundary and outside boundary, plus isolated test/dry_run incidents.
+        store.save_incident(mk_replay_incident("inc-before", 999, false, false))?
+        store.save_incident(mk_replay_incident("inc-start", 1_000, false, false))?
+        store.save_incident(mk_replay_incident("inc-end", 2_000, false, false))?
+        store.save_incident(mk_replay_incident("inc-after", 2_001, false, false))?
+        store.save_incident(mk_replay_incident("inc-test", 1_500, true, false))?
+        store.save_incident(mk_replay_incident("inc-dry", 1_500, false, true))?
+        store.save_incident(mk_replay_incident("inc-both", 1_500, true, true))?
+
+        // Outside-window and isolated incident events (must all be excluded).
+        store.append_incident_event(mk_replay_event("ev-before", "inc-before", "incident_created", 1_500))?
+        store.append_incident_event(mk_replay_event("ev-after", "inc-after", "incident_created", 2_001))?
+        store.append_incident_event(mk_replay_event("ev-test", "inc-test", "incident_created", 1_500))?
+        store.append_incident_event(mk_replay_event("ev-dry", "inc-dry", "incident_created", 1_500))?
+        store.append_incident_event(mk_replay_event("ev-both", "inc-both", "incident_created", 1_500))?
+
+        // Even with a clock regression, an event before the window must not enter replay.
+        store.append_incident_event(mk_replay_event("ev-early", "inc-start", "incident_created", 950))?
+
+        // Same-ms events committed in reversed lexicographic ID order.
+        store.append_incident_event(mk_replay_event("ev-9-z", "inc-start", "signal_trigger", 1_500))?
+        store.append_incident_event(mk_replay_event("ev-2-m", "inc-end", "signal_update", 1_500))?
+        store.append_incident_event(mk_replay_event("ev-1-a", "inc-start", "signal_activity_resumed", 1_500))?
+
+        // All remaining included event types.
+        store.append_incident_event(mk_replay_event("ev-inc-sev", "inc-start", "signal_severity_escalated", 1_600))?
+        store.append_incident_event(mk_replay_event("ev-inc-cam", "inc-start", "signal_camera_detected", 1_601))?
+        store.append_incident_event(mk_replay_event("ev-inc-rec", "inc-start", "signal_recognition_updated", 1_602))?
+        store.append_incident_event(mk_replay_event("ev-inc-zone", "inc-start", "signal_zones_updated", 1_603))?
+        store.append_incident_event(mk_replay_event("ev-inc-clrq", "inc-start", "signal_clear_quiet", 1_604))?
+        store.append_incident_event(mk_replay_event("ev-inc-clrr", "inc-start", "signal_clear_resolved", 1_605))?
+        store.append_incident_event(mk_replay_event("ev-inc-supl", "inc-start", "signal_suppress_late", 1_606))?
+        store.append_incident_event(mk_replay_event("ev-inc-asup", "inc-end", "auto_suppressed", 1_700))?
+        store.append_incident_event(mk_replay_event("ev-inc-ack", "inc-start", "incident_acked", 1_800))?
+        store.append_incident_event(mk_replay_event("ev-inc-fa", "inc-end", "incident_false_alarm", 1_900))?
+        store.append_incident_event(mk_replay_event("ev-inc-res", "inc-start", "incident_resolved", 2_000))?
+
+        // Excluded event types (all must be dropped).
+        store.append_incident_event(mk_replay_event("ev-ex-ign1", "inc-start", "signal_ignored_terminal", 1_550))?
+        store.append_incident_event(mk_replay_event("ev-ex-ign2", "inc-start", "signal_ignored_stale_occurrence", 1_551))?
+        store.append_incident_event(mk_replay_event("ev-ex-ign3", "inc-start", "signal_ignored", 1_552))?
+        store.append_incident_event(mk_replay_event("ev-ex-part", "inc-start", "signal_clear_partial", 1_553))?
+        store.append_incident_event(mk_replay_event("ev-ex-unm", "inc-start", "signal_clear_unmatched_event", 1_554))?
+        store.append_incident_event(mk_replay_event("ev-ex-glob", "inc-start", "signalXcustom", 1_555))?
+        store.append_incident_event(mk_replay_event("ev-ex-case", "inc-start", "SIGNAL_UPPER", 1_556))?
+        store.append_incident_event(mk_replay_event("ev-ex-idem", "inc-start", "incident_ack_idempotent", 1_801))?
+        store.append_incident_event(mk_replay_event("ev-ex-esc", "inc-start", "escalation_step_executed", 1_802))?
+        store.append_incident_event(mk_replay_event("ev-ex-ai", "inc-start", "ai_prompt_sent", 1_803))?
+
+        // Event strictly after until_ms for an in-window incident (must be excluded).
+        store.append_incident_event(mk_replay_event("ev-late-after-until", "inc-start", "signal_update", 2_001))?
+
+        // Inverted window returns empty, not truncated.
+        let (inv, inv_trunc) = store.replay_events(2_000, 1_000, 100u64)?
+        assert inv.is_empty()
+        assert !inv_trunc
+
+        let (evs, truncated) = store.replay_events(1_000, 2_000, 100u64)?
+        assert !truncated
+        let expected_ids: Vec<str> = [
+            "ev-9-z",
+            "ev-2-m",
+            "ev-1-a",
+            "ev-inc-sev",
+            "ev-inc-cam",
+            "ev-inc-rec",
+            "ev-inc-zone",
+            "ev-inc-clrq",
+            "ev-inc-clrr",
+            "ev-inc-asup",
+            "ev-inc-ack",
+            "ev-inc-fa",
+            "ev-inc-res",
+        ]
+        assert evs.len() == expected_ids.len()
+        for i in 0..expected_ids.len() {
+            assert evs[i].id == expected_ids[i]
+        }
+    }
+}
+
+test "replay_events truncates on max_events and oversized payload bytes without dropping events" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-replay-trunc-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+        let store = Store.open(db_path)?
+        defer { Store.close(move store) }
+
+        store.save_incident(mk_replay_incident("inc-t", 1_000, false, false))?
+        store.append_incident_event(mk_replay_event("ev-1", "inc-t", "incident_created", 1_000, "{\"k\":\"aaaaaaaaaa\"}"))?
+        store.append_incident_event(mk_replay_event("ev-2", "inc-t", "signal_update", 1_001, "{\"big\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"}"))?
+        store.append_incident_event(mk_replay_event("ev-3", "inc-t", "incident_resolved", 1_002, "{}"))?
+
+        // max_events = 0 with matching rows -> empty + truncated=true.
+        let (z_evs, z_trunc) = store.replay_events(1_000, 1_002, 0u64)?
+        assert z_evs.is_empty()
+        assert z_trunc
+
+        // max_events = 0 with no matching rows -> empty + truncated=false.
+        let (zn_evs, zn_trunc) = store.replay_events(5_000, 6_000, 0u64)?
+        assert zn_evs.is_empty()
+        assert !zn_trunc
+
+        // Exact fit on count -> not truncated.
+        let (exact_evs, exact_trunc) = store.replay_events(1_000, 1_002, 3u64)?
+        assert exact_evs.len() == 3u64
+        assert !exact_trunc
+
+        // Count truncation returns strict prefix.
+        let (lim_evs, lim_trunc) = store.replay_events(1_000, 1_002, 2u64)?
+        assert lim_evs.len() == 2u64
+        assert lim_trunc
+        assert lim_evs[0].id == "ev-1"
+        assert lim_evs[1].id == "ev-2"
+
+        // Byte budget fits ev-1 but NOT ev-2 (even though ev-3 is tiny):
+        // must stop before ev-2 and NOT silently skip ev-2 to return ev-3.
+        let ev1_bytes = (
+            "ev-1".len()
+            + "inc-t".len()
+            + "incident_created".len()
+            + "system".len()
+            + "msg-ev-1".len()
+            + "{\"k\":\"aaaaaaaaaa\"}".len()
+        )
+        let (b_evs, b_trunc) = replay_events_with_budget(mut store, 1_000, 1_002, 10u64, ev1_bytes)?
+        assert b_trunc
+        assert b_evs.len() == 1u64
+        assert b_evs[0].id == "ev-1"
+
+        // Byte budget smaller than ev-1 returns ([], true) without materializing oversized row.
+        let (tiny_evs, tiny_trunc) = replay_events_with_budget(mut store, 1_000, 1_002, 10u64, ev1_bytes - 1u64)?
+        assert tiny_trunc
+        assert tiny_evs.is_empty()
+    }
+}
+
+test "replay_events matches between standalone and Raft apply including snapshot restore" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-replay-raft-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let s_standalone = Store.open(dir.join("standalone.db")?)?
+        defer { Store.close(move s_standalone) }
+        let s_raft = Store.open(dir.join("raft.db")?)?
+        defer { Store.close(move s_raft) }
+        let s_follower = Store.open(dir.join("follower.db")?)?
+        defer { Store.close(move s_follower) }
+
+        let inc = mk_replay_incident("inc-r1", 1_000, false, false)
+        let ev_z = mk_replay_event("ev-z", "inc-r1", "incident_created", 1_000)
+        let ev_a = mk_replay_event("ev-a", "inc-r1", "signal_trigger", 1_000)
+        let ev_ign = mk_replay_event("ev-i", "inc-r1", "signal_ignored_terminal", 1_000)
+        let ev_ack = mk_replay_event("ev-ack", "inc-r1", "incident_acked", 1_050)
+
+        // Standalone writes
+        s_standalone.save_incident(inc)?
+        s_standalone.append_incident_event(ev_z)?
+        s_standalone.append_incident_event(ev_a)?
+        s_standalone.append_incident_event(ev_ign)?
+        s_standalone.append_incident_event(ev_ack)?
+
+        // Raft apply writes (plus duplicate event ID on a later entry must not reorder or duplicate journal).
+        assert s_raft.apply_raft_entry(1u64, TxnPlan {
+            id: "t1",
+            kind: "create",
+            incident: .Some(inc.clone()),
+            incident_events: [ev_z.clone(), ev_a.clone(), ev_ign.clone()],
+        })?
+        assert s_raft.apply_raft_entry(2u64, TxnPlan {
+            id: "t2",
+            kind: "dup_and_ack",
+            incident_events: [ev_z.clone(), ev_ack.clone()],
+        })?
+
+        let (std_evs, std_trunc) = s_standalone.replay_events(1_000, 1_100, 50u64)?
+        let (raft_evs, raft_trunc) = s_raft.replay_events(1_000, 1_100, 50u64)?
+        assert !std_trunc && !raft_trunc
+        assert std_evs == raft_evs
+        assert raft_evs.len() == 3u64
+        assert raft_evs[0].id == "ev-z"
+        assert raft_evs[1].id == "ev-a"
+        assert raft_evs[2].id == "ev-ack"
+
+        // Snapshot export and restore onto a fresh follower must preserve same-ms commit order.
+        let snap = s_raft.export_logical_snapshot(2u64, 1u64, 2_000)?
+        s_follower.install_logical_snapshot(snap)?
+        let (fol_evs, fol_trunc) = s_follower.replay_events(1_000, 1_100, 50u64)?
+        assert !fol_trunc
+        assert fol_evs == std_evs
+    }
+}
+
+priv fn mk_replay_attempt(
+    id: str,
+    incident_id: str,
+    step_index: u32,
+    channel: triage.core.ChannelKind,
+    is_cancel: bool,
+    status: triage.core.DeliveryStatus,
+    created_at_ms: i64,
+) -> triage.core.DeliveryAttempt {
+    triage.core.DeliveryAttempt {
+        id: id.clone(),
+        incident_id: incident_id.clone(),
+        escalation_run_id: if is_cancel { "cancel" } else { "run-${incident_id}" },
+        step_index,
+        channel,
+        contact_id: "contact-secret",
+        destination: "private-destination",
+        template_id: "tpl-secret",
+        cancel_template_id: .None,
+        destination_id: .Some("dest-secret"),
+        is_cancel,
+        status,
+        rendered_text: "SECRET BODY ${id}",
+        error_message: "SECRET ERR ${id}",
+        created_at_ms,
+    }
+}
+
+test "replay_events_snapshot counts production attempts in same snapshot, excludes non-prod/cancel/dry-run, and respects cutoffs and truncation" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-replay-deliv-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let store = Store.open(dir.join("triage.db")?)?
+        defer { Store.close(move store) }
+
+        // Production cohort incidents in [1_000, 2_000].
+        store.save_incident(mk_replay_incident("inc-a", 1_000, false, false))?
+        store.append_incident_event(mk_replay_event("ev-a", "inc-a", "incident_created", 1_000))?
+
+        store.save_incident(mk_replay_incident("inc-b", 1_100, false, false))?
+        store.append_incident_event(mk_replay_event("ev-b", "inc-b", "incident_created", 1_100))?
+
+        store.save_incident(mk_replay_incident("inc-c", 1_200, false, false))?
+        store.append_incident_event(mk_replay_event("ev-c", "inc-c", "incident_created", 1_200))?
+
+        // Non-cohort incidents: older than from_ms, test, dry-run.
+        store.save_incident(mk_replay_incident("inc-old", 500, false, false))?
+        store.append_incident_event(mk_replay_event("ev-old", "inc-old", "incident_created", 500))?
+        store.save_incident(mk_replay_incident("inc-test", 1_050, true, false))?
+        store.append_incident_event(mk_replay_event("ev-test", "inc-test", "incident_created", 1_050))?
+        store.save_incident(mk_replay_incident("inc-dry", 1_060, false, true))?
+        store.append_incident_event(mk_replay_event("ev-dry", "inc-dry", "incident_created", 1_060))?
+
+        // Attempts for inc-a:
+        // - before incident creation (excluded)
+        store.record_delivery_attempt(mk_replay_attempt("d-pre", "inc-a", 0u32, .IosPush, false, .Sent, 999))?
+        // - at exact creation timestamp, failed (included: no success inference)
+        store.record_delivery_attempt(mk_replay_attempt("d-a1", "inc-a", 0u32, .IosPush, false, .Failed, 1_000))?
+        // - excluded statuses and cancel notice
+        store.record_delivery_attempt(mk_replay_attempt("d-skip", "inc-a", 0u32, .IosPush, false, .SkippedDryRun, 1_100))?
+        store.record_delivery_attempt(mk_replay_attempt("d-canc-st", "inc-a", 0u32, .IosPush, false, .Cancelled, 1_110))?
+        store.record_delivery_attempt(mk_replay_attempt("d-pend", "inc-a", 0u32, .IosPush, false, .Pending, 1_120))?
+        store.record_delivery_attempt(mk_replay_attempt("d-canc-flag", "inc-a", 0u32, .HardwareSms, true, .Sent, 1_130))?
+        // - escalation step sent inside window (included)
+        store.record_delivery_attempt(mk_replay_attempt("d-a2", "inc-a", 1u32, .HardwareSms, false, .Sent, 1_500))?
+        // - at exact inclusive cutoff 2_000 (included at 2_000, excluded at 1_999)
+        store.record_delivery_attempt(mk_replay_attempt("d-a3", "inc-a", 2u32, .IosCritical, false, .Sent, 2_000))?
+        // - strictly after cutoff 2_000 (excluded at 2_000)
+        store.record_delivery_attempt(mk_replay_attempt("d-after", "inc-a", 3u32, .HardwareSms, false, .Sent, 2_001))?
+
+        // Attempts for inc-b: only excluded attempts (must report attempts=0, first_at_ms=None).
+        store.record_delivery_attempt(mk_replay_attempt("d-b-dry", "inc-b", 0u32, .IosPush, false, .SkippedDryRun, 1_150))?
+        store.record_delivery_attempt(mk_replay_attempt("d-b-canc", "inc-b", 0u32, .HardwareSms, true, .Sent, 1_160))?
+        store.record_delivery_attempt(mk_replay_attempt("d-b-after", "inc-b", 0u32, .IosPush, false, .Sent, 2_500))?
+
+        // Attempts for non-cohort incidents (must never appear).
+        store.record_delivery_attempt(mk_replay_attempt("d-old", "inc-old", 0u32, .IosPush, false, .Sent, 1_500))?
+        store.record_delivery_attempt(mk_replay_attempt("d-test", "inc-test", 0u32, .IosPush, false, .Sent, 1_060))?
+        store.record_delivery_attempt(mk_replay_attempt("d-dry", "inc-dry", 0u32, .IosPush, false, .Sent, 1_070))?
+
+        // Opt-out leaves delivery_counts as None.
+        let off = store.replay_events_snapshot(1_000, 2_000, 100u64, false)?
+        assert !off.truncated
+        assert off.events.len() == 3u64
+        assert off.delivery_counts.is_none()
+
+        // Opt-in full window [1_000, 2_000]: exact counts including zeroes.
+        let full = store.replay_events_snapshot(1_000, 2_000, 100u64, true)?
+        assert !full.truncated
+        assert full.delivery_counts == .Some([
+            ReplayDeliveryCount { alert_id: "inc-a", attempts: 3u64, first_at_ms: .Some(1_000) },
+            ReplayDeliveryCount { alert_id: "inc-b", attempts: 0u64, first_at_ms: .None },
+            ReplayDeliveryCount { alert_id: "inc-c", attempts: 0u64, first_at_ms: .None },
+        ])
+
+        // Tighter cutoff 1_999 excludes the attempt at 2_000.
+        let cut1 = store.replay_events_snapshot(1_000, 1_999, 100u64, true)?
+        assert !cut1.truncated
+        assert cut1.delivery_counts == .Some([
+            ReplayDeliveryCount { alert_id: "inc-a", attempts: 2u64, first_at_ms: .Some(1_000) },
+            ReplayDeliveryCount { alert_id: "inc-b", attempts: 0u64, first_at_ms: .None },
+            ReplayDeliveryCount { alert_id: "inc-c", attempts: 0u64, first_at_ms: .None },
+        ])
+
+        // Cutoff 1_499 excludes both 1_500 and 2_000.
+        let cut2 = store.replay_events_snapshot(1_000, 1_499, 100u64, true)?
+        assert !cut2.truncated
+        assert cut2.delivery_counts == .Some([
+            ReplayDeliveryCount { alert_id: "inc-a", attempts: 1u64, first_at_ms: .Some(1_000) },
+            ReplayDeliveryCount { alert_id: "inc-b", attempts: 0u64, first_at_ms: .None },
+            ReplayDeliveryCount { alert_id: "inc-c", attempts: 0u64, first_at_ms: .None },
+        ])
+
+        // Empty window and reversed window return Some([]).
+        let empty = store.replay_events_snapshot(5_000, 6_000, 100u64, true)?
+        assert empty.events.is_empty() && !empty.truncated && empty.delivery_counts == .Some([])
+        let rev = store.replay_events_snapshot(2_000, 1_000, 100u64, true)?
+        assert rev.events.is_empty() && !rev.truncated && rev.delivery_counts == .Some([])
+
+        // Count truncation and byte truncation both yield delivery_counts = None.
+        let trunc_cnt = store.replay_events_snapshot(1_000, 2_000, 2u64, true)?
+        assert trunc_cnt.truncated && trunc_cnt.delivery_counts.is_none()
+        let trunc_bytes = replay_snapshot_with_budget(mut store, 1_000, 2_000, 100u64, 10u64, true)?
+        assert trunc_bytes.truncated && trunc_bytes.delivery_counts.is_none()
+    }
+}
+
+test "replay_events_snapshot delivery_counts matches across Raft apply and logical snapshot restore" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-replay-deliv-raft-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let s_raft = Store.open(dir.join("raft.db")?)?
+        defer { Store.close(move s_raft) }
+        let s_fol = Store.open(dir.join("follower.db")?)?
+        defer { Store.close(move s_fol) }
+
+        let inc = mk_replay_incident("inc-raft-d", 1_000, false, false)
+        let ev = mk_replay_event("ev-raft-d", "inc-raft-d", "incident_created", 1_000)
+        let att1 = mk_replay_attempt("att-1", "inc-raft-d", 0u32, .IosPush, false, .Sent, 1_020)
+        let att2 = mk_replay_attempt("att-2", "inc-raft-d", 1u32, .HardwareSms, false, .Failed, 1_080)
+        let att_c = mk_replay_attempt("att-c", "inc-raft-d", 1u32, .HardwareSms, true, .Sent, 1_090)
+
+        assert s_raft.apply_raft_entry(1u64, TxnPlan {
+            id: "t1",
+            kind: "create_and_deliver",
+            incident: .Some(inc),
+            incident_events: [ev],
+            delivery_attempts: [att1, att2, att_c],
+        })?
+
+        let raft_snap = s_raft.replay_events_snapshot(1_000, 1_100, 50u64, true)?
+        assert !raft_snap.truncated
+        assert raft_snap.delivery_counts == .Some([
+            ReplayDeliveryCount { alert_id: "inc-raft-d", attempts: 2u64, first_at_ms: .Some(1_020) },
+        ])
+
+        let logical = s_raft.export_logical_snapshot(1u64, 1u64, 2_000)?
+        s_fol.install_logical_snapshot(logical)?
+        let fol_snap = s_fol.replay_events_snapshot(1_000, 1_100, 50u64, true)?
+        assert fol_snap == raft_snap
+    }
+}

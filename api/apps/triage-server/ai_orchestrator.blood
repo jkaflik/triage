@@ -104,6 +104,12 @@ pub struct AiProfileAgentsOutput {
 }
 
 @derive(Eq, Show, std.Json)
+pub struct AiProfileModelsInput {
+    pub id: str,
+    pub model_type: str = "chat",
+}
+
+@derive(Eq, Show, std.Json)
 pub struct AiProfileModelsOutput {
     pub models: Vec<OpenCodeModelInfo> = [],
 }
@@ -2056,12 +2062,13 @@ pub fn ai_list_profile_agents(
 pub fn ai_list_profile_models(
     mut rt: Runtime,
     profile_id: str,
+    decision: bool,
     now_ms: i64,
 ) -> AiProfileModelsOutput needs { std.sys.Fs, http.Client } fails { AiOrchestratorError } {
     let profile = aio_load_profile(mut rt.store, profile_id)?
     let cfg = resolve_profile_client_config(mut rt, profile, now_ms)?
     let models = try {
-        opencode_list_models(cfg)?
+        opencode_list_models(cfg, decision)?
     } catch {
         err => fail .Message("failed to list OpenCode models: ${err.describe()}"),
     }
@@ -5486,7 +5493,7 @@ pub enum AiWork {
     Stateless { job: AiStatelessJob },
     ProfileTest { auth: AiProfileAuthPrep },
     ProfileAgents { auth: AiProfileAuthPrep },
-    ProfileModels { auth: AiProfileAuthPrep },
+    ProfileModels { auth: AiProfileAuthPrep, decision: bool },
     ProfilePair { work: AiProfilePairWork },
     ProfileMcpSetup { work: AiProfileMcpSetupWork },
     ProfileOAuthStart { work: AiOAuthStartWork },
@@ -7052,8 +7059,11 @@ priv fn aio_prep_profile_models(
     params_json: str,
     now_ms: i64,
 ) -> AiPrepOutcome needs { std.sys.Fs } {
-    let input = try { std.json.decode<DeleteByIdInput>(params_json)? } catch {
+    let input = try { std.json.decode<AiProfileModelsInput>(params_json)? } catch {
         std.json.Bad { .. } => return aio_imm(err_result(400u16, "invalid_input", "Invalid JSON for ai_profiles_models_list"), ""),
+    }
+    if input.model_type != "chat" && input.model_type != "decision" {
+        return aio_imm(err_result(400u16, "invalid_input", "Expected chat or decision"), input.id)
     }
     let target_id = input.id.clone()
     let profile = try { aio_load_profile(mut rt.store, input.id.clone())? } catch {
@@ -7069,7 +7079,7 @@ priv fn aio_prep_profile_models(
         allowed_ai_hosts: rt.config.ai_allowed_hosts.clone(),
         now_ms,
     }
-    aio_work(AiWork.ProfileModels { auth }, target_id)
+    aio_work(AiWork.ProfileModels { auth, decision: input.model_type == "decision" }, target_id)
 }
 
 priv fn aio_prep_profile_pair(
@@ -8168,7 +8178,7 @@ pub fn ai_execute_operation(work: AiWork) -> AiWorkExecution needs { http.Client
                 },
             }
         },
-        .ProfileModels { auth } => {
+        .ProfileModels { auth, decision } => {
             let auth_res = aio_resolve_profile_auth_pure(
                 auth.profile.clone(),
                 auth.cached_oauth_token.clone(),
@@ -8185,7 +8195,7 @@ pub fn ai_execute_operation(work: AiWork) -> AiWorkExecution needs { http.Client
                 }
             }
             let list_res: Result<Vec<OpenCodeModelInfo>, OpenCodeError> = try {
-                opencode_list_models(auth_res.cfg.clone())?
+                opencode_list_models(auth_res.cfg, decision)?
             }
             match list_res {
                 .Ok(models) => AiWorkExecution.ProfileModelsDispatch {
@@ -8891,7 +8901,7 @@ priv fn aio_work_replication_ids(work: AiWork) -> (str, str) {
         .Stateless { job } => (job.profile.id.clone(), ""),
         .ProfileTest { auth } => (auth.profile.id.clone(), ""),
         .ProfileAgents { auth } => (auth.profile.id.clone(), ""),
-        .ProfileModels { auth } => (auth.profile.id.clone(), ""),
+        .ProfileModels { auth, .. } => (auth.profile.id.clone(), ""),
         .ProfilePair { work: w } => (w.profile.id.clone(), ""),
         .ProfileMcpSetup { work: w } => (w.auth.profile.id.clone(), ""),
         .ProfileOAuthStart { work: w } => (w.profile.id.clone(), ""),
@@ -9070,7 +9080,7 @@ pub fn ai_commit_operation(
                 ok_json(200u16, AiProfileAgentsOutput { agents: exec.agents.clone() })
             }
         },
-        (AiWork.ProfileModels { auth }, AiWorkExecution.ProfileModelsDispatch { exec }) => {
+        (AiWork.ProfileModels { auth, .. }, AiWorkExecution.ProfileModelsDispatch { exec }) => {
             let perr = aio_commit_auth_resolution(
                 mut rt,
                 auth.profile.clone(),
@@ -9679,7 +9689,7 @@ pub fn ai_work_oauth_refresh_target(
         .Stateless { job } => .Some((job.profile.clone(), job.cached_oauth_token.clone())),
         .ProfileTest { auth } => .Some((auth.profile.clone(), auth.cached_oauth_token.clone())),
         .ProfileAgents { auth } => .Some((auth.profile.clone(), auth.cached_oauth_token.clone())),
-        .ProfileModels { auth } => .Some((auth.profile.clone(), auth.cached_oauth_token.clone())),
+        .ProfileModels { auth, .. } => .Some((auth.profile.clone(), auth.cached_oauth_token.clone())),
         .ProfileMcpSetup { work: w } => .Some((w.auth.profile.clone(), w.auth.cached_oauth_token.clone())),
         .ApprovalsList { ctx } => .Some((ctx.auth.profile.clone(), ctx.auth.cached_oauth_token.clone())),
         .SessionGet { work: w } => .Some((w.sync_ctx.auth.profile.clone(), w.sync_ctx.auth.cached_oauth_token.clone())),
@@ -9733,7 +9743,8 @@ pub fn ai_work_with_oauth_token(work: AiWork, next_token: Option<triage.core.AiP
         .ProfileAgents { auth } => .ProfileAgents {
             auth: AiProfileAuthPrep { cached_oauth_token: tok, ..auth },
         },
-        .ProfileModels { auth } => .ProfileModels {
+        .ProfileModels { auth, decision } => .ProfileModels {
+            decision,
             auth: AiProfileAuthPrep { cached_oauth_token: tok, ..auth },
         },
         .ProfileMcpSetup { work: w } => .ProfileMcpSetup {

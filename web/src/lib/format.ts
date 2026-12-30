@@ -4,6 +4,7 @@ import type { ChannelKind, DeliveryStatus, IncidentStatus, Severity } from "./ty
 const BCP47: Record<Locale, string> = { en: "en-US", pl: "pl-PL" };
 
 const timeFormats = new Map<Locale, Intl.DateTimeFormat>();
+const minuteFormats = new Map<Locale, Intl.DateTimeFormat>();
 const dayFormats = new Map<Locale, Intl.DateTimeFormat>();
 const fullFormats = new Map<Locale, Intl.DateTimeFormat>();
 const relativeFormats = new Map<Locale, Intl.RelativeTimeFormat>();
@@ -49,6 +50,11 @@ export function clock(ms: number): string {
 
 export function time(ms: number, locale: Locale = getCurrentLocale()): string {
   return getFormat(timeFormats, locale, (tag) => new Intl.DateTimeFormat(tag, { hour: "numeric", minute: "2-digit", second: "2-digit" })).format(ms);
+}
+
+/** For tight spots such as chart axes, where the seconds would not fit. */
+export function minuteTime(ms: number, locale: Locale = getCurrentLocale()): string {
+  return getFormat(minuteFormats, locale, (tag) => new Intl.DateTimeFormat(tag, { hour: "numeric", minute: "2-digit" })).format(ms);
 }
 
 export function day(ms: number, locale: Locale = getCurrentLocale()): string {

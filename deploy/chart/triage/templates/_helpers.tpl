@@ -32,3 +32,51 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 app.kubernetes.io/name: {{ include "triage.name" . }}
 app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end -}}
+
+{{- define "triage.shadowObserver.name" -}}
+{{- printf "%s-shadow-observer" (include "triage.name" . | trunc 47 | trimSuffix "-") -}}
+{{- end -}}
+
+{{- define "triage.shadowObserver.fullname" -}}
+{{- printf "%s-shadow-observer" (include "triage.fullname" . | trunc 42 | trimSuffix "-") -}}
+{{- end -}}
+
+{{- define "triage.shadowObserver.selectorLabels" -}}
+app.kubernetes.io/name: {{ include "triage.shadowObserver.name" . }}
+app.kubernetes.io/instance: {{ .Release.Name }}
+app.kubernetes.io/component: shadow-observer
+{{- end -}}
+
+{{- define "triage.shadowObserver.labels" -}}
+helm.sh/chart: {{ include "triage.chart" . }}
+{{ include "triage.shadowObserver.selectorLabels" . }}
+{{- if .Chart.AppVersion }}
+app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
+{{- end }}
+app.kubernetes.io/managed-by: {{ .Release.Service }}
+{{- end -}}
+
+{{- define "triage.shadowObserver.validateHttpsUrl" -}}
+{{- $label := index . 0 -}}
+{{- $url := trim (toString (index . 1)) -}}
+{{- if empty $url -}}
+  {{- fail (printf "%s must be explicitly configured with an https:// URL when shadowObserver.enabled=true" $label) -}}
+{{- end -}}
+{{- if not (hasPrefix "https://" $url) -}}
+  {{- fail (printf "%s must use https:// (got %q)" $label $url) -}}
+{{- end -}}
+{{- if regexMatch "\\s" $url -}}
+  {{- fail (printf "%s must not contain whitespace" $label) -}}
+{{- end -}}
+{{- if or (contains "?" $url) (contains "#" $url) -}}
+  {{- fail (printf "%s must not contain query parameters or fragments" $label) -}}
+{{- end -}}
+{{- $rest := trimPrefix "https://" $url -}}
+{{- $authority := first (splitList "/" $rest) -}}
+{{- if or (empty $authority) (contains "@" $authority) -}}
+  {{- fail (printf "%s must include a valid host and must not embed credentials" $label) -}}
+{{- end -}}
+{{- if not (regexMatch "^(\\[[0-9a-fA-F:]+\\]|[A-Za-z0-9.-]+)(:[0-9]{1,5})?$" $authority) -}}
+  {{- fail (printf "%s has an invalid host/port authority %q" $label $authority) -}}
+{{- end -}}
+{{- end -}}

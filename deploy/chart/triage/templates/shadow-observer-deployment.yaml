@@ -1,0 +1,299 @@
+{{- if .Values.shadowObserver.enabled }}
+{{- $cfg := .Values.shadowObserver -}}
+{{- $repo := trim (toString $cfg.image.repository) -}}
+{{- $tag := trim (toString $cfg.image.tag) -}}
+{{- $digest := trim (toString $cfg.image.digest) -}}
+{{- if empty $repo -}}
+  {{- fail "shadowObserver.image.repository must be explicitly configured when shadowObserver.enabled=true" -}}
+{{- end -}}
+{{- if and (empty $tag) (empty $digest) -}}
+  {{- fail "shadowObserver.image.tag or shadowObserver.image.digest must be explicitly configured when shadowObserver.enabled=true" -}}
+{{- end -}}
+{{- if and (not (empty $digest)) (not (hasPrefix "sha256:" $digest)) -}}
+  {{- fail (printf "shadowObserver.image.digest must start with sha256: (got %q)" $digest) -}}
+{{- end -}}
+{{- $imageRef := printf "%s:%s" $repo $tag -}}
+{{- if and (not (empty $tag)) (not (empty $digest)) -}}
+  {{- $imageRef = printf "%s:%s@%s" $repo $tag $digest -}}
+{{- else if not (empty $digest) -}}
+  {{- $imageRef = printf "%s@%s" $repo $digest -}}
+{{- end -}}
+
+{{- $triageUrlRaw := toString $cfg.triage.url -}}
+{{- if ne $triageUrlRaw (trim $triageUrlRaw) -}}
+  {{- fail "shadowObserver.triage.url must not have leading or trailing whitespace" -}}
+{{- end -}}
+{{- include "triage.shadowObserver.validateHttpsUrl" (list "shadowObserver.triage.url" $triageUrlRaw) -}}
+
+{{- $promUrlRaw := toString $cfg.prometheus.url -}}
+{{- if ne $promUrlRaw (trim $promUrlRaw) -}}
+  {{- fail "shadowObserver.prometheus.url must not have leading or trailing whitespace" -}}
+{{- end -}}
+{{- if $cfg.prometheus.serviceHttp -}}
+  {{- if not (regexMatch "^http://[a-z0-9-]+\\.[a-z0-9-]+\\.svc(\\.cluster\\.local)?(:[0-9]{1,5})?/?$" $promUrlRaw) -}}
+    {{- fail "serviceHttp requires a cluster-local Prometheus service" -}}
+  {{- end -}}
+{{- else -}}
+  {{- include "triage.shadowObserver.validateHttpsUrl" (list "shadowObserver.prometheus.url" $promUrlRaw) -}}
+{{- end -}}
+{{- with $cfg.prometheus.alertPrometheus -}}
+  {{- if or (not $cfg.prometheus.singleCluster) (ne . (trim .)) -}}
+    {{- fail "alertPrometheus requires singleCluster and an exact, trimmed label" -}}
+  {{- end -}}
+{{- end -}}
+
+{{- $triageSecretName := toString $cfg.triage.tokenSecret.name -}}
+{{- $triageSecretKey := toString $cfg.triage.tokenSecret.key -}}
+{{- if or (empty (trim $triageSecretName)) (empty (trim $triageSecretKey)) -}}
+  {{- fail "shadowObserver.triage.tokenSecret.name and shadowObserver.triage.tokenSecret.key are required when shadowObserver.enabled=true" -}}
+{{- end -}}
+{{- if or (ne $triageSecretKey (trim $triageSecretKey)) (contains "/" $triageSecretKey) (eq $triageSecretKey ".") (eq $triageSecretKey "..") (regexMatch "\\s" $triageSecretKey) -}}
+  {{- fail (printf "shadowObserver.triage.tokenSecret.key must be a valid single key name (got %q)" $triageSecretKey) -}}
+{{- end -}}
+
+{{- $promSecretName := toString $cfg.prometheus.tokenSecret.name -}}
+{{- $promSecretKey := toString $cfg.prometheus.tokenSecret.key -}}
+{{- $hasPromToken := or (not (empty (trim $promSecretName))) (not (empty (trim $promSecretKey))) -}}
+{{- if $hasPromToken -}}
+  {{- if $cfg.prometheus.serviceHttp -}}
+    {{- fail "Prometheus credentials require HTTPS" -}}
+  {{- end -}}
+  {{- if or (empty (trim $promSecretName)) (empty (trim $promSecretKey)) -}}
+    {{- fail "shadowObserver.prometheus.tokenSecret.name and shadowObserver.prometheus.tokenSecret.key must both be set when using a Prometheus token secret" -}}
+  {{- end -}}
+  {{- if or (ne $promSecretKey (trim $promSecretKey)) (contains "/" $promSecretKey) (eq $promSecretKey ".") (eq $promSecretKey "..") (regexMatch "\\s" $promSecretKey) -}}
+    {{- fail (printf "shadowObserver.prometheus.tokenSecret.key must be a valid single key name (got %q)" $promSecretKey) -}}
+  {{- end -}}
+{{- end -}}
+
+{{- $cluster := toString $cfg.cluster -}}
+{{- if or (empty (trim $cluster)) (ne $cluster (trim $cluster)) -}}
+  {{- fail "shadowObserver.cluster must be explicitly configured without leading/trailing whitespace when shadowObserver.enabled=true" -}}
+{{- end -}}
+{{- $sourceId := toString $cfg.sourceId -}}
+{{- if or (empty (trim $sourceId)) (ne $sourceId (trim $sourceId)) -}}
+  {{- fail "shadowObserver.sourceId must be non-empty without leading/trailing whitespace" -}}
+{{- end -}}
+{{- $promClusterLabel := toString $cfg.prometheus.clusterLabel -}}
+{{- if not (regexMatch "^[a-zA-Z_][a-zA-Z0-9_]*$" $promClusterLabel) -}}
+  {{- fail "shadowObserver.prometheus.clusterLabel must be a Prometheus label" -}}
+{{- end -}}
+
+{{- $windowMinutes := $cfg.windowMinutes -}}
+{{- if or (not (or (kindIs "int" $windowMinutes) (kindIs "int64" $windowMinutes) (kindIs "float64" $windowMinutes))) (ne (float64 (int64 $windowMinutes)) (float64 $windowMinutes)) -}}
+  {{- fail "shadowObserver.windowMinutes must be an integer" -}}
+{{- end -}}
+{{- if or (lt (int64 $windowMinutes) 1) (gt (int64 $windowMinutes) 10049) -}}
+  {{- fail "shadowObserver.windowMinutes must be between 1 and 10049" -}}
+{{- end -}}
+
+{{- $everySeconds := $cfg.everySeconds -}}
+{{- if or (not (or (kindIs "int" $everySeconds) (kindIs "int64" $everySeconds) (kindIs "float64" $everySeconds))) (ne (float64 (int64 $everySeconds)) (float64 $everySeconds)) -}}
+  {{- fail "shadowObserver.everySeconds must be an integer" -}}
+{{- end -}}
+{{- if lt (int64 $everySeconds) 30 -}}
+  {{- fail "shadowObserver.everySeconds must be >= 30" -}}
+{{- end -}}
+
+{{- $stepSeconds := $cfg.stepSeconds -}}
+{{- if or (not (or (kindIs "int" $stepSeconds) (kindIs "int64" $stepSeconds) (kindIs "float64" $stepSeconds))) (ne (float64 (int64 $stepSeconds)) (float64 $stepSeconds)) -}}
+  {{- fail "shadowObserver.stepSeconds must be an integer" -}}
+{{- end -}}
+{{- if or (lt (int64 $stepSeconds) 1) (gt (int64 $stepSeconds) 300) -}}
+  {{- fail "shadowObserver.stepSeconds must be between 1 and 300" -}}
+{{- end -}}
+{{- $span := add (mul (add $windowMinutes 30) 60) $stepSeconds -}}
+{{- if or (gt $span 604800) (gt $span (mul $stepSeconds 10080)) -}}
+  {{- fail "shadowObserver: window including lead-in and alignment exceeds seven days or 10080 steps" -}}
+{{- end -}}
+
+{{- $namespaces := default (list) $cfg.namespaces -}}
+{{- if not (kindIs "slice" $namespaces) -}}
+  {{- fail "shadowObserver.namespaces must be a list of namespace names" -}}
+{{- end -}}
+{{- range $ns := $namespaces -}}
+  {{- $nsStr := toString $ns -}}
+  {{- if not (regexMatch "^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$" $nsStr) -}}
+    {{- fail (printf "shadowObserver.namespaces entries must be non-empty without whitespace (got %q)" $nsStr) -}}
+  {{- end -}}
+{{- end -}}
+
+{{- $existingClaim := trim (toString $cfg.persistence.existingClaim) -}}
+{{- $triageDataClaim := printf "%s-data" (include "triage.fullname" .) -}}
+{{- $claimName := "" -}}
+{{- if not (empty $existingClaim) -}}
+  {{- if or (eq $existingClaim $triageDataClaim) (regexMatch (printf "^data-%s-[0-9]+$" (regexQuoteMeta (include "triage.fullname" .))) $existingClaim) -}}
+    {{- fail "shadowObserver.persistence.existingClaim must not reuse the main Triage data PVC" -}}
+  {{- end -}}
+  {{- $claimName = $existingClaim -}}
+{{- else if $cfg.persistence.enabled -}}
+  {{- if empty (trim (toString $cfg.persistence.accessMode)) -}}
+    {{- fail "shadowObserver.persistence.accessMode must be non-empty when creating a shadow observer PVC" -}}
+  {{- end -}}
+  {{- if empty (trim (toString $cfg.persistence.size)) -}}
+    {{- fail "shadowObserver.persistence.size must be non-empty when creating a shadow observer PVC" -}}
+  {{- end -}}
+  {{- $claimName = printf "%s-data" (include "triage.shadowObserver.fullname" .) -}}
+{{- else -}}
+  {{- fail "shadowObserver requires durable storage: set shadowObserver.persistence.existingClaim or keep shadowObserver.persistence.enabled=true" -}}
+{{- end -}}
+
+{{- $mountPath := trimSuffix "/" (toString $cfg.persistence.mountPath) -}}
+{{- if or (empty $mountPath) (not (hasPrefix "/" $mountPath)) (contains ".." $mountPath) (regexMatch "\\s" $mountPath) -}}
+  {{- fail (printf "shadowObserver.persistence.mountPath must be a clean absolute path other than / (got %q)" $cfg.persistence.mountPath) -}}
+{{- end -}}
+{{- $subPath := trim (toString $cfg.persistence.subPath) -}}
+{{- if and (not (empty $subPath)) (or (hasPrefix "/" $subPath) (contains ".." $subPath) (regexMatch "\\s" $subPath)) -}}
+  {{- fail (printf "shadowObserver.persistence.subPath must be a clean relative path (got %q)" $subPath) -}}
+{{- end -}}
+{{- $dbPath := printf "%s/shadow.sqlite" $mountPath -}}
+
+{{- $nodeSelector := deepCopy (default (dict) $cfg.nodeSelector) -}}
+{{- if hasKey $nodeSelector "kubernetes.io/os" -}}
+  {{- if ne (index $nodeSelector "kubernetes.io/os") "linux" -}}
+    {{- fail "shadowObserver requires Linux nodes (kubernetes.io/os must be linux)" -}}
+  {{- end -}}
+{{- else -}}
+  {{- $_ := set $nodeSelector "kubernetes.io/os" "linux" -}}
+{{- end -}}
+{{- if and (hasKey $cfg.podSecurityContext "runAsNonRoot") (not $cfg.podSecurityContext.runAsNonRoot) -}}
+  {{- fail "shadowObserver.podSecurityContext.runAsNonRoot must be true" -}}
+{{- end -}}
+{{- if and (hasKey $cfg.securityContext "runAsNonRoot") (not $cfg.securityContext.runAsNonRoot) -}}
+  {{- fail "shadowObserver.securityContext.runAsNonRoot must be true" -}}
+{{- end -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "triage.shadowObserver.fullname" . }}
+  labels:
+    {{- include "triage.shadowObserver.labels" . | nindent 4 }}
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "triage.shadowObserver.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "triage.shadowObserver.selectorLabels" . | nindent 8 }}
+      {{- with $cfg.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        {{- toYaml $cfg.podSecurityContext | nindent 8 }}
+      containers:
+        - name: shadow-observer
+          image: {{ $imageRef | quote }}
+          imagePullPolicy: {{ $cfg.image.pullPolicy }}
+          securityContext:
+            {{- toYaml $cfg.securityContext | nindent 12 }}
+          args:
+            - --db
+            - {{ $dbPath | quote }}
+            - --triage-url
+            - {{ $triageUrlRaw | quote }}
+            - --triage-token-file
+            - /run/secrets/triage-observer/token
+            - --prom-url
+            - {{ $promUrlRaw | quote }}
+            {{- if $cfg.prometheus.serviceHttp }}
+            - --prom-service-http
+            {{- end }}
+            {{- with $cfg.prometheus.alertPrometheus }}
+            - --alert-prometheus
+            - {{ . | quote }}
+            {{- end }}
+            {{- if $cfg.correlatePending }}
+            - --correlate-pending
+            {{- end }}
+            {{- if $hasPromToken }}
+            - --prom-token-file
+            - /run/secrets/prom-observer/token
+            {{- end }}
+            - --cluster
+            - {{ $cluster | quote }}
+            - --source-id
+            - {{ $sourceId | quote }}
+            {{- if $cfg.prometheus.singleCluster }}
+            - --prom-single-cluster
+            {{- else }}
+            - --prom-cluster-label
+            - {{ $promClusterLabel | quote }}
+            {{- end }}
+            {{- if $cfg.prometheus.podsOnly }}
+            - --pods-only
+            {{- end }}
+            - --window-minutes
+            - {{ int64 $windowMinutes | quote }}
+            - --every
+            - {{ int64 $everySeconds | quote }}
+            - --step-seconds
+            - {{ int64 $stepSeconds | quote }}
+            {{- range $ns := $namespaces }}
+            - --namespace
+            - {{ toString $ns | quote }}
+            {{- end }}
+            {{- if $cfg.includeDeliveryCounts }}
+            - --include-delivery-counts
+            {{- end }}
+          volumeMounts:
+            - name: shadow-data
+              mountPath: {{ $mountPath | quote }}
+              {{- if not (empty $subPath) }}
+              subPath: {{ $subPath | quote }}
+              {{- end }}
+            - name: triage-token
+              mountPath: /run/secrets/triage-observer
+              readOnly: true
+            {{- if $hasPromToken }}
+            - name: prom-token
+              mountPath: /run/secrets/prom-observer
+              readOnly: true
+            {{- end }}
+            - name: tmp
+              mountPath: /tmp
+          resources:
+            {{- toYaml $cfg.resources | nindent 12 }}
+      volumes:
+        - name: shadow-data
+          persistentVolumeClaim:
+            claimName: {{ $claimName | quote }}
+        - name: triage-token
+          secret:
+            secretName: {{ $triageSecretName | quote }}
+            defaultMode: 0440
+            optional: false
+            items:
+              - key: {{ $triageSecretKey | quote }}
+                path: token
+        {{- if $hasPromToken }}
+        - name: prom-token
+          secret:
+            secretName: {{ $promSecretName | quote }}
+            defaultMode: 0440
+            optional: false
+            items:
+              - key: {{ $promSecretKey | quote }}
+                path: token
+        {{- end }}
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
+      nodeSelector:
+        {{- toYaml $nodeSelector | nindent 8 }}
+      {{- with $cfg.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $cfg.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}

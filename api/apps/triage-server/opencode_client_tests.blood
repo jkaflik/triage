@@ -236,7 +236,7 @@ test "opencode_list_agents and session CRUD lifecycle" {
         assert agents[0].mode == "primary"
 
         let models = try {
-            opencode_list_models(cfg)?
+            opencode_list_models(cfg, false)?
         } catch {
             err => {
                 let _ = err.describe()
@@ -325,7 +325,7 @@ test "opencode_list_agents and opencode_list_models forward location[directory]"
             http.StubRoute {
                 method: .Some(.Get),
                 matcher: .Prefix { prefix: "/api/model" },
-                reply: oc_test_json_reply(200u16, "{\"data\":[{\"id\":\"gpt-5.4\",\"providerID\":\"openai\",\"name\":\"GPT-5.4\",\"enabled\":true,\"variants\":[]}]}"),
+                reply: oc_test_json_reply(200u16, "{\"data\":[{\"id\":\"gpt-5.4\",\"providerID\":\"openai\",\"name\":\"GPT-5.4\",\"enabled\":true,\"variants\":[]},{\"id\":\"classify\",\"type\":\"decision\",\"providerID\":\"custom\"}]}"),
             },
         ],
         chunk_size: 0u64,
@@ -338,7 +338,7 @@ test "opencode_list_agents and opencode_list_models forward location[directory]"
             ..base_cfg.clone()
         }
         let agents = try { opencode_list_agents(cfg)? } catch { _ => { assert false; return } }
-        let models = try { opencode_list_models(cfg)? } catch { _ => { assert false; return } }
+        let models = try { opencode_list_models(cfg, false)? } catch { _ => { assert false; return } }
         assert agents.len() == 1u64
         assert models.len() == 1u64
 
@@ -347,16 +347,23 @@ test "opencode_list_agents and opencode_list_models forward location[directory]"
             ..base_cfg
         }
         let agents2 = try { opencode_list_agents(empty_dir_cfg)? } catch { _ => { assert false; return } }
-        let models2 = try { opencode_list_models(empty_dir_cfg)? } catch { _ => { assert false; return } }
+        let models2 = try { opencode_list_models(empty_dir_cfg, false)? } catch { _ => { assert false; return } }
         assert agents2.len() == 1u64
         assert models2.len() == 1u64
 
+        let decisions = try { opencode_list_models(cfg, true)? } catch { _ => { assert false; return } }
+        let decisions2 = try { opencode_list_models(empty_dir_cfg, true)? } catch { _ => { assert false; return } }
+        assert decisions.len() == 1u64
+        assert decisions[0].id == "custom/classify"
+        assert decisions2.len() == 1u64
         let reqs = http.ClientStubCtrl.requests()
-        assert reqs.len() == 4u64
+        assert reqs.len() == 6u64
         assert reqs[0].url.contains("location%5Bdirectory%5D=%2Fsrv%2Frunbooks")
         assert reqs[1].url.contains("location%5Bdirectory%5D=%2Fsrv%2Frunbooks")
         assert !reqs[2].url.contains("location")
         assert !reqs[3].url.contains("location")
+        assert reqs[4].url.ends_with("?location%5Bdirectory%5D=%2Fsrv%2Frunbooks&types=decision")
+        assert reqs[5].url.ends_with("/api/model?types=decision")
     }
 }
 

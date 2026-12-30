@@ -17,6 +17,7 @@
 
 ## Highlights
 
+- **[Intelligent triage preview](docs/intelligent-triage.md)** — Replay alert cascades, inspect simulated pages in Web and iOS, and test grouping changes against historical Kubernetes placement. Production delivery remains unchanged.
 - **Source-agnostic core (`SourceAdapter`)** — Normalizes incoming signals (`TRIGGER`, `UPDATE`, `CLEAR`, `SUPPRESS`) and drives two-way lifecycle callbacks (`on_ack`, `on_false_alarm`, `on_resolve`).
   - **Prometheus Alertmanager** — v4 webhook ingestion, fingerprint deduplication, Silence management, and integrated **PromQL chart & table context** queried directly against your local Prometheus.
   - **Frigate NVR** — MQTT/HTTP event correlation, optional alarm panel fail-safe cache, and authenticated local camera snapshot/live MJPEG proxy.

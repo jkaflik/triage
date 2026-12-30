@@ -8,6 +8,7 @@ import { pathsReferencingDestination } from "@/lib/destinations";
 import { evaluateRouting, isClosed, minuteOfDayUtc, planCancels, renderTemplate, resolveStepTargets, sanitizePlainText, scaledDelayMs, severityRank, snake } from "@/lib/domain";
 import { ApiError, type ApiRequest, type StreamHandlers, type Transport } from "@/lib/http";
 import { tStatic } from "@/lib/i18n";
+import { HOUR_MS, isReplayScenario, MAX_RANGE_MS, type ReplayOverride } from "@/lib/intelligence";
 import { extractIncidentPromql } from "@/lib/promql";
 import type {
   AuditEntry,
@@ -57,6 +58,7 @@ import type {
   UserProfile,
 } from "@/lib/types";
 import * as fixtures from "./fixtures";
+import { historyReplay, syntheticReplay } from "./intelligence";
 import catalog from "./operations.json";
 import * as seed from "./seed";
 
@@ -2214,6 +2216,28 @@ export class DemoServer {
             .sort((a, b) => b.updated_at_ms - a.updated_at_ms)
             .slice(0, 100),
         );
+      }
+      case "intelligence_replay": {
+        const scenario = String(body.scenario ?? "history");
+        const until = Number(body.until_ms ?? now);
+        const from = Number(body.from_ms ?? until - 24 * HOUR_MS);
+        if (!isReplayScenario(scenario) || !(from < until) || until - from > MAX_RANGE_MS ||
+            (body.include_delivery_counts !== undefined && typeof body.include_delivery_counts !== "boolean") ||
+            (body.include_delivery_counts && scenario !== "history")) {
+          return fail(400, "invalid_input", tStatic("demo.errReplayInvalid"));
+        }
+        if (body.topology !== undefined || body.single_cluster !== undefined || body.correlate_pending)
+          return fail(400, "not_in_demo", tStatic("replay.topologyDemo"));
+        const overrides = (Array.isArray(body.overrides) ? body.overrides : []) as ReplayOverride[];
+        const report = scenario === "history" ? historyReplay([...this.incidents.values()], from, until, overrides) : syntheticReplay(scenario, overrides);
+        if (body.include_delivery_counts) {
+          report.delivery_counts = report.alerts.map(({ id, started_at_ms }) => {
+            const rows = this.attempts.filter((a) => a.incident_id === id && !a.is_cancel &&
+              (a.status === "Sent" || a.status === "Failed") && a.created_at_ms >= started_at_ms && a.created_at_ms <= until);
+            return { alert_id: id, attempts: rows.length, first_at_ms: rows.length ? Math.min(...rows.map((a) => a.created_at_ms)) : null };
+          });
+        }
+        return report.overrides?.length === overrides.length ? ok(report) : fail(400, "invalid_input", tStatic("demo.errReplayOverride"));
       }
       case "profile_get":
         return ok(this.profileFor(ACTOR, now));
