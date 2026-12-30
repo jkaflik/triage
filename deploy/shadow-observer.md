@@ -10,6 +10,62 @@ for Intelligent Triage observation using **PromQL alone** for topology discovery
 - Non-root (`10001:10001`), read-only root filesystem, `RuntimeDefault` seccomp profile, all Linux capabilities dropped, constrained to `kubernetes.io/os: linux`.
 - Read-only shadow observation with no live paging changes.
 
+## Live decision advisor
+
+The observer runs locally by default. To enable advisory calls for new alerts,
+connect a decision provider on an enabled OpenCode profile, set the dedicated
+`TRIAGE_SHADOW_READ_TOKEN` on every API replica, and add these values to the
+observer configuration below. Roll out the server settings first.
+
+```yaml
+env:
+  TRIAGE_SHADOW_PROFILE_ID: "example-profile"
+  TRIAGE_SHADOW_DECISION_MODEL: "example/decision"
+shadowObserver:
+  decisionModel: "example/decision"
+  decisionDailyLimit: 100
+  contextTokens: 7900
+```
+
+Only the dedicated observer token can use `intelligence_shadow_decision`.
+Treat the token as a capability to incur provider charges when enabled. The
+observer requires `--triage-token-file`, `--every` and `--decision-model`.
+OpenCode holds the provider key. The server selects the profile and model and
+asks two fixed predicate questions via `/api/experimental/generate/decisions`.
+The profile's default chat model is unchanged. This path creates no agent
+session and cannot trigger an incident action.
+
+**Data leaving Triage:** severity and a fixed symptom category for each new
+arrival, plus up to 16 prior candidates with categories, age in seconds,
+whether already paged, node and resource matches and whether a new team or
+impact was specified relative to the candidate. Missing incoming labels do
+not signal a change.
+The provider can infer timing and relationships. Names, titles, identifiers,
+labels, timestamps, media and free text are excluded. The first successful
+poll establishes a per-model activation timestamp in the journal. Earlier
+arrivals and groups are excluded. Disabling the advisor, switching models or
+a polling gap over 15 minutes resets this boundary. Subsequent polls consider arrivals aged
+30 seconds through 15 minutes within the current window. `contextTokens`
+limits estimated evidence size; actual billed tokens include provider overhead.
+The same estimate applies to local comparisons; with a budget they can
+consider up to 64 candidates instead of the default eight.
+
+The observer reserves a call per model and alert lifetime before network I/O.
+It starts at most 12 calls per poll, stops starting calls after 30 seconds or
+the first failure, and enforces a shared UTC daily reservation limit per journal
+(`--decision-daily-limit`, default 450, range 1–500). Failed and interrupted
+calls consume reservations. An explicit `ai_worker_busy` rejection before
+dispatch can be retried on the next poll. This is a client limit; use provider account limits
+for a hard spending cap. No decision or failure changes paging.
+
+Use `--status` for aggregate counts, `--show RUN` for probabilities and
+the original comparison run ID, or `--advice` for the latest 100 reservations
+even after the source run expires. Advice expires after 31 days of active polling.
+Thresholds are 0.50 for paging and 0.65 for merging with any candidate.
+Agreement measures consistency with the simulated replay; it gives no
+guarantee of correctness. Remove `decisionModel` and both server settings
+to disable external decisions while keeping local comparisons.
+
 ## Build the Image
 
 Build from the repository root so `tools/intelligence/` is available in the build context:

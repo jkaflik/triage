@@ -1,0 +1,294 @@
+namespace triage.server
+
+priv const SHADOW_SAMPLE: str = "{\"alert\":{\"severity\":\"warning\",\"symptom\":\"workload_unavailable\"},\"candidates\":[{\"severity\":\"warning\",\"symptom\":\"node_unavailable\",\"same_node\":true,\"same_team\":true,\"same_impact\":false,\"same_resource\":false,\"age_s\":40,\"paged\":true}]}"
+priv const SHADOW_ANSWERS: str = "{\"data\":{\"answers\":[{\"type\":\"predicate\",\"name\":\"should_page\",\"probability\":0.78},{\"type\":\"predicate\",\"name\":\"should_merge\",\"probability\":0.25}],\"tokens\":{\"input\":123}}}"
+priv const SHADOW_PATH: str = "/api/ops/intelligence_shadow_decision"
+priv const SHADOW_MODEL: str = "typesafe/jev-1.16.0"
+
+priv fn shadow_test_config(db_path: str) -> RuntimeConfig {
+    let cfg = ai_http_test_config(db_path)
+    cfg.shadow_profile_id = "prof-shadow"
+    cfg.shadow_decision_model = SHADOW_MODEL
+    cfg.auth.tokens.push(TokenSpec { token: "tok-observer", actor: "shadow-observer", scopes: [.IntelligenceReplay, .IntelligenceDecision] })
+    cfg.auth.tokens.push(TokenSpec { token: "tok-replay-only", actor: "replay-only", scopes: [.IntelligenceReplay] })
+    cfg
+}
+
+priv fn shadow_profile(enabled: bool) -> triage.core.AiProfile {
+    triage.core.AiProfile {
+        id: "prof-shadow",
+        name: "Shadow",
+        enabled,
+        base_url: "https://opencode.example.com",
+        auth_mode: .Bearer,
+        auth_secret: "tok-profile-secret",
+        auth_status: .Ready,
+        timeout_ms: 5_000u64,
+    }
+}
+
+priv fn shadow_mcp_call(arguments: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"intelligence_shadow_decision\",\"arguments\":${arguments}}}"
+}
+
+/// One observer call through the AI worker phases. Returns status, body and upstream request count.
+priv fn shadow_observer_call(
+    cfg: RuntimeConfig, profile: triage.core.AiProfile, busy: u64,
+) -> (u16, str, u64) needs { std.sys.Fs, http.Client, http.ClientStubCtrl, std.sys.Clock, std.sys.Random } fails { triage.store.Error } {
+    let rt = Runtime.open(cfg)?
+    defer { Runtime.close(move rt) }
+    rt.store.upsert_ai_profile(profile)?
+    rt.ai_worker_in_flight = busy
+    let observer = Principal { actor: "shadow-observer", scopes: [.IntelligenceReplay, .IntelligenceDecision], auth_method: "bearer" }
+    let outcome = match ai_prepare_operation(mut rt, observer, SHADOW_DECISION_OP, SHADOW_SAMPLE, .None, 1_000) {
+        .Immediate { outcome } => outcome,
+        .Work { work_id, ctx, target_id, work, .. } => {
+            assert rt.ai_worker_in_flight == busy + 1
+            let execution = ai_execute_operation(work)
+            ai_commit_operation(mut rt, work_id, ctx, target_id, work, execution, 1_001)
+        },
+    }
+    assert rt.ai_worker_in_flight == busy
+    (outcome.status, outcome.body_json, http.ClientStubCtrl.requests().len())
+}
+
+priv fn shadow_stub(status: u16, body: str) -> http.ClientStubConfig {
+    http.ClientStubConfig { routes: [], chunk_size: 0u64, default_reply: .Some(ai_http_json_reply(status, body)) }
+}
+
+test "shadow decision input: closed vocabulary, bounds and exact re-encoding" {
+    let .Some(input) = parse_shadow_decision_input(SHADOW_SAMPLE) else { assert false; return }
+    assert std.json.encode(input) == SHADOW_SAMPLE
+    for symptom in [
+        "node_unavailable", "workload_unavailable", "latency_or_timeout", "availability_error", "storage_exhaustion",
+        "resource_saturation", "auth_or_tls", "dns_resolution", "replication_or_lag", "ambiguous_signal", "general_alert",
+    ] {
+        let one = SHADOW_SAMPLE.replace("workload_unavailable", symptom)
+        let .Some(parsed) = parse_shadow_decision_input(one) else { assert false; return }
+        assert std.json.encode(parsed) == one
+        assert shadow_decision_schema().contains("\"${symptom}\"")
+    }
+    for severity in ["info", "warning", "high", "critical"] {
+        assert parse_shadow_decision_input(SHADOW_SAMPLE.replace("\"warning\"", "\"${severity}\"")).is_some()
+    }
+    assert parse_shadow_decision_input("{\"alert\":{\"severity\":\"info\",\"symptom\":\"general_alert\"},\"candidates\":[]}").is_some()
+    for age in ["0", "3600"] {
+        assert parse_shadow_decision_input(SHADOW_SAMPLE.replace(":40,", ":${age},")).is_some()
+    }
+    for bad in [
+        "", "{}", "[]", "null", "{\"candidates\":[]}", "{\"alert\":{\"severity\":\"info\",\"symptom\":\"general_alert\"}}",
+        SHADOW_SAMPLE.replace("workload_unavailable", "Payment API down"),
+        SHADOW_SAMPLE.replace("\"warning\"", "\"Warning\""), SHADOW_SAMPLE.replace("\"warning\"", "\"urgent\""),
+        SHADOW_SAMPLE.replace(":40,", ":-1,"), SHADOW_SAMPLE.replace(":40,", ":3601,"),
+        SHADOW_SAMPLE.replace(":40,", ":1.5,"), SHADOW_SAMPLE.replace(":40,", ":\"40\","), SHADOW_SAMPLE.replace(":40,", ":null,"),
+        SHADOW_SAMPLE.replace("\"paged\":true", "\"paged\":1"), SHADOW_SAMPLE.replace(",\"paged\":true", ""),
+        SHADOW_SAMPLE.replace("\"paged\":true", "\"paged\":true,\"title\":\"x\""),
+        SHADOW_SAMPLE.replace("{\"alert\":{", "{\"alert\":{\"host\":\"x\","),
+        SHADOW_SAMPLE.replace("{\"alert\"", "{\"model\":\"other/model\",\"alert\""),
+        SHADOW_SAMPLE.replace("{\"alert\"", "{\"idempotency_key\":\"x\",\"alert\""),
+        SHADOW_SAMPLE.replace("\"paged\":true", "\"paged\":true,\"paged\":true"),
+    ] {
+        assert parse_shadow_decision_input(bad).is_none()
+    }
+    let item = SHADOW_SAMPLE[SHADOW_SAMPLE.find("[")? + 1..SHADOW_SAMPLE.find("]")?].clone()
+    let head = SHADOW_SAMPLE[0..SHADOW_SAMPLE.find("[")? + 1].clone()
+    let items: Vec<str> = []
+    for _ in 0..16 { items.push(item.clone()) }
+    assert parse_shadow_decision_input("${head}${std.text.join(items, ",")}]}").is_some()
+    items.push(item)
+    assert parse_shadow_decision_input("${head}${std.text.join(items, ",")}]}").is_none()
+    let schema = std.json.decode<std.json.Value>(shadow_decision_schema())?
+    assert schema is .Object { .. }
+}
+
+test "shadow decision response: only two complete probabilities are accepted" {
+    let .Some(ok) = parse_shadow_response(SHADOW_MODEL, SHADOW_ANSWERS) else { assert false; return }
+    assert std.json.encode(ok) == "{\"model\":\"typesafe/jev-1.16.0\",\"page_probability\":0.78,\"merge_probability\":0.25,\"input_tokens\":123}"
+    for missing in [",\"tokens\":{\"input\":123}", "\"input\":123"] {
+        let .Some(out) = parse_shadow_response(SHADOW_MODEL, SHADOW_ANSWERS.replace(missing, "")) else { assert false; return }
+        assert std.json.encode(out).ends_with("\"input_tokens\":null}")
+    }
+    for edge in ["0", "1", "0.0", "1.0"] {
+        assert parse_shadow_response(SHADOW_MODEL, SHADOW_ANSWERS.replace("0.78", edge)).is_some()
+    }
+    for bad in [
+        "", "{}", "{\"data\":{}}", "{\"data\":{\"answers\":[]}}", "not json",
+        SHADOW_ANSWERS.replace("0.78", "1.01"), SHADOW_ANSWERS.replace("0.78", "-0.1"), SHADOW_ANSWERS.replace("0.78", "null"),
+        SHADOW_ANSWERS.replace("0.78", "\"0.78\""), SHADOW_ANSWERS.replace("0.78", "NaN"), SHADOW_ANSWERS.replace("0.78", "1e999"),
+        SHADOW_ANSWERS.replace(",\"probability\":0.78", ""), SHADOW_ANSWERS.replace("should_merge", "should_page"),
+        SHADOW_ANSWERS.replace("should_merge", "other"), SHADOW_ANSWERS.replace("\"type\":\"predicate\",\"name\":\"should_page\"", "\"type\":\"error\",\"name\":\"should_page\""),
+        SHADOW_ANSWERS.replace("}],", "},{\"type\":\"predicate\",\"name\":\"extra\",\"probability\":0.5}],"),
+        SHADOW_ANSWERS.replace(":123", ":1.5"), SHADOW_ANSWERS.replace(":123", ":-1"), SHADOW_ANSWERS.replace(":123", ":\"123\""),
+    ] {
+        assert parse_shadow_response(SHADOW_MODEL, bad).is_none()
+    }
+}
+
+test "shadow decision: observer-only HTTP and MCP, fixed request, no writes" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-shadow-decision-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let cfg = shadow_test_config(dir.join("triage.db")?)
+        {
+            let seed = Runtime.open(cfg)?
+            defer { Runtime.close(move seed) }
+            seed.store.upsert_ai_profile(shadow_profile(true))?
+        }
+        let rt = Runtime.open(cfg)?
+        let shared = std.sync.Mutex.new(move rt)
+        defer {
+            let inner = std.sync.Mutex.into_inner(move shared)
+            Runtime.close(move inner)
+        }
+        let stub_cfg = http.ClientStubConfig {
+            routes: [http.StubRoute {
+                method: .Some(.Post),
+                matcher: .Exact { path: "/api/experimental/generate/decisions" },
+                reply: ai_http_json_reply(200u16, SHADOW_ANSWERS),
+            }],
+            chunk_size: 0u64,
+            default_reply: .None,
+        }
+        provide {
+            http.Client.Stub(move stub_cfg),
+            http.SseHub.None,
+            std.tasks.PoolTasks,
+            PrometheusQueryState.Empty,
+            TriageExchange(shared),
+        } {
+            let srv = http.TestServer.new()?
+            assert srv.call(http.TestReq.post(SHADOW_PATH).body_json(SHADOW_SAMPLE)).status == 401u16
+            for token in ["tok-admin", "tok-viewer", "tok-responder", "tok-config-write", "tok-replay-only"] {
+                assert srv.call(http.TestReq.post(SHADOW_PATH).bearer(token).body_json(SHADOW_SAMPLE)).status == 403u16
+                let denied = srv.call(http.TestReq.post("/mcp").bearer(token).body_json(shadow_mcp_call(SHADOW_SAMPLE)))
+                assert ai_http_body(denied).contains("\"isError\":true,\"status\":403")
+                let listed = srv.call(http.TestReq.post("/mcp").bearer(token).body_json("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}"))
+                assert !ai_http_body(listed).contains(SHADOW_DECISION_OP)
+                assert !ai_http_body(srv.call(http.TestReq.get("/api/operations").bearer(token))).contains(SHADOW_DECISION_OP)
+            }
+            let extra = SHADOW_SAMPLE.replace("{\"alert\"", "{\"note\":\"x\",\"alert\"")
+            assert srv.call(http.TestReq.post(SHADOW_PATH).bearer("tok-observer").body_json(extra)).status == 400u16
+            assert http.ClientStubCtrl.requests().is_empty()
+
+            let events_before = shared.with { mut inner => inner.pending_sse.len() }
+            let ok = srv.call(http.TestReq.post(SHADOW_PATH).bearer("tok-observer").body_json(SHADOW_SAMPLE))
+            assert ok.status == 200u16
+            let expected = "{\"model\":\"typesafe/jev-1.16.0\",\"page_probability\":0.78,\"merge_probability\":0.25,\"input_tokens\":123}"
+            assert ai_http_body(ok) == expected
+            let mcp = srv.call(http.TestReq.post("/mcp").bearer("tok-observer").body_json(shadow_mcp_call(SHADOW_SAMPLE)))
+            assert mcp.status == 200u16 && ai_http_body(mcp).contains(json_escape_str(expected))
+            let tools = srv.call(http.TestReq.post("/mcp").bearer("tok-observer").body_json("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}"))
+            assert ai_http_body(tools).contains(SHADOW_DECISION_OP) && ai_http_body(tools).contains("intelligence_replay")
+
+            let sent = http.ClientStubCtrl.requests()
+            assert sent.len() == 2
+            for req in sent {
+                assert req.url == "https://opencode.example.com/api/experimental/generate/decisions"
+                let body = ai_http_req_body(req)
+                assert body.starts_with("{\"model\":{\"providerID\":\"typesafe\",\"id\":\"jev-1.16.0\"},\"input\":[{\"type\":\"json\",\"value\":${SHADOW_SAMPLE}}],\"questions\":[{\"type\":\"predicate\",\"name\":\"should_page\",\"instructions\":\"")
+                assert body.contains("\"},{\"type\":\"predicate\",\"name\":\"should_merge\",\"instructions\":\"")
+                assert !body.contains("tok-profile-secret")
+            }
+            let (incidents, events_after, busy) = shared.with { mut inner =>
+                let n = try { inner.store.list_incidents(.None, true, 10u64)?.len() } catch {
+                    triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => 99u64,
+                }
+                (n, inner.pending_sse.len(), inner.ai_worker_in_flight)
+            }
+            assert incidents == 0 && events_after == events_before && busy == 0
+        }
+    }
+}
+
+test "shadow decision: failures are generic and never expose upstream text" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-shadow-fail-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let base = shadow_test_config(dir.join("triage.db")?)
+        let on = shadow_profile(true)
+        let leak = "{\"error\":\"upstream-private-text\"}"
+        for (upstream, body, want_status, want_code) in [
+            (500u16, leak.clone(), 502u16, "decision_upstream_error"), (404u16, leak.clone(), 502u16, "decision_upstream_error"),
+            (302u16, leak.clone(), 502u16, "decision_upstream_error"), (401u16, leak.clone(), 502u16, "decision_auth_failed"),
+            (403u16, leak.clone(), 502u16, "decision_auth_failed"), (200u16, leak.clone(), 502u16, "decision_invalid_response"),
+            (200u16, SHADOW_ANSWERS.replace("0.25", "2"), 502u16, "decision_invalid_response"),
+        ] {
+            let (status, text, sent) = provide { http.Client.Stub(shadow_stub(upstream, body)) } { shadow_observer_call(base, on, 0)? }
+            assert status == want_status && text.contains("\"${want_code}\"") && sent == 1
+            assert !text.contains("private") && !text.contains("tok-profile-secret") && !text.contains("opencode.example.com")
+        }
+
+        let (off_status, off_text, off_sent) = provide { http.Client.Stub(shadow_stub(200u16, SHADOW_ANSWERS)) } { shadow_observer_call(base, shadow_profile(false), 0)? }
+        assert off_status == 503u16 && off_text.contains("shadow_profile_unavailable") && off_sent == 0
+        let missing = RuntimeConfig { shadow_profile_id: "prof-other", ..base.clone() }
+        let (gone_status, _, gone_sent) = provide { http.Client.Stub(shadow_stub(200u16, SHADOW_ANSWERS)) } { shadow_observer_call(missing, on, 0)? }
+        assert gone_status == 503u16 && gone_sent == 0
+        let disabled = RuntimeConfig { shadow_profile_id: "", shadow_decision_model: "", ..base.clone() }
+        let (dis_status, dis_text, dis_sent) = provide { http.Client.Stub(shadow_stub(200u16, SHADOW_ANSWERS)) } { shadow_observer_call(disabled, on, 0)? }
+        assert dis_status == 503u16 && dis_text.contains("shadow_decision_disabled") && dis_sent == 0
+        let elsewhere = RuntimeConfig { ai_allowed_hosts: ["other.example.com"], ..base.clone() }
+        let (host_status, host_text, host_sent) = provide { http.Client.Stub(shadow_stub(200u16, SHADOW_ANSWERS)) } { shadow_observer_call(elsewhere, on, 0)? }
+        assert host_status == 502u16 && host_text.contains("decision_auth_failed") && host_sent == 0
+        // Two busy workers leave the remaining slots to responders.
+        let (busy_status, busy_text, busy_sent) = provide { http.Client.Stub(shadow_stub(200u16, SHADOW_ANSWERS)) } { shadow_observer_call(base, on, 2)? }
+        assert busy_status == 503u16 && busy_text.contains("ai_worker_busy") && busy_sent == 0
+        let (one_status, _, one_sent) = provide { http.Client.Stub(shadow_stub(200u16, SHADOW_ANSWERS)) } { shadow_observer_call(base, on, 1)? }
+        assert one_status == 200u16 && one_sent == 1
+    }
+    let hidden = ai_oauth_refresh_error(SHADOW_DECISION_OP, 502u16, "ai_backend_error", "idp-private-text")
+    assert hidden.status == 502u16 && !hidden.body_json.contains("private")
+    assert ai_oauth_refresh_error("ai_profiles_test", 502u16, "ai_backend_error", "detail").body_json.contains("detail")
+}
+
+test "shadow decision scope: AI keys and OAuth clients can never hold it" {
+    let .Some(spec) = find_operation(SHADOW_DECISION_OP) else { assert false; return }
+    let observer = Principal { actor: "shadow-observer", scopes: [.IntelligenceReplay, .IntelligenceDecision], auth_method: "bearer" }
+    assert spec.permits(observer) && !spec.is_command
+    assert !spec.permits(Principal { auth_method: "ai_mcp_key", ..observer.clone() })
+    assert !spec.permits(Principal { scopes: [.Admin], ..observer.clone() })
+    assert !spec.permits(Principal { scopes: [.IntelligenceReplay, .IncidentsRead], ..observer.clone() })
+    assert scope_from_str("intelligence:decision").is_none()
+    let count = 0u64
+    for op in list_operations() {
+        if op.permits(observer) { count += 1 }
+    }
+    assert count == 2
+}
+
+priv layer ShadowEnv(profile: str, model: str): std.sys.Env {
+    fn var(name: str) -> Option<str> {
+        match name {
+            "TRIAGE_SHADOW_READ_TOKEN" => .Some("observer-token-with-at-least-32-characters"),
+            "TRIAGE_SHADOW_PROFILE_ID" => .Some(profile.clone()),
+            "TRIAGE_SHADOW_DECISION_MODEL" => .Some(model.clone()),
+            _ => .None,
+        }
+    }
+    fn var_bytes(_name: str) -> Option<std.bytes.Bytes> { .None }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { [] }
+    fn arg(_i: u64) -> Option<str> { .None }
+    fn arg_bytes(_i: u64) -> Option<std.bytes.Bytes> { .None }
+    fn hostname() -> str fails { std.sys.IoError } { "test-host" }
+}
+
+test "shadow decision startup: both settings or neither, exact provider/model" {
+    let (_, on) = provide { ShadowEnv("prof-shadow", "typesafe/jev-1.16.0") } { load_config_from_env_strict()? }
+    assert on.shadow_profile_id == "prof-shadow" && on.shadow_decision_model == "typesafe/jev-1.16.0"
+    assert on.auth.tokens.len() == 1 && on.auth.tokens[0].scopes == [.IntelligenceReplay, .IntelligenceDecision]
+    let (_, off) = provide { ShadowEnv("", "") } { load_config_from_env_strict()? }
+    assert off.auth.tokens.len() == 1 && off.auth.tokens[0].scopes == [.IntelligenceReplay]
+    for (profile, model) in [
+        ("prof-shadow", ""), ("", "typesafe/jev-1.16.0"), ("prof shadow", "typesafe/jev-1.16.0"),
+        ("prof-shadow", "jev-1.16.0"), ("prof-shadow", "typesafe/"), ("prof-shadow", "/jev-1.16.0"),
+        ("prof-shadow", "typesafe/jev 1.16.0"), ("prof-shadow", "typesafe/jev-1.16.0#high"),
+    ] {
+        let rejected = try {
+            let _ = provide { ShadowEnv(profile, model) } { load_config_from_env_strict()? }
+            false
+        } catch {
+            triage.store.Error.Conflict(_) => true,
+            triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) => false,
+        }
+        assert rejected
+    }
+}

@@ -198,8 +198,11 @@ cover the full replay; `compared` and `skipped` describe the comparison subset.
 One alert can contribute to both, but only once to `disagreements`.
 For replay agreement, a page includes a scheduled page attributed to the
 arrival, even if it fired later. The metric does not compare timing accuracy.
-Partial replays are rejected. The only network requests are replay and,
-when enabled, scoped PromQL range queries. No alert payload goes to Prometheus.
+Partial replays are rejected. By default network requests are limited to replay
+and scoped PromQL range queries when enabled. No alert payload goes to Prometheus.
+The [optional OpenCode advisor](../deploy/shadow-observer.md#live-decision-advisor)
+uses a separate, restricted operation for new arrivals. Offline reports and
+historical benchmarks cannot enable it.
 Use `--context-tokens 7900` to limit estimated model input per alert. The
 observer records the limit as part of the run identity. Different limits
 produce separate comparisons of the same history.

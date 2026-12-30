@@ -1,5 +1,13 @@
 {{- if .Values.shadowObserver.enabled }}
 {{- $cfg := .Values.shadowObserver -}}
+{{- if $cfg.decisionModel -}}
+  {{- if or (empty .Values.env.TRIAGE_SHADOW_PROFILE_ID) (ne $cfg.decisionModel (default "" .Values.env.TRIAGE_SHADOW_DECISION_MODEL)) -}}
+    {{- fail "The advisor requires a server profile ID and the same pinned decision model on both sides" -}}
+  {{- end -}}
+  {{- if or (not (regexMatch "^[a-zA-Z0-9._-]+/[a-zA-Z0-9._~:/-]+$" $cfg.decisionModel)) (not (regexMatch "^[1-9][0-9]*$" (toString $cfg.decisionDailyLimit))) (gt (int $cfg.decisionDailyLimit) 500) (not (regexMatch "^[1-9][0-9]*$" (toString $cfg.contextTokens))) (gt (int $cfg.contextTokens) 32000) -}}
+    {{- fail "Invalid advisor model, daily limit (1–500) or context budget (1–32000)" -}}
+  {{- end -}}
+{{- end -}}
 {{- $repo := trim (toString $cfg.image.repository) -}}
 {{- $tag := trim (toString $cfg.image.tag) -}}
 {{- $digest := trim (toString $cfg.image.digest) -}}
@@ -212,6 +220,14 @@ spec:
             {{- end }}
             {{- if $cfg.correlatePending }}
             - --correlate-pending
+            {{- end }}
+            {{- if $cfg.decisionModel }}
+            - --decision-model
+            - {{ $cfg.decisionModel | quote }}
+            - --decision-daily-limit
+            - {{ $cfg.decisionDailyLimit | quote }}
+            - --context-tokens
+            - {{ $cfg.contextTokens | quote }}
             {{- end }}
             {{- if $hasPromToken }}
             - --prom-token-file

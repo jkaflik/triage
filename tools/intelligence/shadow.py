@@ -17,6 +17,7 @@ from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
 
+from .advisor import advice_status, compare_live, deactivate
 from .bench.adapters import DeterministicBaselineAdapter, StatisticalFeedbackBaselineAdapter
 from .bench.context import ContextBudget
 from .bench.datasets import load_verified_synthetic_splits
@@ -178,13 +179,18 @@ def inspect_run(db, run, review=None):
             db.execute("INSERT INTO feedback(run_id,alert_id,verdict,recorded_ms) VALUES(?,?,?,?)",
                        (run, alert, verdict, time.time_ns() // 1_000_000))
     feedback = db.execute("SELECT alert_id,verdict,recorded_ms FROM feedback WHERE run_id=? ORDER BY id", (run,))
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='shadow_advice'").fetchone():
+        rows = db.execute("""SELECT s.* FROM shadow_advice s JOIN shadow_alerts a
+                             ON s.alert_id=a.alert_id AND s.started_ms=a.started_at_ms WHERE a.run_id=?""", (run,))
+        data["advice"] = [dict(zip([c[0] for c in rows.description], record)) for record in rows]
     return {"run": run, "version": version, "scenario": scenario, "from_ms": start, "until_ms": end,
             "topology_version": topology, "summary": json.loads(summary), **data,
             "reviews": [{"alert_id": a, "verdict": v, "at_ms": t} for a, v, t in feedback]}
 
 
 def capture(db, url, start, end, topology, transport, *, context_tokens=None, triage_token_file=None,
-            include_delivery_counts=False, single_cluster=None, correlate_pending=False):
+            include_delivery_counts=False, single_cluster=None, correlate_pending=False,
+            decision_model=None, decision_daily_limit=450):
     # Include the largest default grouping horizon in the causal prefix.
     prefix = max(0, start - LEAD_IN_MS)
     edges = parse_topology_document(topology)
@@ -192,17 +198,30 @@ def capture(db, url, start, end, topology, transport, *, context_tokens=None, tr
     clipped = [replace(e, from_ms=max(e.from_ms, prefix), until_ms=min(e.until_ms, end + 1))
                for e in edges if e.from_ms <= end and prefix < e.until_ms]
     payload = build_replay_payload(from_ms=prefix, until_ms=end + 1, edges=clipped)
+    token = load_secret_token(token_file=triage_token_file, token_env="TRIAGE_API_TOKEN")
     report = submit_intelligence_replay(
         triage_url=url, payload=replace(payload, include_delivery_counts=include_delivery_counts,
                                         single_cluster=single_cluster, correlate_pending=correlate_pending),
-        transport=transport, bearer_token=load_secret_token(token_file=triage_token_file, token_env="TRIAGE_API_TOKEN"),
+        transport=transport, bearer_token=token,
     )
     if not isinstance(report, dict) or report.get("scenario") != "history" or report.get("from_ms") != prefix or report.get("until_ms") != end:
         raise ValueError("Incomplete or unexpected history window")
     if include_delivery_counts and report.get("delivery_counts") is None:
         raise ValueError("Missing requested delivery baseline")
-    return observe(db, report, digest(topology), score_from=start, score_until=end - GRACE_MS,
-                   context_tokens=context_tokens)
+    summary = observe(db, report, digest(topology), score_from=start, score_until=end - GRACE_MS,
+                      context_tokens=context_tokens)
+    # Always keep a successful local replay, including when a provider or
+    # the optional comparison journal is unavailable.
+    try:
+        if decision_model:
+            summary["advisor"] = compare_live(
+                db, report, run=summary["run"], model=decision_model, limit=decision_daily_limit, url=url, token=token,
+                transport=transport, start=start, end=end, through=end - GRACE_MS, context_tokens=context_tokens)
+        else:
+            deactivate(db)
+    except OBSERVATION_ERRORS as error:
+        summary["advisor"] = {"error": failure_code(error)}
+    return summary
 
 
 def discover(args, start, end, transport):
@@ -282,7 +301,8 @@ def poll(db, args, end, transport):
     config = digest([args.triage_url, args.prom_url, args.source_id, args.cluster, args.namespace,
                      args.prom_cluster_label, args.prom_single_cluster, args.step_seconds, args.pods_only,
                      args.include_delivery_counts, args.window_minutes, args.context_tokens, str(args.topology),
-                     args.alert_prometheus, args.correlate_pending])
+                     args.alert_prometheus, args.correlate_pending] +
+                    ([args.decision_model, args.decision_daily_limit] if args.decision_model else []))
     stage = "topology_error"
     poll_id = start_poll(db, config, end, start, end - GRACE_MS)
     try:
@@ -295,6 +315,7 @@ def poll(db, args, end, transport):
         mapping = (dict(source_id=args.source_id, cluster=args.cluster, prometheus=args.alert_prometheus)
                    if args.alert_prometheus else None)
         summary = capture(db, args.triage_url, start, end, data, transport, context_tokens=args.context_tokens,
+                          decision_model=args.decision_model, decision_daily_limit=args.decision_daily_limit,
                           single_cluster=mapping, correlate_pending=args.correlate_pending,
                           triage_token_file=args.triage_token_file, include_delivery_counts=args.include_delivery_counts)
     except OBSERVATION_ERRORS as error:
@@ -322,6 +343,7 @@ def parse_args(argv=None):
     source.add_argument("--triage-url")
     source.add_argument("--show", type=int)
     source.add_argument("--list", action="store_true")
+    source.add_argument("--advice", action="store_true", help="List the most recent 100 advisor reservations.")
     source.add_argument("--status", action="store_true", help="Show polling window coverage for the latest configuration.")
     parser.add_argument("--review", nargs=2, metavar=("ALERT", "VERDICT"))
     topology = parser.add_mutually_exclusive_group()
@@ -334,6 +356,8 @@ def parse_args(argv=None):
                         help="Allow unauthenticated HTTP only to a cluster-local Prometheus service.")
     parser.add_argument("--alert-prometheus", help="Exact alert prometheus label for missing-cluster mapping.")
     parser.add_argument("--correlate-pending", action="store_true", help="Trial pending correlation in replay only.")
+    parser.add_argument("--decision-model", help="Opt in to the server's pinned OpenCode advisor for new alerts.")
+    parser.add_argument("--decision-daily-limit", type=int, default=450, help="UTC daily live advisor call limit.")
     parser.add_argument("--source-id")
     parser.add_argument("--cluster")
     scope = parser.add_mutually_exclusive_group()
@@ -346,6 +370,12 @@ def parse_args(argv=None):
     parser.add_argument("--context-tokens", type=int, help="Estimated input budget per offline alert (1–32000).")
     parser.add_argument("--every", type=int, help="Repeat every N seconds (minimum 30); default once")
     args = parser.parse_args(argv)
+    if args.decision_model is not None and (
+            not args.triage_url or not args.triage_token_file or not args.every or
+            not re.fullmatch(r"[a-zA-Z0-9._-]+/[a-zA-Z0-9._~:/-]+", args.decision_model)):
+        parser.error("--decision-model requires provider/model, a live URL, token file and --every")
+    if not 1 <= args.decision_daily_limit <= 500:
+        parser.error("--decision-daily-limit must be between 1 and 500")
     if args.context_tokens is not None and (not 1 <= args.context_tokens <= 32_000 or
                                             not (args.report or args.triage_url)):
         parser.error("--context-tokens requires --report or --triage-url and a value from 1 to 32000")
@@ -393,12 +423,19 @@ def main():
     args = parse_args()
     os.umask(0o077)
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
-    readonly = args.status or args.list or (args.show is not None and not args.review)
+    readonly = args.status or args.advice or args.list or (args.show is not None and not args.review)
     with closing(open_journal(args.db, readonly=readonly)) as db:
+        if args.triage_url and not args.decision_model:
+            deactivate(db)
         if args.show is not None:
             print(canonical(inspect_run(db, args.show, args.review)))
         elif args.status:
-            print(canonical(poll_status(db)))
+            print(canonical({**poll_status(db), **advice_status(db)}))
+        elif args.advice:
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='shadow_advice'").fetchone():
+                rows = db.execute("SELECT * FROM shadow_advice ORDER BY requested_ms DESC, started_ms DESC LIMIT 100")
+                for row in rows:
+                    print(canonical(dict(zip([c[0] for c in rows.description], row))))
         elif args.list:
             for run, scenario, end, summary in db.execute("SELECT id,scenario,until_ms,summary FROM runs ORDER BY id DESC LIMIT 100"):
                 print(canonical({"run": run, "scenario": scenario, "until_ms": end, **json.loads(summary)}))

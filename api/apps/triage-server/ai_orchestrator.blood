@@ -5494,6 +5494,7 @@ pub enum AiWork {
     ProfileTest { auth: AiProfileAuthPrep },
     ProfileAgents { auth: AiProfileAuthPrep },
     ProfileModels { auth: AiProfileAuthPrep, decision: bool },
+    ShadowDecision { work: AiShadowDecisionWork },
     ProfilePair { work: AiProfilePairWork },
     ProfileMcpSetup { work: AiProfileMcpSetupWork },
     ProfileOAuthStart { work: AiOAuthStartWork },
@@ -5516,6 +5517,7 @@ pub enum AiWorkExecution {
     ProfileTestDispatch { exec: AiProfileTestExecution },
     ProfileAgentsDispatch { exec: AiProfileAgentsExecution },
     ProfileModelsDispatch { exec: AiProfileModelsExecution },
+    ShadowDecisionDispatch { exec: AiShadowDecisionExecution },
     ProfilePairDispatch { exec: AiProfilePairExecution },
     ProfileMcpSetupDispatch { exec: AiProfileMcpSetupExecution },
     OAuthStartDispatch { exec: AiOAuthStartExecution },
@@ -5616,6 +5618,7 @@ pub fn aio_operation_uses_worker_slot(operation_id: str) -> bool {
         | "ai_profiles_test"
         | "ai_profiles_agents_list"
         | "ai_profiles_models_list"
+        | "intelligence_shadow_decision"
         | "ai_profiles_pair"
         | "ai_profiles_mcp_setup"
         | "ai_profiles_oauth_start"
@@ -7716,7 +7719,8 @@ pub fn ai_prepare_operation(
             outcome.raft_proposal = rt.take_ai_last_raft_proposal()
             return AiPreparedOp.Immediate { outcome }
         }
-    } else if aio_operation_uses_worker_slot(operation_id) && rt.ai_worker_in_flight >= 4u64 {
+    } else if aio_operation_uses_worker_slot(operation_id)
+        && rt.ai_worker_in_flight >= (if operation_id == SHADOW_DECISION_OP { SHADOW_MAX_WORKERS } else { 4u64 }) {
         let overload = err_result(503u16, "ai_worker_busy", "AI worker capacity saturated; retry shortly")
         let fin = finish_operation(mut rt, ctx.clone(), overload, "", now_ms)
         let _ = rt.replicate_ai_op_outcome(ctx.clone(), fin.clone(), "", "", "", false, now_ms)
@@ -7740,6 +7744,7 @@ pub fn ai_prepare_operation(
         "ai_profiles_test" => aio_prep_profile_test(mut rt, params_json.clone(), now_ms),
         "ai_profiles_agents_list" => aio_prep_profile_agents(mut rt, params_json.clone(), now_ms),
         "ai_profiles_models_list" => aio_prep_profile_models(mut rt, params_json.clone(), now_ms),
+        "intelligence_shadow_decision" => aio_prep_shadow_decision(mut rt, params_json.clone(), now_ms),
         "ai_profiles_pair" => aio_prep_profile_pair(mut rt, params_json.clone(), now_ms),
         "ai_profiles_mcp_setup" => aio_prep_profile_mcp_setup(mut rt, params_json.clone(), now_ms),
         "ai_profiles_oauth_start" => aio_prep_oauth_start(mut rt, principal.clone(), params_json.clone(), now_ms),
@@ -8214,6 +8219,7 @@ pub fn ai_execute_operation(work: AiWork) -> AiWorkExecution needs { http.Client
                 },
             }
         },
+        .ShadowDecision { work } => AiWorkExecution.ShadowDecisionDispatch { exec: aio_execute_shadow_decision(work) },
         .ProfilePair { work } => {
             let pair_res: Result<OpenCodePairingResult, OpenCodeError> = try {
                 opencode_redeem_pairing_code(
@@ -8902,6 +8908,7 @@ priv fn aio_work_replication_ids(work: AiWork) -> (str, str) {
         .ProfileTest { auth } => (auth.profile.id.clone(), ""),
         .ProfileAgents { auth } => (auth.profile.id.clone(), ""),
         .ProfileModels { auth, .. } => (auth.profile.id.clone(), ""),
+        .ShadowDecision { work: w } => (w.auth.profile.id.clone(), ""),
         .ProfilePair { work: w } => (w.profile.id.clone(), ""),
         .ProfileMcpSetup { work: w } => (w.auth.profile.id.clone(), ""),
         .ProfileOAuthStart { work: w } => (w.profile.id.clone(), ""),
@@ -9094,6 +9101,9 @@ pub fn ai_commit_operation(
             } else {
                 ok_json(200u16, AiProfileModelsOutput { models: exec.models.clone() })
             }
+        },
+        (AiWork.ShadowDecision { work }, AiWorkExecution.ShadowDecisionDispatch { exec }) => {
+            aio_commit_shadow_decision(mut rt, work, exec, now_ms)
         },
         (AiWork.ProfilePair { work }, AiWorkExecution.ProfilePairDispatch { exec }) => {
             if !exec.error.is_empty() {
@@ -9690,6 +9700,7 @@ pub fn ai_work_oauth_refresh_target(
         .ProfileTest { auth } => .Some((auth.profile.clone(), auth.cached_oauth_token.clone())),
         .ProfileAgents { auth } => .Some((auth.profile.clone(), auth.cached_oauth_token.clone())),
         .ProfileModels { auth, .. } => .Some((auth.profile.clone(), auth.cached_oauth_token.clone())),
+        .ShadowDecision { work: w } => .Some((w.auth.profile.clone(), w.auth.cached_oauth_token.clone())),
         .ProfileMcpSetup { work: w } => .Some((w.auth.profile.clone(), w.auth.cached_oauth_token.clone())),
         .ApprovalsList { ctx } => .Some((ctx.auth.profile.clone(), ctx.auth.cached_oauth_token.clone())),
         .SessionGet { work: w } => .Some((w.sync_ctx.auth.profile.clone(), w.sync_ctx.auth.cached_oauth_token.clone())),
@@ -9746,6 +9757,12 @@ pub fn ai_work_with_oauth_token(work: AiWork, next_token: Option<triage.core.AiP
         .ProfileModels { auth, decision } => .ProfileModels {
             decision,
             auth: AiProfileAuthPrep { cached_oauth_token: tok, ..auth },
+        },
+        .ShadowDecision { work: w } => .ShadowDecision {
+            work: AiShadowDecisionWork {
+                auth: AiProfileAuthPrep { cached_oauth_token: tok, ..w.auth },
+                ..w
+            },
         },
         .ProfileMcpSetup { work: w } => .ProfileMcpSetup {
             work: AiProfileMcpSetupWork {

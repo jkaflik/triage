@@ -109,6 +109,7 @@ def parse_replay_report_with_meta(
     *,
     max_candidates: int = DEFAULT_MAX_CANDIDATES,
     budget: Optional[ContextBudget] = None,
+    candidates_since_ms: Optional[int] = None,
 ) -> Tuple[List[DecisionCase], ReplayParseMeta]:
     """Parse replay JSON into sanitized DecisionCase objects + parse metadata."""
     if not isinstance(report, dict):
@@ -232,6 +233,7 @@ def parse_replay_report_with_meta(
             gid
             for gid in reversed(causal_groups)
             if active[gid] and started_ms - causal_groups[gid]["opened_ms"] <= DEFAULT_MAX_CANDIDATE_AGE_S * 1000
+            and (candidates_since_ms is None or causal_groups[gid]["opened_ms"] >= candidates_since_ms)
         )
         bounded_gids = list(islice(eligible_gids, cap))
         # A burst of unplaced workloads should not displace all node faults.
@@ -239,6 +241,7 @@ def parse_replay_report_with_meta(
         scope = _slot(alert.get("scope_slot"))
         fault = recent_node_fault.get(scope)
         if fault and (node_members[fault].isdisjoint(active[fault])
+                      or (candidates_since_ms is not None and causal_groups[fault]["opened_ms"] < candidates_since_ms)
                       or started_ms - causal_groups[fault]["opened_ms"] > DEFAULT_MAX_CANDIDATE_AGE_S * 1000):
             fault = None
         if fault and fault not in bounded_gids:

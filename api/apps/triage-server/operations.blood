@@ -14,6 +14,10 @@ pub struct OperationSpec {
 }
 
 pub fn OperationSpec.permits(spec: OperationSpec, principal: Principal) -> bool {
+    // Only the dedicated observer token holds this scope. Admin does not imply it.
+    if spec.required_scope == .IntelligenceDecision {
+        return principal.auth_method != "ai_mcp_key" && principal.scopes.contains(.IntelligenceDecision)
+    }
     principal.has_scope(spec.required_scope)
         || (spec.operation_id == "intelligence_replay" && !spec.is_command && principal.has_scope(.IntelligenceReplay))
 }
@@ -294,6 +298,15 @@ pub fn list_operations() -> Vec<OperationSpec> {
             required_scope: .IncidentsRead,
             is_command: false,
             input_schema_json: replay_schema(),
+        },
+        OperationSpec {
+            operation_id: SHADOW_DECISION_OP,
+            description: "Ask the configured decision model how it would page and group one anonymous alert. Shadow observer only. Never changes incidents or paging.",
+            http_method: "POST",
+            http_path: "/api/ops/intelligence_shadow_decision",
+            required_scope: .IntelligenceDecision,
+            is_command: false,
+            input_schema_json: shadow_decision_schema(),
         },
         OperationSpec {
             operation_id: "incidents_list",
@@ -4284,6 +4297,10 @@ priv fn dispatch_op_inner(
                 })
             }
             (ok_json(200u16, healths), "")
+        },
+        "intelligence_shadow_decision" => {
+            // The model call must never run under the runtime mutex.
+            (err_result(400u16, "worker_only_operation", "This operation runs on the AI worker"), "")
         },
         "sources_frigate_discover" | "sources_frigate_cameras" | "sources_alertmanager_prometheus_test" | "sources_alertmanager_promql" | "sources_clickhouse_test" | "sources_clickhouse_schema" | "source_monitors_preview" | "incidents_clickhouse_context" => {
             // Never execute blocking upstream HTTP probes synchronously under the runtime mutex;

@@ -215,6 +215,11 @@ pub fn load_config_from_env() -> (u16, RuntimeConfig) needs { std.sys.Env } {
 /// HA Raft invariants fail-closed rather than silently dropping malformed entries.
 pub fn load_config_from_env_strict() -> (u16, RuntimeConfig) needs { std.sys.Env } fails { triage.store.Error } {
     let (port, cfg) = load_config_from_env()
+    let shadow_profile_id = env_or("TRIAGE_SHADOW_PROFILE_ID", "")
+    let shadow_model = env_or("TRIAGE_SHADOW_DECISION_MODEL", "")
+    let shadow_decisions = validate_shadow_decision_config(shadow_profile_id, shadow_model)?
+    cfg.shadow_profile_id = shadow_profile_id
+    cfg.shadow_decision_model = shadow_model
     let observer_token = env_or("TRIAGE_SHADOW_READ_TOKEN", "")
     if !observer_token.is_empty() {
         if observer_token.len() < 32 || constant_time_eq(observer_token, cfg.auth.webhook_token) {
@@ -228,7 +233,7 @@ pub fn load_config_from_env_strict() -> (u16, RuntimeConfig) needs { std.sys.Env
         cfg.auth.tokens.push(TokenSpec {
             token: observer_token,
             actor: "shadow-observer",
-            scopes: [.IntelligenceReplay],
+            scopes: if shadow_decisions { [.IntelligenceReplay, .IntelligenceDecision] } else { [.IntelligenceReplay] },
         })
     }
     if cfg.cluster.enabled {

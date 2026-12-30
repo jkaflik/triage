@@ -43,6 +43,7 @@ class HttpRequest:
     body: bytes | None = None
     timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS
     max_response_bytes: int = DEFAULT_MAX_RESPONSE_BYTES
+    return_statuses: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -223,7 +224,11 @@ def make_urllib_transport(
         except HttpClientError:
             raise
         except urllib.error.HTTPError as exc:
-            exc.close()
+            with exc:
+                if exc.code in request.return_statuses and 400 <= exc.code <= 599:
+                    data = exc.read(request.max_response_bytes + 1)
+                    if len(data) <= request.max_response_bytes:
+                        return HttpResponse(status=exc.code, body=data)
             raise HttpClientError(
                 f"HTTP {exc.code} from {request.method} {safe_target}"
             ) from None
