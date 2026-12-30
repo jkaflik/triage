@@ -814,7 +814,12 @@ pub fn register_triage_routes_with_cluster(
     if cluster_offload {
         b.add(.Post, "/internal/raft/vote", R_RAFT_VOTE)?
         b.add(.Post, "/internal/raft/append", R_RAFT_APPEND)?
-        b.add(.Post, "/internal/raft/snapshot", R_RAFT_SNAPSHOT)?
+        b.add_with_plan(
+            .Post,
+            "/internal/raft/snapshot",
+            R_RAFT_SNAPSHOT,
+            http.BodyPlan.Worker { max_bytes: .Some(67_108_864u64) },
+        )?
         b.add(.Get, "/internal/raft/status", R_RAFT_STATUS)?
         add_maybe_worker(mut b, .Post, "/internal/raft/forward", R_RAFT_FORWARD, true)?
         add_maybe_worker(mut b, .Post, "/internal/raft/reconcile-minority", R_RAFT_RECONCILE_MINORITY, true)?
@@ -5297,9 +5302,9 @@ pub layer TriageClusterWorker(
             let p0 = req.param(0u64) ?? ""
             return execute_frigate_snapshot_worker(meta.route_id, p0, cors)
         }
-        // Ephemeral live AI SSE relay frames from the leader are handled off ProposalGate so
-        // streaming tokens never queue behind state-dependent Raft proposals.
-        if meta.route_id == R_RAFT_SSE_RELAY {
+        // Ephemeral live AI SSE relay frames and Raft InstallSnapshot RPCs are handled off ProposalGate
+        // so streaming tokens and follower snapshot installs never queue behind state-dependent proposals.
+        if meta.route_id == R_RAFT_SSE_RELAY || meta.route_id == R_RAFT_SNAPSHOT {
             let now_ms = current_wall_ms()
             let pending_commit: Option<PendingRaftCommit> = .None
             return std.sync.Shared.with(runtime, |mtx| {

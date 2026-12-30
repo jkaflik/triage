@@ -39,6 +39,7 @@ pub struct RaftNode {
     peer_last_seen_ms: Map<u64, i64>,
     peer_ack_round: Map<u64, u64>,
     round_sent_ms: Map<u64, i64>,
+    snapshot_sent_at_ms: Map<u64, i64>,
     pending_reads: Vec<PendingRead>,
     fence_epoch: u64,
 }
@@ -252,6 +253,7 @@ pub fn RaftNode.new(config: RaftConfig, now_ms: i64) -> RaftNode {
         peer_last_seen_ms: Map.new(),
         peer_ack_round: Map.new(),
         round_sent_ms: Map.new(),
+        snapshot_sent_at_ms: Map.new(),
         pending_reads: [],
         fence_epoch: 0u64,
     }
@@ -498,6 +500,7 @@ priv fn become_leader(mut node: RaftNode, mut effects: Vec<RaftEffect>) {
     node.next_index.clear()
     node.match_index.clear()
     node.peer_last_ack_ms.clear()
+    node.snapshot_sent_at_ms.clear()
     clear_ack_tracking(mut node)
     for p in node.peers {
         if p != node.config.node_id {
@@ -627,7 +630,19 @@ priv fn send_append_for_peer(mut node: RaftNode, peer: u64, mut effects: Vec<Raf
         .None => log_last_index(node) + 1u64,
     }
     if next <= node.snapshot_index {
-        effects.push(.RequestSnapshotForPeer { to: peer, snapshot_index: node.snapshot_index })
+        let cooldown_ms: i64 = if node.config.election_timeout_ms > 0u64 {
+            node.config.election_timeout_ms.to_i64()
+        } else {
+            1_500
+        }
+        let recently_sent = match node.snapshot_sent_at_ms.lookup(peer) {
+            .Some(ts) => node.now_ms - ts < cooldown_ms,
+            .None => false,
+        }
+        if !recently_sent {
+            node.snapshot_sent_at_ms.insert(peer, node.now_ms)
+            effects.push(.RequestSnapshotForPeer { to: peer, snapshot_index: node.snapshot_index })
+        }
         return
     }
     let prev_idx = next - 1u64
@@ -1254,6 +1269,7 @@ priv fn handle_install_snapshot_reply(
         return
     }
     node.peer_last_seen_ms.insert(peer, node.now_ms)
+    let _ = node.snapshot_sent_at_ms.remove(peer)
     if resp.success && resp.term == node.current_term {
         let reported = max_index(resp.match_index, resp.applied_index)
         let old_match = match node.match_index.lookup(peer) {
