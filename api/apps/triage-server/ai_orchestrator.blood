@@ -3085,10 +3085,14 @@ pub fn aio_prepare_next_auto_brief(mut rt: Runtime, now_ms: i64) -> Option<AutoB
     let .Some(inc) = aio_try_load_incident(mut rt.store, inc_id) else {
         return .None
     }
+    if inc.status.is_terminal() {
+        return .None
+    }
     let .Some(eff) = resolve_incident_ai_for_auto(mut rt, inc.clone()) else {
         return .None
     }
     let existing_brief = aio_try_latest_artifact(mut rt.store, inc.id.clone(), .Brief)
+    let reuse_running: Option<triage.core.AiArtifact> = .None
     if existing_brief is .Some(prev_brief) {
         let is_stale_running = prev_brief.status == .Running
             && ((now_ms - prev_brief.updated_at_ms) >= 600_000 || rt.ai_briefs_in_flight == 0u64)
@@ -3101,6 +3105,7 @@ pub fn aio_prepare_next_auto_brief(mut rt: Runtime, now_ms: i64) -> Option<AutoB
             }
             return .None
         }
+        reuse_running = .Some(prev_brief)
     }
     let timeline = aio_list_timeline(mut rt.store, inc.id.clone())
     let task = "Produce a concise incident brief in Markdown with sections: Summary, Impact, Likely Cause, Evidence, and Recommended Next Steps. Ground every statement in the provided incident context. This is advisory only: do not modify infrastructure or trigger external actions."
@@ -3114,12 +3119,21 @@ pub fn aio_prepare_next_auto_brief(mut rt: Runtime, now_ms: i64) -> Option<AutoB
     } else {
         .None
     }
-    if rt.config.cluster.enabled && !rt.can_accept_mutations() {
+    if rt.config.cluster.enabled && !rt.can_run_escalations() {
+        if !rt.pending_auto_briefs.contains(inc.id.clone()) && rt.pending_auto_briefs.len() < 64u64 {
+            rt.pending_auto_briefs.push(inc.id.clone())
+        }
         return .None
     }
     rt.reset_ai_commit_trackers()
     let (origin_raft_term, origin_raft_epoch) = rt.raft_term_epoch()
-    let running = aio_new_artifact(mut rt, inc.id.clone(), .Brief, now_ms)
+    let running = match reuse_running {
+        .Some(prev) => triage.core.AiArtifact {
+            updated_at_ms: now_ms,
+            ..prev
+        },
+        .None => aio_new_artifact(mut rt, inc.id.clone(), .Brief, now_ms),
+    }
     let artifact_id = running.id.clone()
     let save_res: Result<(), AiOrchestratorError> = try {
         aio_save_artifact_or_fail(mut rt, running.clone())?

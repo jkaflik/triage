@@ -617,7 +617,9 @@ pub fn Runtime.ai_raft_fence_matches(rt: Runtime, origin_term: u64, origin_epoch
         .None => return false,
     }
     let (cur_term, cur_epoch) = rt.raft_term_epoch()
-    cur_term == origin_term && cur_epoch == origin_epoch
+    // Raft guarantees at most one leader per term, while `fence_epoch` increments on every
+    // committed non-noop log entry (including the AI operation's own prepare proposal).
+    cur_term == origin_term && cur_epoch >= origin_epoch
 }
 
 pub fn Runtime.next_id(mut rt: Runtime, prefix: str, now_ms: i64) -> str {
@@ -1069,7 +1071,12 @@ pub fn Runtime.reconcile_auto_brief_queue_on_promotion(mut rt: Runtime) needs { 
             && !rebuilt.contains(art.incident_id.clone())
             && rebuilt.len() < 64u64
         {
-            rebuilt.push(art.incident_id.clone())
+            let inc_opt = try { rt.store.get_incident(art.incident_id.clone())? } catch {
+                triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => .None,
+            }
+            if inc_opt is .Some(inc) && !inc.status.is_terminal() {
+                rebuilt.push(art.incident_id.clone())
+            }
         }
     }
     let open_new = try {

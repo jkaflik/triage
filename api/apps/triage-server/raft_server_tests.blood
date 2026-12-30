@@ -2233,3 +2233,47 @@ test "3-node Raft cluster replicates oauth_consents atomically and falls back to
         assert resolved_mcp.actor == "alice@example.com"
     }
 }
+
+test "ai_raft_fence_matches remains valid after leader commits entries in same term" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-ai-fence-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let peers: Vec<ClusterPeer> = [
+            ClusterPeer { id: 1u64, url: "http://127.0.0.1:18081" },
+        ]
+        let cfg = RuntimeConfig {
+            db_path: dir.join("n1.db")?,
+            cluster: ClusterConfig {
+                enabled: true,
+                node_id: 1u64,
+                peers,
+                auth_token: "cluster-secret",
+                election_timeout_ms: 300u64,
+                heartbeat_ms: 100u64,
+                quorum_timeout_ms: 2000u64,
+                snapshot_threshold: 100u64,
+                allow_single_node: true,
+            },
+        }
+        let rt = Runtime.open(cfg)?
+        defer Runtime.close(move rt)
+
+        let t0: i64 = 1_750_000_000_000
+        rt.raft_tick(t0 + 1_000)
+        assert rt.can_accept_mutations()
+        let (origin_term, origin_epoch) = rt.raft_term_epoch()
+        assert origin_term >= 1u64
+        assert rt.ai_raft_fence_matches(origin_term, origin_epoch)
+
+        // Proposing and committing a non-noop entry advances fence_epoch within the same term.
+        let prop = rt.propose_raft_plan_tracked(raft_seed_plan("fence-check", t0 + 1_050), t0 + 1_050)
+        assert prop.is_some()
+        let (after_term, after_epoch) = rt.raft_term_epoch()
+        assert after_term == origin_term
+        assert after_epoch > origin_epoch
+        assert rt.ai_raft_fence_matches(origin_term, origin_epoch)
+        // A different term or future epoch must still fail the fence.
+        assert !rt.ai_raft_fence_matches(origin_term + 1u64, origin_epoch)
+        assert !rt.ai_raft_fence_matches(origin_term, after_epoch + 1u64)
+    }
+}
