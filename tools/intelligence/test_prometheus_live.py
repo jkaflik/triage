@@ -93,9 +93,9 @@ class PrometheusReplay(unittest.TestCase):
         })
         key = self.root / "read-token"
         key.write_text(token)
-        with self.assertRaisesRegex(HttpClientError, "HTTP 403"):
-            self.transport(HttpRequest("GET", url + "/api/incidents",
-                                       headers={"Authorization": "Bearer " + token}))
+        for path in ("/api/incidents", "/api/auth/me", "/api/profile"):
+            with self.assertRaisesRegex(HttpClientError, "HTTP 403"):
+                self.transport(HttpRequest("GET", url + path, headers={"Authorization": "Bearer " + token}))
         args = parse_args(self.options + ["--triage-url", url, "--triage-token-file", str(key),
                                           "--include-delivery-counts"])
         alerts = [dict(status="firing", fingerprint=str(i), labels=dict(

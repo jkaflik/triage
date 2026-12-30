@@ -178,8 +178,9 @@ label. To bind missing alert labels as well, add `--alert-prometheus monitoring/
 The source ID and `prometheus` label must both match. `--correlate-pending`
 opts into grouping verified symptoms still awaiting their first page when
 the node failure arrives, and matching repeats of an active firing within
-the policy window. The observer excludes reassigned symptoms from model
-scores because their final grouping depends on later evidence.
+the policy window. The observer excludes reassigned symptoms and the cause
+that absorbs them from model scores. The final grouping depends on later
+evidence and can involve more than one target group.
 An empty namespace list queries the whole cluster; repeat `--namespace`
 to narrow discovery. `--pods-only` queries pod info and phase, skipping
 controller inference. Choose a step at least as long as the scrape interval.

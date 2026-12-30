@@ -62,10 +62,10 @@ class ShadowTests(unittest.TestCase):
         report["timeline"] = [dict(kind="grouped", alert_id=name, group_id="a", at_ms=10000,
                                    severity="Warning") for name in ("x", "y")]
         summary = observe(self.db, report)
-        self.assertEqual((summary["compared"], summary["skipped"]), (2, 2))
-        cause, later = parse_replay_report(report)
-        self.assertEqual(len(cause.evidence.candidates), 2)
+        self.assertEqual((summary["compared"], summary["skipped"]), (1, 3))
+        later, = parse_replay_report(report)
         self.assertEqual(len(later.evidence.candidates), 1)
+        self.assertEqual(later.truth.expected_target_slot, "cand_0")
 
     def test_context_limit_is_part_of_journal_identity(self):
         report = sample()

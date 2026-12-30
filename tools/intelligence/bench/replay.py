@@ -392,9 +392,10 @@ def parse_replay_report_with_meta(
             # An uncertain relationship does not make the page log ambiguous.
             expected_page = PageDecision.SUPPRESS_OR_DIGEST
 
-        if real_gid in pending or omitted or (suggested_gid and suggested_gid not in slot_by_real_gid and not true_group_seen_before):
-            # Keep the new group in subsequent prefix state, but exclude a
-            # comparison that would require evidence the model never saw.
+        if (real_gid in pending or real_gid in absorbed or omitted or
+                (suggested_gid and suggested_gid not in slot_by_real_gid and not true_group_seen_before)):
+            # The single-target model cannot represent a root absorbing
+            # pending groups. Keep the prefix state and skip both sides.
             skipped_truncated += 1
         else:
             indices.append(original_idx)
