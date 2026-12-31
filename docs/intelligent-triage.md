@@ -67,8 +67,8 @@ chart) and restart. From then on every new alert pages on its own again.
 
 This is separate from grouping and always on. When Alertmanager, ClickHouse
 or a monitor reports recovery, escalation stops. An incident that requires
-acknowledgment stays open until someone closes it, and pages again if the
-problem returns. Camera alerts keep paging, because a person who leaves the
+acknowledgment stays open until someone closes it. If the problem returns
+before that, the stopped escalation starts again from its first step. Camera alerts keep paging, because a person who leaves the
 frame may still be there.
 
 ## Try it locally
