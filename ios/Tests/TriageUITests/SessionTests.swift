@@ -169,8 +169,7 @@ private func makeStore(_ server: FakeServer) throws -> IncidentStore {
         let store = try makeStore(server)
         await store.reload()
         #expect(store.incidents(matching: .active).map(\.id) == ["critical", "warning"])
-        #expect(store.incidents(matching: .test).map(\.id) == ["drill"])
-        #expect(store.incidents(matching: .all).last?.id == "closed")
+        #expect(store.incidents(matching: .all).map(\.id) == ["critical", "warning", "closed"])
         #expect(store.openCount(.active) == 2)
     }
 
@@ -343,9 +342,8 @@ private func makeStore(_ server: FakeServer) throws -> IncidentStore {
         await store.reload()
         #expect(store.incidents(matching: .active).map(\.id) == ["fire", "mine"])
         #expect(store.isOpenListComplete) // too many drills are nothing to warn about
-        #expect(store.incidents(matching: .all).first?.id == "fire") // ahead of drills that claim to be worse
+        #expect(store.incidents(matching: .all).map(\.id) == ["fire", "mine"]) // drills stay out of the iOS list
         #expect(sink.synced["fire"] == .new) // and first in line for one of the few Live Activities
-        #expect(!store.incidents(matching: .test).isEmpty)
     }
 
     @Test func tellsWhenRealIncidentsAreMissing() async throws {
@@ -361,22 +359,7 @@ private func makeStore(_ server: FakeServer) throws -> IncidentStore {
         }
     }
 
-    @Test func failingDrillsDoNotAffectRealIncidents() async throws {
-        server.set("GET /api/incidents", 200, try json([incident("fire"), incident("drill", test: true)]))
-        let store = try makeStore(server)
-        await store.reload()
-        #expect(store.incidents(matching: .test).map(\.id) == ["drill"])
-        server.set("GET /api/incidents", query: "include_test=true&status=", 500, "")
-        server.set("GET /api/incidents", 200, try json([incident("fire")]))
-        #expect(await store.reload())
-        #expect(store.connection == .live && store.loadError == nil && !store.isHistoryCurrent)
-        #expect(Set(store.incidents.keys) == ["fire", "drill"]) // nobody said the drill is over
-        server.set("GET /api/incidents", query: "include_test=true&status=", 200, "[]")
-        await store.reload()
-        #expect(Array(store.incidents.keys) == ["fire"])
-    }
-
-    /// The history and the drills are extras. Real emergencies must not depend on them.
+    /// The history is an extra. Real emergencies must not depend on it.
     @Test func failingHistoryCannotHideRealIncidents() async throws {
         server.set("GET /api/incidents", 200, try json([incident("fire"), incident("mine", .acked)]))
         server.set("GET /api/incidents", query: "include_test=true", 500, "")
@@ -386,12 +369,12 @@ private func makeStore(_ server: FakeServer) throws -> IncidentStore {
         #expect(await store.reload())
         #expect(Set(store.incidents(matching: .active).map(\.id)) == ["fire", "mine"])
         #expect(store.connection == .live && store.loadError == nil && store.hasLoaded && !store.isHistoryCurrent)
-        #expect(sink.keptOpen == nil) // nobody knows which drills are open
+        #expect(sink.keptOpen == ["fire"])
 
         // The complete list of open incidents still tells that one is over.
         server.set("GET /api/incidents", 200, try json([incident("mine", .acked)]))
         await store.reload()
-        #expect(Array(store.incidents.keys) == ["mine"] && sink.ended.contains("fire"))
+        #expect(Array(store.incidents.keys) == ["mine"] && sink.keptOpen == [])
 
         server.set("GET /api/incidents", query: "include_test=true", 200, try json([incident("fire", .resolved, updated: 2_000)]))
         await store.reload()
@@ -414,20 +397,20 @@ private func makeStore(_ server: FakeServer) throws -> IncidentStore {
     @Test func quietIsClaimedOnlyWhenTheServerSaysSo() async throws {
         let store = try makeStore(server)
         func known() -> [Bool] { IncidentFilter.allCases.map(store.isKnown) }
-        #expect(known() == [false, false, false]) // nothing loaded yet
+        #expect(known() == [false, false]) // nothing loaded yet
         await store.reload() // no route configured
-        #expect(known() == [false, false, false])
+        #expect(known() == [false, false])
 
         server.set("GET /api/incidents", 200, "[]")
         await store.reload()
-        #expect(known() == [true, true, true])
+        #expect(known() == [true, true])
         server.set("GET /api/incidents", query: "include_test=true", 500, "")
         await store.reload()
-        #expect(known() == [true, false, false]) // the real ones are all accounted for
+        #expect(known() == [true, false]) // the real ones are all accounted for
         for failing in ["new", "acked"] {
             server.set("GET /api/incidents", query: "include_test=false&status=\(failing)", 500, "")
             #expect(await store.reload() == false)
-            #expect(known() == [false, false, false] && store.hasLoaded)
+            #expect(known() == [false, false] && store.hasLoaded)
             server.set("GET /api/incidents", query: "include_test=false&status=\(failing)", 200, "[]")
         }
         await store.reload()
@@ -476,7 +459,7 @@ private func makeStore(_ server: FakeServer) throws -> IncidentStore {
             store.onUnauthenticated = { askedToSignIn = true }
             let before = server.count("GET /api/incidents")
             let slow = Task { await store.reload() }
-            await eventually("the slow reload starts") { server.count("GET /api/incidents") >= before + 3 }
+            await eventually("the slow reload starts") { server.count("GET /api/incidents") >= before + 2 }
 
             server.hold("GET /api/incidents", nil)
             server.set("GET /api/incidents", 200, try json([incident("current")]))
@@ -495,7 +478,7 @@ private func makeStore(_ server: FakeServer) throws -> IncidentStore {
         server.hold("GET /api/incidents", gate)
         let store = try makeStore(server)
         let slow = Task { await store.reload() }
-        await eventually("the slow reload starts") { server.count("GET /api/incidents") >= 3 }
+        await eventually("the slow reload starts") { server.count("GET /api/incidents") >= 2 }
         server.hold("GET /api/incidents", nil)
         server.set("GET /api/incidents", 500, "")
         #expect(await store.reload() == false)
@@ -591,10 +574,10 @@ private func makeStore(_ server: FakeServer) throws -> IncidentStore {
         server.stream(["event: heartbeat\ndata: {}\n\n", "event: heartbeat\ndata: {}\n\n"])
         let store = try makeStore(server)
         let running = Task { await store.run() }
-        // Once at the start and once when the stream connects, five requests each.
-        await eventually("both reloads finish") { server.count("GET /api/incidents") == 10 }
+        // Once at the start and once when the stream connects, three requests each.
+        await eventually("both reloads finish") { server.count("GET /api/incidents") == 6 }
         try await Task.sleep(for: .milliseconds(30))
-        #expect(server.count("GET /api/incidents") == 10)
+        #expect(server.count("GET /api/incidents") == 6)
         #expect(store.connection == .live && Array(store.incidents.keys) == ["a"])
         running.cancel()
         await running.value

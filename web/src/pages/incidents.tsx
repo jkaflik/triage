@@ -4,11 +4,9 @@ import { CheckIcon, InfoIcon, LayersIcon, SearchIcon } from "lucide-react";
 import { useMemo, useState, type ReactNode } from "react";
 import { Link } from "wouter";
 import { Countdown, escalationState, useStepSummary } from "@/components/escalation";
-import { ActivityIndicator, SeverityMeter, StatusBadge, TestBadge, TimeAgo } from "@/components/incident-badges";
+import { ActivityIndicator, SeverityMeter, StatusBadge, TimeAgo } from "@/components/incident-badges";
 import { CommandButton, EmptyState, Loaded, Page, PageHeader, Panel, Picker } from "@/components/kit";
 import { InputGroup, InputGroupAddon, InputGroupInput } from "@/components/ui/input-group";
-import { Label } from "@/components/ui/label";
-import { Switch } from "@/components/ui/switch";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { isClosed, SEVERITIES, severityRank } from "@/lib/domain";
 import { duration, listOf, severityLabel, sourceLabel, statusLabel } from "@/lib/format";
@@ -80,7 +78,6 @@ function IncidentRow({ incident, detail }: { incident: Incident; detail?: Incide
           >
             {incident.title}
           </Link>
-          {incident.is_test && <TestBadge />}
           {related > 0 && (
             <span className="inline-flex items-center gap-1 text-sm text-muted-foreground tabular-nums">
               <LayersIcon className="size-3.5" aria-hidden="true" />
@@ -210,25 +207,24 @@ export function IncidentsPage() {
   const [view, setView] = useState<View>("open");
   const [severity, setSeverity] = useState<Severity | "">("");
   const [search, setSearch] = useState("");
-  const [drills, setDrills] = useState(true);
 
   const shown = useMemo(() => {
     const words = search.toLowerCase().split(/\s+/).filter(Boolean);
     return (query.data ?? []).filter((i) => {
+      if (i.is_test) return false;
       if (view !== "all" && isClosed(i.status) !== (view === "closed")) return false;
       if (severity && severityRank(i.severity) < severityRank(severity)) return false;
-      if (!drills && i.is_test) return false;
       const text = [i.title, i.summary, i.id, i.source_type, i.correlation_key, statusLabel(i.status, locale), ...Object.values(i.attributes)].join(" ").toLowerCase();
       return words.every((w) => text.includes(w));
     });
-  }, [query.data, view, severity, search, drills, locale]);
+  }, [query.data, view, severity, search, locale]);
 
-  const waiting = shown.filter((i) => i.status === "New").sort((a, b) => Number(a.is_test) - Number(b.is_test) || severityRank(b.severity) - severityRank(a.severity) || a.created_at_ms - b.created_at_ms);
-  const details = useIncidentDetails((query.data ?? []).filter((i) => i.status === "New").map((i) => i.id));
+  const waiting = shown.filter((i) => i.status === "New").sort((a, b) => severityRank(b.severity) - severityRank(a.severity) || a.created_at_ms - b.created_at_ms);
+  const details = useIncidentDetails((query.data ?? []).filter((i) => !i.is_test && i.status === "New").map((i) => i.id));
   const { paths } = useDirectory();
   const canReadConfig = useCan("config:read");
-  const due = [...details.values()].filter((d) => !d.incident.is_test).flatMap((d) => escalationState(d, paths, { canReadConfig })?.dueMs ?? []);
-  const filtered = Boolean(search || severity || !drills);
+  const due = [...details.values()].flatMap((d) => escalationState(d, paths, { canReadConfig })?.dueMs ?? []);
+  const filtered = Boolean(search || severity);
   const { title, description } = query.data ? headline(query.data, due.length ? Math.min(...due) : null, capped?.new ?? false, i18n) : { title: t("incidents.title"), description: "" };
 
   const notice = cappedNotice(capped, view, i18n);
@@ -260,10 +256,6 @@ export function IncidentsPage() {
             label: s === "Critical" ? severityLabel(s, locale) : t("severity.andUp", { severity: severityLabel(s, locale) }),
           }))}
         />
-        <Label className="ml-auto font-normal text-muted-foreground">
-          <Switch size="sm" checked={drills} onCheckedChange={setDrills} />
-          {t("incidents.showDrills")}
-        </Label>
       </div>
       {notice && (
         <p className="-mt-4 flex items-start gap-2 text-sm text-muted-foreground">
@@ -283,7 +275,7 @@ export function IncidentsPage() {
             </Panel>
           ) : (
             <div className="flex flex-col gap-8">
-              <IncidentGroup title={t("incidents.groupWaiting")} incidents={waiting} details={details} urgent={waiting.some((i) => !i.is_test)} />
+              <IncidentGroup title={t("incidents.groupWaiting")} incidents={waiting} details={details} urgent={waiting.length > 0} />
               <IncidentGroup title={t("incidents.groupHandling")} incidents={shown.filter((i) => i.status === "Acked")} />
               <IncidentGroup title={t("incidents.groupClosed")} incidents={shown.filter((i) => isClosed(i.status))} />
             </div>

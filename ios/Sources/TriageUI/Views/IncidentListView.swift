@@ -120,7 +120,7 @@ public struct IncidentListView: View {
         }
         if !store.isHistoryCurrent, store.loadError == nil {
             Notice(
-                message: L("Recent history and drills couldn’t be updated. The open incidents are current."),
+                message: L("Recent history couldn’t be updated. The open incidents are current."),
                 symbol: "clock.arrow.circlepath", tint: TriageTheme.slate
             )
         }
@@ -165,12 +165,12 @@ public struct IncidentListView: View {
             .frame(maxWidth: .infinity)
         } else {
             VStack(spacing: 10) {
-                Image(systemName: filter == .test ? "flask" : "checkmark.circle")
+                Image(systemName: "checkmark.circle")
                     .font(.system(size: 40, weight: .light))
-                    .foregroundStyle(filter == .test ? TriageTheme.slate : TriageTheme.positive)
-                Text(filter == .test ? L("No test incidents") : filter == .active ? L("All quiet") : L("No incidents yet"))
+                    .foregroundStyle(TriageTheme.positive)
+                Text(filter == .active ? L("All quiet") : L("No incidents yet"))
                     .font(.title3.weight(.semibold)).foregroundStyle(TriageTheme.text)
-                Text(filter == .test ? L("Drills started from the simulator appear here.") : L("Nothing needs a response right now."))
+                Text(L("Nothing needs a response right now."))
                     .font(.subheadline).foregroundStyle(TriageTheme.textSecondary)
             }
             .multilineTextAlignment(.center)

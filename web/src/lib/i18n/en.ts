@@ -299,7 +299,6 @@ export const en = {
   "incidents.filterPlaceholder": "Title, camera, host…",
   "incidents.lowestSeverityAria": "Lowest severity",
   "incidents.anySeverity": "Any severity",
-  "incidents.showDrills": "Show drills",
   "incidents.emptyFiltered": "No incidents match these filters",
   "incidents.emptyFilteredDesc": "Clear the search or pick a lower severity.",
   "incidents.emptyClosed": "No closed incidents yet",

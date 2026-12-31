@@ -301,7 +301,6 @@ export const pl: TranslationDict = {
   "incidents.filterPlaceholder": "Tytuł, kamera, host…",
   "incidents.lowestSeverityAria": "Minimalny priorytet",
   "incidents.anySeverity": "Dowolny priorytet",
-  "incidents.showDrills": "Pokaż ćwiczenia",
   "incidents.emptyFiltered": "Żaden incydent nie pasuje do filtrów",
   "incidents.emptyFilteredDesc": "Wyczyść wyszukiwanie lub wybierz niższy priorytet.",
   "incidents.emptyClosed": "Brak zamkniętych incydentów",

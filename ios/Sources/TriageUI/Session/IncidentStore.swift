@@ -3,22 +3,21 @@ import Observation
 import TriageKit
 
 public enum IncidentFilter: CaseIterable, Identifiable, Sendable {
-    case active, all, test
+    case active, all
     public var id: Self { self }
 
     var label: String {
         switch self {
         case .active: L("Active")
         case .all: L("All")
-        case .test: L("Test [filter]")
         }
     }
 
     func includes(_ incident: Incident) -> Bool {
-        switch self {
-        case .active: incident.isActive && !incident.isTest
+        guard !incident.isTest else { return false }
+        return switch self {
+        case .active: incident.isActive
         case .all: true
-        case .test: incident.isTest
         }
     }
 }
@@ -233,7 +232,7 @@ public final class IncidentStore {
         let isOpenKnown = hasLoaded && loadError == nil && accessProblem == nil && isOpenListComplete
         return switch filter {
         case .active: isOpenKnown
-        case .all, .test: isOpenKnown && isHistoryCurrent
+        case .all: isOpenKnown && isHistoryCurrent
         }
     }
 
@@ -367,8 +366,8 @@ public final class IncidentStore {
         restarts += 1
     }
 
-    /// Real open incidents are shown as soon as they arrive. History and drills follow, and whatever happens to
-    /// them changes nothing about the former.
+    /// Real open incidents are shown as soon as they arrive. History follows, and whatever happens to
+    /// it changes nothing about the former.
     ///
     /// Returns whether the server answered this very request with the current open incidents.
     @discardableResult
@@ -376,7 +375,6 @@ public final class IncidentStore {
         let request = reloads.begin()
         let requestedAt = changeCount
         async let recent = try? api.with(retry: .background, timeout: 8).fetchIncidents()
-        async let openDrills = try? api.with(retry: .none, timeout: 8).fetchOpenDrills()
         do {
             let open = try await api.fetchOpenIncidents()
             guard !isInvalidated else { return false }
@@ -401,11 +399,8 @@ public final class IncidentStore {
                 if history?.contains(where: { $0.id == id }) != true { incidents[id] = nil }
             }
 
-            let drills = await openDrills
-            guard isStillCurrent(request) else { return isLatest }
-            if let drills { merge(drills: drills, requestedAt: requestedAt) }
-            isHistoryCurrent = history != nil && drills != nil
-            await syncActivities(gone: gone, isComplete: open.isComplete && drills?.isComplete == true)
+            isHistoryCurrent = history != nil
+            await syncActivities(gone: gone, isComplete: open.isComplete)
             return isLatest
         } catch is CancellationError {
         } catch {
@@ -455,17 +450,6 @@ public final class IncidentStore {
         // Closed incidents are kept only as far back as the history goes.
         let listed = Set(history.map(\.id))
         incidents = incidents.filter { $1.isActive || listed.contains($0) || hasChanged($0, since: requestedAt) || isOpenedMember($1) }
-    }
-
-    private func merge(drills: OpenIncidents, requestedAt: Int) {
-        for drill in drills.incidents where incidents[drill.id].map({ $0.updatedAtMs < drill.updatedAtMs }) ?? true {
-            incidents[drill.id] = drill
-        }
-        guard drills.isComplete else { return }
-        let open = Set(drills.incidents.map(\.id))
-        incidents = incidents.filter { id, known in
-            !known.isTest || !known.isActive || open.contains(id) || hasChanged(id, since: requestedAt)
-        }
     }
 
     public func loadContext(_ id: String) async {
@@ -546,10 +530,10 @@ public final class IncidentStore {
 
     /// - Parameters:
     ///   - gone: Incidents that are no longer open according to a complete list.
-    ///   - isComplete: Whether every open incident is known, drills included.
+    ///   - isComplete: Whether every open incident is known.
     private func syncActivities(gone: Set<String>, isComplete: Bool) async {
         guard let activitySink else { return }
-        let waiting = incidents.values.filter { $0.needsResponse && !gone.contains($0.id) }
+        let waiting = incidents.values.filter { $0.needsResponse && !$0.isTest && !gone.contains($0.id) }
         if isComplete {
             await activitySink.endAll(except: Set(waiting.map(\.id)))
         } else {
