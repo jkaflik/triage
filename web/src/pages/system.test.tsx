@@ -8,13 +8,13 @@ import {
   createAiProfileDraft,
   PairProfileDialog,
 } from "@/components/ai-profiles-panel";
+import { visibleNav } from "@/components/shell";
 import type { AiProfileView } from "@/lib/types";
+import { isDisplayNameWithinLimit, ProfileEditorForm } from "./profile";
 import {
   clearAiOAuthQuery,
   formatAiOAuthErrorReason,
-  isDisplayNameWithinLimit,
   parseAiOAuthNotice,
-  ProfileEditorForm,
 } from "./system";
 
 const pairMocks = vi.hoisted(() => ({
@@ -330,6 +330,18 @@ describe("parseAiOAuthNotice", () => {
     clearAiOAuthQuery();
     expect(window.location.search).toBe("");
     expect(window.location.hash).toBe("#/settings");
+  });
+});
+
+describe("navigation separation", () => {
+  it("restricts /settings to admins while keeping /incidents visible to responders", () => {
+    const adminHrefs = visibleNav(true).flatMap((g) => g.items.map((i) => i.href));
+    const responderHrefs = visibleNav(false).flatMap((g) => g.items.map((i) => i.href));
+
+    expect(adminHrefs).toContain("/settings");
+    expect(adminHrefs).toContain("/incidents");
+    expect(responderHrefs).toContain("/incidents");
+    expect(responderHrefs).not.toContain("/settings");
   });
 });
 

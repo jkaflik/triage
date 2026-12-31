@@ -12,6 +12,7 @@ import {
   SearchIcon,
   SendIcon,
   Settings2Icon,
+  UserIcon,
   UsersIcon,
   WaypointsIcon,
   type LucideIcon,
@@ -65,17 +66,19 @@ const NAV: NavGroup[] = [
       { href: SIMULATOR, labelKey: "nav.simulator", icon: FlaskConicalIcon },
       { href: "/audit", labelKey: "nav.audit", icon: ScrollTextIcon, adminOnly: true },
       { href: "/operations", labelKey: "nav.operations", icon: BlocksIcon, adminOnly: true },
-      { href: "/settings", labelKey: "nav.settings", icon: Settings2Icon },
+      { href: "/settings", labelKey: "nav.settings", icon: Settings2Icon, adminOnly: true },
     ],
   },
 ];
 
+export function visibleNav(admin: boolean): NavGroup[] {
+  if (admin) return NAV;
+  return NAV.map((g) => ({ ...g, items: g.items.filter((item) => !item.adminOnly) })).filter((g) => g.items.length);
+}
+
 function useVisibleNav(): NavGroup[] {
   const admin = useIsAdmin();
-  return useMemo(() => {
-    if (admin) return NAV;
-    return NAV.map((g) => ({ ...g, items: g.items.filter((item) => !item.adminOnly) })).filter((g) => g.items.length);
-  }, [admin]);
+  return useMemo(() => visibleNav(admin), [admin]);
 }
 
 export function Logo({ className }: { className?: string }) {
@@ -174,28 +177,36 @@ function Sidebar({ onNavigate }: { onNavigate?: () => void }) {
       </nav>
       <div className="mt-auto flex flex-col gap-4">
         <ConnectionStatus />
-        <Link
-          href="/settings"
-          onClick={onNavigate}
-          title={t("shell.signedInAs", { actor: me.actor })}
-          className="flex items-center gap-2.5 border-t border-sidebar-border px-2 pt-4 text-xs text-sidebar-muted hover:text-sidebar-strong"
-        >
-          <UserAvatar name={displayName} avatarUrl={profile?.avatar_data_url} size="sm" />
-          <span className="flex min-w-0 flex-1 flex-col">
-            <span className="truncate text-sm leading-5 font-medium text-sidebar-strong">{displayName}</span>
-            {displayName !== me.actor && <span className="truncate text-sidebar-muted">{me.actor}</span>}
-          </span>
-          <span
+        <div className="border-t border-sidebar-border pt-3">
+          <Link
+            href="/profile"
+            onClick={onNavigate}
+            aria-current={location === "/profile" || location.startsWith("/profile/") ? "page" : undefined}
+            title={t("shell.signedInAs", { actor: me.actor })}
             className={cn(
-              "shrink-0 rounded px-1.5 py-0.5 text-[0.6875rem]/4 font-medium tracking-[0.01em]",
-              admin
-                ? "bg-sidebar-accent text-sidebar-strong ring-1 ring-inset ring-sidebar-muted/35"
-                : "bg-sidebar-accent/60 text-sidebar-foreground",
+              "flex items-center gap-2.5 rounded-md px-2 py-2 text-xs outline-none transition-colors focus-visible:ring-2 focus-visible:ring-sidebar-muted",
+              location === "/profile" || location.startsWith("/profile/")
+                ? "bg-sidebar-accent text-sidebar-strong"
+                : "text-sidebar-muted hover:bg-sidebar-accent/50 hover:text-sidebar-strong",
             )}
           >
-            {admin ? t("role.admin") : t("role.responder")}
-          </span>
-        </Link>
+            <UserAvatar name={displayName} avatarUrl={profile?.avatar_data_url} size="sm" />
+            <span className="flex min-w-0 flex-1 flex-col">
+              <span className="truncate text-sm leading-5 font-medium text-sidebar-strong">{displayName}</span>
+              {displayName !== me.actor && <span className="truncate text-sidebar-muted">{me.actor}</span>}
+            </span>
+            <span
+              className={cn(
+                "shrink-0 rounded px-1.5 py-0.5 text-[0.6875rem]/4 font-medium tracking-[0.01em]",
+                admin
+                  ? "bg-sidebar-accent text-sidebar-strong ring-1 ring-inset ring-sidebar-muted/35"
+                  : "bg-sidebar-accent/60 text-sidebar-foreground",
+              )}
+            >
+              {admin ? t("role.admin") : t("role.responder")}
+            </span>
+          </Link>
+        </div>
       </div>
     </div>
   );
@@ -226,6 +237,10 @@ function CommandMenu({ open, onOpenChange }: { open: boolean; onOpenChange: (ope
               </CommandItem>
             );
           })}
+          <CommandItem key="/profile" value={t("nav.profile")} onSelect={() => go("/profile")}>
+            <UserIcon />
+            {t("nav.profile")}
+          </CommandItem>
         </CommandGroup>
         <CommandGroup heading={t("simulator.title")}>
           {admin && (
