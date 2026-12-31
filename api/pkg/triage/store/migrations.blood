@@ -51,6 +51,7 @@ priv fn run_migrations(mut store: Store) needs { std.sys.Fs } fails { Error } {
             apply_v11(mut store.db)?
             apply_v12(mut store.db)?
             apply_v13(mut store.db)?
+            apply_v14(mut store.db)?
             return
         }
     }
@@ -92,6 +93,33 @@ priv fn run_migrations(mut store: Store) needs { std.sys.Fs } fails { Error } {
     }
     if current < 13 {
         apply_v13(mut store.db)?
+    }
+    if current < 14 {
+        apply_v14(mut store.db)?
+    }
+}
+
+priv fn apply_v14(mut db: bsqlite.Database) needs { std.sys.Fs } fails { Error } {
+    try {
+        db.transaction_immediate { mut tx =>
+            let _ = tx.exec("CREATE TABLE IF NOT EXISTS intelligence_config (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                enabled INTEGER NOT NULL,
+                warning_hold_ms INTEGER NOT NULL,
+                high_hold_ms INTEGER NOT NULL,
+                window_ms INTEGER NOT NULL,
+                persistence_ms INTEGER NOT NULL,
+                advisor_profile_id TEXT NOT NULL,
+                advisor_model TEXT NOT NULL,
+                updated_at_ms INTEGER NOT NULL
+            )")?
+            let _ = tx.exec_params(
+                "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at_ms) VALUES (?, ?, ?)",
+                [val_i64(14), val_text("v14_intelligence_config"), val_i64(0)],
+            )?
+        }?
+    } catch {
+        e => fail Error.Db(bsqlite.error_text(e)),
     }
 }
 

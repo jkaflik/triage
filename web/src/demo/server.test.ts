@@ -7,6 +7,7 @@ import type {
   FrigateCamerasResult,
   FrigateDiscoverResult,
   Incident,
+  IntelligenceStatus,
   MqttDiscoverResult,
   Principal,
   PromqlIncidentResponse,
@@ -505,5 +506,109 @@ describe("demo server profile and destination support", () => {
     await api.command("POST", "/api/ops/incidents_ungroup", { incident_id: leaving.id });
     expect((await api.query<Incident[]>("/api/incidents")).some((i) => i.id === leaving.id)).toBe(true);
     expect((await api.query<Incident[]>(`/api/incidents?group_id=${root.id}`))).toHaveLength(10);
+  });
+
+  it("updates, validates, and resets intelligent grouping config", async () => {
+    const initial = await api.read<IntelligenceStatus>("intelligence_status", {});
+    expect(initial.source).toBe("env");
+    expect(initial.updated_at_ms).toBeNull();
+    expect(initial.grouping.persistence_ms).toBe(120_000);
+
+    await expect(
+      api.command("POST", "/api/ops/intelligence_config_update", {
+        enabled: true,
+        warning_hold_ms: 120_001,
+        high_hold_ms: 10_000,
+        window_ms: 1_800_000,
+        persistence_ms: 120_000,
+        advisor_profile_id: "",
+        advisor_model: "",
+      }),
+    ).rejects.toMatchObject({ status: 400 });
+
+    await expect(
+      api.command("POST", "/api/ops/intelligence_config_update", {
+        enabled: true,
+        warning_hold_ms: 30_000,
+        high_hold_ms: 10_000,
+        window_ms: 1_800_000,
+        persistence_ms: 120_000,
+        advisor_profile_id: "demo",
+        advisor_model: "",
+      }),
+    ).rejects.toMatchObject({ status: 400 });
+
+    await expect(
+      api.command("POST", "/api/ops/intelligence_config_update", {
+        enabled: true,
+        warning_hold_ms: 30_000,
+        high_hold_ms: 10_000,
+        window_ms: 1_800_000,
+        persistence_ms: 120_000,
+        advisor_profile_id: "demo",
+        advisor_model: "typesafe/jev-1.16.0#high",
+      }),
+    ).rejects.toMatchObject({ status: 400 });
+
+    const routerModel = await api.command<IntelligenceStatus>("POST", "/api/ops/intelligence_config_update", {
+      enabled: true,
+      warning_hold_ms: 30_000,
+      high_hold_ms: 10_000,
+      window_ms: 1_800_000,
+      persistence_ms: 120_000,
+      advisor_profile_id: "demo",
+      advisor_model: "openrouter/vendor/small",
+    });
+    expect(routerModel.advisor).toMatchObject({
+      enabled: true,
+      profile_id: "demo",
+      model: "openrouter/vendor/small",
+    });
+
+    const omittedAdvisor = await api.command<IntelligenceStatus>("POST", "/api/ops/intelligence_config_update", {
+      enabled: false,
+      warning_hold_ms: 45_000,
+      high_hold_ms: 20_000,
+      window_ms: 3_600_000,
+      persistence_ms: 180_000,
+    });
+    expect(omittedAdvisor.source).toBe("stored");
+    expect(omittedAdvisor.advisor.enabled).toBe(false);
+
+    const updated = await api.command<IntelligenceStatus>("POST", "/api/ops/intelligence_config_update", {
+      enabled: false,
+      warning_hold_ms: 45_000,
+      high_hold_ms: 20_000,
+      window_ms: 3_600_000,
+      persistence_ms: 180_000,
+      advisor_profile_id: "",
+      advisor_model: "",
+    });
+    expect(updated.source).toBe("stored");
+    expect(typeof updated.updated_at_ms).toBe("number");
+    expect(updated.grouping).toEqual({
+      enabled: false,
+      warning_hold_ms: 45_000,
+      high_hold_ms: 20_000,
+      window_ms: 3_600_000,
+      persistence_ms: 180_000,
+    });
+    expect(updated.advisor.enabled).toBe(false);
+
+    const fetched = await api.read<IntelligenceStatus>("intelligence_status", {});
+    expect(fetched.source).toBe("stored");
+    expect(fetched.grouping.enabled).toBe(false);
+
+    const reset = await api.command<IntelligenceStatus>("POST", "/api/ops/intelligence_config_reset", {});
+    expect(reset.source).toBe("env");
+    expect(reset.updated_at_ms).toBeNull();
+    expect(reset.grouping).toEqual({
+      enabled: true,
+      warning_hold_ms: 30_000,
+      high_hold_ms: 10_000,
+      window_ms: 1_800_000,
+      persistence_ms: 120_000,
+    });
+    expect(reset.advisor.enabled).toBe(true);
   });
 });

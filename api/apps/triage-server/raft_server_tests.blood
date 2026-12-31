@@ -2612,3 +2612,93 @@ priv fn Runtime.empty_path(mut rt: Runtime, id: str, now_ms: i64) needs { std.sy
     rt.store.upsert_escalation_path(triage.core.EscalationPath { id: id.clone(), name: id.clone() }, now_ms)?
     rt.store.save_incident(triage.core.Incident { escalation_path_id: .Some("crit"), ..rt.by_key("web-1")? })?
 }
+
+test "staged Raft intelligence_config_update and reset compute response pre-commit and replicate" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}) } {
+        let dir = std.r#test.TempDir.with_prefix("triage-raft-intel-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let peers = raft_test_peers()
+        let rt1 = Runtime.open(raft_test_config(dir.join("n1.db")?, 1u64, peers.clone(), "cluster-secret", 60_000u64))?
+        defer { Runtime.close(move rt1) }
+        let rt2 = Runtime.open(raft_test_config(dir.join("n2.db")?, 2u64, peers.clone(), "cluster-secret", 60_000u64))?
+        defer { Runtime.close(move rt2) }
+        let rt3 = Runtime.open(raft_test_config(dir.join("n3.db")?, 3u64, peers, "cluster-secret", 60_000u64))?
+        defer { Runtime.close(move rt3) }
+
+        let t0 = current_wall_ms() + 1_000
+        rt1.raft_tick(t0 + 1_000)
+        pump_round3(mut rt1, mut rt2, mut rt3, t0 + 1_050)
+        rt1.raft_tick(t0 + 1_200)
+        pump_round3(mut rt1, mut rt2, mut rt3, t0 + 1_250)
+        assert rt1.raft_is_leader()
+
+        let admin = Principal {
+            actor: "admin",
+            subject: "admin",
+            email: "admin@example.com",
+            groups: [],
+            scopes: [.Admin, .ConfigRead, .ConfigWrite, .IncidentsRead, .IncidentsWrite],
+            role: "admin",
+            auth_method: "bearer",
+        }
+
+        // Seed an AI profile across the cluster so advisor validation succeeds.
+        let prof_json = "{\"id\":\"prof-raft-adv\",\"name\":\"Raft Advisor\",\"is_default\":true,\"enabled\":true,\"base_url\":\"https://opencode.example.com\",\"auth_mode\":\"Bearer\",\"auth_secret\":\"tok-adv\",\"default_agent\":\"sre\",\"default_model\":\"openai/gpt-4o\",\"permission_policy\":\"ReadOnly\",\"timeout_ms\":30000}"
+        assert execute_operation_staged(mut rt1, admin.clone(), "ai_profiles_create", prof_json, .Some("idem-ri-prof"), t0 + 1_300) is .Proposed { .. }
+        pump_round3(mut rt1, mut rt2, mut rt3, t0 + 1_350)
+        pump_round3(mut rt1, mut rt2, mut rt3, t0 + 1_400)
+
+        // Stage intelligence_config_update: response reflects stored values before Raft commits.
+        let upd_at = t0 + 1_500
+        let upd_json = "{\"enabled\":false,\"warning_hold_ms\":45000,\"high_hold_ms\":15000,\"window_ms\":900000,\"persistence_ms\":60000,\"advisor_profile_id\":\"prof-raft-adv\",\"advisor_model\":\"openai/gpt-4o\"}"
+        match execute_operation_staged(mut rt1, admin.clone(), "intelligence_config_update", upd_json, .Some("idem-ri-upd"), upd_at) {
+            .Proposed { result, .. } => {
+                assert result.status == 200u16
+                assert result.body_json.contains("\"source\":\"stored\"")
+                assert result.body_json.contains("\"updated_at_ms\":${upd_at}")
+                assert result.body_json.contains("\"enabled\":false")
+                assert result.body_json.contains("\"persistence_ms\":60000")
+                assert result.body_json.contains("\"profile_name\":\"Raft Advisor\"")
+            },
+            _ => assert false,
+        }
+        // Not yet visible in local SQLite before quorum commit!
+        assert rt1.store.get_intelligence_config()?.is_none()
+
+        pump_round3(mut rt1, mut rt2, mut rt3, t0 + 1_550)
+        pump_round3(mut rt1, mut rt2, mut rt3, t0 + 1_600)
+        let expected = triage.store.IntelligenceConfigRecord {
+            enabled: false,
+            warning_hold_ms: 45_000,
+            high_hold_ms: 15_000,
+            window_ms: 900_000,
+            persistence_ms: 60_000,
+            advisor_profile_id: "prof-raft-adv",
+            advisor_model: "openai/gpt-4o",
+            updated_at_ms: upd_at,
+        }
+        assert rt1.store.get_intelligence_config()? == .Some(expected.clone())
+        assert rt2.store.get_intelligence_config()? == .Some(expected.clone())
+        assert rt3.store.get_intelligence_config()? == .Some(expected)
+
+        // Stage intelligence_config_reset: response reflects env defaults before Raft commits.
+        match execute_operation_staged(mut rt1, admin, "intelligence_config_reset", "{}", .Some("idem-ri-rst"), t0 + 1_700) {
+            .Proposed { result, .. } => {
+                assert result.status == 200u16
+                assert result.body_json.contains("\"source\":\"env\"")
+                assert result.body_json.contains("\"updated_at_ms\":null")
+                assert result.body_json.contains("\"persistence_ms\":120000")
+                assert result.body_json.contains("\"enabled\":true")
+            },
+            _ => assert false,
+        }
+        // Still stored locally until quorum commit!
+        assert rt1.store.get_intelligence_config()?.is_some()
+
+        pump_round3(mut rt1, mut rt2, mut rt3, t0 + 1_750)
+        pump_round3(mut rt1, mut rt2, mut rt3, t0 + 1_800)
+        assert rt1.store.get_intelligence_config()?.is_none()
+        assert rt2.store.get_intelligence_config()?.is_none()
+        assert rt3.store.get_intelligence_config()?.is_none()
+    }
+}

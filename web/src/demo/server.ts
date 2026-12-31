@@ -9,6 +9,7 @@ import { evaluateRouting, isClosed, minuteOfDayUtc, planCancels, renderTemplate,
 import { ApiError, type ApiRequest, type StreamHandlers, type Transport } from "@/lib/http";
 import { tStatic } from "@/lib/i18n";
 import { HOUR_MS, isReplayScenario, MAX_RANGE_MS, type ReplayOverride } from "@/lib/intelligence";
+import { isModelRef } from "@/lib/model-trial";
 import { extractIncidentPromql } from "@/lib/promql";
 import type {
   AuditEntry,
@@ -628,6 +629,18 @@ export class DemoServer {
   private destinations = new Map(fixtures.destinations(Date.now()).map((d) => [d.id, d]));
   private sources: SourceConfig[];
   private listeners = new Set<StreamHandlers>();
+  private intelligenceConfig = {
+    source: "env" as "env" | "stored",
+    updated_at_ms: null as number | null,
+    enabled: true,
+    warning_hold_ms: 30_000,
+    high_hold_ms: 10_000,
+    window_ms: 30 * 60_000,
+    persistence_ms: 120_000,
+    advisor_profile_id: "demo",
+    advisor_model: "typesafe/jev-1.16.0",
+    advisor_profile_name: "Main",
+  };
 
   constructor() {
     const now = Date.now();
@@ -2211,6 +2224,29 @@ export class DemoServer {
     });
   }
 
+  private intelligenceStatus(now: number): IntelligenceStatus {
+    const cfg = this.intelligenceConfig;
+    const advisorEnabled = Boolean(cfg.advisor_profile_id && cfg.advisor_model);
+    return {
+      source: cfg.source,
+      updated_at_ms: cfg.updated_at_ms,
+      grouping: {
+        enabled: cfg.enabled,
+        warning_hold_ms: cfg.warning_hold_ms,
+        high_hold_ms: cfg.high_hold_ms,
+        window_ms: cfg.window_ms,
+        persistence_ms: cfg.persistence_ms,
+      },
+      topology: { fresh: true, placements: 214, received_at_ms: now - 12_000 },
+      advisor: {
+        enabled: advisorEnabled,
+        model: advisorEnabled ? cfg.advisor_model : "",
+        profile_id: advisorEnabled ? cfg.advisor_profile_id : "",
+        profile_name: advisorEnabled ? cfg.advisor_profile_name : "",
+      },
+    };
+  }
+
   private run(op: string, params: string[], body: Body, query: URLSearchParams, now: number): Answer {
     const id = params[0] ?? (op === "incidents_ungroup" ? String(body.incident_id ?? "") : "");
     const upsert = <T extends { id: string }>(map: Map<string, T>) => {
@@ -2284,11 +2320,80 @@ export class DemoServer {
         );
       }
       case "intelligence_status":
-        return ok({
-          grouping: { enabled: true, warning_hold_ms: 30_000, high_hold_ms: 10_000, window_ms: 30 * 60_000 },
-          topology: { fresh: true, placements: 214, received_at_ms: now - 12_000 },
-          advisor: { enabled: true, model: "typesafe/jev-1.16.0", profile_id: "demo", profile_name: "Main" },
-        } satisfies IntelligenceStatus);
+        return ok(this.intelligenceStatus(now));
+      case "intelligence_config_update": {
+        const enabled = body.enabled;
+        const warningHold = body.warning_hold_ms;
+        const highHold = body.high_hold_ms;
+        const windowMs = body.window_ms;
+        const persistenceMs = body.persistence_ms;
+        const profileId =
+          body.advisor_profile_id === undefined
+            ? ""
+            : typeof body.advisor_profile_id === "string"
+              ? body.advisor_profile_id.trim()
+              : null;
+        const advisorModel =
+          body.advisor_model === undefined
+            ? ""
+            : typeof body.advisor_model === "string"
+              ? body.advisor_model.trim()
+              : null;
+        if (typeof enabled !== "boolean") {
+          return fail(400, "invalid_input", "enabled must be a boolean.");
+        }
+        const inRange = (val: unknown, min: number, max: number): val is number =>
+          typeof val === "number" && Number.isInteger(val) && val >= min && val <= max;
+        if (!inRange(warningHold, 0, 120_000)) {
+          return fail(400, "invalid_input", "warning_hold_ms must be an integer between 0 and 120000.");
+        }
+        if (!inRange(highHold, 0, 60_000)) {
+          return fail(400, "invalid_input", "high_hold_ms must be an integer between 0 and 60000.");
+        }
+        if (!inRange(windowMs, 300_000, 7_200_000)) {
+          return fail(400, "invalid_input", "window_ms must be an integer between 300000 and 7200000.");
+        }
+        if (!inRange(persistenceMs, 30_000, 600_000)) {
+          return fail(400, "invalid_input", "persistence_ms must be an integer between 30000 and 600000.");
+        }
+        if (profileId === null || advisorModel === null) {
+          return fail(400, "invalid_input", "advisor_profile_id and advisor_model must be strings.");
+        }
+        if (Boolean(profileId) !== Boolean(advisorModel)) {
+          return fail(400, "invalid_input", "advisor_profile_id and advisor_model must both be set or both be empty.");
+        }
+        if (advisorModel && (advisorModel.includes("#") || !isModelRef(advisorModel))) {
+          return fail(400, "invalid_input", "advisor_model must be provider/model without a # variant.");
+        }
+        this.intelligenceConfig = {
+          source: "stored",
+          updated_at_ms: now,
+          enabled,
+          warning_hold_ms: warningHold,
+          high_hold_ms: highHold,
+          window_ms: windowMs,
+          persistence_ms: persistenceMs,
+          advisor_profile_id: profileId,
+          advisor_model: advisorModel,
+          advisor_profile_name: profileId === "demo" ? "Main" : profileId,
+        };
+        return ok(this.intelligenceStatus(now));
+      }
+      case "intelligence_config_reset": {
+        this.intelligenceConfig = {
+          source: "env",
+          updated_at_ms: null,
+          enabled: true,
+          warning_hold_ms: 30_000,
+          high_hold_ms: 10_000,
+          window_ms: 30 * 60_000,
+          persistence_ms: 120_000,
+          advisor_profile_id: "demo",
+          advisor_model: "typesafe/jev-1.16.0",
+          advisor_profile_name: "Main",
+        };
+        return ok(this.intelligenceStatus(now));
+      }
       case "intelligence_replay": {
         const scenario = String(body.scenario ?? "history");
         const until = Number(body.until_ms ?? now);

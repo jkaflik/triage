@@ -85,10 +85,29 @@ When generating an AI brief for a main incident, the brief receives the grouped
 alerts context so responders see the full impact alongside the root cause. The
 brief refreshes once when a group grows.
 
+### Runtime settings and precedence
+
+Grouping policy and optional default advisor settings can be updated at runtime
+from the Settings UI or via the `intelligence_config_update` and
+`intelligence_config_reset` operations (both require scope `config:write`, are
+Raft-replicated, and persist in SQLite schema v14 `intelligence_config`).
+
+Stored runtime settings take precedence over environment variables
+(`TRIAGE_GROUPING`, `TRIAGE_SHADOW_PROFILE_ID`, and
+`TRIAGE_SHADOW_DECISION_MODEL`). Call `intelligence_config_reset` (or reset in
+Settings) to remove the stored override and revert to environment defaults.
+
 ### Turn it off
 
-Set `TRIAGE_GROUPING=off` on every server replica (`env.TRIAGE_GROUPING` in the
-chart) and restart. From then on every new alert pages on its own again.
+To disable grouping immediately without a restart, turn it off in Settings or
+call `intelligence_config_update` with `enabled: false`. From then on every new
+alert pages on its own again.
+
+If you rely on setting `TRIAGE_GROUPING=off` on every server replica
+(`env.TRIAGE_GROUPING` in the chart) and restarting, run
+`intelligence_config_reset` first (or disable grouping in Settings): a stored
+`intelligence_config` row with `enabled: true` overrides `TRIAGE_GROUPING=off`
+(the server logs a startup warning to stderr when this happens).
 
 ### Paging stops when the problem is over
 
@@ -277,4 +296,8 @@ already deduplicated before journaling cannot be recovered. Counts are not
 actual delivery savings. Per-route activation and shared feedback approval are
 not available yet.
 
-Live grouping needs no schema change of its own.
+Alert group state stays in incident attributes without separate event tables,
+while runtime intelligence settings are persisted in SQLite schema v14
+(`intelligence_config`). During a v13→v14 rolling upgrade, do not save runtime
+intelligence settings (`intelligence_config_update`) until all Raft replicas are
+running v14.

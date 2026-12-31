@@ -5,6 +5,8 @@ namespace triage.server
 // change that caused them, in one transaction or one Raft entry.
 
 pub const INTELLIGENCE_STATUS_OP: str = "intelligence_status"
+pub const INTELLIGENCE_CONFIG_UPDATE_OP: str = "intelligence_config_update"
+pub const INTELLIGENCE_CONFIG_RESET_OP: str = "intelligence_config_reset"
 /// Placements older than this are ignored. Alerts then page one by one, as without grouping.
 pub const TOPOLOGY_TTL_MS: i64 = 180_000
 priv const TOPOLOGY_MAX_CLOCK_SKEW_MS: i64 = 120_000
@@ -28,17 +30,14 @@ pub fn LiveTopology.is_fresh(topology: LiveTopology, now_ms: i64) -> bool {
     topology.received_at_ms > 0 && age >= -TOPOLOGY_MAX_CLOCK_SKEW_MS && age <= TOPOLOGY_TTL_MS
 }
 
-/// Validates optional default advisor model configuration (`provider/model`, no variant).
+/// Validates optional default advisor model configuration (`provider/model` or router-style
+/// `provider/vendor/model`, no variant).
 pub fn validate_shadow_decision_config(profile_id: str, model: str) -> bool fails { triage.store.Error } {
     if profile_id.is_empty() && model.is_empty() { return false }
     if profile_id.is_empty() || model.is_empty() {
         fail triage.store.Error.Conflict("TRIAGE_SHADOW_PROFILE_ID and TRIAGE_SHADOW_DECISION_MODEL must be set together")
     }
-    let parts = model.split("/")
-    let valid_model = parts.len() == 2u64
-        && !parts[0u64].trim().is_empty()
-        && !parts[1u64].trim().is_empty()
-        && !model.contains("#")
+    let valid_model = !model.contains("#") && opencode_parse_model_ref(model).is_some()
     if !valid_model {
         fail triage.store.Error.Conflict("TRIAGE_SHADOW_DECISION_MODEL must be provider/model without a variant")
     }
@@ -88,12 +87,103 @@ pub fn Runtime.take_due_group_brief_refresh(mut rt: Runtime, now_ms: i64) -> Opt
     .None
 }
 
+@derive(Eq, Show)
+pub struct EffectiveIntelligenceConfig {
+    pub policy: triage.core.GroupingPolicy,
+    pub advisor_profile_id: str,
+    pub advisor_model: str,
+    pub source: str,
+    pub updated_at_ms: Option<i64>,
+}
+
+pub fn Runtime.env_intelligence_config(rt: Runtime) -> EffectiveIntelligenceConfig {
+    EffectiveIntelligenceConfig {
+        policy: rt.config.grouping,
+        advisor_profile_id: rt.config.shadow_profile_id.clone(),
+        advisor_model: rt.config.shadow_decision_model.clone(),
+        source: "env",
+        updated_at_ms: .None,
+    }
+}
+
+pub fn effective_intelligence_config_from_record(rec: triage.store.IntelligenceConfigRecord) -> EffectiveIntelligenceConfig {
+    EffectiveIntelligenceConfig {
+        policy: triage.core.GroupingPolicy {
+            enabled: rec.enabled,
+            warning_ms: rec.warning_hold_ms,
+            high_ms: rec.high_hold_ms,
+            window_ms: rec.window_ms,
+            persistence_ms: rec.persistence_ms,
+        },
+        advisor_profile_id: rec.advisor_profile_id.clone(),
+        advisor_model: rec.advisor_model.clone(),
+        source: "stored",
+        updated_at_ms: .Some(rec.updated_at_ms),
+    }
+}
+
+pub fn Runtime.effective_intelligence_config(mut rt: Runtime) -> EffectiveIntelligenceConfig needs { std.sys.Fs } fails { triage.store.Error } {
+    match rt.store.get_intelligence_config()? {
+        .Some(rec) => effective_intelligence_config_from_record(rec),
+        .None => rt.env_intelligence_config(),
+    }
+}
+
+pub fn Runtime.effective_grouping_policy(mut rt: Runtime) -> triage.core.GroupingPolicy needs { std.sys.Fs } fails { triage.store.Error } {
+    rt.effective_intelligence_config()?.policy
+}
+
+/// Validates and normalizes an `intelligence_config_update` input into a store record.
+pub fn Runtime.validate_intelligence_config_update(
+    mut rt: Runtime,
+    input: IntelligenceConfigUpdateInput,
+    now_ms: i64,
+) -> Result<triage.store.IntelligenceConfigRecord, str> needs { std.sys.Fs } fails { triage.store.Error } {
+    if input.warning_hold_ms < 0 || input.warning_hold_ms > 120_000 {
+        return .Err("warning_hold_ms must be between 0 and 120000")
+    }
+    if input.high_hold_ms < 0 || input.high_hold_ms > 60_000 {
+        return .Err("high_hold_ms must be between 0 and 60000")
+    }
+    if input.window_ms < 300_000 || input.window_ms > 7_200_000 {
+        return .Err("window_ms must be between 300000 and 7200000")
+    }
+    if input.persistence_ms < 30_000 || input.persistence_ms > 600_000 {
+        return .Err("persistence_ms must be between 30000 and 600000")
+    }
+    let profile_id = input.advisor_profile_id.trim().clone()
+    let model = input.advisor_model.trim().clone()
+    let has_advisor = if profile_id.is_empty() && model.is_empty() {
+        false
+    } else if profile_id.is_empty() || model.is_empty() {
+        return .Err("advisor_profile_id and advisor_model must be set together")
+    } else if model.contains("#") || opencode_parse_model_ref(model).is_none() {
+        return .Err("advisor_model must be provider/model without a variant")
+    } else {
+        true
+    }
+    if has_advisor && rt.store.get_ai_profile(profile_id.clone())?.is_none() {
+        return .Err("advisor_profile_id does not reference an existing AI profile")
+    }
+    .Ok(triage.store.IntelligenceConfigRecord {
+        enabled: input.enabled,
+        warning_hold_ms: input.warning_hold_ms,
+        high_hold_ms: input.high_hold_ms,
+        window_ms: input.window_ms,
+        persistence_ms: input.persistence_ms,
+        advisor_profile_id: profile_id,
+        advisor_model: model,
+        updated_at_ms: now_ms,
+    })
+}
+
 @derive(std.Json)
 struct GroupingStatus {
     enabled: bool,
     warning_hold_ms: i64,
     high_hold_ms: i64,
     window_ms: i64,
+    persistence_ms: i64,
 }
 
 @derive(std.Json)
@@ -116,12 +206,13 @@ struct IntelligenceStatus {
     grouping: GroupingStatus,
     topology: TopologyStatus,
     advisor: AdvisorStatus,
+    source: str,
+    updated_at_ms: Option<i64>,
 }
 
-/// What runs in production now: grouping, its evidence, and the configured decision model.
-pub fn Runtime.intelligence_status(mut rt: Runtime, now_ms: i64) -> OperationResult needs { std.sys.Fs } fails { triage.store.Error } {
-    let policy = rt.config.grouping
-    let profile_id = rt.config.shadow_profile_id.clone()
+pub fn Runtime.intelligence_status_for(mut rt: Runtime, eff: EffectiveIntelligenceConfig, now_ms: i64) -> OperationResult needs { std.sys.Fs } fails { triage.store.Error } {
+    let policy = eff.policy
+    let profile_id = eff.advisor_profile_id.clone()
     let profile_name = if profile_id.is_empty() { "" } else {
         match rt.store.get_ai_profile(profile_id)? {
             .Some(profile) => profile.name.clone(),
@@ -131,7 +222,11 @@ pub fn Runtime.intelligence_status(mut rt: Runtime, now_ms: i64) -> OperationRes
     let fresh = rt.topology.is_fresh(now_ms)
     ok_json(200u16, IntelligenceStatus {
         grouping: GroupingStatus {
-            enabled: policy.enabled, warning_hold_ms: policy.warning_ms, high_hold_ms: policy.high_ms, window_ms: policy.window_ms,
+            enabled: policy.enabled,
+            warning_hold_ms: policy.warning_ms,
+            high_hold_ms: policy.high_ms,
+            window_ms: policy.window_ms,
+            persistence_ms: policy.persistence_ms,
         },
         topology: TopologyStatus {
             fresh,
@@ -139,12 +234,20 @@ pub fn Runtime.intelligence_status(mut rt: Runtime, now_ms: i64) -> OperationRes
             received_at_ms: if rt.topology.received_at_ms > 0 { .Some(rt.topology.received_at_ms) } else { .None },
         },
         advisor: AdvisorStatus {
-            enabled: !rt.config.shadow_decision_model.is_empty(),
-            model: rt.config.shadow_decision_model.clone(),
+            enabled: !eff.advisor_model.is_empty(),
+            model: eff.advisor_model.clone(),
             profile_id,
             profile_name,
         },
+        source: eff.source.clone(),
+        updated_at_ms: eff.updated_at_ms,
     })
+}
+
+/// What runs in production now: grouping, its evidence, and the configured decision model.
+pub fn Runtime.intelligence_status(mut rt: Runtime, now_ms: i64) -> OperationResult needs { std.sys.Fs } fails { triage.store.Error } {
+    let eff = rt.effective_intelligence_config()?
+    rt.intelligence_status_for(eff, now_ms)?
 }
 
 /// Writes to other incidents that must commit together with the primary change.
@@ -288,10 +391,11 @@ priv fn Runtime.settle_root(
     match step {
         .Keep => GroupedAlert { incident: next, run: .None },
         .Outlived => {
+            let policy = rt.effective_grouping_policy()?
             let run: Option<triage.core.EscalationRun> = match rt.path_of(next)? {
                 .Some(path) => {
                     let run_id = rt.next_id("run", now_ms)
-                    .Some(triage.core.start_escalation_run(run_id, next, path, now_ms + rt.config.grouping.persistence_ms))
+                    .Some(triage.core.start_escalation_run(run_id, next, path, now_ms + policy.persistence_ms))
                 },
                 .None => .None,
             }
@@ -353,7 +457,7 @@ priv fn Runtime.settle_parent(
 pub fn Runtime.group_new_alert(
     mut rt: Runtime, inc: triage.core.Incident, run: Option<triage.core.EscalationRun>, sig: triage.core.Signal, now_ms: i64,
 ) -> GroupedAlert needs { std.sys.Fs } fails { triage.store.Error } {
-    let policy = rt.config.grouping
+    let policy = rt.effective_grouping_policy()?
     let unchanged = GroupedAlert { incident: inc.clone(), run: run.clone() }
     if !policy.enabled || inc.status.is_terminal() { return unchanged }
     let alert = triage.core.with_evidence(inc, rt.alert_evidence(sig, now_ms), now_ms)
@@ -459,7 +563,8 @@ pub fn Runtime.group_updated_alert(
             .None => false,
         }
         if !goes_on && rt.fresh_run(next, now_ms)? is .Some(again) {
-            next_run = .Some(triage.core.hold_first_page(again, triage.core.first_page_hold_ms(next, rt.config.grouping)))
+            let policy = rt.effective_grouping_policy()?
+            next_run = .Some(triage.core.hold_first_page(again, triage.core.first_page_hold_ms(next, policy)))
         }
     }
     if !root_id.is_empty() {

@@ -1509,7 +1509,7 @@ test "v4 database migrates losslessly to v6 with AI tables and escalation ai_con
             let s1 = Store.open(db_path)?
             defer { Store.close(move s1) }
             assert s1.applied_schema_version()? == CURRENT_SCHEMA_VERSION
-            assert CURRENT_SCHEMA_VERSION == 13
+            assert CURRENT_SCHEMA_VERSION == 14
 
             let mig = query_sql(mut s1.db, "SELECT name FROM schema_migrations WHERE version = 10", [])?
             assert mig.len() == 1u64
@@ -2034,5 +2034,129 @@ test "idempotency reservation lease ownership prevents stale overwrite or releas
             return
         }
         assert saved.response_json == "{\"fresh\":true}"
+    }
+}
+
+test "v14 intelligence_config CRUD persists across reopen and deletes cleanly" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-intelligence-cfg-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+
+        let cfg = IntelligenceConfigRecord {
+            enabled: false,
+            warning_hold_ms: 45_000,
+            high_hold_ms: 15_000,
+            window_ms: 900_000,
+            persistence_ms: 60_000,
+            advisor_profile_id: "prof-adv-1",
+            advisor_model: "example/advisor-model",
+            updated_at_ms: 12_345,
+        }
+
+        {
+            let store = Store.open(db_path)?
+            defer { Store.close(move store) }
+            assert CURRENT_SCHEMA_VERSION == 14
+            assert store.applied_schema_version()? == 14
+            let mig = query_sql(mut store.db, "SELECT name FROM schema_migrations WHERE version = 14", [])?
+            assert mig.len() == 1u64
+            assert col_str(mig, 0u64, 0u64)? == "v14_intelligence_config"
+
+            assert store.get_intelligence_config()? is .None
+            assert !store.delete_intelligence_config()?
+
+            store.upsert_intelligence_config(cfg.clone())?
+            let .Some(got) = store.get_intelligence_config()? else { assert false; return }
+            assert got == cfg
+
+            let updated = IntelligenceConfigRecord {
+                enabled: true,
+                advisor_model: "example/advisor-v2",
+                updated_at_ms: 23_456,
+                ..cfg.clone()
+            }
+            store.upsert_intelligence_config(updated.clone())?
+            let .Some(got2) = store.get_intelligence_config()? else { assert false; return }
+            assert got2 == updated
+        }
+
+        {
+            let store = Store.open(db_path)?
+            defer { Store.close(move store) }
+            let .Some(reloaded) = store.get_intelligence_config()? else { assert false; return }
+            assert reloaded.enabled
+            assert reloaded.warning_hold_ms == 45_000
+            assert reloaded.high_hold_ms == 15_000
+            assert reloaded.window_ms == 900_000
+            assert reloaded.persistence_ms == 60_000
+            assert reloaded.advisor_profile_id == "prof-adv-1"
+            assert reloaded.advisor_model == "example/advisor-v2"
+            assert reloaded.updated_at_ms == 23_456
+
+            assert store.delete_intelligence_config()?
+            assert !store.delete_intelligence_config()?
+            assert store.get_intelligence_config()? is .None
+        }
+    }
+}
+
+test "deleting an AI profile clears dangling advisor reference in intelligence_config" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-intel-del-prof-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let store = Store.open(dir.join("triage.db")?)?
+        defer { Store.close(move store) }
+
+        store.upsert_ai_profile(triage.core.AiProfile {
+            id: "prof-adv",
+            name: "Advisor",
+            is_default: true,
+            enabled: true,
+            base_url: "https://opencode.example.com",
+            auth_mode: .Bearer,
+            auth_status: .Ready,
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+        })?
+        store.upsert_ai_profile(triage.core.AiProfile {
+            id: "prof-other",
+            name: "Other",
+            is_default: false,
+            enabled: true,
+            base_url: "https://other.example.com",
+            auth_mode: .Bearer,
+            auth_status: .Ready,
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+        })?
+        let cfg = IntelligenceConfigRecord {
+            enabled: false,
+            warning_hold_ms: 45_000,
+            high_hold_ms: 15_000,
+            window_ms: 900_000,
+            persistence_ms: 60_000,
+            advisor_profile_id: "prof-adv",
+            advisor_model: "openrouter/vendor/small",
+            updated_at_ms: 12_345,
+        }
+        store.upsert_intelligence_config(cfg.clone())?
+
+        // Deleting an unrelated profile leaves intelligence_config untouched.
+        assert store.delete_ai_profile("prof-other")?
+        let .Some(after_other) = store.get_intelligence_config()? else { assert false; return }
+        assert after_other == cfg
+
+        // Deleting the referenced advisor profile clears advisor fields and preserves grouping settings.
+        assert store.delete_ai_profile("prof-adv")?
+        let .Some(after_adv) = store.get_intelligence_config()? else { assert false; return }
+        assert after_adv.enabled == false
+        assert after_adv.warning_hold_ms == 45_000
+        assert after_adv.high_hold_ms == 15_000
+        assert after_adv.window_ms == 900_000
+        assert after_adv.persistence_ms == 60_000
+        assert after_adv.advisor_profile_id.is_empty()
+        assert after_adv.advisor_model.is_empty()
+        assert after_adv.updated_at_ms == 12_345
     }
 }

@@ -11,6 +11,7 @@ import { toast } from "sonner";
 import { Link } from "wouter";
 import { ActorMention } from "@/components/actor";
 import { AiProfilesPanel } from "@/components/ai-profiles-panel";
+import { IntelligenceSettingsPanel } from "@/components/intelligence-settings-panel";
 import { TimeAgo } from "@/components/incident-badges";
 import { CopyButton, EmptyState, Loaded, Page, PageHeader, Panel, Picker, Section } from "@/components/kit";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -396,6 +397,7 @@ export function SettingsPage() {
         </Alert>
       )}
       <AiProfilesPanel />
+      <IntelligenceSettingsPanel />
     </Page>
   );
 }
