@@ -191,13 +191,16 @@ priv const UNREACHED_AFTER_MS: i64 = 320_000
 
 /// Paging of an incident has ended, or has kept failing for minutes, without reaching anyone.
 priv fn Runtime.reached_nobody(mut rt: Runtime, run: triage.core.EscalationRun, now_ms: i64) -> bool needs { std.sys.Fs } fails { triage.store.Error } {
-    let first_failure = now_ms
+    let failing_since: Option<i64> = .None
     for att in rt.store.list_delivery_attempts(run.incident_id)? {
-        if att.is_cancel { continue }
+        // Pages from an earlier occurrence say nothing about this one.
+        if att.is_cancel || att.escalation_run_id != run.id { continue }
         if att.status != .Failed { return false }
-        first_failure = std.num.min(first_failure, att.created_at_ms)
+        failing_since = .Some(std.num.min(failing_since ?? att.created_at_ms, att.created_at_ms))
     }
-    run.status == .Completed || now_ms - first_failure >= UNREACHED_AFTER_MS
+    // A step without any usable recipient leaves no attempt, only a run that has moved on.
+    let since = failing_since ?? (if run.updated_at_ms > run.started_at_ms { run.started_at_ms } else { now_ms })
+    run.status == .Completed || now_ms - since >= UNREACHED_AFTER_MS
 }
 
 /// Whether the root speaks for an alert now. An acknowledgment proves that somebody knows.
@@ -438,7 +441,8 @@ pub fn Runtime.group_updated_alert(
                 changes.events.push(rt.group_event(next.id, "incident_ungrouped", "Needs its own notification", "system:grouping", root_id, now_ms))
             }
         }
-    } else if resumed && next.status == .New && next_run.is_none() && triage.core.has_recovered(existing) {
+    } else if resumed && next.status == .New && next_run.is_none()
+        && triage.core.reports_recovery(existing.source_type, existing.attributes) {
         // The problem was over and is back. An escalation that has not stopped yet goes on.
         let goes_on = match rt.store.get_escalation_run_for_incident(next.id)? {
             .Some(current) => is_pending(current),

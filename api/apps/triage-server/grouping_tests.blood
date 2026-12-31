@@ -285,6 +285,50 @@ test "live grouping: alerts page by themselves once their root stops covering th
         let _ = ok.run_due_escalations(G0 + 401_000)?
         let _ = ok.run_due_escalations(G0 + 401_001)?
         assert ok.paged("web-1")? == 1
+
+        // A repeating path whose only contact has turned pushes off records no attempts at all.
+        // The page that this root did send for an earlier occurrence does not count.
+        let quiet = std.r#test.TempDir.with_prefix("triage-group-")?
+        defer { std.r#test.TempDir.close(move quiet)? }
+        let off = Runtime.open(test_config(quiet.join("t.db")?))?
+        defer { Runtime.close(move off) }
+        grouping_seed(mut off)?
+        let warn = off.store.get_escalation_path("warn")? ?? triage.core.EscalationPath { id: "", name: "" }
+        let step = triage.core.EscalationStep { repeat_every_sec: .Some(60u64), ..warn.steps[0].clone() }
+        off.store.upsert_escalation_path(triage.core.EscalationPath { steps: [step], ..warn }, G0)?
+        let first = off.receive(node_alert("node"), G0)?
+        off.store.save_incident(triage.core.Incident { requires_ack: true, ..first })?
+        let _ = off.run_due_escalations(G0)?
+        assert off.paged("node")? == 1
+        let _ = off.receive(cleared(node_alert("node")), G0 + 1_000)?
+        let _ = off.run_due_escalations(G0 + 61_000)?
+        off.store.upsert_contact(triage.core.Contact { id: "owner", name: "owner", role: "owner", phone: "", push_enabled: false, sms_enabled: false }, G0)?
+        off.publish_edges(G0 + 100_000)
+        let _ = off.receive(node_alert("node"), G0 + 100_000)?
+        assert triage.core.is_silent_member(off.receive(pod_alert("web-1", .Warning), G0 + 101_000)?)
+        for sec in 100i64..419 { let _ = off.run_due_escalations(G0 + sec * 1_000)? }
+        assert triage.core.is_silent_member(off.by_key("web-1")?)
+        for sec in 419i64..422 { let _ = off.run_due_escalations(G0 + sec * 1_000)? }
+        assert !triage.core.is_silent_member(off.by_key("web-1")?)
+    }
+}
+
+test "live grouping: a node lost again pages again, although its symptoms never cleared" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}) } {
+        let dir = std.r#test.TempDir.with_prefix("triage-group-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let rt = Runtime.open(test_config(dir.join("t.db")?))?
+        defer { Runtime.close(move rt) }
+        grouping_seed(mut rt)?
+        let _ = rt.receive(node_alert("node"), G0)?
+        let _ = rt.receive(pod_alert("web-1", .Warning), G0 + 1_000)?
+        let _ = rt.run_due_escalations(G0 + 1_000)?
+        let _ = rt.receive(cleared(node_alert("node")), G0 + 10_000)?
+        let _ = rt.run_due_escalations(G0 + 130_000)?
+        assert rt.paged("node")? == 2
+        let _ = rt.receive(node_alert("node"), G0 + 200_000)?
+        let _ = rt.run_due_escalations(G0 + 200_000)?
+        assert rt.paged("node")? == 3 && rt.paged("web-1")? == 0
     }
 }
 
