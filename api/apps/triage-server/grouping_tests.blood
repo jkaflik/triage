@@ -1,0 +1,468 @@
+namespace triage.server
+
+priv const G0: i64 = 1_767_400_000_000
+
+/// Routes shaped like a common setup: warnings push once, criticals repeat until acknowledged.
+fn grouping_seed(mut rt: Runtime) needs { std.sys.Fs } fails { triage.store.Error } {
+    for id in ["owner", "other"] {
+        rt.store.upsert_contact(triage.core.Contact { id: id.clone(), name: id.clone(), role: "owner", phone: "", push_enabled: true, sms_enabled: false }, G0)?
+        rt.store.upsert_device(triage.store.DeviceRecord {
+            id: "d-${id}", contact_id: id.clone(), name: id.clone(), platform: "ios", apns_token: "token-${id}"
+        })?
+    }
+    for (id, contact, repeat) in [("warn", "owner", 0u64), ("crit", "owner", 300u64), ("team", "other", 0u64)] {
+        rt.store.upsert_escalation_path(triage.core.EscalationPath {
+            id: id.clone(), name: id.clone(),
+            steps: [triage.core.EscalationStep {
+                step_index: 0u32, delay_sec: 0u64, channel: .IosPush, target_contact_ids: [contact.clone()], template_id: "",
+                repeat_every_sec: if repeat > 0u64 { .Some(repeat) } else { .None },
+            }],
+        }, G0)?
+    }
+    rt.store.upsert_routing_rule(triage.core.RoutingRule {
+        id: "r-team", name: "team", priority: 1, source_type: "alertmanager", escalation_path_id: "team", requires_ack: false,
+        conditions: [triage.core.AttributeCondition { key: "team", op: .Equals, value: "other" }],
+    }, G0)?
+    rt.store.upsert_routing_rule(triage.core.RoutingRule {
+        id: "r-crit", name: "crit", priority: 10, min_severity: .Some(.High), escalation_path_id: "crit",
+        requires_ack: true, auto_resolve_on_clear: true,
+    }, G0)?
+    rt.store.upsert_routing_rule(triage.core.RoutingRule {
+        id: "r-warn", name: "warn", priority: 20, min_severity: .Some(.Warning), escalation_path_id: "warn",
+        requires_ack: false, auto_resolve_on_clear: true,
+    }, G0)?
+    rt.publish_edges(G0)
+}
+
+fn Runtime.publish_edges(mut rt: Runtime, now_ms: i64) {
+    let placements: Vec<triage.kube_prometheus.Placement> = []
+    for pod in ["web-1", "web-2", "web-3"] {
+        placements.push(triage.kube_prometheus.Placement {
+            source_id: "am",
+            cluster: "c",
+            r#namespace: "demo",
+            kind: "pod",
+            name: pod.clone(),
+            node: "worker-a",
+            from_ms: now_ms - 60_000,
+            until_ms: now_ms + 150_000,
+        })
+    }
+    triage.kube_prometheus.sort_placements(mut placements)
+    rt.topology = LiveTopology {
+        placements,
+        single_cluster: .None,
+        observed_at_ms: now_ms,
+        received_at_ms: now_ms,
+    }
+}
+
+fn node_alert(key: str) -> triage.core.Signal { labelled(key, "KubeNodeNotReady", .Warning, [("node", "worker-a")]) }
+
+fn pod_alert(pod: str, severity: triage.core.Severity) -> triage.core.Signal {
+    labelled(pod, "KubePodNotReady", severity, [("namespace", "demo"), ("pod", pod.clone())])
+}
+
+fn labelled(key: str, name: str, severity: triage.core.Severity, labels: Vec<(str, str)>) -> triage.core.Signal {
+    let attrs: Map<str, str> = Map.new()
+    attrs.insert("alertname", name.clone())
+    attrs.insert("cluster", "c")
+    for (k, v) in labels { attrs.insert(k.clone(), v.clone()) }
+    triage.core.Signal {
+        source_type: "alertmanager", source_id: "am", correlation_key: key.clone(), kind: .Trigger, severity, title: name.clone(), attributes: attrs,
+    }
+}
+
+fn cleared(sig: triage.core.Signal) -> triage.core.Signal { triage.core.Signal { kind: .Clear, ..sig.clone() } }
+
+priv fn Runtime.receive(mut rt: Runtime, sig: triage.core.Signal, now_ms: i64) -> triage.core.Incident needs { std.sys.Fs, std.sys.Random } fails { triage.store.Error } {
+    let _ = rt.ingest_signal(sig, now_ms, false, 1u32)?
+    rt.by_key(sig.correlation_key)?
+}
+
+fn Runtime.by_key(mut rt: Runtime, key: str) -> triage.core.Incident needs { std.sys.Fs } fails { triage.store.Error } {
+    let found: Option<triage.core.Incident> = .None
+    for inc in rt.store.list_incidents(.None, true, 100u64, true)? { if inc.correlation_key == key { found = .Some(inc.clone()) } }
+    let .Some(inc) = found else { fail triage.store.Error.NotFound(key.clone()) }
+    inc
+}
+
+/// Pages sent so far for one alert.
+priv fn Runtime.paged(mut rt: Runtime, key: str) -> u64 needs { std.sys.Fs } fails { triage.store.Error } {
+    let inc = rt.by_key(key)?
+    rt.store.list_delivery_attempts(inc.id)?.len()
+}
+
+test "live grouping: one page for a lost node, criticals and strangers still page" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}) } {
+        let dir = std.r#test.TempDir.with_prefix("triage-group-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let rt = Runtime.open(test_config(dir.join("t.db")?))?
+        defer { Runtime.close(move rt) }
+        grouping_seed(mut rt)?
+
+        // A symptom that comes first waits for its cause, then goes silent.
+        let _ = rt.receive(pod_alert("web-1", .Warning), G0)?
+        let _ = rt.run_due_escalations(G0 + 1)?
+        assert rt.paged("web-1")? == 0
+        let root = rt.receive(node_alert("node"), G0 + 5_000)?
+        let _ = rt.run_due_escalations(G0 + 5_001)?
+        assert rt.paged("node")? == 1
+        assert triage.core.group_id(rt.by_key("web-1")?) == root.id && triage.core.is_silent_member(rt.by_key("web-1")?)
+
+        // A later symptom joins at once. A critical is linked, but pages without any delay.
+        let _ = rt.receive(pod_alert("web-2", .Warning), G0 + 6_000)?
+        let crit = rt.receive(pod_alert("web-3", .Critical), G0 + 6_000)?
+        assert triage.core.group_id(crit) == root.id && !triage.core.is_silent_member(crit)
+        // No placement, another responder, forged marks: each pages on its own.
+        let forged = pod_alert("elsewhere", .Warning)
+        forged.attributes.insert("triage.group_id", root.id.clone())
+        forged.attributes.insert("triage.group_silent", "1")
+        assert triage.core.group_id(rt.receive(forged, G0 + 6_000)?).is_empty()
+        let theirs = pod_alert("web-1", .Warning)
+        theirs.correlation_key = "theirs"
+        theirs.attributes.insert("team", "other")
+        assert !triage.core.is_silent_member(rt.receive(theirs, G0 + 6_000)?)
+        let _ = rt.run_due_escalations(G0 + 6_001)?
+        assert rt.paged("web-3")? == 1 && rt.paged("elsewhere")? == 1 && rt.paged("theirs")? == 1
+        let _ = rt.run_due_escalations(G0 + 60_000)?
+        assert rt.paged("web-1")? == 0 && rt.paged("web-2")? == 0 && rt.paged("node")? == 1
+
+        // The default list shows what pages. The group lists all of its alerts.
+        assert rt.store.list_incidents(.None, false, 100u64)?.len() == 4
+        assert rt.store.list_group_members(root.id)?.len() == 4
+        assert triage.core.group_active(rt.by_key("node")?) == 2
+
+        // A silent alert that becomes critical pages immediately.
+        let _ = rt.receive(pod_alert("web-2", .Critical), G0 + 70_000)?
+        let _ = rt.run_due_escalations(G0 + 70_001)?
+        assert rt.paged("web-2")? == 1 && triage.core.group_active(rt.by_key("node")?) == 1
+    }
+}
+
+test "live grouping: without a cause or fresh placements every alert pages" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}) } {
+        let dir = std.r#test.TempDir.with_prefix("triage-group-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let rt = Runtime.open(test_config(dir.join("t.db")?))?
+        defer { Runtime.close(move rt) }
+        grouping_seed(mut rt)?
+        let _ = rt.receive(pod_alert("web-1", .Warning), G0)?
+        let _ = rt.run_due_escalations(G0 + 29_999)?
+        assert rt.paged("web-1")? == 0
+        let _ = rt.run_due_escalations(G0 + 30_000)?
+        assert rt.paged("web-1")? == 1
+
+        // Too late to silence, so the cause only links it.
+        let late = G0 + 40_000
+        let _ = rt.receive(node_alert("node"), late)?
+        assert !triage.core.group_id(rt.by_key("web-1")?).is_empty() && !triage.core.is_silent_member(rt.by_key("web-1")?)
+
+        // Three minutes after the last publication, placements no longer count.
+        let stale = G0 + 180_001
+        let _ = rt.receive(pod_alert("web-2", .Warning), stale)?
+        let _ = rt.run_due_escalations(stale)?
+        assert rt.paged("web-2")? == 1 && triage.core.group_id(rt.by_key("web-2")?).is_empty()
+
+        // The switch restores one page per alert.
+        rt.publish_edges(stale)
+        rt.config.grouping.enabled = false
+        let _ = rt.receive(pod_alert("web-3", .Warning), stale)?
+        let _ = rt.run_due_escalations(stale)?
+        assert rt.paged("web-3")? == 1
+    }
+}
+
+test "live grouping: symptoms that outlive the cause page once, even after an acknowledgment" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}) } {
+        for acked in [false, true] {
+            let dir = std.r#test.TempDir.with_prefix("triage-group-")?
+            defer { std.r#test.TempDir.close(move dir)? }
+            let rt = Runtime.open(test_config(dir.join("t.db")?))?
+            defer { Runtime.close(move rt) }
+            grouping_seed(mut rt)?
+            let root = rt.receive(node_alert("node"), G0)?
+            for pod in ["web-1", "web-2"] { let _ = rt.receive(pod_alert(pod, .Warning), G0 + 1_000)? }
+            let _ = rt.run_due_escalations(G0 + 1_000)?
+            if acked {
+                let admin = Principal { actor: "owner", scopes: [.Admin], auth_method: "bearer" }
+                let res = execute_operation(mut rt, admin, "incidents_ack", "{\"incident_id\":\"${root.id}\"}", .Some("k1"), G0 + 2_000)
+                assert res.status == 200u16
+                assert rt.by_key("web-1")?.status == .Acked && rt.by_key("web-2")?.status == .Acked
+            }
+            let open = rt.receive(cleared(node_alert("node")), G0 + 10_000)?
+            assert !open.status.is_terminal() && triage.core.group_outlived_cause(open)
+            let _ = rt.receive(cleared(pod_alert("web-1", .Warning)), G0 + 20_000)?
+            assert rt.by_key("web-1")?.status == .Resolved
+            let _ = rt.run_due_escalations(G0 + 129_999)?
+            assert rt.paged("node")? == 1
+            let _ = rt.run_due_escalations(G0 + 130_000)?
+            let _ = rt.run_due_escalations(G0 + 130_001)?
+            assert rt.paged("node")? == 2 && rt.by_key("node")?.status == .New
+            let done = rt.receive(cleared(pod_alert("web-2", .Warning)), G0 + 200_000)?
+            assert done.status == .Resolved && rt.by_key("node")?.status == .Resolved
+            let _ = rt.run_due_escalations(G0 + 900_000)?
+            assert rt.paged("node")? == 2
+        }
+    }
+}
+
+test "live grouping: a split alert pages at once and stays separate" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}) } {
+        let dir = std.r#test.TempDir.with_prefix("triage-group-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let rt = Runtime.open(test_config(dir.join("t.db")?))?
+        defer { Runtime.close(move rt) }
+        grouping_seed(mut rt)?
+        let _ = rt.receive(node_alert("node"), G0)?
+        let member = rt.receive(pod_alert("web-1", .Warning), G0 + 1_000)?
+        let admin = Principal { actor: "owner", scopes: [.Admin], auth_method: "bearer" }
+        let input = "{\"incident_id\":\"${member.id}\"}"
+        assert execute_operation(mut rt, admin, "incidents_escalate_now", input, .Some("k2"), G0 + 2_000).status == 409u16
+        assert execute_operation(mut rt, admin, "incidents_ungroup", input, .Some("k3"), G0 + 2_000).status == 200u16
+        assert execute_operation(mut rt, admin, "incidents_ungroup", input, .Some("k4"), G0 + 2_000).status == 409u16
+        let _ = rt.run_due_escalations(G0 + 2_000)?
+        assert rt.paged("web-1")? == 1 && triage.core.group_active(rt.by_key("node")?) == 0
+        assert triage.core.group_id(rt.receive(pod_alert("web-1", .Warning), G0 + 3_000)?).is_empty()
+    }
+}
+
+test "recovered alerts stop paging, except cameras; the same alert pages again when it returns" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}) } {
+        let dir = std.r#test.TempDir.with_prefix("triage-group-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let rt = Runtime.open(test_config(dir.join("t.db")?))?
+        defer { Runtime.close(move rt) }
+        grouping_seed(mut rt)?
+        let service = labelled("svc", "ServiceDown", .Critical, [("service", "api")])
+        let person = triage.core.Signal { source_type: "frigate", source_id: "nvr", correlation_key: "cam", title: "Person", ..service.clone() }
+        for sig in [service.clone(), person.clone()] { let _ = rt.receive(sig, G0)? }
+        let _ = rt.run_due_escalations(G0)?
+        for sig in [service.clone(), person.clone()] { let _ = rt.receive(cleared(sig), G0 + 5_000)? }
+        for step in 1i64..5 { let _ = rt.run_due_escalations(G0 + step * 300_000)? }
+        assert rt.paged("svc")? == 1 && rt.by_key("svc")?.status == .New
+        assert rt.paged("cam")? == 5
+        let _ = rt.receive(service, G0 + 2_000_000)?
+        let _ = rt.run_due_escalations(G0 + 2_000_000)?
+        assert rt.paged("svc")? == 2
+
+        // Also when all steps had already run. An answered incident stays quiet.
+        let once = labelled("once", "Slow", .Warning, [("service", "api")])
+        let first = rt.receive(once, G0 + 2_100_000)?
+        let _ = rt.run_due_escalations(G0 + 2_100_000)?
+        rt.store.save_incident(triage.core.Incident { requires_ack: true, ..first })?
+        let _ = rt.receive(cleared(once), G0 + 2_110_000)?
+        let _ = rt.receive(once, G0 + 2_120_000)?
+        let _ = rt.run_due_escalations(G0 + 2_120_000)?
+        assert rt.paged("once")? == 2
+    }
+}
+
+test "live grouping: alerts page by themselves once their root stops covering them" {
+    let relay_down = http.ClientStubConfig { default_reply: .Some(ai_http_json_reply(503u16, "{\"ok\":false,\"status_code\":503,\"reason\":\"503\",\"retryable\":true}")) }
+    provide { std.sys.Host, http.Client.Stub(move relay_down) } {
+        let dir = std.r#test.TempDir.with_prefix("triage-group-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        // Nobody can be reached: the root gives up, so its members try as well.
+        let cfg = test_config(dir.join("t.db")?)
+        cfg.apns_relay_url = "http://127.0.0.1:1"
+        let rt = Runtime.open(cfg)?
+        defer { Runtime.close(move rt) }
+        grouping_seed(mut rt)?
+        let _ = rt.receive(node_alert("node"), G0)?
+        assert triage.core.is_silent_member(rt.receive(pod_alert("web-1", .Warning), G0 + 1_000)?)
+        for sec in 1i64..310 { let _ = rt.run_due_escalations(G0 + sec * 1_000)? }
+        assert rt.paged("web-1")? == 0
+        for sec in 310i64..325 { let _ = rt.run_due_escalations(G0 + sec * 1_000)? }
+        assert rt.paged("web-1")? > 0 && !triage.core.is_silent_member(rt.by_key("web-1")?)
+        assert triage.core.group_active(rt.by_key("node")?) == 0
+        rt.publish_edges(G0 + 330_000)
+        assert !triage.core.is_silent_member(rt.receive(pod_alert("web-2", .Warning), G0 + 330_000)?)
+
+        // The path of a root that did reach its responder now leads to somebody else.
+        let dir2 = std.r#test.TempDir.with_prefix("triage-group-")?
+        defer { std.r#test.TempDir.close(move dir2)? }
+        let ok = Runtime.open(test_config(dir2.join("t.db")?))?
+        defer { Runtime.close(move ok) }
+        grouping_seed(mut ok)?
+        ok.store.upsert_escalation_path(triage.core.EscalationPath { id: "node", name: "node", ..ok.store.get_escalation_path("warn")? ?? triage.core.EscalationPath { id: "", name: "" } }, G0)?
+        ok.store.upsert_routing_rule(triage.core.RoutingRule {
+            id: "r-node", name: "node", priority: 2, escalation_path_id: "node", requires_ack: false,
+            conditions: [triage.core.AttributeCondition { key: "node", op: .Equals, value: "worker-a" }],
+        }, G0)?
+        let _ = ok.receive(node_alert("node"), G0)?
+        let _ = ok.receive(pod_alert("web-1", .Warning), G0 + 1_000)?
+        for sec in 1i64..400 { let _ = ok.run_due_escalations(G0 + sec * 1_000)? }
+        assert ok.paged("node")? == 1 && ok.paged("web-1")? == 0
+        let team = ok.store.get_escalation_path("team")? ?? triage.core.EscalationPath { id: "", name: "" }
+        ok.store.upsert_escalation_path(triage.core.EscalationPath { id: "node", ..team }, G0)?
+        let _ = ok.run_due_escalations(G0 + 401_000)?
+        let _ = ok.run_due_escalations(G0 + 401_001)?
+        assert ok.paged("web-1")? == 1
+
+        // A repeating path whose only contact has turned pushes off records no attempts at all.
+        // The page that this root did send for an earlier occurrence does not count.
+        let quiet = std.r#test.TempDir.with_prefix("triage-group-")?
+        defer { std.r#test.TempDir.close(move quiet)? }
+        let off = Runtime.open(test_config(quiet.join("t.db")?))?
+        defer { Runtime.close(move off) }
+        grouping_seed(mut off)?
+        let warn = off.store.get_escalation_path("warn")? ?? triage.core.EscalationPath { id: "", name: "" }
+        let step = triage.core.EscalationStep { repeat_every_sec: .Some(60u64), ..warn.steps[0].clone() }
+        off.store.upsert_escalation_path(triage.core.EscalationPath { steps: [step], ..warn }, G0)?
+        let first = off.receive(node_alert("node"), G0)?
+        off.store.save_incident(triage.core.Incident { requires_ack: true, ..first })?
+        let _ = off.run_due_escalations(G0)?
+        assert off.paged("node")? == 1
+        let _ = off.receive(cleared(node_alert("node")), G0 + 1_000)?
+        let _ = off.run_due_escalations(G0 + 61_000)?
+        off.store.upsert_contact(triage.core.Contact { id: "owner", name: "owner", role: "owner", phone: "", push_enabled: false, sms_enabled: false }, G0)?
+        off.publish_edges(G0 + 100_000)
+        let _ = off.receive(node_alert("node"), G0 + 100_000)?
+        assert triage.core.is_silent_member(off.receive(pod_alert("web-1", .Warning), G0 + 101_000)?)
+        for sec in 100i64..419 { let _ = off.run_due_escalations(G0 + sec * 1_000)? }
+        assert triage.core.is_silent_member(off.by_key("web-1")?)
+        for sec in 419i64..422 { let _ = off.run_due_escalations(G0 + sec * 1_000)? }
+        assert !triage.core.is_silent_member(off.by_key("web-1")?)
+    }
+}
+
+test "live grouping: a node lost again pages again, although its symptoms never cleared" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}) } {
+        let dir = std.r#test.TempDir.with_prefix("triage-group-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let rt = Runtime.open(test_config(dir.join("t.db")?))?
+        defer { Runtime.close(move rt) }
+        grouping_seed(mut rt)?
+        let _ = rt.receive(node_alert("node"), G0)?
+        let _ = rt.receive(pod_alert("web-1", .Warning), G0 + 1_000)?
+        let _ = rt.run_due_escalations(G0 + 1_000)?
+        let _ = rt.receive(cleared(node_alert("node")), G0 + 10_000)?
+        let _ = rt.run_due_escalations(G0 + 130_000)?
+        assert rt.paged("node")? == 2
+        let _ = rt.receive(node_alert("node"), G0 + 200_000)?
+        let _ = rt.run_due_escalations(G0 + 200_000)?
+        assert rt.paged("node")? == 3 && rt.paged("web-1")? == 0
+    }
+}
+
+test "a page lost to a temporary failure is retried and then gives up" {
+    let relay_down = http.ClientStubConfig { default_reply: .Some(ai_http_json_reply(503u16, "{\"ok\":false,\"status_code\":503,\"reason\":\"503\",\"retryable\":true}")) }
+    provide { std.sys.Host, http.Client.Stub(move relay_down) } {
+        let dir = std.r#test.TempDir.with_prefix("triage-group-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let cfg = test_config(dir.join("t.db")?)
+        cfg.apns_relay_url = "http://127.0.0.1:1"
+        let rt = Runtime.open(cfg)?
+        defer { Runtime.close(move rt) }
+        grouping_seed(mut rt)?
+        let _ = rt.receive(labelled("svc", "ServiceSlow", .Warning, [("service", "api")]), G0)?
+        for sec in 0i64..400 { let _ = rt.run_due_escalations(G0 + sec * 1_000)? }
+        let inc = rt.by_key("svc")?
+        let at: Vec<str> = []
+        for att in rt.store.list_delivery_attempts(inc.id)? { at.push("${(att.created_at_ms - G0) / 1_000}") }
+        assert std.text.join(at, " ") == "0 10 30 70 150 310"
+        assert rt.store.get_escalation_run_for_incident(inc.id)? is .Some(run) && run.status == .Completed
+    }
+}
+
+test "polled placements expire after TTL and report freshness in intelligence_status" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-group-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let rt = Runtime.open(test_config(dir.join("t.db")?))?
+        defer { Runtime.close(move rt) }
+        rt.publish_edges(G0)
+        assert rt.topology.is_fresh(G0 - 300) && rt.topology.is_fresh(G0 + 180_000) && !rt.topology.is_fresh(G0 + 180_001)
+        assert rt.topology.placements.len() == 3
+        let status = rt.intelligence_status(G0)?.body_json
+        assert status.contains("\"fresh\":true") && status.contains("\"placements\":3")
+        assert rt.intelligence_status(G0 + 180_001)?.body_json.contains("\"fresh\":false")
+    }
+}
+
+test "native topology poller infers DaemonSet placement from Pending pod without ready metric and groups alert" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-topo-poll-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let rt = Runtime.open(test_config(dir.join("t.db")?))?
+        defer { Runtime.close(move rt) }
+        grouping_seed(mut rt)?
+
+        // Verify poll_topology_once honors allowed_hosts and completes cleanly over http.Client.
+        let ok_stub = http.ClientStubConfig {
+            routes: [],
+            chunk_size: 0u64,
+            default_reply: .Some(oc_test_json_reply(
+                200u16,
+                "{\"status\":\"success\",\"data\":{\"resultType\":\"vector\",\"result\":[]}}",
+            )),
+        }
+        let cfg = TopologyPollerConfig {
+            prometheus_url: "http://prom.local:9090",
+            allowed_hosts: ["prom.local"],
+            cluster: "c",
+            source_id: "am",
+            alert_prometheus: "o11y/kube-prometheus-stack",
+            poll_interval_ms: 30_000,
+        }
+        let polled = provide { http.Client.Stub(move ok_stub) } {
+            poll_topology_once(cfg.clone(), G0)
+        }
+        assert polled is .Some(live) && live.is_fresh(G0) && live.single_cluster.is_some()
+        // Disallowed host fails closed.
+        let bad_cfg = TopologyPollerConfig { allowed_hosts: ["other.local"], ..cfg }
+        let blocked = provide { http.Client.Stub(http.ClientStubConfig {}) } {
+            poll_topology_once(bad_cfg, G0)
+        }
+        assert blocked.is_none()
+
+        // Verify end-to-end Prometheus vector inference -> LiveTopology -> DaemonSet grouping.
+        let responses: Map<str, str> = Map.new()
+        responses.insert("kube_pod_info", "{\"status\":\"success\",\"data\":{\"resultType\":\"vector\",\"result\":[{\"metric\":{\"namespace\":\"sys\",\"pod\":\"ds-a\",\"node\":\"worker-a\"},\"value\":[1700000000,\"1\"]},{\"metric\":{\"namespace\":\"sys\",\"pod\":\"ds-b\",\"node\":\"worker-b\"},\"value\":[1700000000,\"1\"]}]}}")
+        responses.insert("kube_pod_owner", "{\"status\":\"success\",\"data\":{\"resultType\":\"vector\",\"result\":[{\"metric\":{\"namespace\":\"sys\",\"pod\":\"ds-a\",\"owner_kind\":\"DaemonSet\",\"owner_name\":\"net-agent\",\"owner_is_controller\":\"true\"},\"value\":[1700000000,\"1\"]},{\"metric\":{\"namespace\":\"sys\",\"pod\":\"ds-b\",\"owner_kind\":\"DaemonSet\",\"owner_name\":\"net-agent\",\"owner_is_controller\":\"true\"},\"value\":[1700000000,\"1\"]}]}}")
+        responses.insert("kube_pod_status_phase", "{\"status\":\"success\",\"data\":{\"resultType\":\"vector\",\"result\":[{\"metric\":{\"namespace\":\"sys\",\"pod\":\"ds-a\",\"phase\":\"Pending\"},\"value\":[1700000000,\"1\"]},{\"metric\":{\"namespace\":\"sys\",\"pod\":\"ds-b\",\"phase\":\"Running\"},\"value\":[1700000000,\"1\"]}]}}")
+        responses.insert("kube_pod_status_ready", "{\"status\":\"success\",\"data\":{\"resultType\":\"vector\",\"result\":[{\"metric\":{\"namespace\":\"sys\",\"pod\":\"ds-b\",\"condition\":\"true\"},\"value\":[1700000000,\"1\"]}]}}")
+        responses.insert("kube_daemonset_status_desired_number_scheduled", "{\"status\":\"success\",\"data\":{\"resultType\":\"vector\",\"result\":[{\"metric\":{\"namespace\":\"sys\",\"daemonset\":\"net-agent\"},\"value\":[1700000000,\"2\"]}]}}")
+        responses.insert("kube_daemonset_status_number_available", "{\"status\":\"success\",\"data\":{\"resultType\":\"vector\",\"result\":[{\"metric\":{\"namespace\":\"sys\",\"daemonset\":\"net-agent\"},\"value\":[1700000000,\"1\"]}]}}")
+        responses.insert("kube_daemonset_status_number_ready", "{\"status\":\"success\",\"data\":{\"resultType\":\"vector\",\"result\":[{\"metric\":{\"namespace\":\"sys\",\"daemonset\":\"net-agent\"},\"value\":[1700000000,\"1\"]}]}}")
+
+        let inferred = triage.kube_prometheus.infer_placements_from_prom_json("am", "c", G0, TOPOLOGY_TTL_MS, responses)
+        rt.topology = LiveTopology {
+            placements: inferred.placements,
+            single_cluster: .None,
+            observed_at_ms: G0,
+            received_at_ms: G0,
+        }
+
+        let root = rt.receive(node_alert("n1"), G0)?
+        let ds_inc = rt.receive(
+            labelled("ds1", "KubeDaemonSetRolloutStuck", .Warning, [("namespace", "sys"), ("daemonset", "net-agent")]),
+            G0 + 1_000,
+        )?
+        assert triage.core.group_id(ds_inc) == root.id
+        assert triage.core.is_silent_member(ds_inc)
+    }
+}
+
+test "joining alerts schedule bounded root AI brief refresh and causes accelerate it" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-group-brief-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let rt = Runtime.open(test_config(dir.join("t.db")?))?
+        defer { Runtime.close(move rt) }
+
+        rt.schedule_group_brief_refresh("inc-root", false, G0)
+        assert rt.take_due_group_brief_refresh(G0 + 29_999).is_none()
+        // A cause joining accelerates the pending refresh to 15s from now.
+        rt.schedule_group_brief_refresh("inc-root", true, G0 + 5_000)
+        assert rt.take_due_group_brief_refresh(G0 + 19_999).is_none()
+        assert rt.take_due_group_brief_refresh(G0 + 20_000) == .Some("inc-root")
+
+        // Second refresh is allowed, third is capped.
+        rt.schedule_group_brief_refresh("inc-root", true, G0 + 30_000)
+        assert rt.take_due_group_brief_refresh(G0 + 45_000) == .Some("inc-root")
+        rt.schedule_group_brief_refresh("inc-root", true, G0 + 50_000)
+        assert rt.take_due_group_brief_refresh(G0 + 100_000).is_none()
+    }
+}

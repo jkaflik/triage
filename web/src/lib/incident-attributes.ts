@@ -1,3 +1,5 @@
+import { GROUP_PREFIX } from "./groups";
+
 /**
  * Prioritizes and partitions incident attributes so operators immediately see
  * what is affected (e.g. Kubernetes namespace/workload or camera/zone/label)
@@ -81,7 +83,8 @@ export function partitionIncidentAttributes(attributes: Record<string, string>):
 
   for (const [key, rawValue] of Object.entries(attributes)) {
     const value = rawValue.trim();
-    if (!value) continue;
+    // Group state has its own place on the page.
+    if (!value || key.startsWith(GROUP_PREFIX)) continue;
     if (TECHNICAL_KEYS.has(key)) {
       technical.push([key, rawValue]);
     } else {

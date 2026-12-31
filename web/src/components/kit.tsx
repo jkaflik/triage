@@ -160,21 +160,23 @@ export function ConfirmButton({ scope, title, description, confirm, onConfirm, i
   );
 }
 
-export function CopyButton({ text, label }: { text: string; label: string }) {
+export function CopyButton({ text, label, className }: { text: string; label: string; className?: string }) {
   const [copied, setCopied] = useState(false);
   // The clipboard API needs HTTPS or localhost, and server rendering has no navigator.
   if (typeof navigator === "undefined" || !navigator.clipboard) return null;
   return (
     <Button
+      type="button"
       variant="ghost"
       size="icon-xs"
+      className={className}
       aria-label={label}
       title={label}
       onClick={() => {
         void navigator.clipboard.writeText(text).then(() => {
           setCopied(true);
           setTimeout(() => setCopied(false), 1500);
-        });
+        }).catch(() => setCopied(false));
       }}
     >
       {copied ? <CheckIcon /> : <CopyIcon />}

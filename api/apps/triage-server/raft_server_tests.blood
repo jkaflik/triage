@@ -2321,7 +2321,7 @@ test "3-node Raft cluster replicates oauth_consents atomically and falls back to
         role: "admin",
         auth_method: "oauth_bearer",
     }
-    let leader_principal_json = std.json.encode(leader_principal.clone())
+    let leader_principal_json = std.json.encode(leader_principal)
     let stub = http.ClientStubConfig {
         routes: [
             http.StubRoute {
@@ -2518,4 +2518,97 @@ test "ai_raft_fence_matches remains valid after leader commits entries in same t
         assert !rt.ai_raft_fence_matches(origin_term + 1u64, origin_epoch)
         assert !rt.ai_raft_fence_matches(origin_term, after_epoch + 1u64)
     }
+}
+
+priv fn Runtime.ingest_if_leader(mut rt: Runtime, sig: triage.core.Signal, now_ms: i64) needs { std.sys.Fs, std.sys.Random } fails { triage.store.Error } {
+    if rt.raft_is_leader() { let _ = rt.ingest_signal(sig, now_ms, false, 1u32)? }
+}
+
+test "3-node Raft cluster replicates live groups and keeps paging an alert that returns" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}) } {
+        let dir = std.r#test.TempDir.with_prefix("triage-raft-group-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let peers = raft_test_peers()
+        let rt1 = Runtime.open(raft_test_config(dir.join("n1.db")?, 1u64, peers.clone(), "cluster-secret", 60_000u64))?
+        defer { Runtime.close(move rt1) }
+        let rt2 = Runtime.open(raft_test_config(dir.join("n2.db")?, 2u64, peers.clone(), "cluster-secret", 60_000u64))?
+        defer { Runtime.close(move rt2) }
+        let rt3 = Runtime.open(raft_test_config(dir.join("n3.db")?, 3u64, peers, "cluster-secret", 60_000u64))?
+        defer { Runtime.close(move rt3) }
+        grouping_seed(mut rt1)?
+        grouping_seed(mut rt2)?
+        grouping_seed(mut rt3)?
+
+        let now = current_wall_ms() + 1_000
+        for _ in 0..45 {
+            pump_round3(mut rt1, mut rt2, mut rt3, now)
+            now += 100
+            if rt1.can_accept_mutations() || rt2.can_accept_mutations() || rt3.can_accept_mutations() { break () }
+        }
+        rt1.publish_edges(now)
+        rt2.publish_edges(now)
+        rt3.publish_edges(now)
+
+        let crit = labelled("disk", "DiskFull", .Critical, [("node", "worker-b")])
+        for sig in [node_alert("node"), pod_alert("web-1", .Warning), crit.clone(), cleared(crit)] {
+            rt1.ingest_if_leader(sig, now)?
+            rt2.ingest_if_leader(sig, now)?
+            rt3.ingest_if_leader(sig, now)?
+            for _ in 0..5 {
+                pump_round3(mut rt1, mut rt2, mut rt3, now)
+                now += 100
+            }
+        }
+        // Whoever leads next knows the group, although the placements were only in memory.
+        let root = rt1.by_key("node")?
+        let member = rt1.by_key("web-1")?
+        assert triage.core.is_silent_member(member) && triage.core.group_id(member) == root.id
+        assert triage.core.group_active(root) == 1
+        assert rt2.by_key("web-1")? == member && rt3.by_key("web-1")? == member
+        assert rt2.by_key("node")? == root && rt3.by_key("node")? == root
+        assert rt3.store.get_escalation_run_for_incident(member.id)?.is_none()
+
+        // The alert returns, but this write has not reached the quorum when the planner runs.
+        // The planner still sees a problem that is over. It must not stop the paging.
+        assert rt1.by_key("disk")?.activity_state == .Quiet
+        rt1.ingest_if_leader(crit, now)?
+        rt2.ingest_if_leader(crit, now)?
+        rt3.ingest_if_leader(crit, now)?
+        let _ = rt1.plan_due_escalations(now + 1)?
+        let _ = rt2.plan_due_escalations(now + 1)?
+        let _ = rt3.plan_due_escalations(now + 1)?
+        for _ in 0..10 {
+            pump_round3(mut rt1, mut rt2, mut rt3, now)
+            now += 100
+        }
+        let disk = rt1.by_key("disk")?
+        assert disk.activity_state == .Live
+        let run = rt1.store.get_escalation_run_for_incident(disk.id)?
+        assert run is .Some(r) && r.status == .Active
+
+        // The root's path now leads to nobody. Every replica learns that the member pages by itself.
+        for _ in 0..2 {
+            rt1.empty_path("warn", now)?
+            rt2.empty_path("warn", now)?
+            rt3.empty_path("warn", now)?
+            let _ = rt1.plan_due_escalations(now)?
+            let _ = rt2.plan_due_escalations(now)?
+            let _ = rt3.plan_due_escalations(now)?
+            for _ in 0..10 {
+                pump_round3(mut rt1, mut rt2, mut rt3, now)
+                now += 100
+            }
+        }
+        let released = rt1.by_key("web-1")?
+        assert !triage.core.is_silent_member(released) && triage.core.group_id(released) == root.id
+        assert rt2.by_key("web-1")? == released && rt3.by_key("web-1")? == released
+        assert triage.core.group_active(rt2.by_key("node")?) == 0
+        assert rt3.store.get_escalation_run_for_incident(released.id)? is .Some(own) && own.status == .Active
+    }
+}
+
+/// The root keeps its path without recipients, while its member moves to another one.
+priv fn Runtime.empty_path(mut rt: Runtime, id: str, now_ms: i64) needs { std.sys.Fs } fails { triage.store.Error } {
+    rt.store.upsert_escalation_path(triage.core.EscalationPath { id: id.clone(), name: id.clone() }, now_ms)?
+    rt.store.save_incident(triage.core.Incident { escalation_path_id: .Some("crit"), ..rt.by_key("web-1")? })?
 }

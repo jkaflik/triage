@@ -1,0 +1,559 @@
+namespace triage.server
+
+// Live grouping on the ingest and command paths. The rules are in triage.core (grouping.blood).
+// This file reads what they need and turns the result into writes that commit together with the
+// change that caused them, in one transaction or one Raft entry.
+
+pub const INTELLIGENCE_STATUS_OP: str = "intelligence_status"
+/// Placements older than this are ignored. Alerts then page one by one, as without grouping.
+pub const TOPOLOGY_TTL_MS: i64 = 180_000
+priv const TOPOLOGY_MAX_CLOCK_SKEW_MS: i64 = 120_000
+priv const GROUP_BRIEF_MAX_REFRESHES: u32 = 2u32
+priv const GROUP_BRIEF_EFFECT_DELAY_MS: i64 = 30_000
+priv const GROUP_BRIEF_CAUSE_DELAY_MS: i64 = 15_000
+
+/// Latest placements polled from Prometheus. Kept in memory on the leader only: after a failover
+/// the next poll restores it, and until then nothing is silenced.
+@derive(Eq, Show)
+pub struct LiveTopology {
+    pub placements: Vec<triage.kube_prometheus.Placement> = [],
+    pub single_cluster: Option<triage.kube_prometheus.SingleCluster> = .None,
+    pub observed_at_ms: i64 = 0,
+    pub received_at_ms: i64 = 0,
+}
+
+pub fn LiveTopology.is_fresh(topology: LiveTopology, now_ms: i64) -> bool {
+    // An alert stamped just before a poll can be handled just after it.
+    let age = now_ms - topology.received_at_ms
+    topology.received_at_ms > 0 && age >= -TOPOLOGY_MAX_CLOCK_SKEW_MS && age <= TOPOLOGY_TTL_MS
+}
+
+/// Validates optional default advisor model configuration (`provider/model`, no variant).
+pub fn validate_shadow_decision_config(profile_id: str, model: str) -> bool fails { triage.store.Error } {
+    if profile_id.is_empty() && model.is_empty() { return false }
+    if profile_id.is_empty() || model.is_empty() {
+        fail triage.store.Error.Conflict("TRIAGE_SHADOW_PROFILE_ID and TRIAGE_SHADOW_DECISION_MODEL must be set together")
+    }
+    let parts = model.split("/")
+    let valid_model = parts.len() == 2u64
+        && !parts[0u64].trim().is_empty()
+        && !parts[1u64].trim().is_empty()
+        && !model.contains("#")
+    if !valid_model {
+        fail triage.store.Error.Conflict("TRIAGE_SHADOW_DECISION_MODEL must be provider/model without a variant")
+    }
+    true
+}
+
+/// Schedules a bounded automatic AI brief refresh for a group root after new alerts join it.
+pub fn Runtime.schedule_group_brief_refresh(mut rt: Runtime, root_id: str, is_cause: bool, now_ms: i64) {
+    let count = rt.group_brief_refresh_count.lookup(root_id.clone()) ?? 0u32
+    if count >= GROUP_BRIEF_MAX_REFRESHES {
+        return
+    }
+    let delay = if is_cause { GROUP_BRIEF_CAUSE_DELAY_MS } else { GROUP_BRIEF_EFFECT_DELAY_MS }
+    let desired_due = now_ms + delay
+    match rt.group_brief_refresh_due.lookup(root_id.clone()) {
+        .Some(existing_due) => {
+            if is_cause && desired_due < existing_due {
+                rt.group_brief_refresh_due.insert(root_id.clone(), desired_due)
+            }
+        },
+        .None => {
+            rt.group_brief_refresh_due.insert(root_id.clone(), desired_due)
+        },
+    }
+}
+
+/// Pops the next due group root whose AI brief should be refreshed with updated group context.
+pub fn Runtime.take_due_group_brief_refresh(mut rt: Runtime, now_ms: i64) -> Option<str> {
+    let chosen: Option<str> = .None
+    let chosen_due: i64 = 0
+    let keys = rt.group_brief_refresh_due.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i].clone()
+        if rt.group_brief_refresh_due.lookup(k.clone()) is .Some(due) && due <= now_ms {
+            if chosen.is_none() || due < chosen_due {
+                chosen = .Some(k)
+                chosen_due = due
+            }
+        }
+    }
+    if chosen is .Some(id) {
+        let _ = rt.group_brief_refresh_due.remove(id.clone())
+        let prev = rt.group_brief_refresh_count.lookup(id.clone()) ?? 0u32
+        rt.group_brief_refresh_count.insert(id.clone(), prev + 1u32)
+        return .Some(id)
+    }
+    .None
+}
+
+@derive(std.Json)
+struct GroupingStatus {
+    enabled: bool,
+    warning_hold_ms: i64,
+    high_hold_ms: i64,
+    window_ms: i64,
+}
+
+@derive(std.Json)
+struct TopologyStatus {
+    fresh: bool,
+    placements: u64,
+    received_at_ms: Option<i64>,
+}
+
+@derive(std.Json)
+struct AdvisorStatus {
+    enabled: bool,
+    model: str,
+    profile_id: str,
+    profile_name: str,
+}
+
+@derive(std.Json)
+struct IntelligenceStatus {
+    grouping: GroupingStatus,
+    topology: TopologyStatus,
+    advisor: AdvisorStatus,
+}
+
+/// What runs in production now: grouping, its evidence, and the configured decision model.
+pub fn Runtime.intelligence_status(mut rt: Runtime, now_ms: i64) -> OperationResult needs { std.sys.Fs } fails { triage.store.Error } {
+    let policy = rt.config.grouping
+    let profile_id = rt.config.shadow_profile_id.clone()
+    let profile_name = if profile_id.is_empty() { "" } else {
+        match rt.store.get_ai_profile(profile_id)? {
+            .Some(profile) => profile.name.clone(),
+            .None => "",
+        }
+    }
+    let fresh = rt.topology.is_fresh(now_ms)
+    ok_json(200u16, IntelligenceStatus {
+        grouping: GroupingStatus {
+            enabled: policy.enabled, warning_hold_ms: policy.warning_ms, high_hold_ms: policy.high_ms, window_ms: policy.window_ms,
+        },
+        topology: TopologyStatus {
+            fresh,
+            placements: if fresh { rt.topology.placements.len() } else { 0 },
+            received_at_ms: if rt.topology.received_at_ms > 0 { .Some(rt.topology.received_at_ms) } else { .None },
+        },
+        advisor: AdvisorStatus {
+            enabled: !rt.config.shadow_decision_model.is_empty(),
+            model: rt.config.shadow_decision_model.clone(),
+            profile_id,
+            profile_name,
+        },
+    })
+}
+
+/// Writes to other incidents that must commit together with the primary change.
+@derive(Eq, Show)
+pub struct GroupChanges {
+    pub incidents: Vec<triage.core.Incident> = [],
+    pub runs: Vec<triage.core.EscalationRun> = [],
+    pub events: Vec<triage.core.IncidentEvent> = [],
+}
+
+/// The primary incident of a write, after grouping.
+@derive(Eq, Show)
+pub struct GroupedAlert {
+    pub incident: triage.core.Incident,
+    pub run: Option<triage.core.EscalationRun>,
+    pub changes: GroupChanges = GroupChanges {},
+}
+
+priv fn Runtime.group_event(mut rt: Runtime, inc_id: str, kind: str, message: str, actor: str, other_id: str, now_ms: i64) -> triage.core.IncidentEvent {
+    triage.core.IncidentEvent {
+        id: rt.next_id("ev", now_ms),
+        incident_id: inc_id.clone(),
+        event_type: kind.clone(),
+        actor: actor.clone(),
+        message: message.clone(),
+        payload_json: if other_id.is_empty() { "{}" } else { "{\"incident_id\":${std.json.encode(other_id)}}" },
+        created_at_ms: now_ms,
+    }
+}
+
+priv fn Runtime.path_of(mut rt: Runtime, inc: triage.core.Incident) -> Option<triage.core.EscalationPath> needs { std.sys.Fs } fails { triage.store.Error } {
+    match inc.escalation_path_id {
+        .Some(id) => rt.store.get_escalation_path(id)?,
+        .None => .None,
+    }
+}
+
+priv fn stopped_run(run: triage.core.EscalationRun, now_ms: i64) -> triage.core.EscalationRun {
+    triage.core.EscalationRun { status: .Cancelled, next_step_due_at_ms: .None, updated_at_ms: now_ms, ..run.clone() }
+}
+
+priv fn is_pending(run: triage.core.EscalationRun) -> bool { run.status == .Active || run.status == .PendingGrace }
+
+/// Nothing was sent yet and nothing is being sent now.
+priv fn Runtime.is_unpaged(mut rt: Runtime, run: triage.core.EscalationRun, now_ms: i64) -> bool needs { std.sys.Fs } fails { triage.store.Error } {
+    if !is_pending(run) || run.current_step_index != 0u32 || (run.next_step_due_at_ms ?? now_ms) <= now_ms { return false }
+    for att in rt.store.list_delivery_attempts(run.incident_id)? { if att.escalation_run_id == run.id { return false } }
+    true
+}
+
+/// Retries of a failed page end sooner than this.
+priv const UNREACHED_AFTER_MS: i64 = 320_000
+
+/// Paging of an incident has ended, or has kept failing for minutes, without reaching anyone.
+priv fn Runtime.reached_nobody(mut rt: Runtime, run: triage.core.EscalationRun, now_ms: i64) -> bool needs { std.sys.Fs } fails { triage.store.Error } {
+    let failing_since: Option<i64> = .None
+    for att in rt.store.list_delivery_attempts(run.incident_id)? {
+        // Pages from an earlier occurrence say nothing about this one.
+        if att.is_cancel || att.escalation_run_id != run.id { continue }
+        if att.status != .Failed { return false }
+        failing_since = .Some(std.num.min(failing_since ?? att.created_at_ms, att.created_at_ms))
+    }
+    // A step without any usable recipient leaves no attempt, only a run that has moved on.
+    let since = failing_since ?? (if run.updated_at_ms > run.started_at_ms { run.started_at_ms } else { now_ms })
+    run.status == .Completed || now_ms - since >= UNREACHED_AFTER_MS
+}
+
+/// Whether the root speaks for an alert now. An acknowledgment proves that somebody knows.
+priv fn Runtime.covers(
+    mut rt: Runtime, root: triage.core.Incident, root_run: Option<triage.core.EscalationRun>,
+    member: triage.core.Incident, member_path: Option<triage.core.EscalationPath>, now_ms: i64,
+) -> bool needs { std.sys.Fs } fails { triage.store.Error } {
+    let root_path = rt.path_of(root)?
+    if !triage.core.root_covers(root, root_run, root_path, member, member_path, rt.store.list_contact_groups()?) { return false }
+    if member_path.is_none() || root.status != .New { return true }
+    match root_run {
+        .Some(run) => !rt.reached_nobody(run, now_ms)?,
+        .None => false,
+    }
+}
+
+/// Lets go of alerts that their root does not cover any more, because its escalation path changed
+/// or its pages reach nobody. They page by themselves at once.
+pub fn Runtime.release_uncovered(mut rt: Runtime, now_ms: i64) needs { std.sys.Fs } fails { triage.store.Error } {
+    if !rt.raft_log_caught_up() { return }
+    let released: Vec<triage.core.Incident> = []
+    let roots: Vec<str> = []
+    let changes = GroupChanges {}
+    for member in rt.store.list_waiting_silent_members()? {
+        let root_id = triage.core.group_id(member)
+        let covered = match rt.store.get_incident(root_id)? {
+            .Some(root) => {
+                let root_run = rt.store.get_escalation_run_for_incident(root.id)?
+                let own_path = rt.path_of(member)?
+                rt.covers(root, root_run, member, own_path, now_ms)?
+            },
+            .None => false,
+        }
+        if covered { continue }
+        let next = triage.core.Incident { updated_at_ms: now_ms, ..triage.core.unsilence(member) }
+        if rt.fresh_run(next, now_ms)? is .Some(run) { changes.runs.push(run) }
+        changes.events.push(rt.group_event(next.id, "incident_ungrouped", "Needs its own notification", "system:grouping", root_id, now_ms))
+        released.push(next.clone())
+        changes.incidents.push(next)
+        if !roots.contains(root_id) { roots.push(root_id) }
+    }
+    if released.is_empty() { return }
+    for root_id in roots { rt.settle_parent(root_id, released, now_ms, mut changes)? }
+    if rt.config.cluster.enabled {
+        let _ = rt.propose_raft_plan_tracked(triage.store.TxnPlan {
+            kind: "group_release",
+            extra_incidents: changes.incidents,
+            extra_escalation_runs: changes.runs,
+            incident_events: changes.events,
+            replicated_now_ms: now_ms,
+            ..triage.store.TxnPlan {}
+        }, now_ms)
+    } else {
+        rt.store.commit_incident_changes(changes.incidents, changes.events, changes.runs)?
+        for inc in changes.incidents { rt.queue_sse("incident.updated", std.json.encode(inc), now_ms) }
+    }
+}
+
+priv fn Runtime.alert_evidence(rt: Runtime, sig: triage.core.Signal, now_ms: i64) -> triage.core.Observation {
+    let fresh = rt.topology.is_fresh(now_ms)
+    let known = triage.kube_prometheus.facts(
+        sig, if fresh { rt.topology.placements.clone() } else { [] }, rt.topology.single_cluster.clone(), now_ms,
+    )
+    triage.core.Observation {
+        id: "", at_ms: now_ms, source_id: sig.source_id.clone(), scope: known.scope, role: known.role,
+        node: known.node, node_until_ms: known.node_until_ms,
+    }
+}
+
+/// Recounts a root after a change in its group and decides what happens to it.
+priv fn Runtime.settle_root(
+    mut rt: Runtime, root: triage.core.Incident, members: [triage.core.Incident], now_ms: i64,
+) -> GroupedAlert needs { std.sys.Fs } fails { triage.store.Error } {
+    let (next, step) = triage.core.refresh_group(root, members, now_ms)
+    let changes = GroupChanges {}
+    match step {
+        .Keep => GroupedAlert { incident: next, run: .None },
+        .Outlived => {
+            let run: Option<triage.core.EscalationRun> = match rt.path_of(next)? {
+                .Some(path) => {
+                    let run_id = rt.next_id("run", now_ms)
+                    .Some(triage.core.start_escalation_run(run_id, next, path, now_ms + rt.config.grouping.persistence_ms))
+                },
+                .None => .None,
+            }
+            changes.events.push(rt.group_event(next.id, "group_cause_cleared",
+                "Cause cleared, related alerts still active: ${triage.core.group_active(next)}", "system:grouping", "", now_ms))
+            GroupedAlert { incident: next, run, changes }
+        },
+        .Finished => {
+            let closes = next.activity_state == .Quiet && !next.status.is_terminal()
+                && (!next.requires_ack || (next.status == .Acked && next.auto_resolve_on_clear))
+            if !closes { return GroupedAlert { incident: next, run: .None } }
+            let closed = triage.core.Incident {
+                status: .Resolved, closed_at_ms: .Some(now_ms), closed_by: .Some("source:clear"), updated_at_ms: now_ms, ..next
+            }
+            let run: Option<triage.core.EscalationRun> = match rt.store.get_escalation_run_for_incident(closed.id)? {
+                .Some(current) if is_pending(current) => .Some(stopped_run(current, now_ms)),
+                _ => .None,
+            }
+            changes.events.push(rt.group_event(closed.id, "group_recovered", "The cause and all related alerts have cleared",
+                "system:grouping", "", now_ms))
+            GroupedAlert { incident: closed, run, changes }
+        },
+    }
+}
+
+priv fn push_grouped(mut changes: GroupChanges, item: GroupedAlert) {
+    changes.incidents.push(item.incident.clone())
+    if item.run is .Some(run) { changes.runs.push(run.clone()) }
+    for ev in item.changes.events { changes.events.push(ev.clone()) }
+}
+
+/// Members of a root as they will be after this write.
+priv fn Runtime.members_with(
+    mut rt: Runtime, root_id: str, changed: [triage.core.Incident],
+) -> Vec<triage.core.Incident> needs { std.sys.Fs } fails { triage.store.Error } {
+    let out: Vec<triage.core.Incident> = []
+    for inc in changed {
+        if triage.core.group_id(inc) == root_id { out.push(inc.clone()) }
+    }
+    for member in rt.store.list_group_members(root_id)? {
+        let is_changed = for inc in changed { if inc.id == member.id { break true } } else { false }
+        if !is_changed { out.push(member.clone()) }
+    }
+    out
+}
+
+/// Refreshes the root of a changed member. A closed root is left alone.
+priv fn Runtime.settle_parent(
+    mut rt: Runtime, root_id: str, changed: [triage.core.Incident], now_ms: i64, mut changes: GroupChanges,
+) needs { std.sys.Fs } fails { triage.store.Error } {
+    let .Some(root) = rt.store.get_incident(root_id)? else { return }
+    if root.status.is_terminal() { return }
+    let members = rt.members_with(root_id, changed)?
+    push_grouped(mut changes, rt.settle_root(root, members, now_ms)?)
+}
+
+/// A new alert joins the open failure that explains it, becomes the root for symptoms that
+/// arrived just before it, or waits briefly for its cause. Otherwise nothing changes.
+pub fn Runtime.group_new_alert(
+    mut rt: Runtime, inc: triage.core.Incident, run: Option<triage.core.EscalationRun>, sig: triage.core.Signal, now_ms: i64,
+) -> GroupedAlert needs { std.sys.Fs } fails { triage.store.Error } {
+    let policy = rt.config.grouping
+    let unchanged = GroupedAlert { incident: inc.clone(), run: run.clone() }
+    if !policy.enabled || inc.status.is_terminal() { return unchanged }
+    let alert = triage.core.with_evidence(inc, rt.alert_evidence(sig, now_ms), now_ms)
+    if alert == inc { return unchanged }
+    let open = rt.store.list_open_incidents_by_source(alert.source_type)?
+    let own_path: Option<triage.core.EscalationPath> = if run.is_some() { rt.path_of(alert)? } else { .None }
+    let changes = GroupChanges {}
+
+    if triage.core.find_group_root(open, alert, now_ms, policy) is .Some(root) {
+        let root_run = rt.store.get_escalation_run_for_incident(root.id)?
+        let silent = rt.covers(root, root_run, alert, own_path, now_ms)?
+        let member = triage.core.join_group(alert, root.id, silent)
+        changes.events.push(rt.group_event(member.id, if silent { "incident_grouped" } else { "incident_linked" }, root.title,
+            "system:grouping", root.id, now_ms))
+        rt.settle_parent(root.id, [member.clone()], now_ms, mut changes)?
+        rt.schedule_group_brief_refresh(root.id.clone(), triage.core.is_group_cause(alert), now_ms)
+        return GroupedAlert { incident: member, run: if silent { .None } else { run.clone() }, changes }
+    }
+    if !triage.core.is_group_cause(alert) {
+        let held: Option<triage.core.EscalationRun> = match run {
+            .Some(r) => .Some(triage.core.hold_first_page(r, triage.core.first_page_hold_ms(alert, policy))),
+            .None => .None,
+        }
+        return GroupedAlert { incident: alert, run: held }
+    }
+
+    // A new cause. Symptoms whose first page is still pending become silent. Those that already
+    // paged are only linked. Members of a failure that seemed to be over move to this one.
+    let moved: Vec<triage.core.Incident> = []
+    let left: Vec<str> = []
+    for other in open {
+        if !triage.core.same_dependency(other, alert) || !other.attributes.lookup(triage.core.GROUP_SPLIT).is_none() { continue }
+        let previous = triage.core.group_id(other)
+        let silent = triage.core.is_silent_member(other)
+        let other_run = rt.store.get_escalation_run_for_incident(other.id)?
+        if !previous.is_empty() {
+            let outlived = for root in open { if root.id == previous { break triage.core.group_outlived_cause(root) } } else { false }
+            if !silent || !outlived { continue }
+        } else if triage.core.is_group_cause(other) || now_ms - other.last_signal_at_ms > policy.window_ms {
+            continue
+        }
+        let other_path: Option<triage.core.EscalationPath> = if other_run.is_some() || silent { rt.path_of(other)? } else { .None }
+        let covered = rt.covers(alert, run, other, other_path, now_ms)?
+        if silent && !covered { continue }
+        if !silent && covered {
+            covered = match other_run {
+                .Some(r) => rt.is_unpaged(r, now_ms)?,
+                .None => true,
+            }
+        }
+        let member = triage.core.join_group(other, alert.id, covered)
+        moved.push(member.clone())
+        changes.incidents.push(member.clone())
+        if covered && other_run is .Some(r) && is_pending(r) { changes.runs.push(stopped_run(r, now_ms)) }
+        if !previous.is_empty() && !left.contains(previous) { left.push(previous) }
+        changes.events.push(rt.group_event(member.id, if covered { "incident_grouped" } else { "incident_linked" }, alert.title,
+            "system:grouping", alert.id, now_ms))
+    }
+    let (root, _) = triage.core.refresh_group(alert, moved, now_ms)
+    for root_id in left { rt.settle_parent(root_id, moved, now_ms, mut changes)? }
+    GroupedAlert { incident: root, run: run.clone(), changes }
+}
+
+/// Applies grouping to an incident that a signal has just changed. `run` is what routing wants.
+pub fn Runtime.group_updated_alert(
+    mut rt: Runtime, existing: triage.core.Incident, updated: triage.core.Incident,
+    run: Option<triage.core.EscalationRun>, resumed: bool, now_ms: i64,
+) -> GroupedAlert needs { std.sys.Fs } fails { triage.store.Error } {
+    let next = updated.clone()
+    let next_run = run.clone()
+    let changes = GroupChanges {}
+    let root_id = triage.core.group_id(existing)
+    if triage.core.is_silent_member(existing) {
+        next_run = .None
+        if next.activity_state == .Quiet {
+            // The root waits for a person. Its members only follow their source.
+            if !next.status.is_terminal() {
+                next = triage.core.Incident {
+                    status: .Resolved, closed_at_ms: .Some(now_ms), closed_by: .Some("source:clear"), ..next
+                }
+            }
+        } else {
+            let root = rt.store.get_incident(root_id)?
+            let covered = match root {
+                .Some(r) => {
+                    let root_run = rt.store.get_escalation_run_for_incident(r.id)?
+                    let own_path = rt.path_of(next)?
+                    rt.covers(r, root_run, next, own_path, now_ms)?
+                },
+                .None => false,
+            }
+            if !covered {
+                next = triage.core.unsilence(next)
+                next_run = rt.fresh_run(next, now_ms)?
+                changes.events.push(rt.group_event(next.id, "incident_ungrouped", "Needs its own notification", "system:grouping", root_id, now_ms))
+            }
+        }
+    } else if resumed && next.status == .New && next_run.is_none()
+        && triage.core.reports_recovery(existing.source_type, existing.attributes) {
+        // The problem was over and is back. An escalation that has not stopped yet goes on.
+        let goes_on = match rt.store.get_escalation_run_for_incident(next.id)? {
+            .Some(current) => is_pending(current),
+            .None => false,
+        }
+        if !goes_on && rt.fresh_run(next, now_ms)? is .Some(again) {
+            next_run = .Some(triage.core.hold_first_page(again, triage.core.first_page_hold_ms(next, rt.config.grouping)))
+        }
+    }
+    if !root_id.is_empty() {
+        rt.settle_parent(root_id, [next.clone()], now_ms, mut changes)?
+        return GroupedAlert { incident: next, run: next_run, changes }
+    }
+    if !triage.core.is_group_cause(next) || next.activity_state == existing.activity_state {
+        return GroupedAlert { incident: next, run: next_run, changes }
+    }
+    let members = rt.members_with(next.id, [])?
+    if members.is_empty() { return GroupedAlert { incident: next, run: next_run, changes } }
+    if next.status.is_terminal() {
+        // Stay open while alerts covered by this incident are still firing.
+        let still_open = triage.core.Incident {
+            status: existing.status, closed_at_ms: .None, closed_by: .None, ..next.clone()
+        }
+        let settled = rt.settle_root(still_open, members, now_ms)?
+        if triage.core.group_active(settled.incident) == 0 {
+            return GroupedAlert { incident: next, run: next_run, changes }
+        }
+        return settled
+    }
+    let settled = rt.settle_root(next, members, now_ms)?
+    GroupedAlert { incident: settled.incident, run: if settled.run.is_some() { settled.run } else { next_run }, changes: settled.changes }
+}
+
+/// Starts paging from the first step.
+priv fn Runtime.fresh_run(mut rt: Runtime, inc: triage.core.Incident, now_ms: i64) -> Option<triage.core.EscalationRun> needs { std.sys.Fs } fails { triage.store.Error } {
+    if inc.status != .New { return .None }
+    let .Some(path) = rt.path_of(inc)? else { return .None }
+    let run_id = rt.next_id("run", now_ms)
+    .Some(triage.core.start_escalation_run(run_id, inc, path, now_ms))
+}
+
+@derive(Copy, Eq, Show)
+pub enum GroupCommand { Ack, FalseAlarm, Resolve }
+
+/// An action on a root also applies to the alerts it speaks for. Alerts that page by themselves
+/// keep waiting for their own answer.
+pub fn Runtime.group_after_command(
+    mut rt: Runtime, target: triage.core.Incident, command: GroupCommand, actor: str, now_ms: i64,
+) -> GroupChanges needs { std.sys.Fs } fails { triage.store.Error } {
+    let changes = GroupChanges {}
+    let root_id = triage.core.group_id(target)
+    if !root_id.is_empty() {
+        rt.settle_parent(root_id, [target.clone()], now_ms, mut changes)?
+        return changes
+    }
+    if !triage.core.is_group_cause(target) { return changes }
+    for member in rt.store.list_group_members(target.id)? {
+        if member.status.is_terminal() || !triage.core.is_silent_member(member) { continue }
+        let outcome = try {
+            match command {
+                .Ack => triage.core.ack_incident(member, actor, now_ms)?,
+                .FalseAlarm => triage.core.mark_false_alarm(member, actor, "", now_ms)?,
+                .Resolve => triage.core.resolve_incident(member, actor, "", now_ms)?,
+            }
+        } catch {
+            triage.core.TransitionError.AlreadyTerminal | triage.core.TransitionError.EmptyActor
+                | triage.core.TransitionError.NotInGraceWindow => continue,
+        }
+        if !outcome.changed { continue }
+        changes.incidents.push(outcome.incident.clone())
+        changes.events.push(rt.group_event(member.id, outcome.event_type, outcome.event_message, actor, target.id, now_ms))
+    }
+    changes
+}
+
+/// A person says that this alert is a separate problem. It pages right away and never regroups.
+pub fn Runtime.ungroup(
+    mut rt: Runtime, member: triage.core.Incident, actor: str, now_ms: i64,
+) -> GroupedAlert needs { std.sys.Fs } fails { triage.store.Error } {
+    let root_id = triage.core.group_id(member)
+    let was_silent = triage.core.is_silent_member(member)
+    let next = triage.core.Incident { updated_at_ms: now_ms, ..triage.core.split_from_group(member) }
+    let changes = GroupChanges {}
+    changes.events.push(rt.group_event(next.id, "incident_ungrouped", "Separated from its group by ${actor}", actor, root_id, now_ms))
+    rt.settle_parent(root_id, [next.clone()], now_ms, mut changes)?
+    let run: Option<triage.core.EscalationRun> = if was_silent && next.activity_state == .Live { rt.fresh_run(next, now_ms)? } else { .None }
+    GroupedAlert { incident: next, run, changes }
+}
+
+/// Standalone commit of one change and everything it causes in the group, in one transaction.
+/// Clusters send the same writes as one Raft entry.
+pub fn Runtime.commit_grouped(
+    mut rt: Runtime, inc: triage.core.Incident, events: Vec<triage.core.IncidentEvent>,
+    run: Option<triage.core.EscalationRun>, changes: GroupChanges,
+) needs { std.sys.Fs } fails { triage.store.Error } {
+    let incidents: Vec<triage.core.Incident> = [inc.clone()]
+    let runs: Vec<triage.core.EscalationRun> = []
+    let all_events: Vec<triage.core.IncidentEvent> = events.clone()
+    if run is .Some(r) { runs.push(r.clone()) }
+    for other in changes.incidents { incidents.push(other.clone()) }
+    for other in changes.runs { runs.push(other.clone()) }
+    for other in changes.events { all_events.push(other.clone()) }
+    rt.store.commit_incident_changes(incidents, all_events, runs)?
+}

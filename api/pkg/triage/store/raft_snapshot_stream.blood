@@ -94,7 +94,7 @@ priv fn write_snapshot_tables(
     // Key columns share the order of the SQL sort, with their SELECT positions for the cursor.
     let tables: Vec<(str, str, Vec<(str, u64)>)> = [
         ("incidents", INCIDENT_SELECT_COLS, id_key.clone()),
-        ("incident_events", "id, incident_id, event_type, actor, message, payload_json, created_at_ms", id_key.clone()),
+        ("incident_events", "ev.id, ev.incident_id, ev.event_type, ev.actor, ev.message, ev.payload_json, ev.created_at_ms", []), // Commit order: see write_snapshot_events.
         ("escalation_runs", "id, incident_id, escalation_path_id, status, current_step_index, next_step_due_at_ms, started_at_ms, updated_at_ms", id_key.clone()),
         ("delivery_attempts", "id, incident_id, escalation_run_id, step_index, channel, contact_id, destination, template_id, cancel_template_id, is_cancel, status, rendered_text, error_message, created_at_ms, destination_id", id_key.clone()),
         ("contacts", "id, name, role, phone, push_enabled, sms_enabled, is_external", id_key.clone()),
@@ -128,6 +128,10 @@ priv fn write_snapshot_tables(
         ("minority_emergency_log", "id, incident_id, source_type, correlation_key, severity, title, dispatched_channels_json, created_at_ms, reconciled, origin_node_id", id_key.clone()),
     ]
     for (table, columns, key_columns) in tables {
+        if table == "incident_events" {
+            write_snapshot_events(mut db, fd, mut writer, columns)?
+            continue
+        }
         let filter = match table {
             "effect_fences" => " WHERE canonical = 1",
             "effect_ledger" => " WHERE canonical = 1 AND state != 'in_flight'",
@@ -152,25 +156,69 @@ priv fn write_snapshot_tables(
         let first_sql = "$select $order_and_limit"
         let conjunction = if filter.is_empty() { "WHERE" } else { "AND" }
         let next_sql = "$select $conjunction $predicate $order_and_limit"
-        let batch_limit = SNAPSHOT_BATCH_ROWS.to_i64()
-        let rows = query_sql(mut db, first_sql, [val_i64(batch_limit)])?
-        let params: Vec<bsqlite.OwnedVal> = []
-        while true {
-            for i in 0..rows.len() {
-                let value = encode_snapshot_row(mut db, table, rows, i)?
-                writer.write_row(fd, table, value)?
-            }
-            if rows.len() < SNAPSHOT_BATCH_ROWS {
-                break
-            }
-            let last = rows.len() - 1u64
-            params.clear()
-            for (_, column) in key_columns {
-                params.push(val_text(col_str(rows, last, column)?))
-            }
-            params.push(val_i64(batch_limit))
-            rows = query_sql(mut db, next_sql, params.view_of())?
+        let cursor_columns: Vec<u64> = []
+        for (_, column) in key_columns {
+            cursor_columns.push(column)
         }
+        write_snapshot_pages(mut db, fd, mut writer, table, first_sql, next_sql, cursor_columns.view_of())?
+    }
+}
+
+// Installing assigns new journal sequence numbers in row order, so events are written
+// in commit order. The sequence itself stays out of the records: it is local to each
+// node, and nodes without the journal must still be able to install the stream.
+priv fn write_snapshot_events(
+    mut db: bsqlite.Database,
+    fd: std.os.Fd,
+    mut writer: SnapshotStreamWriter,
+    columns: str,
+) needs { std.sys.Fs } fails { Error } {
+    // CROSS JOIN keeps the journal as the outer loop, so each page seeks by seq without a sort.
+    let journaled = "SELECT $columns, CAST(j.seq AS TEXT) FROM incident_event_journal j CROSS JOIN incident_events ev ON ev.id = j.event_id"
+    write_snapshot_pages(
+        mut db, fd, mut writer, "incident_events",
+        "$journaled ORDER BY j.seq ASC LIMIT ?",
+        "$journaled WHERE j.seq > CAST(? AS INTEGER) ORDER BY j.seq ASC LIMIT ?",
+        [7u64],
+    )?
+    // Never drop an event that has no journal row; the logical snapshot also puts these last.
+    let unjournaled = "SELECT $columns FROM incident_events ev WHERE NOT EXISTS (SELECT 1 FROM incident_event_journal j WHERE j.event_id = ev.id)"
+    write_snapshot_pages(
+        mut db, fd, mut writer, "incident_events",
+        "$unjournaled ORDER BY ev.id ASC LIMIT ?",
+        "$unjournaled AND ev.id > ? ORDER BY ev.id ASC LIMIT ?",
+        [0u64],
+    )?
+}
+
+// cursor_columns are the TEXT result columns bound, in order, to the next_sql key predicate.
+priv fn write_snapshot_pages(
+    mut db: bsqlite.Database,
+    fd: std.os.Fd,
+    mut writer: SnapshotStreamWriter,
+    table: str,
+    first_sql: str,
+    next_sql: str,
+    cursor_columns: [u64],
+) needs { std.sys.Fs } fails { Error } {
+    let batch_limit = SNAPSHOT_BATCH_ROWS.to_i64()
+    let rows = query_sql(mut db, first_sql, [val_i64(batch_limit)])?
+    let params: Vec<bsqlite.OwnedVal> = []
+    while true {
+        for i in 0..rows.len() {
+            let value = encode_snapshot_row(mut db, table, rows, i)?
+            writer.write_row(fd, table, value)?
+        }
+        if rows.len() < SNAPSHOT_BATCH_ROWS {
+            break
+        }
+        let last = rows.len() - 1u64
+        params.clear()
+        for column in cursor_columns {
+            params.push(val_text(col_str(rows, last, column)?))
+        }
+        params.push(val_i64(batch_limit))
+        rows = query_sql(mut db, next_sql, params.view_of())?
     }
 }
 
@@ -828,6 +876,7 @@ priv fn clear_snapshot_tables(mut tx: bsqlite.Database) needs { std.sys.Fs } fai
     let _ = tx.exec("DELETE FROM ai_profiles")?
     let _ = tx.exec("DELETE FROM delivery_attempts")?
     let _ = tx.exec("DELETE FROM escalation_runs")?
+    let _ = tx.exec("DELETE FROM incident_event_journal")?
     let _ = tx.exec("DELETE FROM incident_events")?
     let _ = tx.exec("DELETE FROM incidents")?
     let _ = tx.exec("DELETE FROM escalation_steps")?

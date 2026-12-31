@@ -13,6 +13,7 @@ This repository is **public and open-source**. Never commit or mention any priva
 
 - `api/` — Core incident & escalation platform written in **Blood** (`0.0.28`):
   - `pkg/triage/core` — Pure domain models, normalized `Signal`, `SourceAdapter` traits, incident state machine, routing/escalation engine.
+  - `pkg/triage/kube_prometheus` — Everything Triage knows about Kubernetes alerts from Prometheus/Alertmanager: alert names, labels, workload kinds, placements. Turns a `Signal` into a neutral cause or effect for the grouping engine in `core`.
   - `pkg/triage/store` — Embedded SQLite (`bsqlite` WAL) persistence, migrations, audit log.
   - `pkg/triage/raft` — Pure sans-I/O Blood Raft consensus engine, leader lease, `DEGRADED-MINORITY` detection, deterministic 3-node simulator.
   - `apps/triage-server` — HTTP JSON API (`/api/*`), MCP server (`/mcp`), SSE (`/events`), Prometheus metrics (`/metrics`).
@@ -26,6 +27,7 @@ This repository is **public and open-source**. Never commit or mention any priva
 
 - **Single Operation Model (`OperationRegistry`):** Define every JSON business operation once with a canonical `lower_snake_case` `operationId`, shared schema validation, scope authorization, idempotency (for commands), and audit logging. Expose it identically over HTTP (`/api/*`) and MCP (`/mcp`).
 - **Source Abstraction (`SourceAdapter`):** Keep the core incident engine independent of specific alert sources. Sources emit normalized `Signal` events (`TRIGGER`, `UPDATE`, `CLEAR`, `SUPPRESS`) and receive lifecycle callbacks (`on_ack`, `on_false_alarm`, `on_resolve`).
+- **One Package per Correlation Domain:** `core/intelligence.blood` groups alerts by a shared dependency and never mentions Kubernetes labels or Prometheus alert names. All Kubernetes alert and topology placement logic lives in `pkg/triage/kube_prometheus` in Blood. A new domain gets a new package.
 - **Privacy by Design:** Outbound push notifications (APNs) and Hardware SMS carry text-only templates and incident IDs — never camera images or video clips. Media stays local behind authenticated proxy endpoints.
 - **Blood Native TLS/Crypto Decision (2026-12-28):** For this experimental project, Blood's native TLS/crypto (`pkg/tls`, `pkg/jwt`, etc.) is accepted. Native Blood peer-to-peer Raft, the outbound BYO OpenCode V2 client (`opencode_client.blood` / `opencode_oauth.blood`), and native crypto are preferred over unnecessary sidecars unless an external runtime is chosen for genuine architectural reasons (e.g., dissimilar failover or the existing `apns-relay`).
 - **Test Safety Guardrail:** For test incidents (`is_test = true`), the Hardware SMS adapter must enforce a low-level `test_redirect_phone` override so external contacts are never paged during drills.

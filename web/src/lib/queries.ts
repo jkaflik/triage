@@ -2,8 +2,11 @@ import { useMutation, useQueries, useQuery, useQueryClient, type QueryClient } f
 import { useEffect } from "react";
 import { toast } from "sonner";
 import { severityLabel } from "./format";
-import type { ApiClient, ConnectionState } from "./http";
+import { groupInfo } from "./groups";
+import { serverNow, type ApiClient, type ConnectionState } from "./http";
 import { tStatic } from "./i18n";
+import { replayBody, type ReplayOverride, type ReplayPlacement, type ReplayRange, type ReplayResult, type ReplayScenario } from "./intelligence";
+import type { ModelType } from "./model-trial";
 import { useApi, useCan, useConnection, type Scope } from "./session";
 import type {
   AiArtifact,
@@ -43,6 +46,7 @@ import type {
   IncidentAiSessionView,
   IncidentDetail,
   IncidentEvent,
+  IntelligenceStatus,
   MessageTemplate,
   MonitorPreviewInput,
   MonitorPreviewResult,
@@ -69,9 +73,15 @@ export const keys = {
     ["source-monitor", sourceType, sourceId, monitorId] as const,
   clickhouseIncident: (id: string, refresh: boolean) => ["incident-clickhouse", id, refresh] as const,
   clickHouseSchema: (sourceId: string, database = "") => ["clickhouse-schema", sourceId, database] as const,
+  /** `topology` is a number standing in for the file, so its contents never become a key. */
+  intelligenceReplay: (scenario: ReplayScenario, range: ReplayRange, topology: number, trial: ReplayTrial | null) =>
+    ["intelligence-replay", scenario, range, topology, trial] as const,
+  incidentGroup: (rootId: string) => ["incident-group", rootId] as const,
+  intelligenceStatus: ["intelligence-status"] as const,
   aiProfiles: ["ai-profiles"] as const,
   aiProfileAgents: (id: string) => ["ai-profile-agents", id] as const,
   aiProfileModels: (id: string) => ["ai-profile-models", id] as const,
+  aiProfileModelsOfType: (id: string, modelType: ModelType) => ["ai-profile-models", id, modelType] as const,
   incidentAiBrief: (id: string) => ["incident-ai-brief", id] as const,
   incidentAiSession: (id: string) => ["incident-ai-session", id] as const,
   incidentAiApprovals: (id: string) => ["incident-ai-approvals", id] as const,
@@ -132,6 +142,62 @@ const detailQuery = (client: ApiClient, id: string, connection: ConnectionState)
 export function useIncident(id: string) {
   const { client } = useApi();
   return useQuery(detailQuery(client, id, useConnection()));
+}
+
+/** An imported file. It lives in memory only. */
+export interface ReplayTopology {
+  id: number;
+  name: string;
+  placements: ReplayPlacement[];
+}
+
+export interface ReplayTrial {
+  /** Start of the replay the changes were made on. */
+  from_ms: number;
+  overrides: ReplayOverride[];
+}
+
+/** A read-only simulation. It never polls, so results do not shift while someone reads them. */
+export function useIntelligenceReplay(scenario: ReplayScenario, range: ReplayRange, topology: ReplayTopology | null = null, trial: ReplayTrial | null = null) {
+  const { client } = useApi();
+  // Synthetic scenarios ignore the period, so they share one cache entry.
+  const period: ReplayRange = scenario === "history" ? range : { kind: "24h" };
+  const placements = scenario === "history" ? topology : null;
+  const queryKey = keys.intelligenceReplay(scenario, period, placements?.id ?? 0, trial);
+  const base = JSON.stringify(queryKey.slice(0, 4));
+  return useQuery({
+    queryKey,
+    queryFn: () =>
+      client.read<ReplayResult>("intelligence_replay", replayBody(scenario, period, serverNow(), placements?.placements, trial)),
+    // A trial change redraws the same replay, so the previous answer stays up until the next arrives.
+    placeholderData: (previous: ReplayResult | undefined, query) =>
+      query && JSON.stringify(query.queryKey.slice(0, 4)) === base ? previous : undefined,
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
+  });
+}
+
+/** Every other alert in the group of this main incident, oldest first. */
+export function useIncidentGroup(rootId: string, enabled: boolean) {
+  const { client } = useApi();
+  return useQuery({
+    queryKey: keys.incidentGroup(rootId),
+    queryFn: () => client.query<Incident[]>(`/api/incidents?group_id=${encodeURIComponent(rootId)}`),
+    enabled,
+    refetchInterval: pollEvery(useConnection()),
+  });
+}
+
+/** Older servers do not have this operation, so callers must cope without an answer. */
+export function useIntelligenceStatus() {
+  const { client } = useApi();
+  return useQuery({
+    queryKey: keys.intelligenceStatus,
+    queryFn: () => client.read<IntelligenceStatus>("intelligence_status", {}),
+    refetchInterval: 60_000,
+    retry: false,
+  });
 }
 
 /** Details for several incidents, keyed by id. Lists use it to show who is paged next. */
@@ -532,9 +598,12 @@ export function useCommand<I = void, O = unknown>(
 }
 
 export function storeIncident(queryClient: QueryClient, incident: Incident) {
+  // The list shows what pages. An alert covered by another incident appears there instead.
+  const own = groupInfo(incident).isSilent ? [] : [incident];
   queryClient.setQueryData<IncidentList>(keys.incidents, (list) =>
-    list && { ...list, incidents: [incident, ...list.incidents.filter((i) => i.id !== incident.id)].sort(byNewest) },
+    list && { ...list, incidents: [...own, ...list.incidents.filter((i) => i.id !== incident.id)].sort(byNewest) },
   );
+  void queryClient.invalidateQueries({ queryKey: ["incident-group"] });
   queryClient.setQueryData<IncidentDetail>(keys.incident(incident.id), (d) => d && { ...d, incident });
 }
 
@@ -786,6 +855,21 @@ export function useAiProfileModels(profileId: string | null) {
     queryKey: keys.aiProfileModels(trimmed),
     queryFn: () => client.query<AiProfileModelsOutput>(`/api/ai/profiles/${encodeURIComponent(trimmed)}/models`),
     enabled: canRead && !demo && Boolean(trimmed),
+    staleTime: 60_000,
+    retry: false,
+  });
+}
+
+/** Lists one type of model from every provider connected to an OpenCode profile. Same limits as `useAiProfileModels`. */
+export function useAiProfileModelsOfType(profileId: string | null, modelType: ModelType) {
+  const { client, demo } = useApi();
+  const canRead = useCan("config:read");
+  const id = profileId?.trim() ?? "";
+  return useQuery({
+    queryKey: keys.aiProfileModelsOfType(id, modelType),
+    refetchOnWindowFocus: false,
+    queryFn: () => client.read<AiProfileModelsOutput>("ai_profiles_models_list", { id, model_type: modelType }),
+    enabled: canRead && !demo && Boolean(id),
     staleTime: 60_000,
     retry: false,
   });
@@ -1245,7 +1329,7 @@ export function applyLiveEvent(queryClient: QueryClient, name: string, data: str
     const incident = payload as Incident;
     storeIncident(queryClient, incident);
     refreshIncident(queryClient, incident.id);
-    if (name === "incident.created" && incident.status === "New" && !incident.is_test) {
+    if (name === "incident.created" && incident.status === "New" && !incident.is_test && !groupInfo(incident).isSilent) {
       toast.error(incident.title, {
         description: tStatic("toast.newIncident", { severity: severityLabel(incident.severity).toLowerCase() }),
         action: { label: tStatic("common.open"), onClick: () => (window.location.hash = `/incidents/${incident.id}`) },

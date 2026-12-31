@@ -5,18 +5,21 @@ import { Link, Redirect, Route, Router, Switch } from "wouter";
 import { useHashLocation } from "wouter/use-hash-location";
 import { EmptyState, Page, Panel } from "@/components/kit";
 import { Shell } from "@/components/shell";
+import { SimulatorLayout } from "@/components/simulator-layout";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
 import { ApiError } from "@/lib/http";
 import { LocaleProvider, useI18n } from "@/lib/i18n";
 import { extractOAuthAuthorizeQuery } from "@/lib/oauth-route";
 import { SessionProvider, useIsAdmin, useSession } from "@/lib/session";
+import { DRILLS, REPLAY, SIMULATOR } from "@/lib/simulator";
 import { IncidentsPage } from "@/pages/incidents";
 import { SignInPage } from "@/pages/sign-in";
 
 const ContactsPage = lazy(() => import("@/pages/contacts").then((m) => ({ default: m.ContactsPage })));
 const DestinationsPage = lazy(() => import("@/pages/destinations").then((m) => ({ default: m.DestinationsPage })));
 const IncidentPage = lazy(() => import("@/pages/incident").then((m) => ({ default: m.IncidentPage })));
+const IntelligencePage = lazy(() => import("@/pages/intelligence").then((m) => ({ default: m.IntelligencePage })));
 const OAuthAuthorizePage = lazy(() => import("@/pages/oauth-authorize").then((m) => ({ default: m.OAuthAuthorizePage })));
 const PathPage = lazy(() => import("@/pages/paths").then((m) => ({ default: m.PathPage })));
 const PathsPage = lazy(() => import("@/pages/paths").then((m) => ({ default: m.PathsPage })));
@@ -86,10 +89,27 @@ const queryClient = new QueryClient({
   },
 });
 
-function RequireAdmin({ children }: { children: ReactNode }) {
+function SimulatorIndex() {
   const admin = useIsAdmin();
+  return <Redirect to={admin ? DRILLS : REPLAY} replace />;
+}
+
+function SimulatorScreen({ mode, children }: { mode: "drills" | "replay"; children: ReactNode }) {
+  const admin = useIsAdmin();
+  if (mode === "drills" && !admin) return <RestrictedPage />;
+  return (
+    <SimulatorLayout mode={mode}>
+      <Suspense fallback={<RouteFallback />}>{children}</Suspense>
+    </SimulatorLayout>
+  );
+}
+
+function RequireAdmin({ children }: { children: ReactNode }) {
+  return useIsAdmin() ? <>{children}</> : <RestrictedPage />;
+}
+
+function RestrictedPage() {
   const { t } = useI18n();
-  if (admin) return <>{children}</>;
   return (
     <Page>
       <Panel>
@@ -173,11 +193,19 @@ function Screens() {
         </Route>
         <Route path="/incidents" component={IncidentsPage} />
         <Route path="/incidents/:id">{({ id }) => <IncidentPage key={id} id={id} />}</Route>
-        <Route path="/simulator/:id?">
+        <Route path={SIMULATOR} component={SimulatorIndex} />
+        <Route path={`${REPLAY}/:scenario?`}>
+          {({ scenario }) => (
+            <SimulatorScreen mode="replay">
+              <IntelligencePage scenario={scenario} />
+            </SimulatorScreen>
+          )}
+        </Route>
+        <Route path={`${DRILLS}/:id?`}>
           {({ id }) => (
-            <RequireAdmin>
-              <SimulatorPage id={id} />
-            </RequireAdmin>
+            <SimulatorScreen mode="drills">
+              <SimulatorPage id={id && decodeRouteParam(id)} />
+            </SimulatorScreen>
           )}
         </Route>
         <Route path="/routing">

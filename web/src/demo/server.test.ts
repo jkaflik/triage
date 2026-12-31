@@ -491,4 +491,19 @@ describe("demo server profile and destination support", () => {
       }
     }
   });
+
+  it("groups alerts from a lost node, covers them with one acknowledgment and lets one leave", async () => {
+    const all = await api.query<Incident[]>("/api/incidents");
+    const root = all.find((i) => i.title === "KubeNodeNotReady")!;
+    const members = await api.query<Incident[]>(`/api/incidents?group_id=${root.id}`);
+    expect(root.attributes["triage.group_total"]).toBe("10");
+    expect(members).toHaveLength(11);
+    expect(all.filter((i) => members.some((m) => m.id === i.id)).map((i) => i.severity)).toEqual(["Critical"]);
+    expect(members.filter((m) => m.status === "New").map((m) => m.severity)).toEqual(["Critical"]);
+
+    const leaving = members.find((m) => m.severity !== "Critical")!;
+    await api.command("POST", "/api/ops/incidents_ungroup", { incident_id: leaving.id });
+    expect((await api.query<Incident[]>("/api/incidents")).some((i) => i.id === leaving.id)).toBe(true);
+    expect((await api.query<Incident[]>(`/api/incidents?group_id=${root.id}`))).toHaveLength(10);
+  });
 });

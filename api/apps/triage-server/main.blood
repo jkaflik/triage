@@ -215,6 +215,24 @@ pub fn load_config_from_env() -> (u16, RuntimeConfig) needs { std.sys.Env } {
 /// HA Raft invariants fail-closed rather than silently dropping malformed entries.
 pub fn load_config_from_env_strict() -> (u16, RuntimeConfig) needs { std.sys.Env } fails { triage.store.Error } {
     let (port, cfg) = load_config_from_env()
+    let shadow_profile_id = env_or("TRIAGE_SHADOW_PROFILE_ID", "")
+    let shadow_model = env_or("TRIAGE_SHADOW_DECISION_MODEL", "")
+    let _ = validate_shadow_decision_config(shadow_profile_id, shadow_model)?
+    cfg.shadow_profile_id = shadow_profile_id
+    let grouping = env_or("TRIAGE_GROUPING", "on")
+    if grouping != "on" && grouping != "off" {
+        fail triage.store.Error.Conflict("TRIAGE_GROUPING must be on or off")
+    }
+    cfg.grouping.enabled = grouping == "on"
+    cfg.shadow_decision_model = shadow_model
+    cfg.topology = TopologyPollerConfig {
+        prometheus_url: cfg.prometheus_url.clone(),
+        allowed_hosts: cfg.prometheus_allowed_hosts.clone(),
+        cluster: env_or("TRIAGE_TOPOLOGY_CLUSTER", ""),
+        source_id: env_or("TRIAGE_TOPOLOGY_SOURCE_ID", "default"),
+        alert_prometheus: env_or("TRIAGE_TOPOLOGY_ALERT_PROMETHEUS", ""),
+        poll_interval_ms: parse_topology_poll_interval_ms(env_or("TRIAGE_TOPOLOGY_POLL_SEC", "30")),
+    }
     if cfg.cluster.enabled {
         let strict_node_id = resolve_node_id_from_env_strict()?
         let strict_peers = parse_cluster_peers_strict(env_or("TRIAGE_CLUSTER_PEERS", ""))?
@@ -232,6 +250,11 @@ pub fn load_config_from_env_strict() -> (u16, RuntimeConfig) needs { std.sys.Env
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots } {
     let args = std.os.args()
+    // Offline replay must never open the configured live database or start
+    // any network, escalation or delivery worker.
+    if args.len() > 0 && args[0] == "--replay" {
+        return replay_cli(args)
+    }
     for a in args {
         if a == "--version" || a == "-V" {
             let _ = try { std.sys.Stdio.write_out(banner())?; true } catch { std.sys.IoError { .. } => false }
@@ -461,6 +484,12 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net,
                     let bg_w1 = fork { run_bg_io_worker(runtime_shared) }
                     let bg_w2 = fork { run_bg_io_worker(runtime_shared) }
                     let ai_sse_relay_task = fork { run_ai_sse_relay_worker() }
+                    let topology_task = fork {
+                        scope {
+                            let topo_tok = std.tasks.scope_token()
+                            run_topology_poller_loop(runtime_shared, topo_tok)
+                        }
+                    }
                     exit_code = try {
                         http.serve_exchange(port, opts)?
                         0u8
@@ -478,6 +507,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net,
                     RaftOutboundQueue.close()
                     BgIoQueue.close()
                     AiSseRelayLane.close()
+                    std.tasks.Task.cancel(move topology_task)
                     std.tasks.Task.cancel(move mon_task)
                     std.tasks.Task.cancel(move mqtt_task)
                     std.tasks.Task.cancel(move ai_brief_task)
@@ -503,7 +533,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net,
 }
 
 test "banner formats core and schema versions" {
-    assert banner() == "triage-server v0.1.0 (schema v12)\n"
+    assert banner() == "triage-server v0.1.0 (schema v13)\n"
 }
 
 priv layer TestClusterMqttEnv(node_id: str): std.sys.Env {

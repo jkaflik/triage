@@ -104,6 +104,12 @@ pub struct AiProfileAgentsOutput {
 }
 
 @derive(Eq, Show, std.Json)
+pub struct AiProfileModelsInput {
+    pub id: str,
+    pub model_type: str = "chat",
+}
+
+@derive(Eq, Show, std.Json)
 pub struct AiProfileModelsOutput {
     pub models: Vec<OpenCodeModelInfo> = [],
 }
@@ -2056,12 +2062,13 @@ pub fn ai_list_profile_agents(
 pub fn ai_list_profile_models(
     mut rt: Runtime,
     profile_id: str,
+    decision: bool,
     now_ms: i64,
 ) -> AiProfileModelsOutput needs { std.sys.Fs, http.Client } fails { AiOrchestratorError } {
     let profile = aio_load_profile(mut rt.store, profile_id)?
     let cfg = resolve_profile_client_config(mut rt, profile, now_ms)?
     let models = try {
-        opencode_list_models(cfg)?
+        opencode_list_models(cfg, decision)?
     } catch {
         err => fail .Message("failed to list OpenCode models: ${err.describe()}"),
     }
@@ -2171,6 +2178,8 @@ pub fn resolve_incident_ai_for_auto(
     mut rt: Runtime,
     inc: triage.core.Incident,
 ) -> Option<triage.core.EffectiveAiConfig> needs { std.sys.Fs } {
+    // The root of a group is investigated once, not every alert it explains.
+    if triage.core.is_silent_member(inc) { return .None }
     let path_ai = aio_load_path_ai(mut rt.store, inc)
     let .Some(cfg) = path_ai else {
         return .None
@@ -2190,9 +2199,87 @@ pub fn resolve_incident_ai_effective(
     resolve_incident_ai_for_manual(mut rt, inc, profile_override)
 }
 
-pub fn build_incident_context_prompt(
+priv fn aio_group_member_role(inc: triage.core.Incident) -> str {
+    match inc.attributes.lookup(triage.core.GROUP_ROLE) {
+        .Some(r) if !r.trim().is_empty() => r.trim().clone(),
+        _ => "member",
+    }
+}
+
+priv fn aio_group_member_less(a: triage.core.Incident, b: triage.core.Incident) -> bool {
+    let a_cause = aio_group_member_role(a) == "cause"
+    let b_cause = aio_group_member_role(b) == "cause"
+    if a_cause != b_cause {
+        return a_cause
+    }
+    if a.created_at_ms != b.created_at_ms {
+        return a.created_at_ms < b.created_at_ms
+    }
+    a.id < b.id
+}
+
+priv fn aio_sort_group_members(mut items: Vec<triage.core.Incident>) {
+    let n = items.len()
+    if n < 2u64 {
+        return
+    }
+    for i in 1u64..n {
+        let key = items[i].clone()
+        let j = i
+        while j > 0u64 && aio_group_member_less(key, items[j - 1u64]) {
+            items[j] = items[j - 1u64].clone()
+            j -= 1u64
+        }
+        items[j] = key
+    }
+}
+
+priv fn aio_load_group_context(
+    mut store: triage.store.Store,
+    inc: triage.core.Incident,
+) -> Vec<triage.core.Incident> needs { std.sys.Fs } {
+    let out: Vec<triage.core.Incident> = []
+    let root_id_opt: Option<str> = match inc.attributes.lookup(triage.core.GROUP_ID) {
+        .Some(rid) if !rid.trim().is_empty() => .Some(rid.trim().clone()),
+        _ => .None,
+    }
+    match root_id_opt {
+        .Some(root_id) => {
+            let root_opt = try { store.get_incident(root_id.clone())? } catch {
+                triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => .None,
+            }
+            if root_opt is .Some(root_inc) {
+                if root_inc.id != inc.id {
+                    out.push(root_inc)
+                }
+            }
+            let members = try { store.list_group_members(root_id)? } catch {
+                triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => [],
+            }
+            for i in 0u64..members.len() {
+                if members[i].id != inc.id {
+                    out.push(members[i].clone())
+                }
+            }
+        },
+        .None => {
+            let members = try { store.list_group_members(inc.id.clone())? } catch {
+                triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => [],
+            }
+            for i in 0u64..members.len() {
+                if members[i].id != inc.id {
+                    out.push(members[i].clone())
+                }
+            }
+        },
+    }
+    out
+}
+
+pub fn build_incident_context_prompt_with_group(
     inc: triage.core.Incident,
     timeline: [triage.core.IncidentEvent],
+    group_members: [triage.core.Incident],
     eff: triage.core.EffectiveAiConfig,
     task_instruction: str,
 ) -> str {
@@ -2238,6 +2325,60 @@ pub fn build_incident_context_prompt(
         }
     }
 
+    if !group_members.is_empty() {
+        let sorted: Vec<triage.core.Incident> = []
+        for i in 0..group_members.len() {
+            sorted.push(group_members[i].clone())
+        }
+        aio_sort_group_members(mut sorted)
+        out.push("\n## Grouped Alerts\n")
+        let shared_node = match inc.attributes.lookup(triage.core.GROUP_NODE) {
+            .Some(n) if !n.trim().is_empty() => n.trim().clone(),
+            _ => "",
+        }
+        if shared_node.is_empty() {
+            for i in 0u64..sorted.len() {
+                match sorted[i].attributes.lookup(triage.core.GROUP_NODE) {
+                    .Some(n) if !n.trim().is_empty() => {
+                        shared_node = n.trim().clone()
+                        break
+                    },
+                    _ => {},
+                }
+            }
+        }
+        if !shared_node.is_empty() {
+            out.push("- Shared node: ${shared_node}\n")
+        }
+        let total = sorted.len()
+        let limit = if total > 40u64 { 40u64 } else { total }
+        for i in 0u64..limit {
+            let m = sorted[i].clone()
+            let role = aio_group_member_role(m.clone())
+            out.push("- [${m.severity.as_str()}] ${m.title} (role: ${role}, status: ${m.status.as_str()}, activity: ${m.activity_state.as_str()}, id: ${m.id})")
+            let meta_parts: Vec<str> = []
+            for key in ["node", "namespace", "pod", "daemonset", "deployment", "statefulset"] {
+                if m.attributes.lookup(key) is .Some(val) {
+                    let trimmed = val.trim()
+                    if !trimmed.is_empty() {
+                        meta_parts.push("${key}=${trimmed}")
+                    }
+                }
+            }
+            if !meta_parts.is_empty() {
+                out.push(" [${std.text.join(meta_parts, ", ")}]")
+            }
+            let summ = m.summary.trim()
+            if !summ.is_empty() && summ != m.title.trim() {
+                out.push(" — ${summ}")
+            }
+            out.push("\n")
+        }
+        if total > limit {
+            out.push("- ... and ${total - limit} more grouped alerts\n")
+        }
+    }
+
     out.push("\n## Evidence\n")
     if eff.allow_media_evidence {
         if inc.evidence_refs.is_empty() {
@@ -2278,18 +2419,28 @@ pub fn build_incident_context_prompt(
     out
 }
 
+pub fn build_incident_context_prompt(
+    inc: triage.core.Incident,
+    timeline: [triage.core.IncidentEvent],
+    eff: triage.core.EffectiveAiConfig,
+    task_instruction: str,
+) -> str {
+    build_incident_context_prompt_with_group(inc, timeline, [], eff, task_instruction)
+}
+
 /// Builds per-session instructions stored via OpenCode V2 `PUT /api/experimental/session/{id}/instructions/entries/triage-incident`
 /// so the operator's chat message stays clean instead of embedding a wall of context text.
 /// When the Triage MCP server is configured on the profile, emits a compact pointer to the incident
 /// and tells the assistant to fetch details via Triage MCP tools; otherwise embeds the full context.
-pub fn build_incident_session_instruction(
+pub fn build_incident_session_instruction_with_group(
     inc: triage.core.Incident,
     timeline: [triage.core.IncidentEvent],
+    group_members: [triage.core.Incident],
     eff: triage.core.EffectiveAiConfig,
     mcp_configured: bool,
 ) -> str {
     if !mcp_configured {
-        return build_incident_context_prompt(inc, timeline, eff, "")
+        return build_incident_context_prompt_with_group(inc, timeline, group_members, eff, "")
     }
     let out = ""
     if inc.is_test {
@@ -2302,15 +2453,56 @@ pub fn build_incident_session_instruction(
     out.push("- Status: ${inc.status.as_str()}\n")
     out.push("- Source: ${inc.source_type}\n")
     out.push("- Created at (epoch ms): ${inc.created_at_ms}\n")
+    if !group_members.is_empty() {
+        let sorted: Vec<triage.core.Incident> = []
+        for i in 0..group_members.len() {
+            sorted.push(group_members[i].clone())
+        }
+        aio_sort_group_members(mut sorted)
+        let causes: Vec<str> = []
+        let cause_count: u64 = 0u64
+        for i in 0u64..sorted.len() {
+            if aio_group_member_role(sorted[i].clone()) == "cause" {
+                cause_count += 1u64
+                if causes.len() < 5u64 {
+                    causes.push(sorted[i].title.clone())
+                }
+            }
+        }
+        if causes.is_empty() {
+            out.push("- Grouped alerts: ${sorted.len()}\n")
+        } else if cause_count > 5u64 {
+            out.push("- Grouped alerts: ${sorted.len()} (causes: ${std.text.join(causes, ", ")}, +${cause_count - 5u64} more)\n")
+        } else {
+            out.push("- Grouped alerts: ${sorted.len()} (causes: ${std.text.join(causes, ", ")})\n")
+        }
+    }
     if !eff.allow_media_evidence {
         out.push("- Media Policy: Media evidence analysis is disabled; do not request, fetch, or include raw camera media.\n")
     }
-    out.push("\nUse the connected Triage MCP server tools (e.g. `incidents_get`, `incidents_timeline`, `incidents_list`) with incident_id `${inc.id}` whenever you need full attributes, timeline events, routing rules, or related incidents.\n")
+    if !group_members.is_empty() {
+        let gid = match inc.attributes.lookup(triage.core.GROUP_ID) {
+            .Some(rid) if !rid.trim().is_empty() => rid.trim().clone(),
+            _ => inc.id.clone(),
+        }
+        out.push("\nUse the connected Triage MCP server tools (e.g. `incidents_get`, `incidents_timeline`, `incidents_list` with `group_id` `${gid}`) with incident_id `${inc.id}` whenever you need full attributes, timeline events, routing rules, or related grouped incidents.\n")
+    } else {
+        out.push("\nUse the connected Triage MCP server tools (e.g. `incidents_get`, `incidents_timeline`, `incidents_list`) with incident_id `${inc.id}` whenever you need full attributes, timeline events, routing rules, or related incidents.\n")
+    }
     if !eff.prompt_instructions.trim().is_empty() {
         out.push("\n## Runbook / Operator Instructions\n")
         out.push("${eff.prompt_instructions.trim()}\n")
     }
     out
+}
+
+pub fn build_incident_session_instruction(
+    inc: triage.core.Incident,
+    timeline: [triage.core.IncidentEvent],
+    eff: triage.core.EffectiveAiConfig,
+    mcp_configured: bool,
+) -> str {
+    build_incident_session_instruction_with_group(inc, timeline, [], eff, mcp_configured)
 }
 
 // ---------------------------------------------------------------------------
@@ -3073,15 +3265,12 @@ pub fn aio_execute_prompt_job(job: AutoBriefJob) -> AiPromptExecution needs { ht
     out
 }
 
-/// Prepares at most one queued auto-brief job under the runtime lock (DB-only, no HTTP).
-pub fn aio_prepare_next_auto_brief(mut rt: Runtime, now_ms: i64) -> Option<AutoBriefJob> needs { std.sys.Fs } {
-    if rt.pending_auto_briefs.is_empty() {
-        return .None
-    }
-    let inc_id_opt: Option<str> = try { .Some(rt.pending_auto_briefs.remove(0u64)?) } catch { NotFound => .None }
-    let .Some(inc_id) = inc_id_opt else {
-        return .None
-    }
+priv fn aio_prepare_auto_brief_for_id(
+    mut rt: Runtime,
+    inc_id: str,
+    allow_replace_ready: bool,
+    now_ms: i64,
+) -> Option<AutoBriefJob> needs { std.sys.Fs } {
     let .Some(inc) = aio_try_load_incident(mut rt.store, inc_id) else {
         return .None
     }
@@ -3096,7 +3285,8 @@ pub fn aio_prepare_next_auto_brief(mut rt: Runtime, now_ms: i64) -> Option<AutoB
     if existing_brief is .Some(prev_brief) {
         let is_stale_running = prev_brief.status == .Running
             && ((now_ms - prev_brief.updated_at_ms) >= 600_000 || rt.ai_briefs_in_flight == 0u64)
-        if !is_stale_running {
+        let can_replace_ready = allow_replace_ready && prev_brief.status == .Ready
+        if !is_stale_running && !can_replace_ready {
             if prev_brief.status == .Running
                 && !rt.pending_auto_briefs.contains(inc.id.clone())
                 && rt.pending_auto_briefs.len() < 64u64
@@ -3105,11 +3295,14 @@ pub fn aio_prepare_next_auto_brief(mut rt: Runtime, now_ms: i64) -> Option<AutoB
             }
             return .None
         }
-        reuse_running = .Some(prev_brief)
+        if is_stale_running {
+            reuse_running = .Some(prev_brief)
+        }
     }
     let timeline = aio_list_timeline(mut rt.store, inc.id.clone())
+    let group_members = aio_load_group_context(mut rt.store, inc.clone())
     let task = "Produce a concise incident brief in Markdown with sections: Summary, Impact, Likely Cause, Evidence, and Recommended Next Steps. Ground every statement in the provided incident context. This is advisory only: do not modify infrastructure or trigger external actions."
-    let prompt_text = build_incident_context_prompt(inc.clone(), timeline.clone(), eff.clone(), task)
+    let prompt_text = build_incident_context_prompt_with_group(inc.clone(), timeline.clone(), group_members, eff.clone(), task)
     let cached_oauth_token: Option<triage.core.AiProfileOAuthToken> = if eff.profile.auth_mode == .OAuth2AuthCode
         || eff.profile.auth_mode == .OAuth2ClientCredentials
     {
@@ -3171,6 +3364,24 @@ pub fn aio_prepare_next_auto_brief(mut rt: Runtime, now_ms: i64) -> Option<AutoB
         origin_raft_term,
         origin_raft_epoch,
     })
+}
+
+/// Prepares at most one queued auto-brief job under the runtime lock (DB-only, no HTTP).
+pub fn aio_prepare_next_auto_brief(mut rt: Runtime, now_ms: i64) -> Option<AutoBriefJob> needs { std.sys.Fs } {
+    if rt.pending_auto_briefs.is_empty() {
+        return .None
+    }
+    let inc_id_opt: Option<str> = try { .Some(rt.pending_auto_briefs.remove(0u64)?) } catch { NotFound => .None }
+    let .Some(inc_id) = inc_id_opt else {
+        return .None
+    }
+    aio_prepare_auto_brief_for_id(mut rt, inc_id, false, now_ms)
+}
+
+/// Prepares a refreshed auto-brief job for an incident whose group membership changed,
+/// replacing a previous `.Ready` brief while skipping if one is currently `.Running`.
+pub fn aio_prepare_group_brief_refresh(mut rt: Runtime, inc_id: str, now_ms: i64) -> Option<AutoBriefJob> needs { std.sys.Fs } {
+    aio_prepare_auto_brief_for_id(mut rt, inc_id, true, now_ms)
 }
 
 priv fn aio_commit_auto_brief_inner(
@@ -3544,8 +3755,9 @@ priv fn aio_run_brief(
     now_ms: i64,
 ) -> (str, str) needs { std.sys.Fs, http.Client } fails { AiOrchestratorError } {
     let timeline = aio_list_timeline(mut rt.store, inc.id.clone())
+    let group_members = aio_load_group_context(mut rt.store, inc.clone())
     let task = "Produce a concise incident brief in Markdown with sections: Summary, Impact, Likely Cause, Evidence, and Recommended Next Steps. Ground every statement in the provided incident context. This is advisory only: do not modify infrastructure or trigger external actions."
-    let prompt_text = build_incident_context_prompt(inc.clone(), timeline, eff.clone(), task)
+    let prompt_text = build_incident_context_prompt_with_group(inc.clone(), timeline, group_members, eff.clone(), task)
     aio_invoke_opencode(mut rt, inc, eff, prompt_text, [], now_ms)?
 }
 
@@ -3930,7 +4142,8 @@ pub fn ai_send_incident_prompt(
 
     let prompt_text = if first_turn {
         let timeline = aio_list_timeline(mut rt.store, inc.id.clone())
-        build_incident_context_prompt(inc.clone(), timeline, eff.clone(), clean_prompt.clone())
+        let group_members = aio_load_group_context(mut rt.store, inc.clone())
+        build_incident_context_prompt_with_group(inc.clone(), timeline, group_members, eff.clone(), clean_prompt.clone())
     } else if inc.is_test {
         "[TEST INCIDENT / DRILL — DO NOT MODIFY REAL INFRASTRUCTURE OR TRIGGER EXTERNAL ACTIONS]\n\n${clean_prompt}"
     } else {
@@ -4732,7 +4945,8 @@ priv fn aio_run_postmortem(
         }
     }
     let task = "Produce a concise incident postmortem in Markdown with sections: Summary, Timeline, Root Cause, Response Metrics, Delivery Outcome, Corrective Actions, and Tuning Suggestions. Response metrics: MTTA=${mtta_ms} ms, MTTR=${mttr_ms} ms. Include false-alarm rule and routing tuning suggestions grounded in the incident data. This is advisory only: do not modify infrastructure or trigger external actions.\n\nDelivery attempts:\n${attempts_text}"
-    let prompt_text = build_incident_context_prompt(inc.clone(), timeline, eff.clone(), task)
+    let group_members = aio_load_group_context(mut rt.store, inc.clone())
+    let prompt_text = build_incident_context_prompt_with_group(inc.clone(), timeline, group_members, eff.clone(), task)
     aio_invoke_opencode(mut rt, inc, eff, prompt_text, [], now_ms)?
 }
 
@@ -5486,7 +5700,7 @@ pub enum AiWork {
     Stateless { job: AiStatelessJob },
     ProfileTest { auth: AiProfileAuthPrep },
     ProfileAgents { auth: AiProfileAuthPrep },
-    ProfileModels { auth: AiProfileAuthPrep },
+    ProfileModels { auth: AiProfileAuthPrep, decision: bool },
     ProfilePair { work: AiProfilePairWork },
     ProfileMcpSetup { work: AiProfileMcpSetupWork },
     ProfileOAuthStart { work: AiOAuthStartWork },
@@ -6239,8 +6453,9 @@ priv fn aio_prep_brief_refresh(
         return aio_imm(ai_err_to_op(.Message("no enabled AI profile available")), target_id)
     }
     let timeline = aio_list_timeline(mut rt.store, inc.id.clone())
+    let group_members = aio_load_group_context(mut rt.store, inc.clone())
     let task = "Produce a concise incident brief in Markdown with sections: Summary, Impact, Likely Cause, Evidence, and Recommended Next Steps. Ground every statement in the provided incident context. This is advisory only: do not modify infrastructure or trigger external actions."
-    let prompt_text = build_incident_context_prompt(inc.clone(), timeline.clone(), eff.clone(), task)
+    let prompt_text = build_incident_context_prompt_with_group(inc.clone(), timeline.clone(), group_members, eff.clone(), task)
     let (cached, tok_err) = aio_load_cached_token(mut rt.store, eff.profile.clone())
     if !tok_err.is_empty() {
         return aio_imm(ai_err_to_op(.Message(tok_err)), target_id)
@@ -6321,7 +6536,8 @@ priv fn aio_prep_postmortem(
         }
     }
     let task = "Produce a concise incident postmortem in Markdown with sections: Summary, Timeline, Root Cause, Response Metrics, Delivery Outcome, Corrective Actions, and Tuning Suggestions. Response metrics: MTTA=${mtta_ms} ms, MTTR=${mttr_ms} ms. Include false-alarm rule and routing tuning suggestions grounded in the incident data. This is advisory only: do not modify infrastructure or trigger external actions.\n\nDelivery attempts:\n${attempts_text}"
-    let prompt_text = build_incident_context_prompt(inc.clone(), timeline.clone(), eff.clone(), task)
+    let group_members = aio_load_group_context(mut rt.store, inc.clone())
+    let prompt_text = build_incident_context_prompt_with_group(inc.clone(), timeline.clone(), group_members, eff.clone(), task)
     let (cached, tok_err) = aio_load_cached_token(mut rt.store, eff.profile.clone())
     if !tok_err.is_empty() {
         return aio_imm(ai_err_to_op(.Message(tok_err)), target_id)
@@ -6434,9 +6650,18 @@ priv fn aio_prep_prompt(
         .Some(_) => true,
         .None => false,
     }
+    let first_turn_timeline = if first_turn {
+        aio_list_timeline(mut rt.store, inc.id.clone())
+    } else {
+        []
+    }
+    let first_turn_group = if first_turn {
+        aio_load_group_context(mut rt.store, inc.clone())
+    } else {
+        []
+    }
     let session_instruction = if first_turn {
-        let timeline = aio_list_timeline(mut rt.store, inc.id.clone())
-        build_incident_session_instruction(inc.clone(), timeline, adj_eff.clone(), mcp_configured)
+        build_incident_session_instruction_with_group(inc.clone(), first_turn_timeline.clone(), first_turn_group.clone(), adj_eff.clone(), mcp_configured)
     } else {
         ""
     }
@@ -6446,8 +6671,7 @@ priv fn aio_prep_prompt(
         clean_prompt.clone()
     }
     let prompt_text = if first_turn {
-        let timeline = aio_list_timeline(mut rt.store, inc.id.clone())
-        build_incident_context_prompt(inc.clone(), timeline, adj_eff.clone(), clean_prompt.clone())
+        build_incident_context_prompt_with_group(inc.clone(), first_turn_timeline, first_turn_group, adj_eff.clone(), clean_prompt.clone())
     } else {
         raw_user_prompt.clone()
     }
@@ -7052,8 +7276,11 @@ priv fn aio_prep_profile_models(
     params_json: str,
     now_ms: i64,
 ) -> AiPrepOutcome needs { std.sys.Fs } {
-    let input = try { std.json.decode<DeleteByIdInput>(params_json)? } catch {
+    let input = try { std.json.decode<AiProfileModelsInput>(params_json)? } catch {
         std.json.Bad { .. } => return aio_imm(err_result(400u16, "invalid_input", "Invalid JSON for ai_profiles_models_list"), ""),
+    }
+    if input.model_type != "chat" && input.model_type != "decision" {
+        return aio_imm(err_result(400u16, "invalid_input", "Expected chat or decision"), input.id)
     }
     let target_id = input.id.clone()
     let profile = try { aio_load_profile(mut rt.store, input.id.clone())? } catch {
@@ -7069,7 +7296,7 @@ priv fn aio_prep_profile_models(
         allowed_ai_hosts: rt.config.ai_allowed_hosts.clone(),
         now_ms,
     }
-    aio_work(AiWork.ProfileModels { auth }, target_id)
+    aio_work(AiWork.ProfileModels { auth, decision: input.model_type == "decision" }, target_id)
 }
 
 priv fn aio_prep_profile_pair(
@@ -7706,7 +7933,8 @@ pub fn ai_prepare_operation(
             outcome.raft_proposal = rt.take_ai_last_raft_proposal()
             return AiPreparedOp.Immediate { outcome }
         }
-    } else if aio_operation_uses_worker_slot(operation_id) && rt.ai_worker_in_flight >= 4u64 {
+    } else if aio_operation_uses_worker_slot(operation_id)
+        && rt.ai_worker_in_flight >= 4u64 {
         let overload = err_result(503u16, "ai_worker_busy", "AI worker capacity saturated; retry shortly")
         let fin = finish_operation(mut rt, ctx.clone(), overload, "", now_ms)
         let _ = rt.replicate_ai_op_outcome(ctx.clone(), fin.clone(), "", "", "", false, now_ms)
@@ -8168,7 +8396,7 @@ pub fn ai_execute_operation(work: AiWork) -> AiWorkExecution needs { http.Client
                 },
             }
         },
-        .ProfileModels { auth } => {
+        .ProfileModels { auth, decision } => {
             let auth_res = aio_resolve_profile_auth_pure(
                 auth.profile.clone(),
                 auth.cached_oauth_token.clone(),
@@ -8185,7 +8413,7 @@ pub fn ai_execute_operation(work: AiWork) -> AiWorkExecution needs { http.Client
                 }
             }
             let list_res: Result<Vec<OpenCodeModelInfo>, OpenCodeError> = try {
-                opencode_list_models(auth_res.cfg.clone())?
+                opencode_list_models(auth_res.cfg, decision)?
             }
             match list_res {
                 .Ok(models) => AiWorkExecution.ProfileModelsDispatch {
@@ -8891,7 +9119,7 @@ priv fn aio_work_replication_ids(work: AiWork) -> (str, str) {
         .Stateless { job } => (job.profile.id.clone(), ""),
         .ProfileTest { auth } => (auth.profile.id.clone(), ""),
         .ProfileAgents { auth } => (auth.profile.id.clone(), ""),
-        .ProfileModels { auth } => (auth.profile.id.clone(), ""),
+        .ProfileModels { auth, .. } => (auth.profile.id.clone(), ""),
         .ProfilePair { work: w } => (w.profile.id.clone(), ""),
         .ProfileMcpSetup { work: w } => (w.auth.profile.id.clone(), ""),
         .ProfileOAuthStart { work: w } => (w.profile.id.clone(), ""),
@@ -9070,7 +9298,7 @@ pub fn ai_commit_operation(
                 ok_json(200u16, AiProfileAgentsOutput { agents: exec.agents.clone() })
             }
         },
-        (AiWork.ProfileModels { auth }, AiWorkExecution.ProfileModelsDispatch { exec }) => {
+        (AiWork.ProfileModels { auth, .. }, AiWorkExecution.ProfileModelsDispatch { exec }) => {
             let perr = aio_commit_auth_resolution(
                 mut rt,
                 auth.profile.clone(),
@@ -9679,7 +9907,7 @@ pub fn ai_work_oauth_refresh_target(
         .Stateless { job } => .Some((job.profile.clone(), job.cached_oauth_token.clone())),
         .ProfileTest { auth } => .Some((auth.profile.clone(), auth.cached_oauth_token.clone())),
         .ProfileAgents { auth } => .Some((auth.profile.clone(), auth.cached_oauth_token.clone())),
-        .ProfileModels { auth } => .Some((auth.profile.clone(), auth.cached_oauth_token.clone())),
+        .ProfileModels { auth, .. } => .Some((auth.profile.clone(), auth.cached_oauth_token.clone())),
         .ProfileMcpSetup { work: w } => .Some((w.auth.profile.clone(), w.auth.cached_oauth_token.clone())),
         .ApprovalsList { ctx } => .Some((ctx.auth.profile.clone(), ctx.auth.cached_oauth_token.clone())),
         .SessionGet { work: w } => .Some((w.sync_ctx.auth.profile.clone(), w.sync_ctx.auth.cached_oauth_token.clone())),
@@ -9733,7 +9961,8 @@ pub fn ai_work_with_oauth_token(work: AiWork, next_token: Option<triage.core.AiP
         .ProfileAgents { auth } => .ProfileAgents {
             auth: AiProfileAuthPrep { cached_oauth_token: tok, ..auth },
         },
-        .ProfileModels { auth } => .ProfileModels {
+        .ProfileModels { auth, decision } => .ProfileModels {
+            decision,
             auth: AiProfileAuthPrep { cached_oauth_token: tok, ..auth },
         },
         .ProfileMcpSetup { work: w } => .ProfileMcpSetup {

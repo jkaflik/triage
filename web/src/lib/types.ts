@@ -48,6 +48,15 @@ export interface Incident {
   closed_by?: Maybe<string>;
 }
 
+/** What runs in production now, from `intelligence_status`. */
+export interface IntelligenceStatus {
+  grouping: { enabled: boolean; warning_hold_ms: number; high_hold_ms: number; window_ms: number };
+  /** Without fresh placements nothing is grouped and every alert pages on its own. */
+  topology: { fresh: boolean; placements: number; received_at_ms?: Maybe<number> };
+  /** The model asked for advice in the background. Its answers never change paging. */
+  advisor: { enabled: boolean; model: string; profile_id: string; profile_name: string };
+}
+
 export interface IncidentEvent {
   id: string;
   incident_id: string;

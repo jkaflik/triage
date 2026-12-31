@@ -5,11 +5,12 @@ import { useState, type FormEvent, type ReactNode } from "react";
 import { Link } from "wouter";
 import { ACTOR_TOKEN, ActorMention, interpolateActor } from "@/components/actor";
 import { Countdown, EscalationLadder, escalationState, useStepSummary } from "@/components/escalation";
-import { ActivityIndicator, SeverityLabel, StatusBadge, TestBadge, TimeAgo } from "@/components/incident-badges";
+import { ActivityIndicator, IncidentStatusBadge, SeverityLabel, TestBadge, TimeAgo } from "@/components/incident-badges";
 import { IncidentAiBrief } from "@/components/incident-ai-brief";
 import { IncidentAiCopilot } from "@/components/incident-ai-copilot";
 import { IncidentCameraMedia } from "@/components/incident-camera-media";
 import { IncidentClickHouseCard } from "@/components/incident-clickhouse-card";
+import { GroupMembership, RelatedAlerts } from "@/components/incident-group";
 import { IncidentPromqlCard } from "@/components/incident-promql-card";
 import { CommandButton, CopyButton, EmptyState, Facts, Loaded, Page, Panel, Picker } from "@/components/kit";
 import { Timeline } from "@/components/timeline";
@@ -21,11 +22,13 @@ import { Textarea } from "@/components/ui/textarea";
 import { hasCameraSurface, isCameraEvidenceRef } from "@/lib/camera";
 import { isClosed, planCancels } from "@/lib/domain";
 import { actorLabel, duration, formatNumber, fullTime, listOf, sourceLabel } from "@/lib/format";
+import { groupInfo } from "@/lib/groups";
 import { useI18n } from "@/lib/i18n";
 import { partitionIncidentAttributes } from "@/lib/incident-attributes";
 import { hasPromqlTrigger } from "@/lib/promql";
 import { refreshIncident, storeIncident, useCommand, useDirectory, useIncident, useOperations, useRules, useTimeline, useTroubleshootUrl } from "@/lib/queries";
 import { useCan, useIsAdmin } from "@/lib/session";
+import { drillPath } from "@/lib/simulator";
 import type { FalseAlarmResult, Incident, IncidentDetail } from "@/lib/types";
 import { useAck } from "./incidents";
 
@@ -289,9 +292,15 @@ function ResponsePanel({ detail }: { detail: IncidentDetail }) {
 
   let title: ReactNode;
   let text: ReactNode;
-  if (incident.status === "New") {
+  const group = groupInfo(incident);
+  if (incident.status === "New" && group.isSilent) {
+    title = t("group.silentTitle");
+    text = t("group.silentText");
+  } else if (incident.status === "New") {
     title = t("incident.nobodyAcked");
-    if (state?.next && state.dueMs !== null) {
+    if (state?.recovered) {
+      text = t("incident.recovered");
+    } else if (state?.next && state.dueMs !== null) {
       const { channel, names } = summarize(state.next);
       const grace = state.run.status === "PendingGrace";
       text = (
@@ -361,7 +370,7 @@ function ResponsePanel({ detail }: { detail: IncidentDetail }) {
       </>
     );
   }
-  const urgent = incident.status === "New" && !incident.is_test;
+  const urgent = incident.status === "New" && !incident.is_test && !group.isSilent;
   return (
     <div
       className={cn(
@@ -492,14 +501,18 @@ function IncidentView({ detail }: { detail: IncidentDetail }) {
   const { highlights, primary, technical } = partitionIncidentAttributes(incident.attributes);
   const showCamera = hasCameraSurface(incident);
   const otherEvidence = incident.evidence_refs.filter((ref) => !isCameraEvidenceRef(ref));
+  const isRelatedMember = Boolean(groupInfo(incident).rootId);
 
   return (
     <>
       <header className="flex flex-col gap-3">
+        {isRelatedMember && (
+          <p className="text-xs font-medium tracking-wide text-muted-foreground uppercase">{t("group.relatedIncident")}</p>
+        )}
         <h1 className="max-w-[28ch] text-[2rem]/9 font-semibold tracking-[-0.026em]">{incident.title}</h1>
         {incident.summary && <p className="max-w-[65ch] text-lg/7 text-muted-foreground">{incident.summary}</p>}
         <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
-          <StatusBadge status={incident.status} />
+          <IncidentStatusBadge incident={incident} />
           <SeverityLabel severity={incident.severity} />
           {!isClosed(incident.status) && <ActivityIndicator incident={incident} />}
           {incident.is_test && <TestBadge />}
@@ -526,9 +539,11 @@ function IncidentView({ detail }: { detail: IncidentDetail }) {
         )}
       </header>
       <ResponsePanel detail={detail} />
+      <GroupMembership incident={incident} />
       <IncidentAiBrief incident={incident} />
       <div className="grid items-start gap-x-10 gap-y-8 lg:grid-cols-[minmax(0,1fr)_21rem]">
         <div className="flex min-w-0 flex-col gap-8">
+          <RelatedAlerts incident={incident} />
           {showCamera && <IncidentCameraMedia incident={incident} />}
           {hasPromqlTrigger(incident) && <IncidentPromqlCard incident={incident} />}
           {incident.source_type === "clickhouse" && <IncidentClickHouseCard incident={incident} />}
@@ -618,7 +633,7 @@ function IncidentView({ detail }: { detail: IncidentDetail }) {
           </SideSection>
           {admin && incident.is_test && (
             <Button variant="outline" asChild>
-              <Link href={`/simulator/${incident.id}`}>
+              <Link href={drillPath(incident.id)}>
                 <PlayIcon data-icon="inline-start" />
                 {t("incident.openInSimulator")}
               </Link>

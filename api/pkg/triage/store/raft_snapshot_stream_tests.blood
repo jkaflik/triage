@@ -549,3 +549,116 @@ test "snapshot_stream preserves exact single and composite key order across page
         assert load_idempotency_for_snapshot(mut dst.db)? == idempotency
     }
 }
+
+priv fn snapshot_stream_event_ids(path: str) -> Vec<str> needs { std.sys.Fs } fails { Error, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let ids: Vec<str> = []
+    let text = std.sys.Fs.read_text(path)?
+    for line in text.lines() {
+        let bytes = std.bytes.of_str(line)
+        let input = std.json.Cursor.new(bytes.view_of())
+        let (table, row) = decode_snapshot_record(mut input)?
+        if table == "incident_events" {
+            let event = row.decode<triage.core.IncidentEvent>()?
+            ids.push(event.id.clone())
+        }
+    }
+    ids
+}
+
+test "snapshot_stream keeps the commit order of equal-timestamp events across pages and installs" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-snapshot-events-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let src = Store.open(dir.join("source.db")?)?
+        defer { Store.close(move src) }
+        let peer = Store.open(dir.join("peer.db")?)?
+        defer { Store.close(move peer) }
+        let dst = Store.open(dir.join("destination.db")?)?
+        defer { Store.close(move dst) }
+
+        // IDs run against the commit order, and the rows fill more than two pages.
+        let committed: Vec<triage.core.IncidentEvent> = []
+        let ids: Vec<str> = []
+        for i in 0u64..600u64 {
+            let id = "event-${999u64 - i}"
+            ids.push(id.clone())
+            committed.push(triage.core.IncidentEvent {
+                id, incident_id: "incident", event_type: "signal_trigger", actor: "test",
+                message: "Event $i", payload_json: "{}", created_at_ms: 1_000,
+            })
+        }
+        seed_snapshot_stream_incident(mut src)?
+        assert src.apply_raft_entry(2u64, TxnPlan { incident_events: committed.clone() })?
+
+        // This peer has other local sequence numbers after replacing earlier history.
+        seed_snapshot_stream_incident(mut peer)?
+        assert peer.apply_raft_entry(2u64, TxnPlan { incident_events: [committed[5].clone(), committed[1].clone()] })?
+        exec_sql(mut peer.db, "DELETE FROM incident_events")?
+        assert peer.apply_raft_entry(3u64, TxnPlan { incident_events: committed.clone() })?
+
+        let path = dir.join("source.ndjson")?
+        let snap = src.export_snapshot_ndjson_file(path, 10u64, 2u64, 20)?
+        assert snapshot_stream_event_ids(path)? == ids
+        let peer_snap = peer.export_snapshot_ndjson_file(dir.join("peer.ndjson")?, 10u64, 2u64, 30)?
+        assert peer_snap.state_hash == snap.state_hash && peer_snap.total_bytes == snap.total_bytes
+
+        // Retention does not touch the incident history or its order.
+        let _ = src.prune_replicated_state(RetentionPolicy {}, 10_000_000_000)?
+        let pruned = src.export_snapshot_ndjson_file(path, 10u64, 2u64, 40)?
+        assert pruned.state_hash == snap.state_hash
+
+        // The destination already has some of these events in another order.
+        seed_snapshot_stream_incident(mut dst)?
+        assert dst.apply_raft_entry(2u64, TxnPlan { incident_events: [committed[599].clone(), committed[0].clone()] })?
+        dst.install_snapshot_ndjson_file_checked(path, snap.idx, snap.term, snap.state_hash, false, 50)?
+        assert load_events_for_snapshot(mut dst.db)? == committed
+        let (replayed, truncated) = dst.replay_events(0, 2_000, 1_000u64)?
+        assert !truncated && replayed == committed
+        let again = dst.export_snapshot_ndjson_file(dir.join("again.ndjson")?, 10u64, 2u64, 60)?
+        assert again.state_hash == snap.state_hash
+        assert dst.export_logical_snapshot(10u64, 2u64, 70)?.data_json == src.export_logical_snapshot(10u64, 2u64, 70)?.data_json
+    }
+}
+
+test "snapshot_stream exports events without a journal row last and installs v12 ID order" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-snapshot-events-v12-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let src = Store.open(dir.join("source.db")?)?
+        defer { Store.close(move src) }
+        let dst = Store.open(dir.join("destination.db")?)?
+        defer { Store.close(move dst) }
+        seed_snapshot_stream_incident(mut src)?
+        let events: Vec<triage.core.IncidentEvent> = []
+        for id in ["d", "c", "b", "a"] {
+            events.push(triage.core.IncidentEvent {
+                id: id.clone(), incident_id: "incident", event_type: "signal_trigger", actor: "test",
+                message: "Example", payload_json: "{}", created_at_ms: 1_000,
+            })
+        }
+        assert src.apply_raft_entry(2u64, TxnPlan { incident_events: events.clone() })?
+        exec_sql(mut src.db, "DELETE FROM incident_event_journal WHERE event_id IN ('d', 'c')")?
+        let path = dir.join("source.ndjson")?
+        let _ = src.export_snapshot_ndjson_file(path, 10u64, 2u64, 20)?
+        assert snapshot_stream_event_ids(path)? == ["b", "a", "c", "d"]
+
+        // A v12 leader writes the same records, ordered by event ID.
+        let old = "{\"t\":\"__meta\",\"v\":{\"format\":\"ndjson_v1\",\"idx\":10,\"term\":2}}\n"
+        let .Some(incident) = src.get_incident("incident")? else {
+            assert false
+            return
+        }
+        old.push("{\"t\":\"incidents\",\"v\":${std.json.encode(incident)}}\n")
+        for i in 0u64..4u64 {
+            old.push("{\"t\":\"incident_events\",\"v\":${std.json.encode(events[3u64 - i])}}\n")
+        }
+        let old_path = dir.join("v12.ndjson")?
+        std.sys.write_text(old_path, old)?
+        dst.install_snapshot_ndjson_file_checked(old_path, 10u64, 2u64, fnv1a_hex(old), false, 30)?
+        let new_path = dir.join("destination.ndjson")?
+        let _ = dst.export_snapshot_ndjson_file(new_path, 10u64, 2u64, 40)?
+        assert snapshot_stream_event_ids(new_path)? == ["a", "b", "c", "d"]
+        let (replayed, _) = dst.replay_events(0, 2_000, 10u64)?
+        assert replayed.len() == 4u64
+    }
+}

@@ -242,6 +242,18 @@ const OPERATIONS_EN = {
     label: "Fast-forward drills",
     description: "Advance and run due escalations strictly for simulator test incidents (is_test=true).",
   },
+  intelligence_replay: {
+    label: "Replay intelligent triage",
+    description: "Simulate alert grouping and paging over history or a synthetic scenario. Read-only: nothing is sent or changed.",
+  },
+  incidents_ungroup: {
+    label: "Separate alert from group",
+    description: "Make a grouped alert its own incident. It pages separately from now on.",
+  },
+  intelligence_status: {
+    label: "Show live grouping status",
+    description: "Show whether alerts are grouped, how fresh placement data is, and which decision model is active.",
+  },
 } as const satisfies Record<string, OperationCopy>;
 
 export type KnownOperationId = keyof typeof OPERATIONS_EN;
@@ -482,6 +494,18 @@ const OPERATIONS_PL: Record<KnownOperationId, OperationCopy> = {
   test_incidents_tick: {
     label: "Przewinięcie czasu ćwiczeń",
     description: "Przesuwa czas i wykonuje zaplanowane kroki wyłącznie dla incydentów testowych (is_test=true).",
+  },
+  intelligence_replay: {
+    label: "Odtworzenie inteligentnego triage'u",
+    description: "Symuluje grupowanie alertów i powiadomienia na danych historycznych lub syntetycznych. Tylko odczyt: niczego nie wysyła ani nie zmienia.",
+  },
+  incidents_ungroup: {
+    label: "Wydziel alert z grupy",
+    description: "Zmienia alert z grupy w osobny incydent, który od teraz powiadamia osobno.",
+  },
+  intelligence_status: {
+    label: "Stan grupowania alertów",
+    description: "Pokazuje, czy alerty są grupowane, czy dane o rozmieszczeniu są aktualne i jaki model decyzyjny działa.",
   },
 };
 

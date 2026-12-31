@@ -1,0 +1,223 @@
+namespace triage.core
+
+// Live grouping: one incident speaks for the alerts that a single failure causes.
+//
+// Every alert keeps its own incident, so its state, timeline and recovery stay exact. A
+// member of a group is silent while its root covers it: it has no escalation of its own.
+// The state lives in reserved attributes. It replicates with the incident, needs no schema
+// change, and a replica on an older version keeps it intact.
+//
+// Everything here is pure. The adapter (triage.kube_prometheus today) supplies the evidence.
+// Weak evidence never silences anything.
+
+/// Sources cannot set these: strip_group_attributes runs on every incoming signal.
+pub const GROUP_PREFIX: str = "triage.group_"
+/// Root incident of a member.
+pub const GROUP_ID: str = "triage.group_id"
+/// Set while the root pages on behalf of this member.
+pub const GROUP_SILENT: str = "triage.group_silent"
+/// Set by a person who split this alert. It never joins a group again.
+pub const GROUP_SPLIT: str = "triage.group_split"
+pub const GROUP_ROLE: str = "triage.group_role"
+pub const GROUP_SCOPE: str = "triage.group_scope"
+pub const GROUP_NODE: str = "triage.group_node"
+/// Receipt time of a root, which is later than the start time reported by its source.
+pub const GROUP_OPENED: str = "triage.group_opened_at"
+/// Silent members of a root: all of them, and those still firing.
+pub const GROUP_TOTAL: str = "triage.group_total"
+pub const GROUP_ACTIVE: str = "triage.group_active"
+/// When the last cause cleared while silent members kept firing.
+pub const GROUP_CLEARED: str = "triage.group_cleared_at"
+
+/// How long a verified symptom waits for its cause, and how long symptoms may outlive it.
+@derive(Copy, Eq, Show, std.Json)
+pub struct GroupingPolicy {
+    pub enabled: bool = true,
+    pub warning_ms: i64 = 30_000,
+    pub high_ms: i64 = 10_000,
+    pub window_ms: i64 = 1_800_000,
+    pub persistence_ms: i64 = 120_000,
+}
+
+pub fn strip_group_attributes(sig: Signal) -> Signal {
+    let clean = sig.attributes.clone()
+    let keys = sig.attributes.keys_view()
+    for i in 0..keys.len() {
+        if keys[i].starts_with(GROUP_PREFIX) { let _ = clean.remove(keys[i]) }
+    }
+    Signal { attributes: clean, ..sig.clone() }
+}
+
+priv fn group_attr(inc: Incident, key: str) -> str { inc.attributes.lookup(key) ?? "" }
+
+priv fn with_attr(inc: Incident, key: str, value: str) -> Incident {
+    let attrs = inc.attributes.clone()
+    if value.is_empty() { let _ = attrs.remove(key) } else { attrs.insert(key.clone(), value.clone()) }
+    Incident { attributes: attrs, ..inc.clone() }
+}
+
+priv fn group_number(inc: Incident, key: str) -> i64 {
+    let raw = group_attr(inc, key)
+    parse_ascii_digits(raw, 0, raw.len()) ?? 0
+}
+
+pub fn group_id(inc: Incident) -> str { group_attr(inc, GROUP_ID) }
+pub fn is_silent_member(inc: Incident) -> bool { group_attr(inc, GROUP_SILENT) == "1" }
+pub fn group_active(inc: Incident) -> i64 { group_number(inc, GROUP_ACTIVE) }
+pub fn is_group_cause(inc: Incident) -> bool { group_attr(inc, GROUP_ROLE) == "cause" }
+
+/// The cause is gone, but alerts it covers still fire.
+pub fn group_outlived_cause(inc: Incident) -> bool {
+    !group_attr(inc, GROUP_CLEARED).is_empty() && group_active(inc) > 0
+}
+
+/// Records verified evidence. An alert without it can never join or start a group.
+pub fn with_evidence(inc: Incident, fact: Observation, now_ms: i64) -> Incident {
+    let role = if fact.role == .Cause { "cause" } else if verified_effect(fact) { "effect" } else { "" }
+    if role.is_empty() || fact.node.trim().is_empty() || fact.scope.trim().is_empty()
+        || fact.source_id.trim().is_empty() || inc.is_test || inc.dry_run {
+        return inc.clone()
+    }
+    let marked = with_attr(inc, GROUP_ROLE, role)
+    marked = with_attr(marked, GROUP_SCOPE, fact.scope)
+    marked = with_attr(marked, GROUP_NODE, fact.node)
+    if role == "cause" { with_attr(marked, GROUP_OPENED, "${now_ms}") } else { marked }
+}
+
+/// Two alerts share a dependency only if the source, scope and node are all known and equal.
+pub fn same_dependency(a: Incident, b: Incident) -> bool {
+    let node = group_attr(a, GROUP_NODE)
+    !node.is_empty() && node == group_attr(b, GROUP_NODE) && a.source_type == b.source_type
+        && a.source_id == b.source_id && group_attr(a, GROUP_SCOPE) == group_attr(b, GROUP_SCOPE)
+        && a.is_test == b.is_test && a.dry_run == b.dry_run
+}
+
+priv fn is_firing(inc: Incident) -> bool { !inc.status.is_terminal() && inc.activity_state == .Live }
+
+/// The oldest open incident whose cause is still active and matches this alert.
+pub fn find_group_root(open: [Incident], inc: Incident, now_ms: i64, policy: GroupingPolicy) -> Option<Incident> {
+    if !policy.enabled || !group_attr(inc, GROUP_SPLIT).is_empty() { return .None }
+    let best: Option<Incident> = .None
+    for root in open {
+        if root.id == inc.id || root.status.is_terminal() || !group_id(root).is_empty() || !is_group_cause(root)
+            || !same_dependency(root, inc) {
+            continue
+        }
+        let opened = group_number(root, GROUP_OPENED)
+        if now_ms < opened || now_ms - opened > policy.window_ms { continue }
+        let active = is_firing(root)
+        for member in open {
+            if group_id(member) == root.id && is_group_cause(member) && is_firing(member) { active = true }
+        }
+        if !active { continue }
+        if best is .Some(b) && group_number(b, GROUP_OPENED) <= opened { continue }
+        best = .Some(root.clone())
+    }
+    best
+}
+
+/// Everyone a path can notify, on any step.
+pub fn path_contacts(path: EscalationPath, groups: [ContactGroup]) -> Vec<str> {
+    let out: Vec<str> = []
+    for step in path.steps {
+        for id in resolve_step_targets(step, groups) {
+            if !out.contains(id) { out.push(id.clone()) }
+        }
+    }
+    out
+}
+
+/// Whether the root already tells the right people everything they need to act on.
+/// A Critical, a higher severity or another responder always pages on its own.
+pub fn root_covers(
+    root: Incident, root_run: Option<EscalationRun>, root_path: Option<EscalationPath>,
+    member: Incident, member_path: Option<EscalationPath>, groups: [ContactGroup],
+) -> bool {
+    if root.status.is_terminal() || member.severity == .Critical || member.severity.rank() > root.severity.rank() {
+        return false
+    }
+    // Nobody is notified about this alert, so grouping it silences nothing.
+    let .Some(theirs) = member_path else { return true }
+    let .Some(ours) = root_path else { return false }
+    let .Some(run) = root_run else { return false }
+    if root.status == .New && run.status == .Cancelled { return false }
+    let reached = path_contacts(ours, groups)
+    for id in path_contacts(theirs, groups) {
+        if !reached.contains(id) { return false }
+    }
+    true
+}
+
+pub fn join_group(inc: Incident, root_id: str, silent: bool) -> Incident {
+    with_attr(with_attr(inc, GROUP_ID, root_id), GROUP_SILENT, if silent { "1" } else { "" })
+}
+
+/// The member stays linked to its root, but pages by itself from now on.
+pub fn unsilence(inc: Incident) -> Incident { with_attr(inc, GROUP_SILENT, "") }
+
+pub fn split_from_group(inc: Incident) -> Incident {
+    with_attr(with_attr(unsilence(inc), GROUP_ID, ""), GROUP_SPLIT, "1")
+}
+
+/// How long to hold the first page of a verified symptom, so that a cause arriving with it
+/// can speak for both. Everything else pages exactly as before.
+pub fn first_page_hold_ms(inc: Incident, policy: GroupingPolicy) -> i64 {
+    if !policy.enabled || group_attr(inc, GROUP_ROLE) != "effect" || !group_id(inc).is_empty()
+        || !group_attr(inc, GROUP_SPLIT).is_empty() {
+        return 0
+    }
+    match inc.severity {
+        .Critical => 0,
+        .High => policy.high_ms,
+        _ => policy.warning_ms,
+    }
+}
+
+/// Moves only the start of a run, so its steps keep their relative delays.
+pub fn hold_first_page(run: EscalationRun, hold_ms: i64) -> EscalationRun {
+    let .Some(due) = run.next_step_due_at_ms else { return run.clone() }
+    EscalationRun { started_at_ms: run.started_at_ms + hold_ms, next_step_due_at_ms: .Some(due + hold_ms), ..run.clone() }
+}
+
+/// What the root needs after any change in its group.
+@derive(Eq, Show)
+pub enum GroupStep {
+    Keep,
+    /// The last cause cleared, but silent members still fire. Check again after a while.
+    Outlived,
+    /// Cause and members are all gone. The root can close under its own rules.
+    Finished,
+}
+
+/// Recounts from the members, never from the previous count, so it cannot drift.
+pub fn refresh_group(root: Incident, members: [Incident], now_ms: i64) -> (Incident, GroupStep) {
+    let total = 0u64
+    let active = 0u64
+    let has_cause = is_firing(root)
+    for member in members {
+        if is_silent_member(member) {
+            total += 1
+            if is_firing(member) { active += 1 }
+        }
+        if is_group_cause(member) && is_firing(member) { has_cause = true }
+    }
+    let next = with_attr(with_attr(root, GROUP_TOTAL, "${total}"), GROUP_ACTIVE, "${active}")
+    if has_cause { return (with_attr(next, GROUP_CLEARED, ""), .Keep) }
+    if active == 0 { return (with_attr(next, GROUP_CLEARED, ""), .Finished) }
+    if group_attr(root, GROUP_CLEARED).is_empty() {
+        return (with_attr(next, GROUP_CLEARED, "${now_ms}"), .Outlived)
+    }
+    (next, .Keep)
+}
+
+/// Sources that report recovery reliably. There, a cleared alert means the problem is gone.
+/// For a camera it only means that the person left the frame, so an alarm must keep ringing.
+pub fn reports_recovery(source_type: str, attributes: Map<str, str>) -> bool {
+    source_type == "alertmanager" || source_type == "clickhouse" || attributes.contains("monitor_id")
+}
+
+/// The problem is gone, along with everything this incident speaks for. It still waits for an
+/// acknowledgment, but nobody has to be woken up for it.
+pub fn has_recovered(inc: Incident) -> bool {
+    inc.activity_state == .Quiet && reports_recovery(inc.source_type, inc.attributes) && group_active(inc) == 0
+}

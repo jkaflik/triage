@@ -1,0 +1,975 @@
+namespace triage.kube_prometheus
+
+// Pure Kubernetes topology placement inference from Prometheus instant queries
+// (`/api/v1/query`). All rules match `tools/intelligence/topology/kubernetes/`
+// with the fix that `Pending`/`Unknown` pods lacking a `kube_pod_status_ready`
+// series are treated as not ready (`false`), while `Pending`/`Unknown` pods
+// reporting `ready=true` are treated as conflicted (`.None`).
+
+const MAX_PLACEMENTS: u64 = 4096u64
+const LOOKBACK_MS: i64 = 120_000
+
+@derive(Eq, Show)
+pub struct TopologySliceResult {
+    pub placements: Vec<Placement> = [],
+    pub conflicted_pods: u64 = 0u64,
+    pub conflicted_controllers: u64 = 0u64,
+}
+
+/// The 14 Prometheus instant queries required to populate a cluster slice.
+pub fn topology_metric_queries() -> Vec<(str, str)> {
+    [
+        ("kube_pod_info", "kube_pod_info"),
+        ("kube_pod_owner", "kube_pod_owner"),
+        ("kube_replicaset_owner", "kube_replicaset_owner"),
+        ("kube_pod_status_phase", "kube_pod_status_phase"),
+        ("kube_pod_status_ready", "kube_pod_status_ready{condition=\"true\"}"),
+        ("kube_deployment_spec_replicas", "kube_deployment_spec_replicas"),
+        ("kube_deployment_status_replicas_available", "kube_deployment_status_replicas_available"),
+        ("kube_daemonset_status_desired_number_scheduled", "kube_daemonset_status_desired_number_scheduled"),
+        ("kube_daemonset_status_number_available", "kube_daemonset_status_number_available"),
+        ("kube_daemonset_status_number_ready", "kube_daemonset_status_number_ready"),
+        ("kube_statefulset_replicas", "kube_statefulset_replicas"),
+        ("kube_statefulset_status_replicas_ready", "kube_statefulset_status_replicas_ready"),
+        ("kube_statefulset_status_replicas_available", "kube_statefulset_status_replicas_available"),
+        ("up", "up"),
+    ]
+}
+
+@derive(Eq, Hash, Show)
+priv struct NsNameKey {
+    r#namespace: str,
+    name: str,
+}
+
+@derive(Eq, Hash, Show)
+priv struct OwnerRef {
+    kind: str,
+    name: str,
+}
+
+@derive(Eq, Hash, Show)
+priv struct CtrlKey {
+    kind: str,
+    r#namespace: str,
+    name: str,
+}
+
+priv struct PodObs {
+    nodes: Set<str>,
+    uids: Set<str>,
+    unscheduled_seen: bool,
+    node_conflicted: bool,
+    phases: Set<str>,
+    phase_conflicted: bool,
+    ready_values: Set<bool>,
+    ready_conflicted: bool,
+    owners: Set<OwnerRef>,
+    owner_conflicted: bool,
+}
+
+priv fn new_pod_obs() -> PodObs {
+    PodObs {
+        nodes: Set.new(),
+        uids: Set.new(),
+        unscheduled_seen: false,
+        node_conflicted: false,
+        phases: Set.new(),
+        phase_conflicted: false,
+        ready_values: Set.new(),
+        ready_conflicted: false,
+        owners: Set.new(),
+        owner_conflicted: false,
+    }
+}
+
+priv fn single_str(s: Set<str>) -> Option<str> {
+    if s.len() != 1u64 { return .None }
+    .Some(s.items_view()[0u64].clone())
+}
+
+priv fn single_i64(s: Set<i64>) -> Option<i64> {
+    if s.len() != 1u64 { return .None }
+    .Some(s.items_view()[0u64])
+}
+
+priv fn PodObs.unambiguous_node(p: PodObs) -> Option<str> {
+    if p.node_conflicted || p.unscheduled_seen { return .None }
+    if p.uids.len() > 1u64 { return .None }
+    single_str(p.nodes)
+}
+
+priv fn PodObs.unambiguous_phase(p: PodObs) -> Option<str> {
+    if p.phase_conflicted { return .None }
+    single_str(p.phases)
+}
+
+priv fn PodObs.unambiguous_ready(p: PodObs) -> Option<bool> {
+    if p.ready_conflicted || p.ready_values.len() > 1u64 { return .None }
+    let phase = p.unambiguous_phase()
+    let not_running_phase = phase == .Some("Pending") || phase == .Some("Unknown")
+    if p.ready_values.len() == 1u64 {
+        let r = p.ready_values.items_view()[0u64]
+        if r && not_running_phase { return .None }
+        return .Some(r)
+    }
+    if not_running_phase {
+        return .Some(false)
+    }
+    .None
+}
+
+priv fn PodObs.unambiguous_owner(p: PodObs) -> Option<OwnerRef> {
+    if p.owner_conflicted || p.owners.len() != 1u64 { return .None }
+    let o = p.owners.items_view()[0u64]
+    .Some(OwnerRef { kind: o.kind.clone(), name: o.name.clone() })
+}
+
+priv struct ReplicaSetOwnerObs {
+    deployments: Set<str>,
+    other_owners: Set<OwnerRef>,
+    conflicted: bool,
+}
+
+priv fn new_rs_owner_obs() -> ReplicaSetOwnerObs {
+    ReplicaSetOwnerObs {
+        deployments: Set.new(),
+        other_owners: Set.new(),
+        conflicted: false,
+    }
+}
+
+priv fn ReplicaSetOwnerObs.unambiguous_deployment(r: ReplicaSetOwnerObs) -> Option<str> {
+    if r.conflicted || r.other_owners.len() > 0u64 { return .None }
+    single_str(r.deployments)
+}
+
+priv struct ControllerObs {
+    kind: str,
+    desired_values: Set<i64>,
+    available_values: Set<i64>,
+    ready_values: Set<i64>,
+    conflicted: bool,
+}
+
+priv fn new_controller_obs(kind: str) -> ControllerObs {
+    ControllerObs {
+        kind: kind.clone(),
+        desired_values: Set.new(),
+        available_values: Set.new(),
+        ready_values: Set.new(),
+        conflicted: false,
+    }
+}
+
+priv fn ControllerObs.unambiguous_desired(c: ControllerObs) -> Option<i64> {
+    if c.conflicted { return .None }
+    single_i64(c.desired_values)
+}
+
+priv fn ControllerObs.unambiguous_healthy(c: ControllerObs) -> Option<i64> {
+    if c.conflicted { return .None }
+    if c.kind == "deployment" {
+        return single_i64(c.available_values)
+    }
+    if c.kind == "statefulset" {
+        let .Some(ready_val) = single_i64(c.ready_values) else { return .None }
+        if c.available_values.len() > 0u64 {
+            let .Some(avail) = single_i64(c.available_values) else { return .None }
+            if avail != ready_val { return .None }
+        }
+        return .Some(ready_val)
+    }
+    if c.kind == "daemonset" {
+        if c.available_values.len() > 0u64 {
+            let .Some(avail) = single_i64(c.available_values) else { return .None }
+            if c.ready_values.len() > 0u64 {
+                let .Some(ready_val) = single_i64(c.ready_values) else { return .None }
+                if ready_val != avail { return .None }
+            }
+            return .Some(avail)
+        }
+        return single_i64(c.ready_values)
+    }
+    .None
+}
+
+priv struct TargetObs {
+    node: str,
+    pod: str,
+    up: bool,
+}
+
+priv struct ClusterSlice {
+    pods: Map<NsNameKey, PodObs>,
+    rs_owners: Map<NsNameKey, ReplicaSetOwnerObs>,
+    controllers: Map<CtrlKey, ControllerObs>,
+    targets: Map<NsNameKey, Vec<TargetObs>>,
+}
+
+priv fn new_cluster_slice() -> ClusterSlice {
+    ClusterSlice {
+        pods: Map.new(),
+        rs_owners: Map.new(),
+        controllers: Map.new(),
+        targets: Map.new(),
+    }
+}
+
+priv fn clone_ns_key(k: NsNameKey) -> NsNameKey {
+    NsNameKey { r#namespace: k.r#namespace.clone(), name: k.name.clone() }
+}
+
+priv fn clone_ctrl_key(k: CtrlKey) -> CtrlKey {
+    CtrlKey { kind: k.kind.clone(), r#namespace: k.r#namespace.clone(), name: k.name.clone() }
+}
+
+priv fn ClusterSlice.ensure_pod(mut s: ClusterSlice, r#namespace: str, name: str, uid: str) -> NsNameKey {
+    let key = NsNameKey { r#namespace: r#namespace.clone(), name: name.clone() }
+    if !s.pods.contains(key) {
+        s.pods.insert(clone_ns_key(key), new_pod_obs())
+    }
+    if !uid.is_empty() {
+        if s.pods.remove(key) is .Some(pod) {
+            pod.uids.insert(uid.clone())
+            s.pods.insert(clone_ns_key(key), pod)
+        }
+    }
+    key
+}
+
+priv fn ClusterSlice.ensure_rs_owner(mut s: ClusterSlice, r#namespace: str, name: str) -> NsNameKey {
+    let key = NsNameKey { r#namespace: r#namespace.clone(), name: name.clone() }
+    if !s.rs_owners.contains(key) {
+        s.rs_owners.insert(clone_ns_key(key), new_rs_owner_obs())
+    }
+    key
+}
+
+priv fn ClusterSlice.ensure_controller(mut s: ClusterSlice, kind: str, r#namespace: str, name: str) -> CtrlKey {
+    let key = CtrlKey { kind: kind.clone(), r#namespace: r#namespace.clone(), name: name.clone() }
+    if !s.controllers.contains(key) {
+        s.controllers.insert(clone_ctrl_key(key), new_controller_obs(kind))
+    }
+    key
+}
+
+priv struct Instance {
+    node: Option<str>,
+    healthy: Option<bool>,
+}
+
+@derive(Copy, Eq, Show)
+priv enum CommonNodeOutcome {
+    Matched,
+    ConflictedController,
+    SkippedMissingData,
+    SkippedHealthyMultinode,
+    SkippedMultinodeFailure,
+}
+
+priv fn common_node(instances: Vec<Instance>, expected: i64, healthy: Option<i64>) -> (Option<str>, CommonNodeOutcome) {
+    if instances.is_empty() || instances.len().to_i64() < expected {
+        return (.None, .SkippedMissingData)
+    }
+    let known = true
+    let ready: i64 = 0
+    for inst in instances {
+        match inst.healthy {
+            .None => { known = false },
+            .Some(true) => { ready += 1 },
+            .Some(false) => {},
+        }
+    }
+    if known {
+        if healthy is .Some(h) {
+            if ready != h {
+                return (.None, .ConflictedController)
+            }
+        }
+    }
+    let everywhere: Set<str> = Set.new()
+    let everywhere_has_none = false
+    let unhealthy_nodes: Set<str> = Set.new()
+    let unhealthy_has_none = false
+    for inst in instances {
+        match inst.node {
+            .Some(n) => {
+                everywhere.insert(n.clone())
+                if inst.healthy == .Some(false) {
+                    unhealthy_nodes.insert(n.clone())
+                }
+            },
+            .None => {
+                everywhere_has_none = true
+                if inst.healthy == .Some(false) {
+                    unhealthy_has_none = true
+                }
+            },
+        }
+    }
+    let everywhere_count = everywhere.len() + if everywhere_has_none { 1u64 } else { 0u64 }
+    if everywhere_count > 1u64 && (healthy.is_none() || !known) {
+        return (.None, .SkippedMissingData)
+    }
+    let use_unhealthy = unhealthy_nodes.len() > 0u64 || unhealthy_has_none
+    if use_unhealthy {
+        if unhealthy_has_none { return (.None, .SkippedMissingData) }
+        if unhealthy_nodes.len() == 1u64 {
+            return (.Some(unhealthy_nodes.items_view()[0u64].clone()), .Matched)
+        }
+    } else {
+        if everywhere_has_none { return (.None, .SkippedMissingData) }
+        if everywhere.len() == 1u64 {
+            return (.Some(everywhere.items_view()[0u64].clone()), .Matched)
+        }
+    }
+    if known && ready == instances.len().to_i64() {
+        return (.None, .SkippedHealthyMultinode)
+    }
+    (.None, .SkippedMultinodeFailure)
+}
+
+priv struct Link {
+    kind: str,
+    r#namespace: str,
+    name: str,
+    node: str,
+}
+
+priv struct EvalResult {
+    links: Vec<Link>,
+    conflicted_pods: u64,
+    conflicted_controllers: u64,
+}
+
+priv fn evaluate_slice(slice: ClusterSlice) -> EvalResult {
+    let links: Vec<Link> = []
+    let conflicted_controllers: Set<CtrlKey> = Set.new()
+    let controller_pods: Map<CtrlKey, Vec<NsNameKey>> = Map.new()
+    let conflicted_pods: u64 = 0u64
+    let conflicted_controllers_count: u64 = 0u64
+
+    // Taint deployments referenced by conflicted ReplicaSet owner records.
+    for rs_key in slice.rs_owners.keys_view() {
+        let .Some(rs_obs) = slice.rs_owners.get_view(rs_key) else { continue }
+        if rs_obs.conflicted || rs_obs.deployments.len() > 1u64
+            || (rs_obs.deployments.len() > 0u64 && rs_obs.other_owners.len() > 0u64) {
+            for dep_name in rs_obs.deployments.items_view() {
+                conflicted_controllers.insert(CtrlKey {
+                    kind: "deployment",
+                    r#namespace: rs_key.r#namespace.clone(),
+                    name: dep_name.clone(),
+                })
+            }
+        }
+    }
+
+    // Step 1: Pod-level edges + controller pod grouping.
+    for pod_key in slice.pods.keys_view() {
+        let .Some(pod) = slice.pods.get_view(pod_key) else { continue }
+        let node = pod.unambiguous_node()
+        let phase = pod.unambiguous_phase()
+        let node_or_phase_conflict = pod.node_conflicted
+            || pod.nodes.len() > 1u64
+            || (pod.nodes.len() >= 1u64 && pod.unscheduled_seen)
+            || pod.uids.len() > 1u64
+            || pod.phase_conflicted
+            || pod.phases.len() > 1u64
+        if node_or_phase_conflict {
+            conflicted_pods += 1u64
+        } else if node is .Some(n) {
+            if phase != .Some("Succeeded") {
+                links.push(Link {
+                    kind: "pod",
+                    r#namespace: pod_key.r#namespace.clone(),
+                    name: pod_key.name.clone(),
+                    node: n,
+                })
+            }
+        }
+
+        // Controller accounting excludes confirmed terminal pods (Succeeded / Failed).
+        if !pod.phase_conflicted && pod.phases.len() == 1u64
+            && (phase == .Some("Succeeded") || phase == .Some("Failed")) {
+            continue
+        }
+
+        // If owner is conflicted, taint any candidate controllers owned by this pod.
+        if pod.owner_conflicted || pod.owners.len() > 1u64 {
+            for owner in pod.owners.items_view() {
+                if owner.kind == "DaemonSet" {
+                    conflicted_controllers.insert(CtrlKey {
+                        kind: "daemonset",
+                        r#namespace: pod_key.r#namespace.clone(),
+                        name: owner.name.clone(),
+                    })
+                } else if owner.kind == "StatefulSet" {
+                    conflicted_controllers.insert(CtrlKey {
+                        kind: "statefulset",
+                        r#namespace: pod_key.r#namespace.clone(),
+                        name: owner.name.clone(),
+                    })
+                } else if owner.kind == "ReplicaSet" {
+                    let rs_key = NsNameKey { r#namespace: pod_key.r#namespace.clone(), name: owner.name.clone() }
+                    if slice.rs_owners.get_view(rs_key) is .Some(rs_obs) {
+                        for dep_name in rs_obs.deployments.items_view() {
+                            conflicted_controllers.insert(CtrlKey {
+                                kind: "deployment",
+                                r#namespace: pod_key.r#namespace.clone(),
+                                name: dep_name.clone(),
+                            })
+                        }
+                    }
+                }
+            }
+            continue
+        }
+
+        let .Some(owner) = pod.unambiguous_owner() else { continue }
+        let ctrl_opt: Option<CtrlKey> = .None
+        if owner.kind == "DaemonSet" {
+            ctrl_opt = .Some(CtrlKey {
+                kind: "daemonset",
+                r#namespace: pod_key.r#namespace.clone(),
+                name: owner.name,
+            })
+        } else if owner.kind == "StatefulSet" {
+            ctrl_opt = .Some(CtrlKey {
+                kind: "statefulset",
+                r#namespace: pod_key.r#namespace.clone(),
+                name: owner.name,
+            })
+        } else if owner.kind == "ReplicaSet" {
+            let rs_key = NsNameKey { r#namespace: pod_key.r#namespace.clone(), name: owner.name }
+            if slice.rs_owners.get_view(rs_key) is .Some(rs_obs) {
+                if rs_obs.unambiguous_deployment() is .Some(dep_name) {
+                    ctrl_opt = .Some(CtrlKey {
+                        kind: "deployment",
+                        r#namespace: pod_key.r#namespace.clone(),
+                        name: dep_name,
+                    })
+                } else if rs_obs.deployments.len() > 0u64 {
+                    for candidate in rs_obs.deployments.items_view() {
+                        conflicted_controllers.insert(CtrlKey {
+                            kind: "deployment",
+                            r#namespace: pod_key.r#namespace.clone(),
+                            name: candidate.clone(),
+                        })
+                    }
+                }
+            }
+        }
+
+        if ctrl_opt is .Some(ctrl_key) {
+            if node_or_phase_conflict {
+                conflicted_controllers.insert(clone_ctrl_key(ctrl_key))
+            }
+            let list: Vec<NsNameKey> = if controller_pods.remove(ctrl_key) is .Some(existing) {
+                existing
+            } else {
+                []
+            }
+            list.push(clone_ns_key(pod_key))
+            controller_pods.insert(ctrl_key, list)
+        }
+    }
+
+    // Step 2: Controller-level inference (deployment, daemonset, statefulset).
+    for ctrl_key in slice.controllers.keys_view() {
+        let .Some(ctrl) = slice.controllers.get_view(ctrl_key) else { continue }
+        if ctrl.conflicted || conflicted_controllers.contains(ctrl_key) {
+            conflicted_controllers_count += 1u64
+            continue
+        }
+        if ctrl.desired_values.len() > 1u64 || ctrl.available_values.len() > 1u64 || ctrl.ready_values.len() > 1u64 {
+            conflicted_controllers_count += 1u64
+            continue
+        }
+        let .Some(desired) = ctrl.unambiguous_desired() else { continue }
+        if desired <= 0 { continue }
+
+        let instances: Vec<Instance> = []
+        let has_ready_conflict = false
+        if controller_pods.get_view(ctrl_key) is .Some(pod_keys) {
+            for pk in pod_keys {
+                let .Some(p) = slice.pods.get_view(pk) else { continue }
+                if p.ready_conflicted || p.ready_values.len() > 1u64 {
+                    has_ready_conflict = true
+                    break
+                }
+                instances.push(Instance {
+                    node: p.unambiguous_node(),
+                    healthy: p.unambiguous_ready(),
+                })
+            }
+        }
+        if has_ready_conflict {
+            conflicted_controllers_count += 1u64
+            continue
+        }
+
+        let (node_opt, outcome) = common_node(instances, desired, ctrl.unambiguous_healthy())
+        if node_opt is .Some(n) {
+            links.push(Link {
+                kind: ctrl_key.kind.clone(),
+                r#namespace: ctrl_key.r#namespace.clone(),
+                name: ctrl_key.name.clone(),
+                node: n,
+            })
+        } else if outcome == .ConflictedController {
+            conflicted_controllers_count += 1u64
+        }
+    }
+
+    // Step 3: Scrape targets that stopped answering.
+    for target_key in slice.targets.keys_view() {
+        let .Some(targets) = slice.targets.get_view(target_key) else { continue }
+        let all_up = true
+        for t in targets {
+            if !t.up { all_up = false }
+        }
+        if all_up { continue }
+        let instances: Vec<Instance> = []
+        let healthy_count: i64 = 0
+        for t in targets {
+            if t.up { healthy_count += 1 }
+            let nodes: Set<str> = Set.new()
+            if !t.node.is_empty() {
+                nodes.insert(t.node.clone())
+            }
+            if !t.pod.is_empty() {
+                let pk = NsNameKey { r#namespace: target_key.r#namespace.clone(), name: t.pod.clone() }
+                if slice.pods.get_view(pk) is .Some(pod) {
+                    if pod.unambiguous_node() is .Some(pn) {
+                        if !pn.is_empty() { nodes.insert(pn) }
+                    }
+                }
+            }
+            let inst_node: Option<str> = if nodes.len() == 1u64 {
+                .Some(nodes.items_view()[0u64].clone())
+            } else {
+                .None
+            }
+            instances.push(Instance { node: inst_node, healthy: .Some(t.up) })
+        }
+        let (node_opt, _outcome) = common_node(instances, 1, .Some(healthy_count))
+        if node_opt is .Some(n) {
+            links.push(Link {
+                kind: "target",
+                r#namespace: target_key.r#namespace.clone(),
+                name: target_key.name.clone(),
+                node: n,
+            })
+        }
+    }
+
+    EvalResult {
+        links,
+        conflicted_pods,
+        conflicted_controllers: conflicted_controllers_count,
+    }
+}
+
+priv fn is_known_phase(phase: str) -> bool {
+    phase == "Pending" || phase == "Running" || phase == "Succeeded" || phase == "Failed" || phase == "Unknown"
+}
+
+priv fn parse_prom_value_f64(v: view std.json.Value) -> Option<f64> {
+    if v.is_bool() { return .None }
+    if v.as_str() is .Some(s) {
+        let trimmed = s.trim()
+        if trimmed.is_empty() { return .None }
+        let parsed = try { std.num.parse_f64(trimmed)? } catch { std.Malformed { .. } => return .None }
+        if !std.f64.is_finite(parsed) { return .None }
+        return .Some(parsed)
+    }
+    if v.as_f64() is .Some(n) {
+        if !std.f64.is_finite(n) { return .None }
+        return .Some(n)
+    }
+    .None
+}
+
+priv fn is_valid_prom_ts(v: view std.json.Value) -> bool {
+    if v.is_bool() || !v.is_number() { return false }
+    if v.as_f64() is .Some(ts) {
+        return std.f64.is_finite(ts) && ts >= 0.0
+    }
+    false
+}
+
+priv fn parse_prom_bool_indicator(val: f64) -> Option<bool> {
+    if std.f64.abs(val - 1.0) <= 1e-9 { return .Some(true) }
+    if std.f64.abs(val - 0.0) <= 1e-9 { return .Some(false) }
+    .None
+}
+
+priv fn parse_prom_nonneg_int(val: f64) -> Option<i64> {
+    if val < 0.0 || val > 9_000_000_000_000_000.0 { return .None }
+    let rounded = std.f64.round(val)
+    if std.f64.abs(val - rounded) > 1e-9 { return .None }
+    .Some(std.f64.to_i64(rounded))
+}
+
+priv fn label_str(metric: view std.json.Value, key: str) -> str {
+    let .Some(lv) = metric.get_view(key) else { return "" }
+    let .Some(s) = lv.as_str() else { return "" }
+    s.trim()
+}
+
+priv fn parse_prom_vector_response(responses: Map<str, str>, metric_name: str) -> Option<std.json.Value> {
+    let .Some(raw) = responses.get_view(metric_name) else { return .None }
+    let doc = try { std.json.Value.parse(raw)? } catch { std.json.Bad { .. } => return .None }
+    if !doc.is_object() { return .None }
+    let .Some(status_v) = doc.get_view("status") else { return .None }
+    if status_v.as_str() != .Some("success") { return .None }
+    let .Some(data_v) = doc.get_view("data") else { return .None }
+    if !data_v.is_object() { return .None }
+    let .Some(rt_v) = data_v.get_view("resultType") else { return .None }
+    if rt_v.as_str() != .Some("vector") { return .None }
+    let .Some(res_v) = data_v.get_view("result") else { return .None }
+    if !res_v.is_array() { return .None }
+    .Some(doc)
+}
+
+priv struct ControllerMetricSpec {
+    metric_name: str,
+    kind: str,
+    name_label: str,
+    field_kind: str,
+}
+
+priv fn apply_controller_metric(
+    mut slice: ClusterSlice,
+    responses: Map<str, str>,
+    spec: ControllerMetricSpec,
+) {
+    let .Some(doc) = parse_prom_vector_response(responses, spec.metric_name) else { return }
+    let .Some(data_v) = doc.get_view("data") else { return }
+    let .Some(results) = data_v.get_view("result") else { return }
+    for i in 0u64..results.len() {
+        let .Some(sample) = results.at_view(i) else { continue }
+        if !sample.is_object() { continue }
+        let .Some(metric) = sample.get_view("metric") else { continue }
+        let .Some(value) = sample.get_view("value") else { continue }
+        if !metric.is_object() || !value.is_array() || value.len() != 2u64 { continue }
+        let .Some(ts_v) = value.at_view(0u64) else { continue }
+        let .Some(raw_val_v) = value.at_view(1u64) else { continue }
+        if !is_valid_prom_ts(ts_v) { continue }
+        let ns = label_str(metric, "namespace")
+        let ctrl_name = label_str(metric, spec.name_label)
+        if ns.is_empty() || ctrl_name.is_empty() { continue }
+        let key = slice.ensure_controller(spec.kind, ns, ctrl_name)
+        let .Some(val_f64) = parse_prom_value_f64(raw_val_v) else {
+            if slice.controllers.remove(key) is .Some(ctrl) {
+                ctrl.conflicted = true
+                slice.controllers.insert(key, ctrl)
+            }
+            continue
+        }
+        let .Some(int_val) = parse_prom_nonneg_int(val_f64) else {
+            if slice.controllers.remove(key) is .Some(ctrl) {
+                ctrl.conflicted = true
+                slice.controllers.insert(key, ctrl)
+            }
+            continue
+        }
+        if slice.controllers.remove(key) is .Some(ctrl) {
+            if spec.field_kind == "desired" {
+                ctrl.desired_values.insert(int_val)
+            } else if spec.field_kind == "available" {
+                ctrl.available_values.insert(int_val)
+            } else if spec.field_kind == "ready" {
+                ctrl.ready_values.insert(int_val)
+            }
+            slice.controllers.insert(key, ctrl)
+        }
+    }
+}
+
+priv fn compare_placement_order(a: Placement, b: Placement) -> Ordering {
+    if a.from_ms < b.from_ms { return .Less }
+    if a.from_ms > b.from_ms { return .Greater }
+    let kc = std.text.cmp(a.kind, b.kind)
+    if kc != .Equal { return kc }
+    let nc = std.text.cmp(a.r#namespace, b.r#namespace)
+    if nc != .Equal { return nc }
+    let mc = std.text.cmp(a.name, b.name)
+    if mc != .Equal { return mc }
+    std.text.cmp(a.node, b.node)
+}
+
+/// Parses Prometheus `/api/v1/query` instant-query JSON responses and infers
+/// bounded `Placement` edges for pods, controllers, and unreachable targets.
+pub fn infer_placements_from_prom_json(
+    source_id: str,
+    cluster: str,
+    now_ms: i64,
+    valid_ahead_ms: i64,
+    responses: Map<str, str>,
+) -> TopologySliceResult {
+    let slice = new_cluster_slice()
+
+    // 1. kube_pod_info
+    if parse_prom_vector_response(responses, "kube_pod_info") is .Some(doc) {
+        if doc.get_view("data") is .Some(dv) {
+            if dv.get_view("result") is .Some(results) {
+                for i in 0u64..results.len() {
+                    let .Some(sample) = results.at_view(i) else { continue }
+                    if !sample.is_object() { continue }
+                    let .Some(metric) = sample.get_view("metric") else { continue }
+                    let .Some(value) = sample.get_view("value") else { continue }
+                    if !metric.is_object() || !value.is_array() || value.len() != 2u64 { continue }
+                    let .Some(ts_v) = value.at_view(0u64) else { continue }
+                    let .Some(raw_val_v) = value.at_view(1u64) else { continue }
+                    if !is_valid_prom_ts(ts_v) { continue }
+                    let .Some(val_f64) = parse_prom_value_f64(raw_val_v) else { continue }
+                    if parse_prom_bool_indicator(val_f64) != .Some(true) { continue }
+                    let ns = label_str(metric, "namespace")
+                    let pod_name = label_str(metric, "pod")
+                    if ns.is_empty() || pod_name.is_empty() { continue }
+                    let uid = label_str(metric, "uid")
+                    let node = label_str(metric, "node")
+                    let key = slice.ensure_pod(ns, pod_name, uid)
+                    if slice.pods.remove(key) is .Some(pod) {
+                        if node.is_empty() || node == "<none>" {
+                            pod.unscheduled_seen = true
+                        } else {
+                            pod.nodes.insert(node)
+                        }
+                        slice.pods.insert(key, pod)
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. kube_pod_owner
+    if parse_prom_vector_response(responses, "kube_pod_owner") is .Some(doc) {
+        if doc.get_view("data") is .Some(dv) {
+            if dv.get_view("result") is .Some(results) {
+                for i in 0u64..results.len() {
+                    let .Some(sample) = results.at_view(i) else { continue }
+                    if !sample.is_object() { continue }
+                    let .Some(metric) = sample.get_view("metric") else { continue }
+                    let .Some(value) = sample.get_view("value") else { continue }
+                    if !metric.is_object() || !value.is_array() || value.len() != 2u64 { continue }
+                    let .Some(ts_v) = value.at_view(0u64) else { continue }
+                    let .Some(raw_val_v) = value.at_view(1u64) else { continue }
+                    if !is_valid_prom_ts(ts_v) { continue }
+                    let .Some(val_f64) = parse_prom_value_f64(raw_val_v) else { continue }
+                    if parse_prom_bool_indicator(val_f64) != .Some(true) { continue }
+                    let is_ctrl = label_str(metric, "owner_is_controller")
+                    if std.text.eq_ignore_ascii_case(is_ctrl, "false") { continue }
+                    let ns = label_str(metric, "namespace")
+                    let pod_name = label_str(metric, "pod")
+                    if ns.is_empty() || pod_name.is_empty() { continue }
+                    let owner_kind = label_str(metric, "owner_kind")
+                    let owner_name = label_str(metric, "owner_name")
+                    if owner_kind.is_empty() || owner_kind == "<none>"
+                        || owner_name.is_empty() || owner_name == "<none>" {
+                        continue
+                    }
+                    let uid = label_str(metric, "uid")
+                    let key = slice.ensure_pod(ns, pod_name, uid)
+                    if slice.pods.remove(key) is .Some(pod) {
+                        pod.owners.insert(OwnerRef { kind: owner_kind, name: owner_name })
+                        slice.pods.insert(key, pod)
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. kube_replicaset_owner
+    if parse_prom_vector_response(responses, "kube_replicaset_owner") is .Some(doc) {
+        if doc.get_view("data") is .Some(dv) {
+            if dv.get_view("result") is .Some(results) {
+                for i in 0u64..results.len() {
+                    let .Some(sample) = results.at_view(i) else { continue }
+                    if !sample.is_object() { continue }
+                    let .Some(metric) = sample.get_view("metric") else { continue }
+                    let .Some(value) = sample.get_view("value") else { continue }
+                    if !metric.is_object() || !value.is_array() || value.len() != 2u64 { continue }
+                    let .Some(ts_v) = value.at_view(0u64) else { continue }
+                    let .Some(raw_val_v) = value.at_view(1u64) else { continue }
+                    if !is_valid_prom_ts(ts_v) { continue }
+                    let .Some(val_f64) = parse_prom_value_f64(raw_val_v) else { continue }
+                    if parse_prom_bool_indicator(val_f64) != .Some(true) { continue }
+                    let is_ctrl = label_str(metric, "owner_is_controller")
+                    if std.text.eq_ignore_ascii_case(is_ctrl, "false") { continue }
+                    let ns = label_str(metric, "namespace")
+                    let rs_name = label_str(metric, "replicaset")
+                    if ns.is_empty() || rs_name.is_empty() { continue }
+                    let owner_kind = label_str(metric, "owner_kind")
+                    let owner_name = label_str(metric, "owner_name")
+                    if owner_kind.is_empty() || owner_kind == "<none>"
+                        || owner_name.is_empty() || owner_name == "<none>" {
+                        continue
+                    }
+                    let key = slice.ensure_rs_owner(ns, rs_name)
+                    if slice.rs_owners.remove(key) is .Some(rs) {
+                        if owner_kind == "Deployment" {
+                            rs.deployments.insert(owner_name)
+                        } else {
+                            rs.other_owners.insert(OwnerRef { kind: owner_kind, name: owner_name })
+                        }
+                        slice.rs_owners.insert(key, rs)
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. kube_pod_status_phase
+    if parse_prom_vector_response(responses, "kube_pod_status_phase") is .Some(doc) {
+        if doc.get_view("data") is .Some(dv) {
+            if dv.get_view("result") is .Some(results) {
+                for i in 0u64..results.len() {
+                    let .Some(sample) = results.at_view(i) else { continue }
+                    if !sample.is_object() { continue }
+                    let .Some(metric) = sample.get_view("metric") else { continue }
+                    let .Some(value) = sample.get_view("value") else { continue }
+                    if !metric.is_object() || !value.is_array() || value.len() != 2u64 { continue }
+                    let .Some(ts_v) = value.at_view(0u64) else { continue }
+                    let .Some(raw_val_v) = value.at_view(1u64) else { continue }
+                    if !is_valid_prom_ts(ts_v) { continue }
+                    let .Some(val_f64) = parse_prom_value_f64(raw_val_v) else { continue }
+                    if parse_prom_bool_indicator(val_f64) != .Some(true) { continue }
+                    let ns = label_str(metric, "namespace")
+                    let pod_name = label_str(metric, "pod")
+                    if ns.is_empty() || pod_name.is_empty() { continue }
+                    let phase = label_str(metric, "phase")
+                    let uid = label_str(metric, "uid")
+                    let key = slice.ensure_pod(ns, pod_name, uid)
+                    if slice.pods.remove(key) is .Some(pod) {
+                        if is_known_phase(phase) {
+                            pod.phases.insert(phase)
+                        } else {
+                            pod.phase_conflicted = true
+                        }
+                        slice.pods.insert(key, pod)
+                    }
+                }
+            }
+        }
+    }
+
+    // 5. kube_pod_status_ready
+    if parse_prom_vector_response(responses, "kube_pod_status_ready") is .Some(doc) {
+        if doc.get_view("data") is .Some(dv) {
+            if dv.get_view("result") is .Some(results) {
+                for i in 0u64..results.len() {
+                    let .Some(sample) = results.at_view(i) else { continue }
+                    if !sample.is_object() { continue }
+                    let .Some(metric) = sample.get_view("metric") else { continue }
+                    let .Some(value) = sample.get_view("value") else { continue }
+                    if !metric.is_object() || !value.is_array() || value.len() != 2u64 { continue }
+                    let .Some(ts_v) = value.at_view(0u64) else { continue }
+                    let .Some(raw_val_v) = value.at_view(1u64) else { continue }
+                    if !is_valid_prom_ts(ts_v) { continue }
+                    let .Some(val_f64) = parse_prom_value_f64(raw_val_v) else { continue }
+                    let .Some(active) = parse_prom_bool_indicator(val_f64) else { continue }
+                    let ns = label_str(metric, "namespace")
+                    let pod_name = label_str(metric, "pod")
+                    if ns.is_empty() || pod_name.is_empty() { continue }
+                    let cond = label_str(metric, "condition")
+                    let uid = label_str(metric, "uid")
+                    if cond.is_empty() || std.text.eq_ignore_ascii_case(cond, "true") {
+                        let key = slice.ensure_pod(ns, pod_name, uid)
+                        if slice.pods.remove(key) is .Some(pod) {
+                            pod.ready_values.insert(active)
+                            slice.pods.insert(key, pod)
+                        }
+                    } else if std.text.eq_ignore_ascii_case(cond, "false")
+                        || std.text.eq_ignore_ascii_case(cond, "unknown") {
+                        if active {
+                            let key = slice.ensure_pod(ns, pod_name, uid)
+                            if slice.pods.remove(key) is .Some(pod) {
+                                pod.ready_values.insert(false)
+                                slice.pods.insert(key, pod)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 6. Controller count metrics
+    let specs: Vec<ControllerMetricSpec> = [
+        ControllerMetricSpec { metric_name: "kube_deployment_spec_replicas", kind: "deployment", name_label: "deployment", field_kind: "desired" },
+        ControllerMetricSpec { metric_name: "kube_deployment_status_replicas_available", kind: "deployment", name_label: "deployment", field_kind: "available" },
+        ControllerMetricSpec { metric_name: "kube_daemonset_status_desired_number_scheduled", kind: "daemonset", name_label: "daemonset", field_kind: "desired" },
+        ControllerMetricSpec { metric_name: "kube_daemonset_status_number_available", kind: "daemonset", name_label: "daemonset", field_kind: "available" },
+        ControllerMetricSpec { metric_name: "kube_daemonset_status_number_ready", kind: "daemonset", name_label: "daemonset", field_kind: "ready" },
+        ControllerMetricSpec { metric_name: "kube_statefulset_replicas", kind: "statefulset", name_label: "statefulset", field_kind: "desired" },
+        ControllerMetricSpec { metric_name: "kube_statefulset_status_replicas_ready", kind: "statefulset", name_label: "statefulset", field_kind: "ready" },
+        ControllerMetricSpec { metric_name: "kube_statefulset_status_replicas_available", kind: "statefulset", name_label: "statefulset", field_kind: "available" },
+    ]
+    for spec in specs {
+        apply_controller_metric(mut slice, responses, spec)
+    }
+
+    // 7. Scrape targets (`up`)
+    if parse_prom_vector_response(responses, "up") is .Some(doc) {
+        if doc.get_view("data") is .Some(dv) {
+            if dv.get_view("result") is .Some(results) {
+                for i in 0u64..results.len() {
+                    let .Some(sample) = results.at_view(i) else { continue }
+                    if !sample.is_object() { continue }
+                    let .Some(metric) = sample.get_view("metric") else { continue }
+                    let .Some(value) = sample.get_view("value") else { continue }
+                    if !metric.is_object() || !value.is_array() || value.len() != 2u64 { continue }
+                    let .Some(ts_v) = value.at_view(0u64) else { continue }
+                    let .Some(raw_val_v) = value.at_view(1u64) else { continue }
+                    if !is_valid_prom_ts(ts_v) { continue }
+                    let .Some(val_f64) = parse_prom_value_f64(raw_val_v) else { continue }
+                    let .Some(up) = parse_prom_bool_indicator(val_f64) else { continue }
+                    let ns = label_str(metric, "namespace")
+                    let job = label_str(metric, "job")
+                    if ns.is_empty() || job.is_empty() { continue }
+                    let node = label_str(metric, "node")
+                    let pod_name = label_str(metric, "pod")
+                    let key = NsNameKey { r#namespace: ns, name: job }
+                    let list: Vec<TargetObs> = if slice.targets.remove(key) is .Some(existing) {
+                        existing
+                    } else {
+                        []
+                    }
+                    list.push(TargetObs { node, pod: pod_name, up })
+                    slice.targets.insert(key, list)
+                }
+            }
+        }
+    }
+
+    let eval = evaluate_slice(slice)
+    let from_ms = now_ms - LOOKBACK_MS
+    let until_ms = now_ms + valid_ahead_ms
+    let placements: Vec<Placement> = []
+    for link in eval.links {
+        placements.push(Placement {
+            source_id: source_id.clone(),
+            cluster: cluster.clone(),
+            r#namespace: link.r#namespace.clone(),
+            kind: link.kind.clone(),
+            name: link.name.clone(),
+            node: link.node.clone(),
+            from_ms,
+            until_ms,
+        })
+    }
+    placements.sort_by { a, b => compare_placement_order(a, b) }
+    sort_placements(mut placements)
+    if placements.len() > MAX_PLACEMENTS {
+        placements = placements.slice(0u64, MAX_PLACEMENTS)
+    }
+
+    TopologySliceResult {
+        placements,
+        conflicted_pods: eval.conflicted_pods,
+        conflicted_controllers: eval.conflicted_controllers,
+    }
+}

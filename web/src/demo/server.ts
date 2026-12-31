@@ -8,6 +8,7 @@ import { pathsReferencingDestination } from "@/lib/destinations";
 import { evaluateRouting, isClosed, minuteOfDayUtc, planCancels, renderTemplate, resolveStepTargets, sanitizePlainText, scaledDelayMs, severityRank, snake } from "@/lib/domain";
 import { ApiError, type ApiRequest, type StreamHandlers, type Transport } from "@/lib/http";
 import { tStatic } from "@/lib/i18n";
+import { HOUR_MS, isReplayScenario, MAX_RANGE_MS, type ReplayOverride } from "@/lib/intelligence";
 import { extractIncidentPromql } from "@/lib/promql";
 import type {
   AuditEntry,
@@ -32,6 +33,7 @@ import type {
   FrigateDiscoverResult,
   Incident,
   IncidentEvent,
+  IntelligenceStatus,
   MessageTemplate,
   MonitorPreviewInput,
   MonitorPreviewResult,
@@ -57,6 +59,8 @@ import type {
   UserProfile,
 } from "@/lib/types";
 import * as fixtures from "./fixtures";
+import { historyReplay, syntheticReplay } from "./intelligence";
+import { groupInfo } from "@/lib/groups";
 import catalog from "./operations.json";
 import * as seed from "./seed";
 
@@ -733,6 +737,19 @@ export class DemoServer {
     });
   }
 
+  /** Recounts the alerts a main incident covers. */
+  private settleGroup(rootId: string, now: number) {
+    const root = this.incidents.get(rootId);
+    if (!root) return;
+    const silent = [...this.incidents.values()].filter((i) => groupInfo(i).rootId === rootId && groupInfo(i).isSilent);
+    const active = silent.filter((i) => !isClosed(i.status) && i.activity_state === "Live").length;
+    this.incidents.set(rootId, {
+      ...root,
+      attributes: { ...root.attributes, "triage.group_role": "cause", "triage.group_total": String(silent.length), "triage.group_active": String(active) },
+      updated_at_ms: Math.max(root.updated_at_ms, now),
+    });
+  }
+
   private stopRun(incidentId: string, status: "Acked" | "Cancelled", now: number) {
     const run = this.runs.get(incidentId);
     if (run) this.runs.set(incidentId, { ...run, status, next_step_due_at_ms: null, updated_at_ms: now });
@@ -1125,7 +1142,13 @@ export class DemoServer {
       const suffix = note.trim() && kind !== "ack" ? `: ${note}` : "";
       this.record(inc.id, type, actor, `${verb} ${actor}${suffix}`, now);
       this.emit(`incident.${kind === "ack" ? "acked" : kind === "resolve" ? "resolved" : "false_alarm"}`, next);
-      inc = next;
+      for (const member of this.incidents.values()) {
+        const { rootId, isSilent } = groupInfo(member);
+        if (rootId === inc.id && isSilent && !isClosed(member.status)) this.act(member, kind, actor, "", now);
+      }
+      const { rootId } = groupInfo(next);
+      if (rootId) this.settleGroup(rootId, now);
+      inc = this.incidents.get(next.id) ?? next;
     }
     return kind === "false-alarm" ? ok({ incident: inc, cancels_dispatched: this.cancel(inc, now) }) : ok(inc);
   }
@@ -1282,6 +1305,33 @@ export class DemoServer {
       summary: seed.demoClickHouseIncident.summary,
       attributes: { ...seed.demoClickHouseIncident.attributes },
     });
+
+    // A lost node: one incident speaks for its workloads, and the critical alert still pages.
+    open("node-lost", 26 * min, {
+      source_type: "alertmanager",
+      severity: "Warning",
+      title: "KubeNodeNotReady",
+      summary: "worker-a has been unready for more than 15 minutes.",
+      attributes: { alertname: "KubeNodeNotReady", node: "worker-a", cluster: "production" },
+    });
+    seed.lostNodeAlerts.forEach((alert, i) => {
+      open(`node-lost-${i}`, 25.9 * min - i * 700, { source_type: "alertmanager", ...alert });
+      at(25.9 * min - i * 700 - 1, (t) => {
+        const [root, member] = [this.incidents.get(last["node-lost"] ?? ""), this.incidents.get(last[`node-lost-${i}`] ?? "")];
+        if (!root || !member) return;
+        const isSilent = member.severity !== "Critical";
+        if (isSilent) {
+          this.runs.delete(member.id);
+          this.attempts = this.attempts.filter((a) => a.incident_id !== member.id);
+          this.events = this.events.filter((e) => e.incident_id !== member.id || e.event_type !== "escalation_step_executed");
+        }
+        this.incidents.set(member.id, { ...member, attributes: { ...member.attributes, "triage.group_id": root.id, ...(isSilent && { "triage.group_silent": "1" }) } });
+        this.record(member.id, isSilent ? "incident_grouped" : "incident_linked", "system:grouping", root.title, t);
+        this.settleGroup(root.id, t);
+      });
+    });
+    act("node-lost", 22 * min, "ack", "primary-on-call");
+    act("node-lost", 21 * min, "note", "primary-on-call", "Power supply failed. A replacement is on its way.");
 
     open("front-person", 2.1 * min, {
       source_type: "frigate",
@@ -2162,7 +2212,7 @@ export class DemoServer {
   }
 
   private run(op: string, params: string[], body: Body, query: URLSearchParams, now: number): Answer {
-    const id = params[0] ?? "";
+    const id = params[0] ?? (op === "incidents_ungroup" ? String(body.incident_id ?? "") : "");
     const upsert = <T extends { id: string }>(map: Map<string, T>) => {
       const record = { ...body, id: id || String(body.id ?? "") } as T;
       if (!record.id.trim()) return fail(400, "invalid_input", tStatic("demo.errIdRequired"));
@@ -2196,6 +2246,21 @@ export class DemoServer {
           this.runDue(now);
           return ok(this.incidents.get(id) ?? inc);
         }
+        case "incidents_ungroup": {
+          const { rootId, isSilent } = groupInfo(inc);
+          if (!rootId || isClosed(inc.status)) return fail(409, "not_grouped", tStatic("demo.errIncidentNotFound"));
+          const attributes: Record<string, string> = { ...inc.attributes, "triage.group_split": "1" };
+          delete attributes["triage.group_id"];
+          delete attributes["triage.group_silent"];
+          const next = { ...inc, attributes, updated_at_ms: now };
+          this.incidents.set(id, next);
+          const path = inc.escalation_path_id && this.paths.get(inc.escalation_path_id);
+          if (isSilent && path && inc.status === "New") this.startRun(next, path, now);
+          this.record(id, "incident_ungrouped", ACTOR, `Separated from its group by ${ACTOR}`, now);
+          this.settleGroup(rootId, now);
+          this.emit("incident.updated", next);
+          return ok(next);
+        }
         case "incidents_add_note": {
           if (!note.trim()) return fail(400, "empty_note", tStatic("demo.errEmptyNote"));
           const event = this.record(id, "operator_note", ACTOR, note.trim(), now);
@@ -2208,12 +2273,43 @@ export class DemoServer {
     switch (op) {
       case "incidents_list": {
         const status = query.get("status");
+        const root = query.get("group_id");
+        if (root) return ok([...this.incidents.values()].filter((i) => groupInfo(i).rootId === root));
         return ok(
           [...this.incidents.values()]
+            .filter((i) => !groupInfo(i).isSilent || query.get("include_grouped") === "true")
             .filter((i) => (!status || snake(i.status) === status) && (query.get("include_test") !== "false" || !i.is_test))
             .sort((a, b) => b.updated_at_ms - a.updated_at_ms)
             .slice(0, 100),
         );
+      }
+      case "intelligence_status":
+        return ok({
+          grouping: { enabled: true, warning_hold_ms: 30_000, high_hold_ms: 10_000, window_ms: 30 * 60_000 },
+          topology: { fresh: true, placements: 214, received_at_ms: now - 12_000 },
+          advisor: { enabled: true, model: "typesafe/jev-1.16.0", profile_id: "demo", profile_name: "Main" },
+        } satisfies IntelligenceStatus);
+      case "intelligence_replay": {
+        const scenario = String(body.scenario ?? "history");
+        const until = Number(body.until_ms ?? now);
+        const from = Number(body.from_ms ?? until - 24 * HOUR_MS);
+        if (!isReplayScenario(scenario) || !(from < until) || until - from > MAX_RANGE_MS ||
+            (body.include_delivery_counts !== undefined && typeof body.include_delivery_counts !== "boolean") ||
+            (body.include_delivery_counts && scenario !== "history")) {
+          return fail(400, "invalid_input", tStatic("demo.errReplayInvalid"));
+        }
+        if (body.topology !== undefined || body.single_cluster !== undefined || body.correlate_pending)
+          return fail(400, "not_in_demo", tStatic("replay.topologyDemo"));
+        const overrides = (Array.isArray(body.overrides) ? body.overrides : []) as ReplayOverride[];
+        const report = scenario === "history" ? historyReplay([...this.incidents.values()], from, until, overrides) : syntheticReplay(scenario, overrides);
+        if (body.include_delivery_counts) {
+          report.delivery_counts = report.alerts.map(({ id, started_at_ms }) => {
+            const rows = this.attempts.filter((a) => a.incident_id === id && !a.is_cancel &&
+              (a.status === "Sent" || a.status === "Failed") && a.created_at_ms >= started_at_ms && a.created_at_ms <= until);
+            return { alert_id: id, attempts: rows.length, first_at_ms: rows.length ? Math.min(...rows.map((a) => a.created_at_ms)) : null };
+          });
+        }
+        return report.overrides?.length === overrides.length ? ok(report) : fail(400, "invalid_input", tStatic("demo.errReplayOverride"));
       }
       case "profile_get":
         return ok(this.profileFor(ACTOR, now));

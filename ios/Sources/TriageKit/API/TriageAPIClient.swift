@@ -185,6 +185,15 @@ public struct TriageAPIClient: Sendable {
         try await get(["api", "incidents", id])
     }
 
+    /// Every alert that belongs to the main incident `rootID`, those hidden from the ordinary list included.
+    public func fetchGroup(rootID: String) async throws -> [Incident] {
+        let alerts: [Incident] = try await get(["api", "incidents"], query: [
+            URLQueryItem(name: "group_id", value: rootID),
+            URLQueryItem(name: "limit", value: String(Self.maximumPageSize)),
+        ])
+        return alerts.filter { $0.group.rootID == rootID }
+    }
+
     public func fetchTimeline(incidentID: String) async throws -> [IncidentEvent] {
         try await get(["api", "incidents", incidentID, "timeline"])
     }
@@ -234,6 +243,12 @@ public struct TriageAPIClient: Sendable {
         try await command("POST", ["api", "incidents", incidentID, "notes"], body: NoteBody(note), key: key)
     }
 
+    /// Takes an alert out of its group for good. If it is still active, it pages right away.
+    @discardableResult
+    public func ungroup(incidentID: String, key: IdempotencyKey? = nil) async throws -> Incident {
+        try await command("POST", ["api", "ops", "incidents_ungroup"], body: IncidentBody(incidentID: incidentID), key: key)
+    }
+
     /// Silences the alert behind an Alertmanager incident through the generic operation route.
     ///
     /// The server refuses other incidents with 400, and answers 502 or 503 when Alertmanager refused or is
@@ -250,6 +265,25 @@ public struct TriageAPIClient: Sendable {
         guard result.dispatched else {
             throw TriageAPIError.server(status: 200, code: "silence_not_dispatched", message: "")
         }
+    }
+
+    // MARK: Replay
+
+    /// Asks what intelligent triage would have made of past or made-up alerts. A `POST` that only reads: it
+    /// pages nobody and changes nothing, so it carries no `Idempotency-Key` and may be repeated freely.
+    ///
+    /// - Parameter period: Counts for ``ReplayScenario/history`` only.
+    public func replayIntelligence(
+        _ scenario: ReplayScenario, period: ReplayPeriod = .day, now: Date = .now
+    ) async throws -> IncidentReplay {
+        let window = scenario == .history ? period.window(until: now) : nil
+        var request = URLRequest(url: server.url(path: ["api", "ops", "intelligence_replay"]), timeoutInterval: timeout)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONEncoder().encode(
+            ReplayBody(scenario: scenario, fromMs: window?.from, untilMs: window?.until)
+        )
+        return try decode(await send(request, authenticated: true))
     }
 
     // MARK: Incident AI
@@ -361,7 +395,21 @@ public struct TriageAPIClient: Sendable {
         let note: String
         init(_ note: String) { self.note = note }
     }
+    private struct ReplayBody: Encodable, Sendable {
+        let scenario: ReplayScenario
+        let fromMs: Int64?
+        let untilMs: Int64?
+        enum CodingKeys: String, CodingKey {
+            case scenario
+            case fromMs = "from_ms"
+            case untilMs = "until_ms"
+        }
+    }
     private struct TestPushBody: Encodable, Sendable { let critical: Bool }
+    private struct IncidentBody: Encodable, Sendable {
+        let incidentID: String
+        enum CodingKeys: String, CodingKey { case incidentID = "incident_id" }
+    }
     private struct SilenceBody: Encodable, Sendable {
         let incidentID: String
         let durationSec: Int

@@ -1232,9 +1232,12 @@ pub fn opencode_list_agents(cfg: OpenCodeClientConfig) -> Vec<OpenCodeAgentInfo>
     out
 }
 
-/// Lists available chat models (`GET {base}/api/model`) exposed by the OpenCode instance.
-pub fn opencode_list_models(cfg: OpenCodeClientConfig) -> Vec<OpenCodeModelInfo> needs { http.Client } fails { OpenCodeError } {
+/// Lists chat or decision models exposed by the OpenCode instance.
+pub fn opencode_list_models(cfg: OpenCodeClientConfig, decision: bool) -> Vec<OpenCodeModelInfo> needs { http.Client } fails { OpenCodeError } {
     let path = oc_with_location_query("/api/model", cfg.location_directory)
+    if decision {
+        path.push(if path.contains("?") { "&types=decision" } else { "?types=decision" })
+    }
     let req = oc_build_get_req(cfg, path)?
     let resp = oc_exec_request(req, "GET /api/model")?
     let raw = std.text.from_utf8_lossy(resp.body)
@@ -1250,6 +1253,10 @@ pub fn opencode_list_models(cfg: OpenCodeClientConfig) -> Vec<OpenCodeModelInfo>
                     if !oc_json_bool_or(item, "enabled", true) {
                         continue
                     }
+                    let kind = oc_json_str(item, "type")
+                    if (decision && kind != "decision") || (!decision && !kind.is_empty() && kind != "chat") {
+                        continue
+                    }
                     let raw_provider = oc_json_str_first3(item, "providerID", "provider_id", "provider").trim().clone()
                     let raw_model = oc_json_str_first3(item, "id", "modelID", "model_id").trim().clone()
                     if raw_model.is_empty() {
@@ -1262,7 +1269,7 @@ pub fn opencode_list_models(cfg: OpenCodeClientConfig) -> Vec<OpenCodeModelInfo>
                         // Always compose `providerID/id` even when `id` contains slashes (e.g. openrouter + anthropic/claude-sonnet-4).
                         full_id = "${provider_id}/${model_id}"
                     } else {
-                        match opencode_parse_model_ref(model_id.clone()) {
+                        match opencode_parse_model_ref(model_id) {
                             .Some(parsed_ref) => {
                                 provider_id = parsed_ref.providerID
                                 model_id = parsed_ref.id
@@ -1316,6 +1323,21 @@ pub fn opencode_list_models(cfg: OpenCodeClientConfig) -> Vec<OpenCodeModelInfo>
         }
     }
     out
+}
+
+/// Asks a decision model without a session (`POST {base}/api/experimental/generate/decisions`).
+/// Returns the raw JSON body; the caller validates the answers.
+pub fn opencode_generate_decisions(
+    cfg: OpenCodeClientConfig,
+    body_json: str,
+    max_response_bytes: u64,
+) -> str needs { http.Client } fails { OpenCodeError } {
+    let req = oc_build_post_json_req(cfg, "/api/experimental/generate/decisions", body_json)?
+        .with_max_response_bytes(max_response_bytes)
+    let resp = oc_exec_request(req, "POST /api/experimental/generate/decisions")?
+    try { std.text.from_utf8(resp.body)? } catch {
+        std.Malformed { .. } => fail .InvalidResponse("response is not UTF-8"),
+    }
 }
 
 /// Creates a new OpenCode session (`POST {base}/api/session`) using the published V2 schema.

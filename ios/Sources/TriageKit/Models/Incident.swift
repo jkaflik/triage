@@ -182,7 +182,8 @@ public struct Incident: Codable, Hashable, Sendable, Identifiable {
     public var closedAt: Date? { closedAtMs.map(Date.init(epochMilliseconds:)) }
     public var isActive: Bool { !status.isTerminal }
     /// Nobody has responded yet. An unknown status counts, because hiding it could hide an emergency.
-    public var needsResponse: Bool { status == .new || status == .unknown }
+    /// Nobody has to respond to an alert that its group covers, or to a problem that is over.
+    public var needsResponse: Bool { (status == .new || status == .unknown) && !group.isSilent && !hasRecovered }
 
     static let alertmanagerSource = "alertmanager"
     /// Only these have an alert behind them that can be silenced.

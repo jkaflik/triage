@@ -6,7 +6,8 @@ import { Link, useLocation } from "wouter";
 import { Countdown, EscalationLadder, escalationState } from "@/components/escalation";
 import { SwitchField, TextField } from "@/components/forms";
 import { ActivityIndicator, SeverityLabel, SeverityMeter, StatusBadge, TestBadge, TimeAgo } from "@/components/incident-badges";
-import { CommandButton, EmptyState, Loaded, Page, PageHeader, Panel, Picker } from "@/components/kit";
+import { CommandButton, EmptyState, Loaded, Panel, Picker } from "@/components/kit";
+import { SimulatorPanel } from "@/components/simulator-layout";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Field, FieldDescription, FieldGroup, FieldLabel } from "@/components/ui/field";
@@ -16,6 +17,7 @@ import { channelLabel, deliveryLabel, duration, severityLabel, sourceLabel, time
 import { serverNow } from "@/lib/http";
 import { useI18n } from "@/lib/i18n";
 import { refreshIncident, storeIncident, useCommand, useDirectory, useIncident, useIncidents, useRules, useSmsStatus, useSources } from "@/lib/queries";
+import { DRILLS, drillPath } from "@/lib/simulator";
 import type { DispatchedNotification, Incident, IncidentDetail, Severity, SignalKind, TickResult } from "@/lib/types";
 import { useAck } from "./incidents";
 
@@ -96,7 +98,7 @@ function StartForm() {
       success: () => t("simulator.startedToast"),
       onDone: (incident) => {
         storeIncident(queryClient, incident);
-        navigate(`/simulator/${incident.id}`);
+        navigate(drillPath(incident.id));
       },
     },
   );
@@ -351,7 +353,7 @@ function DrillConsole({ detail }: { detail: IncidentDetail }) {
                 )}
               </p>
               <Button variant="outline" size="sm" asChild>
-                <Link href="/simulator">
+                <Link href={DRILLS}>
                   <RotateCcwIcon data-icon="inline-start" />
                   {t("simulator.startAnother")}
                 </Link>
@@ -379,17 +381,14 @@ export function SimulatorPage({ id }: { id?: string }) {
   const sms = useSmsStatus().data;
   const { t } = useI18n();
   return (
-    <Page>
-      <PageHeader title={t("simulator.title")} description={t("simulator.description")}>
-        {id && (
-          <Button variant="outline" asChild>
-            <Link href="/simulator">
-              <FlaskConicalIcon data-icon="inline-start" />
-              {t("simulator.newDrill")}
-            </Link>
-          </Button>
-        )}
-      </PageHeader>
+    <SimulatorPanel description={t("simulator.description")} actions={id && (
+      <Button variant="outline" asChild>
+        <Link href={DRILLS}>
+          <FlaskConicalIcon data-icon="inline-start" />
+          {t("simulator.newDrill")}
+        </Link>
+      </Button>
+    )}>
       {sms && (
         <p className={cn("flex items-start gap-2.5 text-sm", sms.test_redirect_phone_configured ? "text-muted-foreground" : "text-warning")}>
           {sms.test_redirect_phone_configured ? <ShieldCheckIcon className="mt-0.5 size-4 shrink-0 text-ok" aria-hidden="true" /> : <TriangleAlertIcon className="mt-0.5 size-4 shrink-0 text-critical" aria-hidden="true" />}
@@ -414,7 +413,7 @@ export function SimulatorPage({ id }: { id?: string }) {
               <ul className="divide-y">
                 {drills.slice(0, 12).map((d) => (
                   <li key={d.id}>
-                    <Link href={`/simulator/${d.id}`} aria-current={d.id === id ? "page" : undefined} className={cn("flex gap-3 px-4 py-3 text-sm transition-colors hover:bg-muted/50", d.id === id && "bg-secondary")}>
+                    <Link href={drillPath(d.id)} aria-current={d.id === id ? "page" : undefined} className={cn("flex gap-3 px-4 py-3 text-sm transition-colors hover:bg-muted/50", d.id === id && "bg-secondary")}>
                       <SeverityMeter severity={d.severity} className="mt-0.5" />
                       <span className="flex min-w-0 flex-col">
                         <span className="truncate font-medium">{d.title}</span>
@@ -431,6 +430,6 @@ export function SimulatorPage({ id }: { id?: string }) {
           )}
         </section>
       </div>
-    </Page>
+    </SimulatorPanel>
   );
 }

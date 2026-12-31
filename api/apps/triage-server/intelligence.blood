@@ -1,0 +1,287 @@
+namespace triage.server
+
+@derive(Eq, Show, std.Json)
+struct ReplayRequest {
+    scenario: str = "history",
+    from_ms: Option<i64> = .None,
+    until_ms: Option<i64> = .None,
+    include_delivery_counts: bool = false,
+    topology: Vec<triage.kube_prometheus.Placement> = [],
+    overrides: Vec<triage.core.ReplayOverride> = [],
+    policy: triage.core.ReplayPolicy = triage.core.ReplayPolicy {},
+    single_cluster: Option<triage.kube_prometheus.SingleCluster> = .None,
+    correlate_pending: bool = false,
+}
+
+@derive(Eq, Show, std.Json)
+struct ReplayHistoryResponse {
+    @std.Json(flatten)
+    report: triage.core.ReplayReport,
+    delivery_counts: Option<Vec<triage.store.ReplayDeliveryCount>> = .None,
+}
+
+pub fn replay_schema() -> str {
+    "{
+        \"type\":\"object\",
+        \"properties\":{
+            \"scenario\":{\"type\":\"string\",\"enum\":[\"history\",\"node_loss\",\"missing_topology\",\"independent_critical\",\"impact_change\"]},
+            \"from_ms\":{\"type\":\"integer\",\"minimum\":0},
+            \"until_ms\":{\"type\":\"integer\",\"minimum\":0},
+            \"include_delivery_counts\":{\"type\":\"boolean\",\"default\":false,\"description\":\"Live history only. Count recorded sent and failed outcomes, including failures before dispatch. Null counts for incomplete history.\"},
+            \"single_cluster\":${triage.kube_prometheus.single_cluster_schema()},
+            \"correlate_pending\":{\"type\":\"boolean\",\"default\":false,\"description\":\"History only. Also group a repeat of the same active firing (fingerprint and start time), and symptoms with verified placement whose first page is still pending when their node failure arrives. Critical alerts are never grouped this way.\"},
+            \"overrides\":{\"type\":\"array\",\"maxItems\":256,\"items\":{\"type\":\"object\",
+                \"required\":[\"alert_id\",\"group_id\"],\"properties\":{\"alert_id\":{\"type\":\"string\"},\"group_id\":{\"type\":\"string\"}}}},
+            \"policy\":{\"type\":\"object\",\"properties\":{
+                \"mode\":{\"type\":\"string\",\"enum\":[\"Conservative\",\"Balanced\",\"Aggressive\"]},
+                \"warning_ms\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":300000},
+                \"high_ms\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":300000},
+                \"window_ms\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":604800000},
+                \"persistence_ms\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":86400000},
+                \"impact_threshold\":{\"type\":\"integer\",\"minimum\":0}
+            }},
+            \"topology\":{\"type\":\"array\",\"maxItems\":4096,\"items\":${triage.kube_prometheus.placement_schema()}}
+        }
+    }"
+}
+
+priv fn valid_replay_request(req: ReplayRequest) -> bool {
+    let p = req.policy
+    if p.warning_ms < 0 || p.warning_ms > 300_000 || p.high_ms < 0 || p.high_ms > 300_000
+        || p.window_ms < 1 || p.window_ms > 604_800_000 || p.persistence_ms < 1 || p.persistence_ms > 86_400_000
+        || req.topology.len() > 4096 || req.overrides.len() > 256 {
+        return false
+    }
+    if req.single_cluster is .Some(only) {
+        if !only.valid() { return false }
+    }
+    for edge in req.topology {
+        if !edge.valid() { return false }
+    }
+    true
+}
+
+priv fn parse_replay(params: str, now_ms: i64) -> Result<ReplayRequest, OperationResult> {
+    let request = try { std.json.decode<ReplayRequest>(params)? } catch {
+        std.json.Bad { .. } => return .Err(err_result(400u16, "invalid_input", "Invalid replay parameters")),
+    }
+    if !valid_replay_request(request) {
+        return .Err(err_result(400u16, "invalid_input", "Invalid policy, topology interval or single_cluster"))
+    }
+    match request.scenario {
+        "node_loss" | "missing_topology" | "independent_critical" | "impact_change" => {
+            if !request.topology.is_empty() || request.from_ms.is_some() || request.until_ms.is_some() {
+                return .Err(err_result(400u16, "invalid_input", "Synthetic scenarios have a fixed clock and topology"))
+            }
+            if request.include_delivery_counts {
+                return .Err(err_result(400u16, "invalid_input", "Delivery counts are only available for live database history replays"))
+            }
+            if request.single_cluster.is_some() || request.correlate_pending {
+                return .Err(err_result(400u16, "invalid_input", "single_cluster and correlate_pending are only available for history"))
+            }
+            return .Ok(request)
+        },
+        "history" => {},
+        _ => return .Err(err_result(400u16, "invalid_input", "Unknown replay scenario")),
+    }
+    let until_ms = request.until_ms ?? now_ms
+    if until_ms < 0 || until_ms > 253_402_300_799_999 {
+        return .Err(err_result(400u16, "invalid_input", "Invalid replay cutoff"))
+    }
+    let from_ms = request.from_ms ?? std.num.max(0, until_ms - 86_400_000)
+    if from_ms < 0 || from_ms > until_ms || until_ms - from_ms > 604_800_000 {
+        return .Err(err_result(400u16, "invalid_input", "Choose an ordered window of up to seven days"))
+    }
+    .Ok(ReplayRequest { from_ms: .Some(from_ms), until_ms: .Some(until_ms), ..request })
+}
+
+/// One journal event for the engine. What the alert means is up to its adapter.
+priv fn replay_observation(
+    ev: triage.core.IncidentEvent, placements: Vec<triage.kube_prometheus.Placement>,
+    single_cluster: Option<triage.kube_prometheus.SingleCluster>,
+) -> Option<triage.core.Observation> {
+    let fact = triage.core.Observation { id: ev.incident_id.clone(), at_ms: ev.created_at_ms }
+    match ev.event_type {
+        "incident_acked" => return .Some(triage.core.Observation { kind: .Ack, ..fact }),
+        "incident_resolved" | "incident_false_alarm" | "auto_suppressed" | "signal_clear_quiet" | "signal_clear_resolved" => {
+            return .Some(triage.core.Observation { kind: .Clear, ..fact })
+        },
+        "signal_suppress_late" => return .None,
+        _ => {},
+    }
+    let sig = try { std.json.decode<triage.core.Signal>(ev.payload_json)? } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    if sig.is_test { return .None }
+    let known = triage.kube_prometheus.facts(sig, placements, single_cluster, ev.created_at_ms)
+    .Some(triage.core.Observation {
+        kind: if ev.event_type == "incident_created" { .Open } else { .Update },
+        title: sig.title.clone(),
+        severity: sig.severity,
+        source_id: sig.source_id.clone(),
+        responder: sig.attributes.lookup("team") ?? sig.attributes.lookup("receiver") ?? "",
+        impact: sig.attributes.lookup("impact") ?? "",
+        scope: known.scope,
+        resource: known.resource,
+        role: known.role,
+        node: known.node,
+        node_until_ms: known.node_until_ms,
+        lifetime: known.lifetime,
+        ..fact
+    })
+}
+
+priv fn project_history(
+    request: ReplayRequest,
+    events: Vec<triage.core.IncidentEvent>,
+    truncated: bool,
+    snapshot_counts: Option<Vec<triage.store.ReplayDeliveryCount>>,
+) -> OperationResult {
+    let from_ms = request.from_ms ?? 0
+    let until_ms = request.until_ms ?? 0
+    let facts: Vec<triage.core.Observation> = []
+    let incomplete = truncated
+    let previous = from_ms
+    let placements = request.topology.clone()
+    triage.kube_prometheus.sort_placements(mut placements)
+    for event in events {
+        if event.created_at_ms < from_ms || event.created_at_ms > until_ms { continue }
+        if event.created_at_ms < previous {
+            return err_result(400u16, "invalid_input", "Event timestamps must be nondecreasing")
+        }
+        previous = event.created_at_ms
+        // The offline CLI can receive an unfiltered event export.
+        let tag = event.event_type
+        if tag.starts_with("signal_ignored") || tag == "signal_suppress_late" || tag == "signal_clear_partial"
+            || tag == "signal_clear_unmatched_event" { continue }
+        if !tag.starts_with("signal_") && tag != "incident_created" && tag != "incident_acked"
+            && tag != "auto_suppressed" && tag != "incident_resolved" && tag != "incident_false_alarm" { continue }
+        let .Some(fact) = replay_observation(event, placements, request.single_cluster) else {
+            incomplete = true
+            break
+        }
+        facts.push(fact)
+    }
+    // Never simulate past an event we couldn't read: it could be an ACK or CLEAR.
+    let cutoff = if !incomplete { until_ms }
+        else if facts.is_empty() { from_ms }
+        else { facts[facts.len() - 1].at_ms }
+    let result = triage.core.replay_correlated(
+        facts, "history", from_ms, cutoff, request.policy, request.overrides, request.correlate_pending,
+    )
+    result.truncated = incomplete
+    let delivery_counts: Option<Vec<triage.store.ReplayDeliveryCount>> = if !request.include_delivery_counts {
+        .None
+    } else if incomplete {
+        .None
+    } else if snapshot_counts is .Some(raw_counts) {
+        let by_id: Map<str, triage.store.ReplayDeliveryCount> = Map.new()
+        for item in raw_counts {
+            by_id.insert(item.alert_id.clone(), item.clone())
+        }
+        let aligned: Vec<triage.store.ReplayDeliveryCount> = []
+        for alert in result.alerts {
+            // The SQL left join already supplies explicit zeroes.
+            let .Some(entry) = by_id.lookup(alert.id) else {
+                return checked_report_with_counts(request, result, .None)
+            }
+            aligned.push(entry)
+        }
+        .Some(aligned)
+    } else {
+        .None
+    }
+    checked_report_with_counts(request, result, delivery_counts)
+}
+
+priv fn checked_report(request: ReplayRequest, result: triage.core.ReplayReport) -> OperationResult {
+    checked_report_with_counts(request, result, .None)
+}
+
+priv fn checked_report_with_counts(
+    request: ReplayRequest,
+    result: triage.core.ReplayReport,
+    delivery_counts: Option<Vec<triage.store.ReplayDeliveryCount>>,
+) -> OperationResult {
+    if result.overrides.len() != request.overrides.len() {
+        return err_result(400u16, "invalid_input", "Use one override per alert: split a grouped member or accept a current suggestion")
+    }
+    if request.include_delivery_counts {
+        return ok_json(200u16, ReplayHistoryResponse {
+            report: result.clone(),
+            delivery_counts: delivery_counts.clone(),
+        })
+    }
+    ok_json(200u16, result)
+}
+
+pub fn run_intelligence_replay(
+    mut store: triage.store.Store, params: str, now_ms: i64,
+) -> OperationResult needs { std.sys.Fs } fails { triage.store.Error } {
+    let request = match parse_replay(params, now_ms) {
+        .Ok(r) => r,
+        .Err(e) => return e,
+    }
+    if request.scenario != "history" {
+        return checked_report(request, triage.core.replay_scenario_with_overrides(request.scenario, request.policy, request.overrides))
+    }
+    let snap = store.replay_events_snapshot(
+        request.from_ms ?? 0,
+        request.until_ms ?? 0,
+        1024u64,
+        request.include_delivery_counts,
+    )?
+    project_history(request, snap.events, snap.truncated, snap.delivery_counts)
+}
+
+@derive(std.Json)
+struct OfflineEvents {
+    events: Vec<triage.core.IncidentEvent>,
+}
+
+priv fn offline_report_params(params: str) -> OperationResult {
+    let request = match parse_replay(params, -1) {
+        .Ok(r) => r,
+        .Err(e) => return e,
+    }
+    if request.include_delivery_counts {
+        return err_result(400u16, "invalid_input", "Delivery counts are only available for live database history replays")
+    }
+    if request.scenario != "history" {
+        return checked_report(request, triage.core.replay_scenario_with_overrides(request.scenario, request.policy, request.overrides))
+    }
+    let input = try { std.json.decode<OfflineEvents>(params)? } catch {
+        std.json.Bad { .. } => return err_result(400u16, "invalid_input", "Offline history requires events and until_ms"),
+    }
+    if input.events.len() > 10_000 {
+        return err_result(400u16, "invalid_input", "Use at most 10000 events")
+    }
+    project_history(request, input.events, false, .None)
+}
+
+priv fn offline_report(args: Vec<str>) -> OperationResult needs { std.sys.Stdio } {
+    if args.len() != 2 {
+        return err_result(400u16, "usage", "Use --replay node_loss|missing_topology|independent_critical|impact_change or --replay - < request.json")
+    }
+    let params = if args[1] == "-" {
+        try { std.sys.Stdio.read_all_bytes(8_388_608u64)?.to_str()? } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } =>
+                return err_result(400u16, "invalid_input", "Expected up to 8 MiB of UTF-8 JSON"),
+        }
+    } else {
+        std.json.encode(ReplayRequest { scenario: args[1].clone() })
+    }
+    offline_report_params(params)
+}
+
+pub fn replay_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
+    let result = offline_report(args)
+    if result.status != 200u16 {
+        std.sys.Stdio.eprintln(result.body_json)
+        return 2u8
+    }
+    try { std.sys.Stdio.write_out("${result.body_json}\n")? } catch {
+        std.sys.IoError { .. } => return 1u8,
+    }
+    0u8
+}

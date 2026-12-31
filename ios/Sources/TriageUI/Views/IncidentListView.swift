@@ -9,6 +9,7 @@ public struct IncidentListView: View {
     @ViewState private var filter: IncidentFilter = .active
     @ViewState private var showsSettings = false
     @ViewState private var showsSignIn = false
+    @ScaledMetric(relativeTo: .body) private var iconScale = 1.0
     @ViewState private var confirmingFalseAlarm: Incident?
 
     public init(session: TriageSession, store: IncidentStore, push: PushRegistration, health: APIHealthMonitor) {
@@ -68,22 +69,32 @@ public struct IncidentListView: View {
                     .lineLimit(1)
                     .minimumScaleFactor(0.75)
                 Spacer(minLength: 8)
-                Button { showsSettings = true } label: {
-                    Image(systemName: "gearshape")
-                        .font(.system(size: 17, weight: .medium))
-                        .foregroundStyle(TriageTheme.accentText)
-                        .frame(width: 38, height: 38)
-                        .background(TriageTheme.surfaceRaised, in: Circle())
-                        .overlay(Circle().strokeBorder(TriageTheme.border, lineWidth: 1))
+                HStack(spacing: 4) {
+                    headerButton(L("Settings"), symbol: "gearshape") { showsSettings = true }
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel(L("Settings"))
             }
             ConnectionStatus(
                 state: store.connection, isStopped: store.accessProblem != nil,
                 openCount: store.openCount(filter), hasLoaded: store.hasLoaded
             )
         }
+    }
+
+    private func headerButton(_ label: String, symbol: String, action: @escaping () -> Void) -> some View {
+        // Grows with the text, up to where the title would lose its place.
+        let scale = min(max(iconScale, 1), 1.4)
+        return Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: 17 * scale, weight: .medium))
+                .foregroundStyle(TriageTheme.accentText)
+                .frame(width: 38 * scale, height: 38 * scale)
+                .background(TriageTheme.surfaceRaised, in: Circle())
+                .overlay(Circle().strokeBorder(TriageTheme.border, lineWidth: 1))
+                .frame(minWidth: 44, minHeight: 44)
+                .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(label)
     }
 
     @ViewBuilder
@@ -109,7 +120,7 @@ public struct IncidentListView: View {
         }
         if !store.isHistoryCurrent, store.loadError == nil {
             Notice(
-                message: L("Recent history and drills couldn’t be updated. The open incidents are current."),
+                message: L("Recent history couldn’t be updated. The open incidents are current."),
                 symbol: "clock.arrow.circlepath", tint: TriageTheme.slate
             )
         }
@@ -154,12 +165,12 @@ public struct IncidentListView: View {
             .frame(maxWidth: .infinity)
         } else {
             VStack(spacing: 10) {
-                Image(systemName: filter == .test ? "flask" : "checkmark.circle")
+                Image(systemName: "checkmark.circle")
                     .font(.system(size: 40, weight: .light))
-                    .foregroundStyle(filter == .test ? TriageTheme.slate : TriageTheme.positive)
-                Text(filter == .test ? L("No test incidents") : filter == .active ? L("All quiet") : L("No incidents yet"))
+                    .foregroundStyle(TriageTheme.positive)
+                Text(filter == .active ? L("All quiet") : L("No incidents yet"))
                     .font(.title3.weight(.semibold)).foregroundStyle(TriageTheme.text)
-                Text(filter == .test ? L("Drills started from the simulator appear here.") : L("Nothing needs a response right now."))
+                Text(L("Nothing needs a response right now."))
                     .font(.subheadline).foregroundStyle(TriageTheme.textSecondary)
             }
             .multilineTextAlignment(.center)
@@ -234,10 +245,10 @@ struct IncidentRow: View {
     let pending: IncidentAction?
     let acknowledge: () -> Void
 
-    private var needsResponse: Bool { incident.status == .new }
+    private var canAcknowledge: Bool { incident.status == .new }
 
     var body: some View {
-        Card(isUrgent: needsResponse) {
+        Card(isUrgent: canAcknowledge && !incident.hasRecovered) {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 8) {
                     if incident.isActive {
@@ -262,7 +273,13 @@ struct IncidentRow: View {
                     Text(context)
                 }
                     .font(.footnote).foregroundStyle(TriageTheme.textSecondary)
-                if needsResponse {
+                if incident.group.total > 0 {
+                    note(L("Related incidents: \(incident.group.total)"), symbol: "square.stack.3d.up")
+                }
+                if incident.status == .new, incident.hasRecovered {
+                    note(L("Recovered, paging stopped"), symbol: "bell.slash")
+                }
+                if canAcknowledge {
                     Button(action: acknowledge) {
                         BusyLabel(title: L("Acknowledge"), symbol: "checkmark", isBusy: pending == .acknowledge, tint: TriageTheme.accentText)
                     }
@@ -273,6 +290,14 @@ struct IncidentRow: View {
             }
         }
         .contentShape(.rect)
+    }
+
+    private func note(_ text: String, symbol: String) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: symbol).accessibilityHidden(true)
+            Text(text).fontWeight(.semibold)
+        }
+        .font(.footnote).foregroundStyle(TriageTheme.text)
     }
 
     private var context: String {

@@ -1,0 +1,674 @@
+namespace triage.core
+
+/// One observation on the receipt clock. An id identifies a single alert
+/// lifetime, never a reusable source fingerprint. Adapters resolve placement
+/// as of at_ms; no topology or model I/O is possible inside the reducer.
+@derive(Copy, Eq, Show)
+pub enum ObservationKind { Open, Update, Clear, Ack }
+
+@derive(Copy, Eq, Show)
+pub enum CausalRole { Independent, Cause, Effect }
+
+@derive(Eq, Show)
+pub struct Observation {
+    pub id: str,
+    pub at_ms: i64,
+    pub kind: ObservationKind = .Open,
+    pub title: str = "",
+    pub severity: Severity = .Info,
+    pub source_id: str = "",
+    pub scope: str = "",
+    pub resource: str = "",
+    pub role: CausalRole = .Independent,
+    /// What the resource depends on, named by its adapter. Opaque here: the
+    /// engine only compares it, so it can be any shared point of failure.
+    pub node: str = "",
+    pub responder: str = "",
+    pub impact: str = "",
+    /// One verified source firing, never a fingerprint alone. Empty if unknown.
+    pub lifetime: str = "",
+    /// End of the topology evidence for node, exclusive. Zero means that no
+    /// topology confirms it, even if the alert named a node itself.
+    pub node_until_ms: i64 = 0,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum GroupingMode { Conservative, Balanced, Aggressive }
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct ReplayPolicy {
+    pub mode: GroupingMode = .Balanced,
+    pub warning_ms: i64 = 30_000,
+    pub high_ms: i64 = 10_000,
+    pub window_ms: i64 = 1_800_000,
+    pub persistence_ms: i64 = 120_000,
+    pub impact_threshold: u64 = 0,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Alert {
+    pub id: str,
+    pub group_id: str,
+    pub title: str,
+    pub severity: Severity,
+    pub initial_severity: Severity,
+    // Report-local ordinals retain equality without exposing routing labels.
+    pub responder_slot: u64,
+    pub impact_slot: u64,
+    pub scope_slot: u64,
+    pub resource: str,
+    pub node: str,
+    pub active: bool,
+    pub started_at_ms: i64,
+    pub reason: str,
+    pub suggested_group_id: Option<str> = .None,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct IncidentGroup {
+    pub id: str,
+    pub title: str,
+    pub severity: Severity,
+    pub status: IncidentStatus,
+    pub root: str,
+    pub opened_at_ms: i64,
+    pub alert_count: u64,
+    pub active_count: u64,
+    pub reason: str,
+}
+
+/// A decision to page, not a delivery. Never pass these to an escalation run.
+@derive(Eq, Show, std.Json)
+pub struct Page {
+    pub group_id: str,
+    pub alert_id: Option<str>,
+    pub at_ms: i64,
+    pub reason: str,
+    pub severity: Severity,
+    pub repeat: bool,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ReplayOverride {
+    pub alert_id: str,
+    pub group_id: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ReplayChange {
+    pub at_ms: i64,
+    pub group_id: str,
+    pub alert_id: str,
+    pub kind: str,
+    pub severity: Severity,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ReplayReport {
+    pub scenario: str,
+    pub from_ms: i64,
+    pub until_ms: i64,
+    pub truncated: bool = false,
+    pub alert_count: u64 = 0,
+    pub incident_count: u64 = 0,
+    pub initial_pages: u64 = 0,
+    pub repeat_pages: u64 = 0,
+    // Unknown ground truth is distinct from a measured zero.
+    pub missed_criticals: Option<u64> = .None,
+    pub false_merges: Option<u64> = .None,
+    pub groups: Vec<IncidentGroup> = [],
+    pub alerts: Vec<Alert> = [],
+    pub pages: Vec<Page> = [],
+    pub timeline: Vec<ReplayChange> = [],
+    pub overrides: Vec<ReplayOverride> = [],
+}
+
+struct Response {
+    source_id: str,
+    scope: str,
+    node: str,
+    causes: u64 = 0,
+    responders: Set<str> = Set.new(),
+    impacts: Set<str> = Set.new(),
+    due: Option<i64> = .None,
+    due_alert: Option<u64> = .None,
+    persistent_due: Option<i64> = .None,
+    paged: bool = false,
+    threshold_reached: bool = false,
+}
+
+@derive(Copy)
+struct Member {
+    alert: u64,
+    group: u64,
+    cause: bool,
+}
+
+struct Projection {
+    report: ReplayReport,
+    policy: ReplayPolicy,
+    members: Map<str, Member> = Map.new(),
+    responses: Vec<Response> = [],
+    overrides: Map<str, str> = Map.new(),
+    deadlines: Vec<Option<i64>> = [],
+    scopes: Map<str, u64> = Map.new(),
+    teams: Map<str, u64> = Map.new(),
+    impacts: Map<str, u64> = Map.new(),
+    correlate: bool = false,
+    // Latest signal of each alert, parallel to report.alerts.
+    evidence: Vec<Observation> = [],
+}
+
+priv fn evidence_slot(mut slots: Map<str, u64>, label: str) -> u64 {
+    if label.trim().is_empty() { return 0 }
+    if slots.lookup(label) is .Some(slot) { return slot }
+    let slot = slots.len() + 1
+    slots.insert(label.clone(), slot)
+    slot
+}
+
+priv fn Projection.page(mut state: Projection, index: u64, when: i64, reason: str, origin: Option<u64>) {
+    let repeat = state.responses[index].paged
+    state.responses[index].paged = true
+    state.responses[index].due = .None
+    state.responses[index].due_alert = .None
+    state.report.groups[index].status = .New
+    if repeat {
+        state.report.repeat_pages += 1
+    } else {
+        state.report.initial_pages += 1
+    }
+    let page = Page {
+        group_id: state.report.groups[index].id.clone(),
+        alert_id: match origin {
+            .Some(j) => .Some(state.report.alerts[j].id.clone()),
+            .None => .None,
+        },
+        at_ms: when,
+        severity: state.report.groups[index].severity,
+        reason: reason.clone(),
+        repeat,
+    }
+    state.report.pages.push(page)
+}
+
+/// Expire at the original deadline, even when the next observation is
+/// minutes later. A tie is decided in favour of notifying the responder.
+priv fn Projection.advance(mut state: Projection, now: i64) {
+    for i in 0u64..state.responses.len() {
+        let due = state.responses[i].due
+        let persistent = state.responses[i].persistent_due
+        if persistent is .Some(at) && at <= now && at <= (due ?? at) {
+            state.responses[i].persistent_due = .None
+            state.page(i, at, "Symptoms persist after the likely cause cleared", .None)
+            continue
+        }
+        if due is .Some(at) && at <= now {
+            let origin = state.responses[i].due_alert
+            state.page(i, at, "Initial response window elapsed", origin)
+        }
+        if state.responses[i].persistent_due is .Some(at) && at <= now {
+            state.responses[i].persistent_due = .None
+            state.page(i, at, "Symptoms persist after the likely cause cleared", .None)
+        }
+    }
+}
+
+/// Only an active cause can absorb another alert. Similarity and proximity
+/// are candidate evidence, never authority to suppress a page.
+priv fn Projection.candidate(state: Projection, fact: Observation) -> (Option<u64>, Option<str>) {
+    if fact.role == .Independent || fact.scope.trim().is_empty() || fact.source_id.trim().is_empty() {
+        return (.None, .None)
+    }
+    let possible: Option<str> = .None
+    let ambiguous = false
+    for i in 0u64..state.responses.len() {
+        let response = state.responses[i]
+        if response.causes == 0 || response.source_id != fact.source_id || response.scope != fact.scope {
+            continue
+        }
+        let age = fact.at_ms - state.report.groups[i].opened_at_ms
+        if age > state.policy.window_ms || age < 0 {
+            continue
+        }
+        if !fact.node.is_empty() && fact.node == response.node {
+            return (.Some(i), .None)
+        }
+        let horizon: i64 = match state.policy.mode {
+            .Conservative => 0,
+            .Balanced => 60_000,
+            .Aggressive => state.policy.window_ms,
+        }
+        if fact.node.is_empty() && fact.role == .Effect && horizon > 0 && age <= horizon {
+            if possible.is_some() {
+                ambiguous = true
+            }
+            possible = .Some(state.report.groups[i].id.clone())
+        }
+    }
+    if ambiguous { (.None, .None) } else { (.None, possible) }
+}
+
+priv fn verified_effect(fact: Observation) -> bool {
+    fact.role == .Effect && !fact.node.trim().is_empty() && fact.node_until_ms > fact.at_ms
+}
+
+/// Finds an earlier incident for the same firing. Only one that is still
+/// active, inside the window and equal in every respect can absorb the
+/// repeat. After recovery, or with weaker evidence, this is just a link.
+priv fn Projection.same_lifetime(state: Projection, fact: Observation) -> (Option<u64>, Option<str>) {
+    if fact.lifetime.is_empty() || fact.severity == .Critical
+        || fact.scope.trim().is_empty() || fact.source_id.trim().is_empty() {
+        return (.None, .None)
+    }
+    let parent: Option<u64> = .None
+    let latest: Option<u64> = .None
+    let ambiguous = false
+    for j in 0u64..state.evidence.len() {
+        if state.evidence[j].lifetime != fact.lifetime { continue }
+        let prior = state.evidence[j].clone()
+        if prior.source_id != fact.source_id || prior.scope != fact.scope || prior.title != fact.title
+            || prior.resource != fact.resource || prior.role != fact.role || prior.severity == .Critical
+            || (!prior.node.is_empty() && !fact.node.is_empty() && prior.node != fact.node) {
+            continue
+        }
+        let .Some(member) = state.members.lookup(prior.id) else { continue }
+        let i = member.group
+        latest = .Some(i)
+        let age = fact.at_ms - state.report.groups[i].opened_at_ms
+        let placed = fact.role == .Independent
+            || (verified_effect(fact) && verified_effect(prior) && prior.node == fact.node)
+        if !state.report.alerts[j].active || !placed || age < 0 || age > state.policy.window_ms
+            || prior.severity != fact.severity || prior.responder != fact.responder || prior.impact != fact.impact
+            || state.report.groups[i].severity == .Critical {
+            continue
+        }
+        if parent is .Some(other) && other != i { ambiguous = true }
+        parent = .Some(i)
+    }
+    if parent.is_some() && !ambiguous { return (parent, .None) }
+    if state.policy.mode == .Conservative { return (.None, .None) }
+    match latest {
+        .Some(i) => (.None, .Some(state.report.groups[i].id.clone())),
+        .None => (.None, .None),
+    }
+}
+
+/// A node failure can explain verified symptoms that arrived just before it,
+/// but only while their first page is still pending. The earliest deadline
+/// survives, so nothing pages later than it would have alone.
+priv fn Projection.absorb_pending(mut state: Projection, id: str, now: i64) {
+    let .Some(root) = state.members.lookup(id) else { return }
+    let i = root.group
+    // Info never waits for a page, and a Critical has already paged.
+    if !root.cause || state.report.groups[i].id != id || state.deadlines[root.alert].is_none()
+        || state.responses[i].paged || state.report.groups[i].status != .New {
+        return
+    }
+    let cause = state.evidence[root.alert].clone()
+    let moved = false
+    for j in 0u64..state.report.alerts.len() {
+        let .Some(due) = state.deadlines[j] else { continue }
+        if j == root.alert || due <= now { continue }
+        let alert = state.report.alerts[j].clone()
+        let fact = state.evidence[j].clone()
+        if !alert.active || alert.group_id != alert.id || alert.node != cause.node || fact.node != cause.node
+            || !verified_effect(fact) || fact.node_until_ms <= now
+            || fact.source_id != cause.source_id || fact.scope != cause.scope
+            || fact.responder != cause.responder || fact.impact != cause.impact
+            || alert.severity == .Critical || alert.initial_severity == .Critical
+            || now - alert.started_at_ms > state.policy.window_ms || alert.reason == "Split for this replay" {
+            continue
+        }
+        let .Some(member) = state.members.lookup(alert.id) else { continue }
+        let old = member.group
+        if state.report.groups[old].alert_count != 1 || state.report.groups[old].status != .New
+            || state.responses[old].paged {
+            continue
+        }
+        // Another alert already points here: keep that link valid.
+        let linked = for other in state.report.alerts {
+            if other.suggested_group_id == .Some(alert.id.clone()) { break true }
+        } else { false }
+        if linked { continue }
+        if state.overrides.lookup(alert.id) == .Some(alert.id.clone()) {
+            state.report.alerts[j].reason = "Split for this replay"
+            state.report.groups[old].reason = "Split for this replay"
+            state.report.overrides.push(ReplayOverride { alert_id: alert.id.clone(), group_id: alert.id.clone() })
+            continue
+        }
+        // The empty group stays until the end so that indices remain valid.
+        state.report.groups[old].alert_count = 0
+        state.report.groups[old].active_count = 0
+        state.responses[old].due = .None
+        state.responses[old].due_alert = .None
+        state.responses[old].persistent_due = .None
+        state.report.groups[i].alert_count += 1
+        state.report.groups[i].active_count += 1
+        state.report.alerts[j].group_id = id.clone()
+        state.report.alerts[j].reason = "Affected resource on the failing node at alert time"
+        state.report.alerts[j].suggested_group_id = .None
+        if !fact.responder.is_empty() { state.responses[i].responders.insert(fact.responder.clone()) }
+        if !fact.impact.is_empty() { state.responses[i].impacts.insert(fact.impact.clone()) }
+        let next = Member { alert: j, group: i, cause: false }
+        state.members.insert(alert.id.clone(), next)
+        for k in 0u64..state.report.timeline.len() {
+            if state.report.timeline[k].alert_id == alert.id { state.report.timeline[k].group_id = id.clone() }
+        }
+        state.change(next, now, "grouped")
+        moved = true
+    }
+    if !moved { return }
+    if state.policy.impact_threshold > 0 && state.report.groups[i].active_count >= state.policy.impact_threshold {
+        state.responses[i].threshold_reached = true
+    }
+    state.refresh(i)
+}
+
+/// A symptom that paged before its cause arrived keeps its own incident: a
+/// sent page cannot be taken back. Only its explanation catches up.
+priv fn Projection.explain_paged(mut state: Projection, id: str, now: i64) {
+    let .Some(root) = state.members.lookup(id) else { return }
+    if !root.cause || state.report.groups[root.group].id != id { return }
+    let cause = state.evidence[root.alert].clone()
+    for j in 0u64..state.report.alerts.len() {
+        let alert = state.report.alerts[j]
+        let fact = state.evidence[j]
+        if alert.reason != "No verified link to an active cause" || !alert.active || alert.group_id != alert.id
+            || !verified_effect(fact) || fact.node_until_ms <= now || fact.node != cause.node
+            || fact.source_id != cause.source_id || fact.scope != cause.scope
+            || now - alert.started_at_ms > state.policy.window_ms {
+            continue
+        }
+        let .Some(member) = state.members.lookup(alert.id) else { continue }
+        if !state.responses[member.group].paged { continue }
+        state.report.alerts[j].reason = "On the failing node, but paged before its failure was reported"
+        state.report.groups[member.group].reason = "On the failing node, but paged before its failure was reported"
+    }
+}
+
+priv fn Projection.add_alert(mut state: Projection, fact: Observation) -> Member {
+    let (matched, suggestion) = state.candidate(fact)
+    let repeated = false
+    if state.correlate && matched.is_none() {
+        let (same, linked) = state.same_lifetime(fact)
+        if same.is_some() {
+            matched = same
+            suggestion = .None
+            repeated = true
+        } else if suggestion.is_none() && linked.is_some() {
+            suggestion = linked
+            repeated = true
+        }
+    }
+    let parent = matched
+    let manual = ""
+    if state.overrides.lookup(fact.id) is .Some(target) {
+        if target == fact.id && matched.is_some() {
+            parent = .None
+            manual = "Split for this replay"
+        } else if suggestion == .Some(target.clone()) && state.members.lookup(target) is .Some(root) {
+            parent = .Some(root.group)
+            manual = "Grouped for this replay"
+        }
+        if !manual.is_empty() {
+            state.report.overrides.push(ReplayOverride { alert_id: fact.id.clone(), group_id: target })
+        }
+    }
+    let cause = fact.role == .Cause && !fact.node.trim().is_empty() && !fact.scope.trim().is_empty()
+        && !fact.source_id.trim().is_empty() && manual.is_empty()
+    let reason = if !manual.is_empty() { manual }
+    else if repeated && parent.is_some() {
+        "Same alert, still active in an earlier incident"
+    } else if parent.is_some() {
+        if cause { "Same failing node and scope" } else { "Affected resource on the failing node at alert time" }
+    } else if cause {
+        "Node failure reported directly"
+    } else if repeated {
+        "Same alert as an earlier incident, but kept separate"
+    } else if suggestion.is_some() {
+        "Near a node failure, but placement is unconfirmed"
+    } else {
+        "No verified link to an active cause"
+    }
+    let i = parent ?? state.report.groups.len()
+    if parent.is_none() {
+        state.report.groups.push(IncidentGroup {
+            id: fact.id.clone(),
+            title: fact.title.clone(),
+            severity: .Info,
+            status: .New,
+            root: if cause { fact.node.clone() } else { "" },
+            opened_at_ms: fact.at_ms,
+            alert_count: 0,
+            active_count: 0,
+            reason: reason.clone(),
+        })
+        state.responses.push(Response {
+            source_id: fact.source_id.clone(),
+            scope: fact.scope.clone(),
+            node: if cause { fact.node.clone() } else { "" },
+        })
+    }
+    let member = Member { alert: state.report.alerts.len(), group: i, cause }
+    let scope_key = if fact.source_id.trim().is_empty() || fact.scope.trim().is_empty() { "" }
+        else { "${fact.source_id.len()}:${fact.source_id}${fact.scope}" }
+    let alert = Alert {
+        id: fact.id.clone(),
+        group_id: state.report.groups[i].id.clone(),
+        title: fact.title.clone(),
+        severity: fact.severity,
+        initial_severity: fact.severity,
+        responder_slot: evidence_slot(mut state.teams, fact.responder),
+        impact_slot: evidence_slot(mut state.impacts, fact.impact),
+        scope_slot: evidence_slot(mut state.scopes, scope_key),
+        resource: fact.resource.clone(),
+        node: fact.node.clone(),
+        active: false,
+        started_at_ms: fact.at_ms,
+        reason,
+        suggested_group_id: if parent.is_some() { .None } else { suggestion },
+    }
+    state.report.alerts.push(alert)
+    state.deadlines.push(.None)
+    state.evidence.push(fact.clone())
+    state.report.groups[i].alert_count += 1
+    state.members.insert(fact.id.clone(), member)
+    member
+}
+
+priv fn Projection.change(mut state: Projection, member: Member, now: i64, kind: str) {
+    let entry = ReplayChange {
+        at_ms: now,
+        group_id: state.report.groups[member.group].id.clone(),
+        alert_id: state.report.alerts[member.alert].id.clone(),
+        severity: state.report.alerts[member.alert].severity,
+        kind: kind.clone(),
+    }
+    state.report.timeline.push(entry)
+}
+
+/// When the most severe symptom clears, its deadline and severity no
+/// longer apply to the rest of the group.
+priv fn Projection.refresh(mut state: Projection, i: u64) {
+    let severity: Severity = .Info
+    let due: Option<i64> = .None
+    let origin: Option<u64> = .None
+    for j in 0u64..state.report.alerts.len() {
+        let alert = state.report.alerts[j]
+        if !alert.active || alert.group_id != state.report.groups[i].id { continue }
+        if alert.severity.rank() > severity.rank() { severity = alert.severity }
+        if state.deadlines[j] is .Some(at) && (due.is_none() || at < (due ?? at)) {
+            due = .Some(at)
+            origin = .Some(j)
+        }
+    }
+    state.report.groups[i].severity = severity
+    if !state.responses[i].paged && state.report.groups[i].status != .Acked {
+        state.responses[i].due = due
+        state.responses[i].due_alert = origin
+    }
+    if severity == .Info { state.responses[i].persistent_due = .None }
+}
+
+priv fn Projection.clear_alert(mut state: Projection, member: Member, now: i64) {
+    let i = member.group
+    if !state.report.alerts[member.alert].active {
+        return
+    }
+    state.report.alerts[member.alert].active = false
+    state.deadlines[member.alert] = .None
+    state.change(member, now, "clear")
+    state.report.groups[i].active_count -= 1
+    if member.cause {
+        state.responses[i].causes -= 1
+        if state.responses[i].causes == 0 {
+            state.responses[i].persistent_due = .Some(now + state.policy.persistence_ms)
+        }
+    }
+    if state.report.groups[i].active_count == 0 {
+        state.report.groups[i].status = .Resolved
+        state.responses[i].due = .None
+        state.responses[i].persistent_due = .None
+    } else {
+        state.refresh(i)
+    }
+}
+
+priv fn Projection.observe(mut state: Projection, fact: Observation) {
+    let known = state.members.contains(fact.id)
+    let member = match state.members.lookup(fact.id) {
+        .Some(m) => m,
+        .None if fact.kind == .Open => state.add_alert(fact),
+        .None => return,
+    }
+    let i = member.group
+    if fact.kind == .Clear {
+        state.clear_alert(member, fact.at_ms)
+        return
+    }
+    if fact.kind == .Ack {
+        // A legacy child ACK must not stand in for the root responder.
+        if fact.id == state.report.groups[i].id && state.report.groups[i].status == .New {
+            state.report.groups[i].status = .Acked
+            state.responses[i].due = .None
+            if state.responses[i].causes == 0 { state.responses[i].persistent_due = .None }
+            state.change(member, fact.at_ms, "ack")
+        }
+        return
+    }
+    if known { state.evidence[member.alert] = fact.clone() }
+    let fresh = !state.report.alerts[member.alert].active
+    let reopened = state.report.groups[i].status == .Resolved
+    let previous = state.report.alerts[member.alert].severity
+    if fresh {
+        state.report.alerts[member.alert].active = true
+        state.report.groups[i].active_count += 1
+        if member.cause {
+            state.responses[i].causes += 1
+            state.responses[i].persistent_due = .None
+        }
+    }
+    state.report.alerts[member.alert].severity = fact.severity
+    if known && fresh {
+        state.change(member, fact.at_ms, "resume")
+    } else if previous != fact.severity {
+        state.change(member, fact.at_ms, "severity")
+    }
+    if !fresh && previous.rank() > fact.severity.rank() {
+        state.deadlines[member.alert] = .None
+        state.refresh(i)
+    }
+    let raised = fact.severity.rank() > state.report.groups[i].severity.rank()
+    if raised || reopened {
+        state.report.groups[i].severity = fact.severity
+    }
+    if reopened {
+        state.report.groups[i].status = .New
+    }
+    // Informational evidence cannot cover a future responder or impact.
+    if fact.severity == .Info { return }
+    let next_team = !fact.responder.is_empty() && !state.responses[i].responders.contains(fact.responder)
+    let new_impact = !fact.impact.is_empty() && !state.responses[i].impacts.contains(fact.impact)
+    if next_team { state.responses[i].responders.insert(fact.responder.clone()) }
+    if new_impact { state.responses[i].impacts.insert(fact.impact.clone()) }
+    let threshold = state.policy.impact_threshold > 0 && !state.responses[i].threshold_reached
+        && state.report.groups[i].active_count >= state.policy.impact_threshold
+    if threshold { state.responses[i].threshold_reached = true }
+    let responded = state.responses[i].paged || state.report.groups[i].status == .Acked
+    let critical = fact.severity == .Critical && (fresh || previous != .Critical)
+    if critical {
+        state.page(i, fact.at_ms, "Critical alert requires immediate response", .Some(member.alert))
+    } else if responded && (raised || reopened || next_team || new_impact || threshold) {
+        let reason = if reopened { "Incident active again" }
+            else if raised { "Severity increased" }
+            else if next_team { "Another responder is required" }
+            else { "Impact changed" }
+        state.page(i, fact.at_ms, reason, .Some(member.alert))
+    } else if !responded {
+        let delay = if fact.severity == .High { state.policy.high_ms } else { state.policy.warning_ms }
+        let deadline = fact.at_ms + delay
+        state.deadlines[member.alert] = .Some(std.num.min(deadline, state.deadlines[member.alert] ?? deadline))
+        if state.responses[i].due.is_none() || deadline < (state.responses[i].due ?? deadline) {
+            state.responses[i].due = .Some(deadline)
+            state.responses[i].due_alert = .Some(member.alert)
+        }
+    }
+}
+
+/// Deterministic shadow projection. Callers supply committed events in
+/// receipt order and a bounded cutoff. No wall clock, storage, or delivery.
+pub fn replay(
+    facts: Vec<Observation>,
+    scenario: str,
+    from_ms: i64,
+    until_ms: i64,
+    policy: ReplayPolicy,
+) -> ReplayReport {
+    replay_with_overrides(facts, scenario, from_ms, until_ms, policy, [])
+}
+
+pub fn replay_with_overrides(
+    facts: Vec<Observation>, scenario: str, from_ms: i64, until_ms: i64,
+    policy: ReplayPolicy, overrides: Vec<ReplayOverride>,
+) -> ReplayReport {
+    replay_correlated(facts, scenario, from_ms, until_ms, policy, overrides, false)
+}
+
+/// With correlate, also joins repeats of one firing and verified symptoms that
+/// just preceded their cause. Without it, the report is unchanged.
+pub fn replay_correlated(
+    facts: Vec<Observation>, scenario: str, from_ms: i64, until_ms: i64,
+    policy: ReplayPolicy, overrides: Vec<ReplayOverride>, correlate: bool,
+) -> ReplayReport {
+    let state = Projection {
+        report: ReplayReport { scenario: scenario.clone(), from_ms, until_ms },
+        policy,
+        correlate,
+    }
+    for rule in overrides { state.overrides.insert(rule.alert_id.clone(), rule.group_id.clone()) }
+    for fact in facts {
+        if fact.at_ms < from_ms || fact.at_ms > until_ms { continue }
+        state.advance(fact.at_ms)
+        let is_new = !state.members.contains(fact.id)
+        state.observe(fact)
+        if correlate && is_new && fact.role == .Cause {
+            state.absorb_pending(fact.id, fact.at_ms)
+            state.explain_paged(fact.id, fact.at_ms)
+        }
+    }
+    state.advance(until_ms)
+    if correlate {
+        let kept: Vec<IncidentGroup> = []
+        for group in state.report.groups {
+            if group.alert_count > 0 { kept.push(group.clone()) }
+        }
+        state.report.groups = kept
+    }
+    state.report.pages.sort_by { a, b =>
+        if a.at_ms < b.at_ms { .Less } else if a.at_ms > b.at_ms { .Greater } else { .Equal }
+    }
+    state.report.alert_count = state.report.alerts.len()
+    state.report.incident_count = state.report.groups.len()
+    state.report
+}

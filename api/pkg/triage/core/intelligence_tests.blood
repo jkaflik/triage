@@ -1,0 +1,360 @@
+namespace triage.core
+
+test "intelligence replay: confirmed cascade, deterministic cutoffs, no future input" {
+    let policy = ReplayPolicy {}
+    let result = replay_scenario("node_loss", policy)
+    assert result.alert_count == 41
+    assert result.incident_count == 1
+    assert result.groups[0].active_count == 41
+    assert result.groups[0].status == .Acked
+    assert result.pages.len() == 1
+    assert result.initial_pages == 1 && result.repeat_pages == 0
+    assert result.pages[0].at_ms == 30_000
+    assert result.false_merges == .Some(0)
+    assert result.missed_criticals == .Some(0)
+    assert result == replay_scenario("node_loss", policy)
+    let facts = cascade_scenario("node_loss")
+    assert replay(facts, "history", 0, 29_999, policy).pages.is_empty()
+    let at = replay(facts, "history", 0, 30_000, policy)
+    assert at.alert_count == 30 && at.pages.len() == 1
+    assert at.groups[0].status == .New
+    assert at.missed_criticals.is_none() && at.false_merges.is_none()
+    assert replay(facts, "history", 0, 30_021, policy).alert_count == 32
+}
+
+test "intelligence replay: weak links are suggestions only, never implicit ACK" {
+    let result = replay_scenario("missing_topology", ReplayPolicy {})
+    assert result.incident_count == 39 && result.initial_pages == 39
+    assert result.groups[0].alert_count == 3
+    assert result.groups[1].status == .New
+    assert result.alerts[1].suggested_group_id == .Some("alert-1")
+    assert result.alerts[40].suggested_group_id.is_none()
+    let strict = replay_scenario("missing_topology", ReplayPolicy { mode: .Conservative })
+    assert strict.alerts[1].suggested_group_id.is_none()
+    let wide = replay_scenario("missing_topology", ReplayPolicy { mode: .Aggressive })
+    assert wide.alerts[40].suggested_group_id == .Some("alert-1")
+    assert wide.initial_pages == strict.initial_pages
+}
+
+test "intelligence replay: independent critical preempts grace, related critical reopens response" {
+    let other = replay_scenario("independent_critical", ReplayPolicy {})
+    assert other.alert_count == 42 && other.incident_count == 2
+    assert other.initial_pages == 2 && other.repeat_pages == 0
+    assert other.pages[0].at_ms == 20_000 && other.pages[0].group_id == "payments"
+    assert other.pages[1].at_ms == 30_000
+    assert other.missed_criticals == .Some(0) && other.false_merges == .Some(0)
+    let impact = replay_scenario("impact_change", ReplayPolicy {})
+    assert impact.incident_count == 1 && impact.initial_pages == 1 && impact.repeat_pages == 1
+    assert impact.groups[0].status == .New
+    assert impact.pages[1].at_ms == 80_000 && impact.pages[1].severity == .Critical
+    assert impact.missed_criticals == .Some(0)
+}
+
+test "intelligence replay: explicit evidence boundaries and conflicting candidate causes" {
+    let cause = cascade_scenario("node_loss")[0].clone()
+    let child = cascade_scenario("node_loss")[1].clone()
+    let facts: Vec<Observation> = [
+        cause.clone(),
+        Observation { id: "other", node: "other-node", ..cause.clone() },
+        Observation { id: "different-source", source_id: "another", ..child.clone() },
+        Observation { id: "different-cluster", scope: "another", ..child.clone() },
+        Observation { id: "same-node-other-fault", role: .Independent, ..child.clone() },
+        Observation { id: "unknown", node: "", ..child.clone() },
+        Observation { id: "outside", at_ms: 1_800_001, ..child.clone() },
+    ]
+    let result = replay(facts, "history", 0, 2_000_000, ReplayPolicy {})
+    assert result.incident_count == 7
+    assert result.alerts[5].suggested_group_id.is_none()
+}
+
+test "intelligence replay: scoped ACK, persistence timer, cancellation and reactivation" {
+    let root = cascade_scenario("node_loss")[0].clone()
+    let child = cascade_scenario("node_loss")[1].clone()
+    let facts: Vec<Observation> = [
+        root.clone(), child.clone(),
+        Observation { id: child.id.clone(), at_ms: 20_000, kind: .Ack },
+        Observation { id: root.id.clone(), at_ms: 32_000, kind: .Ack },
+        Observation { id: root.id.clone(), at_ms: 50_000, kind: .Clear },
+    ]
+    let persistent = replay(facts, "history", 0, 170_000, ReplayPolicy {})
+    assert persistent.initial_pages == 1 && persistent.repeat_pages == 1
+    assert persistent.pages[1].at_ms == 170_000
+    assert persistent.groups[0].active_count == 1
+    facts.push(Observation { id: child.id.clone(), at_ms: 60_000, kind: .Clear })
+    let cleared = replay(facts, "history", 0, 170_000, ReplayPolicy {})
+    assert cleared.pages.len() == 1 && cleared.groups[0].status == .Resolved
+    facts.push(Observation { at_ms: 70_000, kind: .Update, ..root.clone() })
+    let resumed = replay(facts, "history", 0, 170_000, ReplayPolicy {})
+    assert resumed.pages.len() == 2 && resumed.pages[1].at_ms == 70_000
+    assert resumed.groups[0].active_count == 1 && resumed.alert_count == 2
+    assert resumed.timeline.len() == 4 && resumed.timeline[0].kind == "ack"
+    assert resumed.timeline[1].kind == "clear" && resumed.timeline[3].kind == "resume"
+}
+
+test "intelligence replay: no Info pages, per-alert deadlines and clear before expiry" {
+    let root = cascade_scenario("node_loss")[0].clone()
+    let child = cascade_scenario("node_loss")[1].clone()
+    let facts: Vec<Observation> = [
+        root.clone(),
+        Observation { at_ms: 100, severity: .High, ..child.clone() },
+        Observation { at_ms: 500, kind: .Update, severity: .High, ..child.clone() },
+    ]
+    assert replay(facts, "history", 0, 10_099, ReplayPolicy {}).pages.is_empty()
+    assert replay(facts, "history", 0, 10_100, ReplayPolicy {}).pages[0].severity == .High
+    facts.push(Observation { at_ms: 10_099, kind: .Clear, ..child.clone() })
+    let report = replay(facts, "history", 0, 30_000, ReplayPolicy {})
+    assert report.pages.len() == 1 && report.pages[0].at_ms == 30_000
+    assert report.pages[0].severity == .Warning
+    facts.push(Observation { at_ms: 12_000, kind: .Update, severity: .Info, ..root.clone() })
+    facts.push(Observation { at_ms: 13_000, severity: .Info, ..child.clone() })
+    facts.push(Observation { at_ms: 14_000, kind: .Clear, ..root.clone() })
+    let quiet = replay(facts, "history", 0, 200_000, ReplayPolicy {})
+    assert quiet.pages.is_empty() && quiet.timeline[1].kind == "severity"
+}
+
+test "intelligence replay: new impact, team and threshold each page once after ACK" {
+    let root = cascade_scenario("node_loss")[0].clone()
+    let child = cascade_scenario("node_loss")[1].clone()
+    let facts: Vec<Observation> = [
+        root.clone(),
+        Observation { id: root.id.clone(), at_ms: 35_000, kind: .Ack },
+        Observation { at_ms: 40_000, ..child.clone() },
+        Observation { at_ms: 41_000, kind: .Update, responder: "checkout", ..child.clone() },
+        Observation { at_ms: 42_000, kind: .Update, responder: "checkout", ..child.clone() },
+        Observation { at_ms: 43_000, kind: .Update, impact: "orders", ..child.clone() },
+        Observation { at_ms: 44_000, kind: .Update, impact: "orders", ..child.clone() },
+    ]
+    let report = replay(facts, "history", 0, 45_000, ReplayPolicy { impact_threshold: 2 })
+    assert report.repeat_pages == 3 && report.pages[1].at_ms == 40_000
+    assert report.pages[2].at_ms == 41_000 && report.pages[3].at_ms == 43_000
+    assert report.groups[0].status == .New
+}
+
+test "intelligence replay: Info cannot spend a later responder or impact escalation" {
+    let root = cascade_scenario("node_loss")[0].clone()
+    let child = cascade_scenario("node_loss")[1].clone()
+    for changed in [
+        Observation { responder: "checkout", ..child.clone() },
+        Observation { impact: "orders", ..child.clone() },
+        child.clone(),
+    ] {
+        let facts: Vec<Observation> = [
+            root.clone(),
+            Observation { id: root.id.clone(), at_ms: 35_000, kind: .Ack },
+            Observation { at_ms: 40_000, severity: .Info, ..changed.clone() },
+            Observation { at_ms: 45_000, kind: .Update, ..changed.clone() },
+        ]
+        let threshold: u64 = if changed == child { 2 } else { 0 }
+        let report = replay(facts, "history", 0, 60_000, ReplayPolicy { impact_threshold: threshold })
+        assert report.repeat_pages == 1 && report.pages[1].at_ms == 45_000
+    }
+}
+
+test "intelligence replay: manual edits apply only to a member or a current suggestion" {
+    let split: Vec<ReplayOverride> = [ReplayOverride { alert_id: "alert-2", group_id: "alert-2" }]
+    let separated = replay_scenario_with_overrides("node_loss", ReplayPolicy {}, split)
+    assert separated.incident_count == 2 && separated.initial_pages == 2
+    assert separated.overrides == split
+    let join: Vec<ReplayOverride> = [ReplayOverride { alert_id: "alert-2", group_id: "alert-1" }]
+    let joined = replay_scenario_with_overrides("missing_topology", ReplayPolicy {}, join)
+    assert joined.initial_pages == 38 && joined.groups[0].alert_count == 4
+    assert joined.alerts[1].suggested_group_id.is_none()
+    assert joined.overrides == join
+    let invalid: Vec<ReplayOverride> = [ReplayOverride { alert_id: "payments", group_id: "alert-1" }]
+    let guarded = replay_scenario_with_overrides("independent_critical", ReplayPolicy {}, invalid)
+    assert guarded.overrides.is_empty() && guarded.missed_criticals == .Some(0)
+    assert guarded.pages[0].group_id == "payments"
+    assert replay_scenario("node_loss", ReplayPolicy {}).initial_pages == 1
+}
+
+test "intelligence replay: earlier persistence deadline wins regardless of clock ticks" {
+    let root = cascade_scenario("node_loss")[0].clone()
+    let child = cascade_scenario("node_loss")[1].clone()
+    let policy = ReplayPolicy { persistence_ms: 5_000 }
+    let facts: Vec<Observation> = [
+        root.clone(), Observation { at_ms: 1_000, ..child.clone() },
+        Observation { id: root.id.clone(), at_ms: 2_000, kind: .Clear },
+    ]
+    let quiet = replay(facts, "history", 0, 40_000, policy)
+    assert quiet.pages.len() == 1 && quiet.pages[0].at_ms == 7_000 && !quiet.pages[0].repeat
+    facts.push(Observation { at_ms: 10_000, kind: .Update, ..child.clone() })
+    assert replay(facts, "history", 0, 40_000, policy).pages == quiet.pages
+    let acked = facts.slice(0, 3)
+    acked.push(Observation { id: root.id.clone(), at_ms: 3_000, kind: .Ack })
+    assert replay(acked, "history", 0, 40_000, policy).pages.is_empty()
+}
+
+
+priv fn correlated(facts: Vec<Observation>, until_ms: i64) -> ReplayReport {
+    replay_correlated(facts, "history", 0, until_ms, ReplayPolicy {}, [], true)
+}
+
+/// A verified symptom at 1 s and its node failure at 6 s.
+priv fn early_effect() -> (Observation, Observation) {
+    let facts = cascade_scenario("node_loss")
+    let effect = Observation { at_ms: 1_000, node_until_ms: 60_000, ..facts[1].clone() }
+    let cause = Observation { at_ms: 6_000, ..facts[0].clone() }
+    (effect, cause)
+}
+
+test "intelligence replay: pending verified effects join a later cause without delaying the page" {
+    let (effect, cause) = early_effect()
+    let facts: Vec<Observation> = [
+        effect.clone(),
+        Observation { id: "second", at_ms: 2_000, ..effect.clone() },
+        Observation { id: "second", at_ms: 3_000, kind: .Update, severity: .High, ..effect.clone() },
+        cause.clone(),
+        Observation { id: cause.id.clone(), at_ms: 20_000, kind: .Ack },
+    ]
+    let before = correlated(facts, 5_999)
+    assert before == replay(facts, "history", 0, 5_999, ReplayPolicy {})
+    assert before.incident_count == 2 && before.timeline.len() == 1 && before.timeline[0].group_id == "second"
+    let report = correlated(facts, 200_000)
+    assert report.alert_count == 3 && report.alerts.len() == 3 && report.incident_count == 1
+    assert report.alerts[0].id == effect.id && report.alerts[1].id == "second" && report.alerts[2].id == cause.id
+    assert report.alerts[0].started_at_ms == 1_000 && report.groups[0].opened_at_ms == 6_000
+    assert report.groups[0].id == cause.id && report.groups[0].alert_count == 3 && report.groups[0].active_count == 3
+    for alert in report.alerts { assert alert.group_id == cause.id }
+    // The High symptom keeps the deadline it had on its own.
+    assert report.pages.len() == 1 && report.pages[0].at_ms == 13_000
+    assert report.pages[0].alert_id == .Some("second") && report.pages[0].severity == .High
+    assert report.groups[0].status == .Acked
+    let previous: i64 = 0
+    for change in report.timeline {
+        assert change.at_ms >= previous && change.group_id == cause.id
+        previous = change.at_ms
+    }
+    assert report.timeline.len() == 4 && report.timeline[1].kind == "grouped" && report.timeline[1].at_ms == 6_000
+    assert replay(facts, "history", 0, 200_000, ReplayPolicy {}).incident_count == 3
+}
+
+test "intelligence replay: each missing proof keeps an earlier effect independent" {
+    let (effect, cause) = early_effect()
+    for other in [
+        Observation { node: "", ..effect.clone() },
+        Observation { node: "worker-b", ..effect.clone() },
+        Observation { node_until_ms: 0, ..effect.clone() },
+        Observation { node_until_ms: 6_000, ..effect.clone() },
+        Observation { source_id: "other", ..effect.clone() },
+        Observation { scope: "other", ..effect.clone() },
+        Observation { responder: "checkout", ..effect.clone() },
+        Observation { impact: "orders", ..effect.clone() },
+        Observation { role: .Independent, ..effect.clone() },
+        Observation { severity: .Info, ..effect.clone() },
+    ] {
+        let facts: Vec<Observation> = [other.clone(), cause.clone()]
+        assert correlated(facts, 200_000) == replay(facts, "history", 0, 200_000, ReplayPolicy {})
+        assert correlated(facts, 200_000).incident_count == 2
+    }
+    // Acknowledged, recovered, or a cause that never waits.
+    let acked: Vec<Observation> = [effect.clone(), Observation { id: effect.id.clone(), at_ms: 2_000, kind: .Ack }, cause.clone()]
+    let cleared: Vec<Observation> = [effect.clone(), Observation { id: effect.id.clone(), at_ms: 2_000, kind: .Clear }, cause.clone()]
+    let critical: Vec<Observation> = [effect.clone(), Observation { severity: .Critical, ..cause.clone() }]
+    let info: Vec<Observation> = [effect.clone(), Observation { severity: .Info, ..cause.clone() }]
+    for facts in [acked, cleared, critical, info] {
+        let report = correlated(facts, 200_000)
+        assert report.incident_count == 2 && report == replay(facts, "history", 0, 200_000, ReplayPolicy {})
+    }
+}
+
+test "intelligence replay: an effect that paged before its cause stays separate and says why" {
+    let (effect, cause) = early_effect()
+    let why = "On the failing node, but paged before its failure was reported"
+    let critical = Observation { severity: .Critical, ..effect.clone() }
+    for facts in [
+        [critical.clone(), cause.clone()],
+        // The deadline wins an exact tie.
+        [effect.clone(), Observation { at_ms: 31_000, ..cause.clone() }],
+    ] {
+        let events: Vec<Observation> = [facts[0].clone(), facts[1].clone()]
+        let report = correlated(events, 200_000)
+        assert report.incident_count == 2 && report.pages.len() == 2 && report.alerts[0].group_id == effect.id
+        assert report.alerts[0].reason == why && report.groups[0].reason == why
+        assert report.alerts[0].suggested_group_id.is_none()
+        assert report.pages == replay(events, "history", 0, 200_000, ReplayPolicy {}).pages
+    }
+    // A fault on another node, or an already recovered symptom, explains nothing.
+    for facts in [
+        [critical.clone(), Observation { node: "worker-b", ..cause.clone() }],
+        [Observation { node_until_ms: 6_000, ..critical.clone() }, cause.clone()],
+    ] {
+        let events: Vec<Observation> = [facts[0].clone(), facts[1].clone()]
+        assert correlated(events, 200_000) == replay(events, "history", 0, 200_000, ReplayPolicy {})
+    }
+}
+
+test "intelligence replay: an effect grouped with a later cause can still be split" {
+    let (effect, cause) = early_effect()
+    let split: Vec<ReplayOverride> = [ReplayOverride { alert_id: effect.id.clone(), group_id: effect.id.clone() }]
+    let facts: Vec<Observation> = [effect.clone(), cause.clone()]
+    let report = replay_correlated(facts, "history", 0, 200_000, ReplayPolicy {}, split, true)
+    assert report.incident_count == 2 && report.initial_pages == 2 && report.overrides == split
+    assert report.alerts[0].reason == "Split for this replay"
+}
+
+test "intelligence replay: repeats of one active firing keep the ACK and the other alerts" {
+    let first = Observation {
+        id: "first", at_ms: 0, title: "DiskFull", severity: .Warning, source_id: "am", scope: "cluster-a",
+        resource: "alertmanager", responder: "storage", lifetime: "00000000000000aa@2026-01-01T00:00:00Z",
+    }
+    let again = Observation { id: "again", at_ms: 1_000_000, ..first.clone() }
+    let ack = Observation { id: "first", at_ms: 40_000, kind: .Ack }
+    let facts: Vec<Observation> = [first.clone(), ack.clone(), again.clone()]
+    let report = correlated(facts, 1_100_000)
+    assert report.alert_count == 2 && report.incident_count == 1 && report.alerts[1].group_id == "first"
+    assert report.pages.len() == 1 && report.groups[0].status == .Acked
+    assert replay(facts, "history", 0, 1_100_000, ReplayPolicy {}).initial_pages == 2
+    // Later harm in the repeat still pages.
+    facts.push(Observation { at_ms: 1_050_000, kind: .Update, severity: .Critical, ..again.clone() })
+    assert correlated(facts, 1_100_000).repeat_pages == 1
+
+    // The same fingerprint with another start, or another scope, is unrelated.
+    for other in [
+        Observation { lifetime: "00000000000000aa@2026-01-01T00:10:00Z", ..again.clone() },
+        Observation { lifetime: "", ..again.clone() },
+        Observation { scope: "cluster-b", ..again.clone() },
+        Observation { scope: "", ..again.clone() },
+        Observation { source_id: "other", ..again.clone() },
+        Observation { resource: "other", ..again.clone() },
+        Observation { severity: .Critical, ..again.clone() },
+    ] {
+        let separate: Vec<Observation> = [first.clone(), ack.clone(), other.clone()]
+        assert correlated(separate, 1_100_000) == replay(separate, "history", 0, 1_100_000, ReplayPolicy {})
+    }
+}
+
+test "intelligence replay: repeats after recovery or with weaker evidence are links only" {
+    let (effect, _) = early_effect()
+    let first = Observation { lifetime: "00000000000000aa@2026-01-01T00:00:00Z", ..effect.clone() }
+    let again = Observation { id: "again", at_ms: 50_000, ..first.clone() }
+    let ack = Observation { id: first.id.clone(), at_ms: 40_000, kind: .Ack }
+    let joined = correlated([first.clone(), ack.clone(), again.clone()], 100_000)
+    assert joined.incident_count == 1 && joined.pages.len() == 1
+    let recovered: Vec<Observation> = [
+        first.clone(), ack.clone(), Observation { id: first.id.clone(), at_ms: 45_000, kind: .Clear }, again.clone(),
+    ]
+    let cases: Vec<Vec<Observation>> = [recovered.clone()]
+    for weaker in [
+        Observation { at_ms: 1_801_001, node_until_ms: 1_900_000, ..again.clone() },
+        Observation { node_until_ms: 0, ..again.clone() },
+        Observation { node: "", node_until_ms: 0, ..again.clone() },
+        Observation { responder: "checkout", ..again.clone() },
+        Observation { impact: "orders", ..again.clone() },
+        Observation { severity: .High, ..again.clone() },
+    ] {
+        cases.push([first.clone(), ack.clone(), weaker.clone()])
+    }
+    for facts in cases {
+        let report = correlated(facts, 2_000_000)
+        assert report.incident_count == 2 && report.initial_pages == 2
+        assert report.alerts[1].suggested_group_id == .Some(first.id.clone())
+        assert report.pages == replay(facts, "history", 0, 2_000_000, ReplayPolicy {}).pages
+    }
+    let moved = correlated([first.clone(), ack.clone(), Observation { node: "worker-b", ..again.clone() }], 100_000)
+    assert moved.incident_count == 2 && moved.alerts[1].suggested_group_id.is_none()
+    let strict = replay_correlated(recovered, "history", 0, 100_000, ReplayPolicy { mode: .Conservative }, [], true)
+    assert strict.alerts[1].suggested_group_id.is_none()
+    let accept: Vec<ReplayOverride> = [ReplayOverride { alert_id: "again", group_id: first.id.clone() }]
+    let manual = replay_correlated(recovered, "history", 0, 100_000, ReplayPolicy {}, accept, true)
+    assert manual.incident_count == 1 && manual.overrides == accept && manual.repeat_pages == 1
+}

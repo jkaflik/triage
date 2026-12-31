@@ -3860,3 +3860,321 @@ test "AI reset and abort reject nonexistent incidents before staging timeline ev
         assert events.is_empty()
     }
 }
+
+priv fn aio_t_make_group_incident(
+    id: str,
+    title: str,
+    summary: str,
+    severity: triage.core.Severity,
+    created_at_ms: i64,
+    attrs: Map<str, str>,
+) -> triage.core.Incident {
+    triage.core.Incident {
+        id: id.clone(),
+        source_type: "alertmanager",
+        source_id: "default",
+        correlation_key: "ck-${id}",
+        title: title.clone(),
+        summary: summary.clone(),
+        severity,
+        status: .New,
+        activity_state: .Live,
+        requires_ack: true,
+        is_test: false,
+        dry_run: false,
+        time_scale: 1u32,
+        escalation_path_id: .None,
+        grace_until_ms: .None,
+        attributes: attrs.clone(),
+        evidence_refs: [],
+        signal_count: 1u64,
+        created_at_ms,
+        updated_at_ms: created_at_ms,
+        last_signal_at_ms: created_at_ms,
+        acked_at_ms: .None,
+        acked_by: .None,
+        closed_at_ms: .None,
+        closed_by: .None,
+    }
+}
+
+priv fn aio_t_find_idx(haystack: str, needle: str) -> u64 {
+    try { haystack.find(needle)? } catch { NotFound => haystack.len() + 1u64 }
+}
+
+test "build_incident_context_prompt_with_group sorts causes before effects and renders labels and truncation" {
+    let root_attrs: Map<str, str> = Map.new()
+    root_attrs.insert(triage.core.GROUP_NODE.clone(), "node-alpha")
+    root_attrs.insert(triage.core.GROUP_ROLE.clone(), "effect")
+    root_attrs.insert("namespace", "monitoring")
+    let root = aio_t_make_group_incident("inc-root", "TargetDown", "Exporter target unreachable", .Warning, 1_000, root_attrs)
+
+    let pod_attrs: Map<str, str> = Map.new()
+    pod_attrs.insert(triage.core.GROUP_ID.clone(), "inc-root")
+    pod_attrs.insert(triage.core.GROUP_ROLE.clone(), "effect")
+    pod_attrs.insert(triage.core.GROUP_NODE.clone(), "node-alpha")
+    pod_attrs.insert("namespace", "app")
+    pod_attrs.insert("pod", "web-0")
+    pod_attrs.insert("deployment", "web")
+    let eff_pod = aio_t_make_group_incident("inc-pod", "KubePodNotReady", "Pod web-0 is not ready", .Warning, 1_010, pod_attrs)
+
+    let ds_attrs: Map<str, str> = Map.new()
+    ds_attrs.insert(triage.core.GROUP_ID.clone(), "inc-root")
+    ds_attrs.insert(triage.core.GROUP_ROLE.clone(), "effect")
+    ds_attrs.insert(triage.core.GROUP_NODE.clone(), "node-alpha")
+    ds_attrs.insert("namespace", "kube-system")
+    ds_attrs.insert("daemonset", "agent-ds")
+    ds_attrs.insert("statefulset", "db-ss")
+    let eff_ds = aio_t_make_group_incident("inc-ds", "KubeDaemonSetRolloutStuck", "KubeDaemonSetRolloutStuck", .Warning, 1_020, ds_attrs)
+
+    let unreach_attrs: Map<str, str> = Map.new()
+    unreach_attrs.insert(triage.core.GROUP_ID.clone(), "inc-root")
+    unreach_attrs.insert(triage.core.GROUP_ROLE.clone(), "cause")
+    unreach_attrs.insert(triage.core.GROUP_NODE.clone(), "node-alpha")
+    unreach_attrs.insert("node", "node-alpha")
+    let cause_unreach = aio_t_make_group_incident("inc-unreach", "KubeNodeUnreachable", "Node stopped heartbeating", .Critical, 1_040, unreach_attrs)
+
+    let notready_attrs: Map<str, str> = Map.new()
+    notready_attrs.insert(triage.core.GROUP_ID.clone(), "inc-root")
+    notready_attrs.insert(triage.core.GROUP_ROLE.clone(), "cause")
+    notready_attrs.insert(triage.core.GROUP_NODE.clone(), "node-alpha")
+    notready_attrs.insert("node", "node-alpha")
+    let cause_notready = aio_t_make_group_incident("inc-notready", "KubeNodeNotReady", "Node condition Ready=False", .Critical, 1_030, notready_attrs)
+
+    let prof = triage.core.AiProfile {
+        id: "prof-group",
+        name: "Group Test Profile",
+        is_default: true,
+        enabled: true,
+        base_url: "https://opencode.example.com",
+        auth_mode: .Bearer,
+        auth_secret: "tok-test",
+        auth_status: .Ready,
+        default_agent: "investigator",
+        default_model: "openai/default-model",
+        location_directory: "/workspace/demo",
+        allow_media_evidence: false,
+        permission_policy: .ReadOnly,
+        timeout_ms: 5_000u64,
+        created_at_ms: 1_000,
+        updated_at_ms: 1_000,
+    }
+    let eff = triage.core.EffectiveAiConfig {
+        profile: prof,
+        auto_investigate: true,
+        agent: "investigator",
+        model: "openai/default-model",
+        permission_policy: .ReadOnly,
+        allow_media_evidence: false,
+        prompt_instructions: "",
+    }
+
+    // Pass effects before causes to verify deterministic sorting.
+    let members: Vec<triage.core.Incident> = [eff_ds, eff_pod, cause_unreach, cause_notready]
+    let prompt = build_incident_context_prompt_with_group(root.clone(), [], members, eff.clone(), "Summarize root cause")
+
+    let idx_attrs = aio_t_find_idx(prompt, "## Attributes")
+    let idx_group = aio_t_find_idx(prompt, "## Grouped Alerts")
+    let idx_evidence = aio_t_find_idx(prompt, "## Evidence")
+    assert idx_attrs < idx_group && idx_group < idx_evidence
+    assert prompt.contains("- Shared node: node-alpha")
+
+    let idx_notready = aio_t_find_idx(prompt, "KubeNodeNotReady")
+    let idx_unreach = aio_t_find_idx(prompt, "KubeNodeUnreachable")
+    let idx_pod = aio_t_find_idx(prompt, "KubePodNotReady")
+    let idx_ds = aio_t_find_idx(prompt, "KubeDaemonSetRolloutStuck")
+    assert idx_notready < idx_unreach
+    assert idx_unreach < idx_pod
+    assert idx_pod < idx_ds
+
+    assert prompt.contains("node=node-alpha")
+    assert prompt.contains("namespace=app")
+    assert prompt.contains("pod=web-0")
+    assert prompt.contains("deployment=web")
+    assert prompt.contains("namespace=kube-system")
+    assert prompt.contains("daemonset=agent-ds")
+    assert prompt.contains("statefulset=db-ss")
+    assert prompt.contains("Node condition Ready=False")
+    assert prompt.contains("role: cause")
+    assert prompt.contains("role: effect")
+    // Duplicate title/summary should not be appended twice on the same line.
+    assert !prompt.contains("— KubeDaemonSetRolloutStuck")
+
+    // Empty group members omits the section completely.
+    let plain = build_incident_context_prompt_with_group(root.clone(), [], [], eff.clone(), "Summarize")
+    assert !plain.contains("## Grouped Alerts")
+
+    // Truncation cap at 40 members.
+    let many: Vec<triage.core.Incident> = []
+    for i in 0..45 {
+        let a: Map<str, str> = Map.new()
+        a.insert(triage.core.GROUP_ROLE.clone(), "effect")
+        many.push(aio_t_make_group_incident("inc-m-${i}", "Symptom${i}", "", .Warning, 2_000 + i.to_i64(), a))
+    }
+    let truncated = build_incident_context_prompt_with_group(root, [], many, eff, "Check cap")
+    assert truncated.contains("... and 5 more grouped alerts")
+}
+
+test "build_incident_session_instruction_with_group includes grouped causes in MCP and non-MCP modes" {
+    let root_attrs: Map<str, str> = Map.new()
+    root_attrs.insert(triage.core.GROUP_NODE.clone(), "node-beta")
+    let root = aio_t_make_group_incident("inc-g-root", "TargetDown", "Target unreachable", .Warning, 1_000, root_attrs)
+
+    let c1_attrs: Map<str, str> = Map.new()
+    c1_attrs.insert(triage.core.GROUP_ID.clone(), "inc-g-root")
+    c1_attrs.insert(triage.core.GROUP_ROLE.clone(), "cause")
+    c1_attrs.insert(triage.core.GROUP_NODE.clone(), "node-beta")
+    c1_attrs.insert("node", "node-beta")
+    let c1 = aio_t_make_group_incident("inc-g-c1", "KubeNodeNotReady", "Node down", .Critical, 1_010, c1_attrs)
+
+    let e1_attrs: Map<str, str> = Map.new()
+    e1_attrs.insert(triage.core.GROUP_ID.clone(), "inc-g-root")
+    e1_attrs.insert(triage.core.GROUP_ROLE.clone(), "effect")
+    e1_attrs.insert(triage.core.GROUP_NODE.clone(), "node-beta")
+    e1_attrs.insert("pod", "api-0")
+    let e1 = aio_t_make_group_incident("inc-g-e1", "KubePodNotReady", "Pod unready", .Warning, 1_020, e1_attrs)
+
+    let prof = triage.core.AiProfile {
+        id: "prof-sess-g",
+        name: "Session Group Profile",
+        is_default: true,
+        enabled: true,
+        base_url: "https://opencode.example.com",
+        auth_mode: .Bearer,
+        auth_secret: "tok-test",
+        auth_status: .Ready,
+        default_agent: "investigator",
+        default_model: "openai/default-model",
+        location_directory: "/workspace/demo",
+        allow_media_evidence: false,
+        permission_policy: .ReadOnly,
+        timeout_ms: 5_000u64,
+        created_at_ms: 1_000,
+        updated_at_ms: 1_000,
+    }
+    let eff = triage.core.EffectiveAiConfig {
+        profile: prof,
+        auto_investigate: true,
+        agent: "investigator",
+        model: "openai/default-model",
+        permission_policy: .ReadOnly,
+        allow_media_evidence: false,
+        prompt_instructions: "Follow runbook.",
+    }
+
+    let members: Vec<triage.core.Incident> = [e1.clone(), c1.clone()]
+    let mcp_inst = build_incident_session_instruction_with_group(root.clone(), [], members.clone(), eff.clone(), true)
+    assert mcp_inst.contains("- Grouped alerts: 2 (causes: KubeNodeNotReady)")
+    assert mcp_inst.contains("incidents_list")
+    assert mcp_inst.contains("group_id")
+    assert mcp_inst.contains("inc-g-root")
+    assert mcp_inst.contains("Follow runbook.")
+
+    // Member incident MCP instruction also resolves group_id to the root id.
+    let member_mcp_inst = build_incident_session_instruction_with_group(e1.clone(), [], [root.clone(), c1.clone()], eff.clone(), true)
+    assert member_mcp_inst.contains("- Grouped alerts: 2 (causes: KubeNodeNotReady)")
+    assert member_mcp_inst.contains("`group_id` `inc-g-root`")
+
+    // Non-MCP mode embeds full grouped alerts context.
+    let full_inst = build_incident_session_instruction_with_group(root, [], members, eff, false)
+    assert full_inst.contains("## Grouped Alerts")
+    assert full_inst.contains("- Shared node: node-beta")
+    assert aio_t_find_idx(full_inst, "KubeNodeNotReady") < aio_t_find_idx(full_inst, "KubePodNotReady")
+}
+
+test "aio_prepare_group_brief_refresh replaces Ready brief with grouped alerts and skips non-stale Running brief" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-ai-group-refresh-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+        let rt = Runtime.open(aio_t_config(db_path))?
+        defer { Runtime.close(move rt) }
+
+        let _ = aio_t_seed_profile(mut rt, "prof-grp-ref", true, .ReadOnly, false)?
+        aio_t_seed_path(mut rt, "path-grp-ref", triage.core.EscalationAiConfig {
+            enabled: true,
+            auto_investigate: true,
+            allow_media_evidence_override: .None,
+        })?
+
+        let now_ms: i64 = 1_700_000_010_000
+        let root_attrs: Map<str, str> = Map.new()
+        root_attrs.insert(triage.core.GROUP_NODE.clone(), "node-gamma")
+        root_attrs.insert(triage.core.GROUP_ROLE.clone(), "effect")
+        let root = triage.core.Incident {
+            escalation_path_id: .Some("path-grp-ref"),
+            ..aio_t_make_group_incident("inc-grp-root", "TargetDown", "Exporter down", .Warning, 1_700_000_000_000, root_attrs)
+        }
+        rt.store.save_incident(root.clone())?
+
+        let cause_attrs: Map<str, str> = Map.new()
+        cause_attrs.insert(triage.core.GROUP_ID.clone(), "inc-grp-root")
+        cause_attrs.insert(triage.core.GROUP_ROLE.clone(), "cause")
+        cause_attrs.insert(triage.core.GROUP_NODE.clone(), "node-gamma")
+        cause_attrs.insert("node", "node-gamma")
+        let cause = aio_t_make_group_incident("inc-grp-cause", "KubeNodeNotReady", "Node offline", .Critical, 1_700_000_001_000, cause_attrs)
+        rt.store.save_incident(cause.clone())?
+
+        let pod_attrs: Map<str, str> = Map.new()
+        pod_attrs.insert(triage.core.GROUP_ID.clone(), "inc-grp-root")
+        pod_attrs.insert(triage.core.GROUP_ROLE.clone(), "effect")
+        pod_attrs.insert(triage.core.GROUP_NODE.clone(), "node-gamma")
+        pod_attrs.insert("namespace", "default")
+        pod_attrs.insert("pod", "worker-1")
+        let pod = aio_t_make_group_incident("inc-grp-pod", "KubePodNotReady", "Pod not ready", .Warning, 1_700_000_002_000, pod_attrs)
+        rt.store.save_incident(pod.clone())?
+
+        // Seed an existing Ready pre-group brief.
+        let ready_brief = triage.core.AiArtifact {
+            id: "art-old-ready",
+            incident_id: "inc-grp-root",
+            kind: .Brief,
+            status: .Ready,
+            content_markdown: "Stale pre-group brief",
+            structured_json: "{}",
+            opencode_session_id: "oc-old",
+            error: "",
+            created_at_ms: now_ms - 60_000,
+            updated_at_ms: now_ms - 60_000,
+        }
+        rt.store.upsert_ai_artifact(ready_brief)?
+
+        // Normal auto-brief does NOT replace Ready brief.
+        rt.pending_auto_briefs.push("inc-grp-root")
+        assert aio_prepare_next_auto_brief(mut rt, now_ms) is .None
+
+        // Group brief refresh DOES replace Ready brief with a new Running artifact containing grouped alerts.
+        let .Some(job) = aio_prepare_group_brief_refresh(mut rt, "inc-grp-root", now_ms) else {
+            assert false
+            return
+        }
+        assert job.running_artifact_id != "art-old-ready"
+        assert job.prompt_text.contains("## Grouped Alerts")
+        assert job.prompt_text.contains("- Shared node: node-gamma")
+        assert job.prompt_text.contains("KubeNodeNotReady")
+        assert job.prompt_text.contains("KubePodNotReady")
+        assert aio_t_find_idx(job.prompt_text, "KubeNodeNotReady") < aio_t_find_idx(job.prompt_text, "KubePodNotReady")
+        assert job.prompt_text.contains("pod=worker-1")
+
+        // With a non-stale Running brief in flight, group brief refresh skips.
+        rt.ai_briefs_in_flight = 1u64
+        assert aio_prepare_group_brief_refresh(mut rt, "inc-grp-root", now_ms + 1_000) is .None
+
+        // Member context loading includes root and sibling, excluding itself.
+        let member_ctx = aio_load_group_context(mut rt.store, pod)
+        assert member_ctx.len() == 2u64
+        let saw_root = false
+        let saw_cause = false
+        let saw_self = false
+        for i in 0u64..member_ctx.len() {
+            if member_ctx[i].id == "inc-grp-root" {
+                saw_root = true
+            } else if member_ctx[i].id == "inc-grp-cause" {
+                saw_cause = true
+            } else if member_ctx[i].id == "inc-grp-pod" {
+                saw_self = true
+            }
+        }
+        assert saw_root && saw_cause && !saw_self
+    }
+}

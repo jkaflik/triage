@@ -169,4 +169,15 @@ import Testing
     @Test func hexEncodesDeviceToken() {
         #expect(DeviceRegistration.hexToken(Data([0x00, 0x0F, 0xAB])) == "000fab")
     }
+
+    @Test func groupStateIsReadFromReservedAttributesAndHidden() {
+        let alert = Incident(
+            id: "a", sourceType: "alertmanager", title: "a", severity: .warning,
+            attributes: ["namespace": "shop", "triage.group_id": "root", "triage.group_silent": "1", "triage.group_active": "x"],
+            createdAtMs: 1
+        )
+        #expect(alert.group == IncidentGroup(rootID: "root", isSilent: true, isCause: false, total: 0, active: 0))
+        #expect(!alert.needsResponse)
+        #expect(alert.sourceAttributes == ["namespace": "shop"])
+    }
 }
