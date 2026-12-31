@@ -42,8 +42,8 @@ from .placement import (
 )
 
 
-# KSM metrics queried in read-only Prometheus mode.
-PROM_KSM_METRICS: tuple[str, ...] = (
+# Everything the placement rules read: kube-state-metrics, plus scrape health.
+PROM_KUBERNETES_METRICS: tuple[str, ...] = (
     "kube_pod_info",
     "kube_pod_owner",
     "kube_replicaset_owner",
@@ -51,14 +51,13 @@ PROM_KSM_METRICS: tuple[str, ...] = (
     "kube_pod_status_ready",
     "kube_deployment_spec_replicas",
     "kube_deployment_status_replicas_available",
-    "kube_deployment_status_replicas_unavailable",
     "kube_daemonset_status_desired_number_scheduled",
     "kube_daemonset_status_number_available",
     "kube_daemonset_status_number_ready",
-    "kube_daemonset_status_number_unavailable",
     "kube_statefulset_replicas",
     "kube_statefulset_status_replicas_ready",
     "kube_statefulset_status_replicas_available",
+    "up",
 )
 
 MAX_TOTAL_STEPS: int = 10_080  # 7 days at 60s resolution
@@ -173,7 +172,7 @@ def _format_prom_seconds(ms: int) -> str:
     return f"{ms / 1000.0:.3f}".rstrip("0").rstrip(".")
 
 
-def fetch_prometheus_ksm_metrics(
+def fetch_prometheus_metrics(
     *,
     base_url: str,
     transport: Transport,
@@ -189,7 +188,7 @@ def fetch_prometheus_ksm_metrics(
     timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
     max_response_bytes: int = DEFAULT_MAX_RESPONSE_BYTES,
     steps_per_chunk: int = DEFAULT_STEPS_PER_CHUNK,
-    metrics: Sequence[str] = PROM_KSM_METRICS,
+    metrics: Sequence[str] = PROM_KUBERNETES_METRICS,
 ) -> dict[str, list[dict[str, Any]]]:
     """Execute read-only GET /api/v1/query_range queries for kube-state-metrics."""
     clean_base = validate_endpoint_url(base_url, allow_insecure_http=allow_insecure_http)
@@ -418,14 +417,13 @@ def infer_from_prometheus_metrics(
       - kube_pod_status_ready (optional)
       - kube_deployment_spec_replicas (optional)
       - kube_deployment_status_replicas_available (optional)
-      - kube_deployment_status_replicas_unavailable (optional)
       - kube_daemonset_status_desired_number_scheduled (optional)
       - kube_daemonset_status_number_available (optional)
       - kube_daemonset_status_number_ready (optional)
-      - kube_daemonset_status_number_unavailable (optional)
       - kube_statefulset_replicas (optional)
       - kube_statefulset_status_replicas_ready (optional)
       - kube_statefulset_status_replicas_available (optional)
+      - up (optional)
     """
     validate_non_empty_text(source_id, "source_id")
     validate_non_empty_text(cluster, "cluster")
@@ -591,11 +589,9 @@ def infer_from_prometheus_metrics(
     controller_metric_specs: tuple[tuple[str, str, str, str], ...] = (
         ("kube_deployment_spec_replicas", "deployment", "deployment", "desired"),
         ("kube_deployment_status_replicas_available", "deployment", "deployment", "available"),
-        ("kube_deployment_status_replicas_unavailable", "deployment", "deployment", "unavailable"),
         ("kube_daemonset_status_desired_number_scheduled", "daemonset", "daemonset", "desired"),
         ("kube_daemonset_status_number_available", "daemonset", "daemonset", "available"),
         ("kube_daemonset_status_number_ready", "daemonset", "daemonset", "ready"),
-        ("kube_daemonset_status_number_unavailable", "daemonset", "daemonset", "unavailable"),
         ("kube_statefulset_replicas", "statefulset", "statefulset", "desired"),
         ("kube_statefulset_status_replicas_ready", "statefulset", "statefulset", "ready"),
         ("kube_statefulset_status_replicas_available", "statefulset", "statefulset", "available"),
@@ -625,8 +621,22 @@ def infer_from_prometheus_metrics(
                 ctrl.available_values.add(int_val)
             elif field_kind == "ready":
                 ctrl.ready_values.add(int_val)
-            elif field_kind == "unavailable":
-                ctrl.unavailable_values.add(int_val)
+
+    # 7. Scrape targets. Static jobs without a namespace are not Kubernetes.
+    for ts_ms, labels, raw_val in _iter_prom_samples(
+        metrics.get("up", ()),
+        from_ms=from_ms,
+        until_ms=until_ms,
+        namespace_filter=ns_filter,
+        stats=stats,
+    ):
+        up = _parse_prom_bool_indicator(raw_val)
+        if up is None:
+            stats.ignored_invalid_samples += 1
+            continue
+        ns, job, node, pod_name = (str(labels.get(k, "")).strip() for k in ("namespace", "job", "node", "pod"))
+        if ns and job:
+            get_slice(ts_ms).targets.setdefault((ns, job), []).append((node, pod_name, up))
 
     # Evaluate slices strictly forward over
     # [ts_ms, min(ts_ms + min(step_ms, MAX_PROM_PROJECTION_MS), next_ts, until_ms)).

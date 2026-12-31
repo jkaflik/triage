@@ -827,6 +827,7 @@ export const en = {
   "replay.reason.nodeFailure": "Node failure reported directly",
   "replay.reason.unconfirmed": "Near a node failure, but placement is unconfirmed",
   "replay.reason.noLink": "No verified link to an active cause",
+  "replay.reason.pagedFirst": "On the failing node, but paged before its failure was reported",
   "replay.reason.windowElapsed": "Initial response window elapsed",
   "replay.reason.persists": "Symptoms persist after the likely cause cleared",
   "replay.reason.critical": "Critical alert requires immediate response",

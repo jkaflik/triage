@@ -116,7 +116,6 @@ class ControllerObs:
     desired_values: set[int] = field(default_factory=set)
     available_values: set[int] = field(default_factory=set)
     ready_values: set[int] = field(default_factory=set)
-    unavailable_values: set[int] = field(default_factory=set)
     conflicted: bool = False
 
     def unambiguous_desired(self) -> int | None:
@@ -157,20 +156,14 @@ class ControllerObs:
             return None
         return None
 
-    def unambiguous_unavailable(self) -> tuple[bool, int | None]:
-        """Return (ok, value). ok=False indicates conflicting unavailable values."""
-        if not self.unavailable_values:
-            return True, None
-        if len(self.unavailable_values) > 1:
-            return False, None
-        return True, next(iter(self.unavailable_values))
-
 
 @dataclass
 class ClusterSlice:
     pods: dict[tuple[str, str], PodObs] = field(default_factory=dict)
     rs_owners: dict[tuple[str, str], ReplicaSetOwnerObs] = field(default_factory=dict)
     controllers: dict[tuple[str, str, str], ControllerObs] = field(default_factory=dict)
+    # (namespace, job) to (node label, pod label, up) for each scrape target.
+    targets: dict[tuple[str, str], list[tuple[str, str, bool]]] = field(default_factory=dict)
 
     def pod(self, namespace: str, name: str) -> PodObs:
         key = (namespace, name)
@@ -195,6 +188,43 @@ class ClusterSlice:
             obs = ControllerObs(kind=kind, namespace=namespace, name=name)
             self.controllers[key] = obs
         return obs
+
+
+@dataclass(frozen=True)
+class Instance:
+    """One pod or scrape target. None means unknown, never healthy."""
+
+    node: str | None
+    healthy: bool | None
+
+
+def common_node(
+    instances: list[Instance], *, expected: int, healthy: int | None
+) -> tuple[str | None, str]:
+    """The one node that holds every unhealthy instance, or the counter to blame.
+
+    The same rule serves every kind of workload. Extra instances are normal: a
+    lost node keeps its old pods while Kubernetes no longer counts them. With no
+    unhealthy instance yet, a workload that lives on one node still depends on it.
+    `healthy` is the reported count. Across several nodes it must confirm ours.
+    """
+    if not instances or len(instances) < expected:
+        return None, "skipped_missing_data_controllers"
+    known = all(i.healthy is not None for i in instances)
+    ready = sum(i.healthy is True for i in instances)
+    if known and healthy is not None and ready != healthy:
+        return None, "conflicted_controllers"
+    everywhere = {i.node for i in instances}
+    if len(everywhere) > 1 and (healthy is None or not known):
+        return None, "skipped_missing_data_controllers"
+    nodes = {i.node for i in instances if i.healthy is False} or everywhere
+    if None in nodes:
+        return None, "skipped_missing_data_controllers"
+    if len(nodes) == 1:
+        return nodes.pop(), ""
+    if known and ready == len(instances):
+        return None, "skipped_healthy_multinode_controllers"
+    return None, "skipped_multinode_failure_controllers"
 
 
 def evaluate_slice(
@@ -290,11 +320,6 @@ def evaluate_slice(
             stats.conflicted_controllers += 1
             continue
 
-        unavail_ok, unavail_val = ctrl.unambiguous_unavailable()
-        if not unavail_ok:
-            stats.conflicted_controllers += 1
-            continue
-
         desired = ctrl.unambiguous_desired()
         if desired is None:
             stats.skipped_missing_data_controllers += 1
@@ -302,105 +327,34 @@ def evaluate_slice(
         if desired <= 0:
             continue
 
-        active_pods = controller_pods.get(ctrl_key, [])
-        # Exact accounting: all desired active replicas must be observed and bound.
-        if len(active_pods) != desired:
-            if len(active_pods) < desired:
-                stats.skipped_missing_data_controllers += 1
-            else:
-                stats.conflicted_controllers += 1
-            continue
-
-        pod_nodes: list[str] = []
-        missing_node = False
-        for pod in active_pods:
-            pnode = pod.unambiguous_node()
-            if pnode is None:
-                missing_node = True
-                break
-            pod_nodes.append(pnode)
-        if missing_node:
-            stats.skipped_missing_data_controllers += 1
-            continue
-
-        healthy = ctrl.unambiguous_healthy()
-        # Cross-check controller status numbers if present.
-        if healthy is not None:
-            if healthy < 0 or healthy > desired:
-                stats.conflicted_controllers += 1
-                continue
-            if unavail_val is not None and healthy + unavail_val != desired:
-                stats.conflicted_controllers += 1
-                continue
-
-        unique_nodes = set(pod_nodes)
-
-        # Rule A: Unambiguous single-node placement of all desired replicas.
-        if len(unique_nodes) == 1:
-            # If controller reports both healthy count and pod readiness, reject obvious contradictions.
-            if healthy is not None:
-                all_have_ready = all(p.unambiguous_ready() is not None for p in active_pods)
-                any_ready_conflict = any(
-                    p.ready_conflicted or len(p.ready_values) > 1 for p in active_pods
-                )
-                if any_ready_conflict:
-                    stats.conflicted_controllers += 1
-                    continue
-                if all_have_ready:
-                    ready_count = sum(1 for p in active_pods if p.unambiguous_ready() is True)
-                    if ready_count != healthy:
-                        stats.conflicted_controllers += 1
-                        continue
-            links.append((kind, ns, name, next(iter(unique_nodes))))
-            continue
-
-        # Rule B: Multi-node controller -> ONLY link on sole verified missing instance(s)
-        # located on one single node. Never infer from healthy replicas, missing data,
-        # or conflicted evidence.
-        if healthy is None:
-            stats.skipped_missing_data_controllers += 1
-            continue
-
-        deficit = desired - healthy
-        if deficit == 0:
-            stats.skipped_healthy_multinode_controllers += 1
-            continue
-
-        ready_pods: list[PodObs] = []
-        unready_pods: list[PodObs] = []
-        readiness_missing = False
-        readiness_conflicted = False
-        for pod in active_pods:
-            if pod.ready_conflicted or len(pod.ready_values) > 1:
-                readiness_conflicted = True
-                break
-            r = pod.unambiguous_ready()
-            if r is None:
-                readiness_missing = True
-                break
-            if r:
-                ready_pods.append(pod)
-            else:
-                unready_pods.append(pod)
-
-        if readiness_conflicted:
+        pods = controller_pods.get(ctrl_key, [])
+        if any(p.ready_conflicted or len(p.ready_values) > 1 for p in pods):
             stats.conflicted_controllers += 1
             continue
-        if readiness_missing:
-            stats.skipped_missing_data_controllers += 1
-            continue
+        node, outcome = common_node(
+            [Instance(p.unambiguous_node(), p.unambiguous_ready()) for p in pods],
+            expected=desired,
+            healthy=ctrl.unambiguous_healthy(),
+        )
+        if node is not None:
+            links.append((kind, ns, name, node))
+        else:
+            setattr(stats, outcome, getattr(stats, outcome) + 1)
 
-        # Controller counts MUST agree exactly with verified pod readiness.
-        if len(ready_pods) != healthy or len(unready_pods) != deficit:
-            stats.conflicted_controllers += 1
+    # Step 3: Scrape targets that stopped answering. The target names its node
+    # itself or through its pod.
+    for (ns, job), targets in cluster_slice.targets.items():
+        if namespace_filter is not None and ns not in namespace_filter:
             continue
-
-        unready_nodes = {p.unambiguous_node() for p in unready_pods}
-        unready_nodes.discard(None)
-        if len(unready_nodes) != 1:
-            stats.skipped_multinode_failure_controllers += 1
+        if all(up for _, _, up in targets):
             continue
-
-        links.append((kind, ns, name, next(iter(unready_nodes))))
+        instances = []
+        for named, pod_name, up in targets:
+            pod = cluster_slice.pods.get((ns, pod_name))
+            nodes = {named, pod.unambiguous_node() if pod else None} - {None, ""}
+            instances.append(Instance(nodes.pop() if len(nodes) == 1 else None, up))
+        node, _ = common_node(instances, expected=1, healthy=sum(up for _, _, up in targets))
+        if node is not None:
+            links.append(("target", ns, job, node))
 
     return links

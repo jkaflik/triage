@@ -1,0 +1,184 @@
+namespace triage.kube_prometheus
+
+// Kubernetes alerts that arrive through Prometheus and Alertmanager.
+//
+// All knowledge of alert names, Kubernetes labels and workload kinds lives
+// here. The grouping engine in triage.core sees only the resulting Facts: a
+// resource, its role and the node it depends on. Another domain gets its own
+// package next to this one, not another branch in here.
+
+/// Half-open validity intervals, supplied with the request, never attached
+/// to production incidents. The same pod name can move to another node.
+@derive(Eq, Show, std.Json)
+pub struct Placement {
+    pub source_id: str,
+    pub cluster: str,
+    pub r#namespace: str,
+    pub kind: str,
+    pub name: str,
+    pub node: str,
+    pub from_ms: i64,
+    pub until_ms: i64,
+}
+
+/// Names the cluster behind one Prometheus that adds no cluster label.
+@derive(Eq, Show, std.Json)
+pub struct SingleCluster {
+    pub source_id: str,
+    pub cluster: str,
+    pub prometheus: str,
+}
+
+/// What one alert says about the infrastructure.
+@derive(Eq, Show)
+pub struct Facts {
+    pub scope: str,
+    pub resource: str,
+    pub role: triage.core.CausalRole = .Independent,
+    pub node: str = "",
+    /// End of the topology evidence for node, exclusive. Zero if there is none.
+    pub node_until_ms: i64 = 0,
+    /// One firing across incidents. Empty if it cannot be verified.
+    pub lifetime: str = "",
+}
+
+pub fn placement_schema() -> str {
+    "{\"type\":\"object\",
+        \"required\":[\"source_id\",\"cluster\",\"namespace\",\"kind\",\"name\",\"node\",\"from_ms\",\"until_ms\"],
+        \"properties\":{
+            \"source_id\":{\"type\":\"string\"},\"cluster\":{\"type\":\"string\"},
+            \"namespace\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"},\"node\":{\"type\":\"string\"},
+            \"kind\":{\"type\":\"string\",\"enum\":[\"pod\",\"daemonset\",\"deployment\",\"statefulset\",\"target\"],\"description\":\"A target is a Prometheus job, placed where all of its unreachable targets are.\"},
+            \"from_ms\":{\"type\":\"integer\"},\"until_ms\":{\"type\":\"integer\"}
+        }
+    }"
+}
+
+pub fn single_cluster_schema() -> str {
+    "{\"type\":\"object\",\"description\":\"History only. Names the cluster of Alertmanager alerts that have no cluster label. Both source_id and the prometheus label must match exactly. An existing cluster label is never replaced.\",
+        \"required\":[\"source_id\",\"cluster\",\"prometheus\"],\"properties\":{
+            \"source_id\":{\"type\":\"string\",\"minLength\":1},\"cluster\":{\"type\":\"string\",\"minLength\":1},\"prometheus\":{\"type\":\"string\",\"minLength\":1}}}"
+}
+
+pub fn Placement.valid(edge: Placement) -> bool {
+    edge.from_ms >= 0 && edge.from_ms < edge.until_ms && edge.until_ms <= 253_402_300_799_999
+        && edge.until_ms - edge.from_ms <= 604_800_000
+        && !edge.source_id.trim().is_empty() && !edge.cluster.trim().is_empty()
+        && !edge.r#namespace.trim().is_empty() && !edge.name.trim().is_empty() && !edge.node.trim().is_empty()
+        && (edge.kind == "pod" || edge.kind == "daemonset" || edge.kind == "deployment"
+            || edge.kind == "statefulset" || edge.kind == "target")
+}
+
+pub fn SingleCluster.valid(only: SingleCluster) -> bool {
+    !only.source_id.trim().is_empty() && !only.cluster.trim().is_empty() && !only.prometheus.trim().is_empty()
+}
+
+pub fn sort_placements(mut edges: Vec<Placement>) {
+    edges.sort_by { a, b =>
+        if a.from_ms < b.from_ms { .Less } else if a.from_ms > b.from_ms { .Greater } else { .Equal }
+    }
+}
+
+/// Reads one alert against the placements known at at_ms, sorted by from_ms.
+pub fn facts(sig: triage.core.Signal, sorted: Vec<Placement>, single: Option<SingleCluster>, at_ms: i64) -> Facts {
+    let cluster = sig.attributes.lookup("cluster") ?? ""
+    if sig.source_type != "alertmanager" {
+        return Facts { scope: cluster, resource: sig.source_type.clone() }
+    }
+    if single is .Some(only) {
+        if !sig.attributes.contains("cluster") && sig.source_id == only.source_id
+            && sig.attributes.lookup("prometheus") == .Some(only.prometheus.clone()) {
+            cluster = only.cluster.clone()
+        }
+    }
+    let lifetime = alert_lifetime(sig)
+    let alertname = sig.attributes.lookup("alertname") ?? sig.title.clone()
+    let named_node = sig.attributes.lookup("node") ?? ""
+    if reports_lost_node(alertname) && !named_node.is_empty() {
+        return Facts { scope: cluster, resource: "node/${named_node}", role: .Cause, node: named_node, lifetime }
+    }
+    let (kind, name) = subject(sig, alertname)
+    if name.is_empty() {
+        return Facts { scope: cluster, resource: sig.source_type.clone(), lifetime }
+    }
+    let ns = sig.attributes.lookup("namespace") ?? ""
+    // A node label here may describe the exporter. Only topology places a resource.
+    let (node, node_until_ms) = placed(sorted, Placement {
+        source_id: sig.source_id.clone(), cluster: cluster.clone(), r#namespace: ns.clone(),
+        kind: kind.clone(), name: name.clone(), node: "", from_ms: at_ms, until_ms: at_ms,
+    })
+    // The kubelet speaks for its node, so losing its targets means losing the node.
+    if kind == "target" && name == "kubelet" && !node.is_empty() {
+        return Facts { scope: cluster, resource: "node/${node}", role: .Cause, node, node_until_ms, lifetime }
+    }
+    Facts { scope: cluster, resource: "${ns}/${kind}/${name}", role: .Effect, node, node_until_ms, lifetime }
+}
+
+/// Alerts that report the loss of the node in their node label. That label
+/// alone proves nothing: a busy or full node still runs its workloads.
+priv fn reports_lost_node(alertname: str) -> bool {
+    alertname == "KubeNodeNotReady" || alertname == "KubeNodeUnreachable" || alertname == "KubeletInstanceUnreachable"
+}
+
+/// The Kubernetes object behind an alert, from its labels, so custom alerts
+/// work too. Labels name the object only if kube-state-metrics reported its
+/// state, or if the rule aggregated the job away. On an application's own
+/// metric they name the exporter: an expiring certificate is no pod failure.
+/// A workload comes first, as its alerts can carry the kube-state-metrics pod.
+priv fn subject(sig: triage.core.Signal, alertname: str) -> (str, str) {
+    if alertname == "TargetDown" { return ("target", (sig.attributes.lookup("job") ?? "").trim().clone()) }
+    if (sig.attributes.lookup("job") ?? "kube-state-metrics") != "kube-state-metrics" { return ("", "") }
+    for kind in ["deployment", "daemonset", "statefulset"] {
+        let name = sig.attributes.lookup(kind) ?? ""
+        if !name.trim().is_empty() { return (kind.clone(), name) }
+    }
+    if sig.attributes.lookup("container") == .Some("kube-state-metrics") { return ("", "") }
+    ("pod", (sig.attributes.lookup("pod") ?? "").trim().clone())
+}
+
+/// The node of the wanted resource at its from_ms, and how long topology keeps
+/// it there without a gap or a conflict. Zero if no placement covers that time.
+priv fn placed(sorted: Vec<Placement>, wanted: Placement) -> (str, i64) {
+    if wanted.cluster.trim().is_empty() || wanted.r#namespace.trim().is_empty() { return ("", 0) }
+    let at_ms = wanted.from_ms
+    let own: Vec<Placement> = []
+    for edge in sorted {
+        if edge.until_ms > at_ms && edge.source_id == wanted.source_id && edge.cluster == wanted.cluster
+            && edge.kind == wanted.kind && edge.r#namespace == wanted.r#namespace && edge.name == wanted.name {
+            own.push(edge.clone())
+        }
+    }
+    let node = ""
+    for edge in own {
+        if edge.from_ms > at_ms { continue }
+        // Conflicting evidence must abstain, independent of edge order.
+        if !node.is_empty() && node != edge.node { return ("", 0) }
+        node = edge.node.clone()
+    }
+    if node.is_empty() { return ("", 0) }
+    let end = at_ms
+    for edge in own {
+        if edge.from_ms > end { break }
+        if edge.node != node {
+            end = edge.from_ms
+            break
+        }
+        end = std.num.max(end, edge.until_ms)
+    }
+    (node, if end > at_ms { end } else { 0 })
+}
+
+/// Identifies one firing across incidents. Without a real fingerprint the
+/// adapter falls back to shared names, which must not link anything.
+priv fn alert_lifetime(sig: triage.core.Signal) -> str {
+    let fingerprint = sig.attributes.lookup("fingerprint") ?? ""
+    let starts_at = sig.attributes.lookup("alertmanager_starts_at") ?? ""
+    if fingerprint.len() != 16 || starts_at.trim().is_empty() || starts_at.starts_with("0001-01-01") {
+        return ""
+    }
+    for i in 0u64..fingerprint.len() {
+        let c = fingerprint.byte(i)
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return "" }
+    }
+    "${fingerprint}@${starts_at}"
+}

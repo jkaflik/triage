@@ -15,6 +15,7 @@ ALLOWED_KINDS: tuple[str, ...] = (
     "daemonset",
     "deployment",
     "statefulset",
+    "target",
 )
 _ALLOWED_KINDS_SET = frozenset(ALLOWED_KINDS)
 

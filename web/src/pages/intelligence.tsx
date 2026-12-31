@@ -743,9 +743,14 @@ function SimulatedPages({ result, resources, onSelect }: { result: ReplayResult;
               <Stamp ms={p.at_ms} className="min-w-12 text-xs" />
               <span className="flex min-w-0 flex-wrap items-baseline gap-x-3">
                 <button type="button" onClick={() => onSelect(p.group_id)} className={cn("text-left font-medium break-words", LINK)}>
-                  {titles.get(p.alert_id ?? "") ?? titles.get(p.group_id) ?? p.group_id}
+                  {titles.get(p.group_id) ?? p.group_id}
                 </button>
-                <Resource name={resources.get(p.alert_id ?? p.group_id)} />
+                <Resource name={resources.get(p.group_id)} />
+                {p.alert_id && p.alert_id !== p.group_id && (
+                  <span className="basis-full text-muted-foreground">
+                    {t("replay.triggeredBy", { title: titles.get(p.alert_id) ?? p.alert_id })}
+                  </span>
+                )}
               </span>
               <span className="text-muted-foreground">
                 {t(p.repeat ? "replay.pageRepeat" : "replay.pageInitial")}

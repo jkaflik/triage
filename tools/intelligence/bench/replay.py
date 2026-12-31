@@ -201,6 +201,9 @@ def parse_replay_report_with_meta(
         sev = normalize_severity(str(alert.get("initial_severity") or alert.get("severity") or "info"))
         res_cls = abstract_resource_class(raw_resource or raw_title)
         sym_fam = abstract_symptom_family(raw_title)
+        if res_cls == "compute-node" and sym_fam == "workload_unavailable":
+            # Triage resolved unreachable kubelet targets to their node.
+            sym_fam = "node_unavailable"
 
         # The two wire arrays do not encode cross-array tie order. Only
         # changes strictly before the arrival are safe candidate evidence.

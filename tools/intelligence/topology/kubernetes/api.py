@@ -399,13 +399,10 @@ def infer_from_k8s_snapshot(
         ctrl.desired_values.add(1 if des is None else des)
         if isinstance(status, Mapping) and status:
             ok_avail, avail = _k8s_int_field(status, "availableReplicas")
-            ok_unavail, unavail = _k8s_int_field(status, "unavailableReplicas")
-            if not ok_avail or not ok_unavail:
+            if not ok_avail:
                 ctrl.conflicted = True
                 continue
             ctrl.available_values.add(0 if avail is None else avail)
-            if unavail is not None:
-                ctrl.unavailable_values.add(unavail)
 
     # 4. DaemonSets
     for ds_obj in snapshot.get("daemonsets", ()):
@@ -433,8 +430,7 @@ def infer_from_k8s_snapshot(
         ok_des, des = _k8s_int_field(status, "desiredNumberScheduled")
         ok_avail, avail = _k8s_int_field(status, "numberAvailable")
         ok_ready, ready = _k8s_int_field(status, "numberReady")
-        ok_unavail, unavail = _k8s_int_field(status, "numberUnavailable")
-        if not (ok_des and ok_avail and ok_ready and ok_unavail):
+        if not (ok_des and ok_avail and ok_ready):
             ctrl.conflicted = True
             continue
         if des is not None:
@@ -447,8 +443,6 @@ def infer_from_k8s_snapshot(
                 ctrl.available_values.add(0)
         if ready is not None:
             ctrl.ready_values.add(ready)
-        if unavail is not None:
-            ctrl.unavailable_values.add(unavail)
 
     # 5. StatefulSets
     for sts_obj in snapshot.get("statefulsets", ()):

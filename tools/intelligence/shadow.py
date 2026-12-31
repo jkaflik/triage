@@ -26,7 +26,7 @@ from .bench.runner import run_benchmark
 from .observations import delivery_baseline, finish_poll, install_views, poll_status, reserve_space, start_poll
 from .topology.http_client import HttpClientError, load_secret_token, make_urllib_transport, validate_endpoint_url
 from .topology.kubernetes.placement import validate_k8s_namespace
-from .topology.kubernetes.prometheus import (PROM_KSM_METRICS, compute_query_chunks, fetch_prometheus_ksm_metrics,
+from .topology.kubernetes.prometheus import (PROM_KUBERNETES_METRICS, compute_query_chunks, fetch_prometheus_metrics,
                                              infer_from_prometheus_metrics, validate_prom_label_name)
 from .topology.models import apply_edge_limit, coalesce_edges, parse_topology_document, validate_non_empty_text
 from .topology.replay import build_replay_payload, submit_intelligence_replay
@@ -232,9 +232,9 @@ def discover(args, start, end, transport):
     first = prefix - prefix % step
     options = dict(from_ms=first, until_ms=end + 1, cluster=args.cluster, step_ms=step,
                    namespaces=args.namespace)
-    metrics = fetch_prometheus_ksm_metrics(
+    metrics = fetch_prometheus_metrics(
         base_url=args.prom_url, transport=transport, **options,
-        metrics=("kube_pod_info", "kube_pod_status_phase") if args.pods_only else PROM_KSM_METRICS,
+        metrics=("kube_pod_info", "kube_pod_status_phase") if args.pods_only else PROM_KUBERNETES_METRICS,
         cluster_label=None if args.prom_single_cluster else args.prom_cluster_label,
         allow_insecure_http=args.prom_service_http,
         bearer_token=None if args.prom_service_http else load_secret_token(

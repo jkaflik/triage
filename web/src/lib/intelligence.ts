@@ -18,7 +18,7 @@ export interface ReplayRequest {
   overrides?: ReplayOverride[];
 }
 
-export const PLACEMENT_KINDS = ["pod", "daemonset", "deployment", "statefulset"] as const;
+export const PLACEMENT_KINDS = ["pod", "daemonset", "deployment", "statefulset", "target"] as const;
 
 /** Where one workload ran, from `from_ms` until just before `until_ms`. */
 export interface ReplayPlacement {
@@ -239,6 +239,7 @@ const REASONS = new Map<string, TranslationKey>([
   ["Node failure reported directly", "replay.reason.nodeFailure"],
   ["Near a node failure, but placement is unconfirmed", "replay.reason.unconfirmed"],
   ["No verified link to an active cause", "replay.reason.noLink"],
+  ["On the failing node, but paged before its failure was reported", "replay.reason.pagedFirst"],
   ["Initial response window elapsed", "replay.reason.windowElapsed"],
   ["Symptoms persist after the likely cause cleared", "replay.reason.persists"],
   ["Critical alert requires immediate response", "replay.reason.critical"],

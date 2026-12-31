@@ -27,7 +27,7 @@ Default `discover` output uses the exact replay topology schema:
 }
 ```
 
-- `kind`: `"pod" | "daemonset" | "deployment" | "statefulset"`
+- `kind`: `"pod" | "daemonset" | "deployment" | "statefulset" | "target"`. A `target` is a Prometheus job.
 - `[from_ms, until_ms)`: half-open Unix epoch millisecond interval (`from_ms` inclusive, `until_ms` exclusive, strictly `from_ms < until_ms`).
 - Adjacent contiguous intervals for the exact same `(source_id, cluster, namespace, kind, name, node)` are coalesced; gaps are never bridged.
 
@@ -36,12 +36,13 @@ Default `discover` output uses the exact replay topology schema:
 The inference engine is strictly conservative and rejects ambiguity:
 
 1. **Pod placement (`kind = "pod"`):** Emitted only when a pod has a single unambiguous non-empty `node` (and non-conflicting UID/phase when present) and is not terminally `Succeeded`.
-2. **Controller links (`deployment`, `daemonset`, `statefulset`):** Emitted **only** when all desired active replicas are accounted for via verified ownership (`ownerReferences` / `kube_pod_owner` + `kube_replicaset_owner`) and either:
-   - **Unambiguous single-node placement:** all desired active replicas are verified on one unique node, or
-   - **Sole verified missing instance(s):** controller status reports a deficit (`desired > healthy`), every active replica has verified readiness matching controller counts, and all unready replica(s) reside on one single node.
-3. **Never inferred:**
-   - Never infers a controller fault from healthy replicas on a multi-node controller.
-   - Never guesses through missing pod/owner/status data, non-mapping status, or surge rollouts (`len(active_pods) != desired`).
+2. **Workload links (`deployment`, `daemonset`, `statefulset`):** one rule for every kind, `common_node` in [`kubernetes/placement.py`](kubernetes/placement.py). All pods are found through verified ownership (`ownerReferences` / `kube_pod_owner` + `kube_replicaset_owner`), then:
+   - **Every unhealthy pod is on one node:** the workload is linked to it. Extra pods are expected here. A lost node keeps its old pods while Kubernetes no longer counts them.
+   - **No unhealthy pod yet, but all pods are on one node:** the workload still depends on that node.
+3. **Scrape targets (`target`, Prometheus only):** when targets of a job stop answering (`up == 0`) and all of them are on one node, the job is linked to it. The node comes from the target's `node` label or its pod.
+4. **Never inferred:**
+   - Never links a workload with a second unhealthy pod elsewhere, or with a replacement pod that has no node yet.
+   - Never guesses through missing pod, owner, readiness or status data. Across several nodes, the controller's count of healthy pods must match the observed pods exactly.
    - Never emits links on conflicted evidence (duplicate series with differing nodes/readiness/counts, or missing/mismatched `observedGeneration` when `metadata.generation` is present).
    - **No future evidence for past state & bounded projection:**
       - Prometheus samples at or beyond `until_ms` are discarded, gaps are never backfilled, and each sample projects forward by at most `min(step_ms, 5 minutes)` (never extrapolating hours or days).

@@ -25,7 +25,7 @@ from topology.kubernetes.api import fetch_k8s_snapshot
 from topology.kubernetes.prometheus import (
     build_promql_query,
     compute_query_chunks,
-    fetch_prometheus_ksm_metrics,
+    fetch_prometheus_metrics,
 )
 from topology.models import TopologyValidationError
 
@@ -145,7 +145,7 @@ class TestHttpSecurityAndSources(unittest.TestCase):
             ).encode("utf-8")
             return HttpResponse(status=200, body=body)
 
-        result = fetch_prometheus_ksm_metrics(
+        result = fetch_prometheus_metrics(
             base_url="https://prometheus.example.com",
             transport=fake_transport,
             cluster="cluster-a",

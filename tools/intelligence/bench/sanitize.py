@@ -99,6 +99,9 @@ def abstract_resource_class(resource: str) -> str:
     parts = r.split("/")
     if len(parts) in (2, 3) and all(parts) and parts[-2] == "node":
         return "compute-node"
+    # A Prometheus job can itself contain a slash.
+    if len(parts) >= 3 and all(parts) and parts[1] == "target":
+        return "kubernetes-target"
     if len(parts) == 3 and all(parts) and parts[1] in {"pod", "daemonset", "deployment", "statefulset"}:
         return f"kubernetes-{parts[1]}"
     if any(k in r for k in ("postgres", "mysql", "db", "sql", "database", "replica", "primary")):
@@ -153,7 +156,7 @@ def abstract_symptom_family(title: str) -> str:
     if t in {"kubenodenotready", "kubenodeunreachable", "kubeletinstanceunreachable"}:
         return "node_unavailable"
     if t in {"kubepodnotready", "kubedaemonsetmisscheduled", "kubedaemonsetrolloutstuck",
-             "kubedeploymentreplicasmismatch", "kubestatefulsetreplicasmismatch"}:
+             "kubedeploymentreplicasmismatch", "kubestatefulsetreplicasmismatch", "targetdown"}:
         return "workload_unavailable"
     if any(k in t for k in ("timeout", "latency", "slow", "p99", "p95", "stall")):
         return "latency_or_timeout"

@@ -113,11 +113,29 @@ curl -fsS -H "Authorization: Bearer $TRIAGE_API_TOKEN" \
 
 ## Decision rules
 
-An eligible Alertmanager node fault can attract known Kubernetes symptoms
-only in the same source, cluster and correlation window. The cause must be
-active. Placement must match the alert's receipt time. Missing placement
-can suggest a single plausible cause; a suggestion keeps its own page.
-Conflicting placements never authorize automatic grouping.
+Automatic grouping currently covers one domain: Kubernetes alerts delivered
+by Prometheus and Alertmanager. The grouping engine itself only compares
+causes, effects and a shared dependency. What an alert name or label means
+is defined in [`api/pkg/triage/kube_prometheus`](../api/pkg/triage/kube_prometheus/lib.blood).
+
+- **Causes** are `KubeNodeNotReady`, `KubeNodeUnreachable`,
+  `KubeletInstanceUnreachable`, and `TargetDown` for the `kubelet` job when
+  topology places every unreachable kubelet target on one node. Any other
+  alert with a `node` label, such as disk pressure, is not a lost node.
+- **Effects** are found by label, so custom alerts work too: `deployment`,
+  `daemonset` or `statefulset` first, then `pod`. They count only on metrics
+  from kube-state-metrics (`job="kube-state-metrics"`) or without a `job`.
+  On an application's own metric they name the exporter, so an expiring
+  certificate stays independent. `TargetDown` uses its `job`.
+- **Placement** always comes from topology, never from the effect's own
+  `node` label.
+
+An active cause can attract effects only in the same source, cluster and
+correlation window. Placement must match the alert's receipt time. Missing
+placement can suggest a single plausible cause; a suggestion keeps its own
+page. Conflicting placements never authorize automatic grouping. A symptom
+that paged before its cause arrived stays separate and its reason says so.
+A Critical effect always pages immediately, also inside a group.
 
 `policy.mode` controls the suggestion horizon: `Conservative` disables
 suggestions, `Balanced` uses up to 60 seconds, and `Aggressive` uses the full
@@ -172,7 +190,8 @@ python3 -m tools.intelligence.shadow --db .triage-replay/shadow.sqlite --status
 
 No Kubernetes API access, cluster credentials or separate placement file
 are required. `kube_pod_info` with `namespace`, `pod` and `node` is sufficient
-for pod placement. The alert's source and cluster must match the configuration.
+for pod placement. Workloads need the other kube-state-metrics series, and
+`TargetDown` needs `up`; both are read from the same Prometheus. The alert's source and cluster must match the configuration.
 Only use `--prom-single-cluster` for a dedicated endpoint without a cluster
 label. To bind missing alert labels as well, add `--alert-prometheus monitoring/example`.
 The source ID and `prometheus` label must both match. `--correlate-pending`

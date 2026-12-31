@@ -829,6 +829,7 @@ export const pl: TranslationDict = {
   "replay.reason.nodeFailure": "Bezpośrednie zgłoszenie awarii węzła",
   "replay.reason.unconfirmed": "Blisko awarii węzła, ale nie potwierdzono, gdzie działa zasób",
   "replay.reason.noLink": "Brak potwierdzonego związku z aktywną przyczyną",
+  "replay.reason.pagedFirst": "Na uszkodzonym węźle, ale powiadomienie wyszło przed zgłoszeniem jego awarii",
   "replay.reason.windowElapsed": "Minął początkowy czas oczekiwania",
   "replay.reason.persists": "Objawy trwają, choć prawdopodobna przyczyna ustąpiła",
   "replay.reason.critical": "Alert krytyczny wymaga natychmiastowej reakcji",

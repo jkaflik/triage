@@ -193,7 +193,7 @@ class TestPrometheusInference(unittest.TestCase):
         )
         kinds = [e.kind for e in edges]
         self.assertNotIn("deployment", kinds)
-        self.assertEqual(stats.conflicted_controllers, 1)
+        self.assertEqual(stats.skipped_multinode_failure_controllers, 1)
 
     def test_nan_and_conflicting_duplicate_series_rejected(self) -> None:
         metrics = {

@@ -20,6 +20,8 @@ pub struct Observation {
     pub scope: str = "",
     pub resource: str = "",
     pub role: CausalRole = .Independent,
+    /// What the resource depends on, named by its adapter. Opaque here: the
+    /// engine only compares it, so it can be any shared point of failure.
     pub node: str = "",
     pub responder: str = "",
     pub impact: str = "",
@@ -363,6 +365,28 @@ priv fn Projection.absorb_pending(mut state: Projection, id: str, now: i64) {
     state.refresh(i)
 }
 
+/// A symptom that paged before its cause arrived keeps its own incident: a
+/// sent page cannot be taken back. Only its explanation catches up.
+priv fn Projection.explain_paged(mut state: Projection, id: str, now: i64) {
+    let .Some(root) = state.members.lookup(id) else { return }
+    if !root.cause || state.report.groups[root.group].id != id { return }
+    let cause = state.evidence[root.alert].clone()
+    for j in 0u64..state.report.alerts.len() {
+        let alert = state.report.alerts[j]
+        let fact = state.evidence[j]
+        if alert.reason != "No verified link to an active cause" || !alert.active || alert.group_id != alert.id
+            || !verified_effect(fact) || fact.node_until_ms <= now || fact.node != cause.node
+            || fact.source_id != cause.source_id || fact.scope != cause.scope
+            || now - alert.started_at_ms > state.policy.window_ms {
+            continue
+        }
+        let .Some(member) = state.members.lookup(alert.id) else { continue }
+        if !state.responses[member.group].paged { continue }
+        state.report.alerts[j].reason = "On the failing node, but paged before its failure was reported"
+        state.report.groups[member.group].reason = "On the failing node, but paged before its failure was reported"
+    }
+}
+
 priv fn Projection.add_alert(mut state: Projection, fact: Observation) -> Member {
     let (matched, suggestion) = state.candidate(fact)
     let repeated = false
@@ -628,7 +652,10 @@ pub fn replay_correlated(
         state.advance(fact.at_ms)
         let is_new = !state.members.contains(fact.id)
         state.observe(fact)
-        if correlate && is_new && fact.role == .Cause { state.absorb_pending(fact.id, fact.at_ms) }
+        if correlate && is_new && fact.role == .Cause {
+            state.absorb_pending(fact.id, fact.at_ms)
+            state.explain_paged(fact.id, fact.at_ms)
+        }
     }
     state.advance(until_ms)
     if correlate {

@@ -1,0 +1,99 @@
+namespace triage.kube_prometheus
+
+priv fn alert(labels: Vec<(str, str)>) -> triage.core.Signal {
+    let attrs: Map<str, str> = Map.new()
+    attrs.insert("cluster", "c")
+    attrs.insert("namespace", "app")
+    for (key, value) in labels { attrs.insert(key.clone(), value.clone()) }
+    triage.core.Signal {
+        source_type: "alertmanager", source_id: "am", correlation_key: "k", kind: .Trigger,
+        severity: .Warning, title: attrs.lookup("alertname") ?? "Custom", attributes: attrs,
+    }
+}
+
+priv fn edge(kind: str, name: str, node: str) -> Placement {
+    Placement {
+        source_id: "am", cluster: "c", r#namespace: "app", kind: kind.clone(), name: name.clone(),
+        node: node.clone(), from_ms: 0, until_ms: 100,
+    }
+}
+
+priv fn read(labels: Vec<(str, str)>, edges: Vec<Placement>) -> Facts {
+    facts(alert(labels), edges, .None, 50)
+}
+
+test "kube_prometheus: a workload label names the object, whatever the alert is called" {
+    let edges: Vec<Placement> = [edge("deployment", "web", "lost"), edge("pod", "ksm-1", "healthy")]
+    // The pod and node labels belong to the exporter here.
+    let got = read([("alertname", "CheckoutUnavailable"), ("deployment", "web"), ("pod", "ksm-1"),
+        ("container", "kube-state-metrics"), ("node", "healthy")], edges)
+    assert got == Facts { scope: "c", resource: "app/deployment/web", role: .Effect, node: "lost", node_until_ms: 100 }
+    for kind in ["daemonset", "statefulset"] {
+        assert read([(kind.clone(), "web")], [edge(kind, "web", "lost")]).node == "lost"
+    }
+    let pod = read([("alertname", "KubePodNotReady"), ("pod", "web-1"), ("job", "kube-state-metrics")], [edge("pod", "web-1", "lost")])
+    assert pod.resource == "app/pod/web-1" && pod.node == "lost" && pod.role == .Effect
+}
+
+test "kube_prometheus: an application's own alert is not a failure of its pod" {
+    for kind in ["pod", "deployment"] {
+        let edges: Vec<Placement> = [edge(kind, "issuer", "lost")]
+        assert read([("alertname", "CertificateExpiring"), (kind.clone(), "issuer"), ("job", "issuer")], edges)
+            == Facts { scope: "c", resource: "alertmanager" }
+        // A rule that aggregates by the object can drop the job.
+        assert read([("alertname", "Unavailable"), (kind.clone(), "issuer")], edges).node == "lost"
+    }
+}
+
+test "kube_prometheus: a node label alone is not a lost node" {
+    for name in ["KubeNodeNotReady", "KubeNodeUnreachable", "KubeletInstanceUnreachable"] {
+        let got = read([("alertname", name.clone()), ("node", "lost"), ("pod", "ksm-1"), ("container", "kube-state-metrics")], [])
+        assert got.role == .Cause && got.node == "lost" && got.resource == "node/lost"
+    }
+    let busy = read([("alertname", "KubeNodePressure"), ("node", "busy"), ("pod", "ksm-1"), ("container", "kube-state-metrics")],
+        [edge("pod", "ksm-1", "lost")])
+    assert busy.role == .Independent && busy.node.is_empty()
+    assert read([("alertname", "KubeNodeNotReady")], []).role == .Independent
+    assert read([("alertname", "DiskFull")], []).role == .Independent
+}
+
+test "kube_prometheus: unreachable targets follow their node, and the kubelet speaks for it" {
+    let edges: Vec<Placement> = [edge("target", "node-exporter", "lost"), edge("target", "kubelet", "lost")]
+    let exporter = read([("alertname", "TargetDown"), ("job", "node-exporter")], edges)
+    assert exporter.role == .Effect && exporter.node == "lost" && exporter.resource == "app/target/node-exporter"
+    let kubelet = read([("alertname", "TargetDown"), ("job", "kubelet")], edges)
+    assert kubelet.role == .Cause && kubelet.node == "lost" && kubelet.resource == "node/lost"
+    // Without one verified node it is only a symptom.
+    let vague = read([("alertname", "TargetDown"), ("job", "kubelet")], [])
+    assert vague.role == .Effect && vague.node.is_empty()
+    // A job label on any other alert says where the metric came from.
+    assert read([("alertname", "HighErrorRate"), ("job", "node-exporter")], edges).role == .Independent
+}
+
+test "kube_prometheus: placement needs an exact, current and unconflicted match" {
+    let web = edge("deployment", "web", "lost")
+    let labels: Vec<(str, str)> = [("deployment", "web")]
+    for other in [
+        Placement { source_id: "x", ..web.clone() }, Placement { cluster: "x", ..web.clone() },
+        Placement { r#namespace: "x", ..web.clone() }, Placement { kind: "statefulset", ..web.clone() },
+        Placement { name: "x", ..web.clone() }, Placement { from_ms: 51, ..web.clone() },
+        Placement { until_ms: 50, ..web.clone() },
+    ] {
+        let got = read(labels, [other.clone()])
+        assert got.role == .Effect && got.node.is_empty() && got.node_until_ms == 0
+    }
+    assert read(labels, [web.clone(), Placement { node: "b", ..web.clone() }]).node.is_empty()
+    // A move after the alert ends the evidence. Adjacent intervals extend it.
+    let next = Placement { from_ms: 100, until_ms: 200, ..web.clone() }
+    assert read(labels, [web.clone(), next.clone()]).node_until_ms == 200
+    assert read(labels, [web.clone(), Placement { node: "b", ..next.clone() }]).node_until_ms == 100
+    assert read(labels, [web.clone(), Placement { from_ms: 101, ..next.clone() }]).node_until_ms == 100
+    // The alert cannot place itself.
+    let named: Vec<(str, str)> = [("pod", "p"), ("node", "a")]
+    assert read(named, []).node.is_empty() && read(named, [edge("pod", "p", "b")]).node == "b"
+}
+
+test "kube_prometheus: other sources are never read as Kubernetes" {
+    let camera = triage.core.Signal { source_type: "frigate", ..alert([("alertname", "KubeNodeNotReady"), ("node", "a")]) }
+    assert facts(camera, [], .None, 50) == Facts { scope: "c", resource: "frigate" }
+}

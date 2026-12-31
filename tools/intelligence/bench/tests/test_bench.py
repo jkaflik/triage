@@ -121,6 +121,15 @@ class ReplayEvidenceTests(unittest.TestCase):
             for value in ("worker-a", "private", "db-proxy", "message-queue", "KubePodNotReady"):
                 self.assertNotIn(value, text)
 
+    def test_unreachable_kubelet_targets_describe_their_node(self):
+        alerts = [
+            {"id": "a", "group_id": "a", "resource": "node/worker-a", "title": "TargetDown"},
+            {"id": "b", "group_id": "a", "resource": "private/target/team/exporter", "title": "TargetDown"},
+        ]
+        cases = parse_replay_report({"scenario": "history", "alerts": alerts})
+        self.assertEqual([c.evidence.alert.title_abstract for c in cases],
+                         ["compute-node:node_unavailable", "kubernetes-target:workload_unavailable"])
+
     def test_replay_questions_distinguish_scheduled_pages_from_immediate_controls(self):
         ev = load_synthetic_eval_cases()[0].evidence
         def question(replay):

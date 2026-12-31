@@ -36,7 +36,7 @@ if __package__ in (None, ""):
     from topology.kubernetes.placement import InferenceStats
     from topology.kubernetes.prometheus import (
         DEFAULT_STEPS_PER_CHUNK,
-        fetch_prometheus_ksm_metrics,
+        fetch_prometheus_metrics,
         infer_from_prometheus_metrics,
         load_prom_fixture,
     )
@@ -77,7 +77,7 @@ else:
     from .kubernetes.placement import InferenceStats
     from .kubernetes.prometheus import (
         DEFAULT_STEPS_PER_CHUNK,
-        fetch_prometheus_ksm_metrics,
+        fetch_prometheus_metrics,
         infer_from_prometheus_metrics,
         load_prom_fixture,
     )
@@ -627,7 +627,7 @@ def _cmd_discover(args: argparse.Namespace, transport: Transport | None) -> int:
                 token_env=args.prom_token_env,
                 label="Prometheus token",
             )
-            metrics = fetch_prometheus_ksm_metrics(
+            metrics = fetch_prometheus_metrics(
                 base_url=args.prom_url,
                 transport=_make_transport(args, transport),
                 cluster=args.cluster,

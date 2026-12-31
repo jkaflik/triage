@@ -240,22 +240,46 @@ test "intelligence replay: each missing proof keeps an earlier effect independen
         Observation { responder: "checkout", ..effect.clone() },
         Observation { impact: "orders", ..effect.clone() },
         Observation { role: .Independent, ..effect.clone() },
-        Observation { severity: .Critical, ..effect.clone() },
         Observation { severity: .Info, ..effect.clone() },
     ] {
         let facts: Vec<Observation> = [other.clone(), cause.clone()]
         assert correlated(facts, 200_000) == replay(facts, "history", 0, 200_000, ReplayPolicy {})
         assert correlated(facts, 200_000).incident_count == 2
     }
-    // Paged at the exact deadline, acknowledged, recovered, or a cause that never waits.
-    let late: Vec<Observation> = [effect.clone(), Observation { at_ms: 31_000, ..cause.clone() }]
+    // Acknowledged, recovered, or a cause that never waits.
     let acked: Vec<Observation> = [effect.clone(), Observation { id: effect.id.clone(), at_ms: 2_000, kind: .Ack }, cause.clone()]
     let cleared: Vec<Observation> = [effect.clone(), Observation { id: effect.id.clone(), at_ms: 2_000, kind: .Clear }, cause.clone()]
     let critical: Vec<Observation> = [effect.clone(), Observation { severity: .Critical, ..cause.clone() }]
     let info: Vec<Observation> = [effect.clone(), Observation { severity: .Info, ..cause.clone() }]
-    for facts in [late, acked, cleared, critical, info] {
+    for facts in [acked, cleared, critical, info] {
         let report = correlated(facts, 200_000)
         assert report.incident_count == 2 && report == replay(facts, "history", 0, 200_000, ReplayPolicy {})
+    }
+}
+
+test "intelligence replay: an effect that paged before its cause stays separate and says why" {
+    let (effect, cause) = early_effect()
+    let why = "On the failing node, but paged before its failure was reported"
+    let critical = Observation { severity: .Critical, ..effect.clone() }
+    for facts in [
+        [critical.clone(), cause.clone()],
+        // The deadline wins an exact tie.
+        [effect.clone(), Observation { at_ms: 31_000, ..cause.clone() }],
+    ] {
+        let events: Vec<Observation> = [facts[0].clone(), facts[1].clone()]
+        let report = correlated(events, 200_000)
+        assert report.incident_count == 2 && report.pages.len() == 2 && report.alerts[0].group_id == effect.id
+        assert report.alerts[0].reason == why && report.groups[0].reason == why
+        assert report.alerts[0].suggested_group_id.is_none()
+        assert report.pages == replay(events, "history", 0, 200_000, ReplayPolicy {}).pages
+    }
+    // A fault on another node, or an already recovered symptom, explains nothing.
+    for facts in [
+        [critical.clone(), Observation { node: "worker-b", ..cause.clone() }],
+        [Observation { node_until_ms: 6_000, ..critical.clone() }, cause.clone()],
+    ] {
+        let events: Vec<Observation> = [facts[0].clone(), facts[1].clone()]
+        assert correlated(events, 200_000) == replay(events, "history", 0, 200_000, ReplayPolicy {})
     }
 }
 

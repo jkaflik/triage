@@ -385,6 +385,7 @@ enum ReplayReason {
         case "Node failure reported directly": L("Node failure reported directly")
         case "Near a node failure, but placement is unconfirmed": L("Near a node failure, but placement is unconfirmed")
         case "No verified link to an active cause": L("No verified link to an active cause")
+        case "On the failing node, but paged before its failure was reported": L("On the failing node, but paged before its failure was reported")
         case "Initial response window elapsed": L("Initial response window elapsed")
         case "Symptoms persist after the likely cause cleared": L("Symptoms persist after the likely cause cleared")
         case "Critical alert requires immediate response": L("Critical alert requires immediate response")
