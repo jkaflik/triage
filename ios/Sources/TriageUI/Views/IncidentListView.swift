@@ -9,9 +9,6 @@ public struct IncidentListView: View {
     @ViewState private var filter: IncidentFilter = .active
     @ViewState private var showsSettings = false
     @ViewState private var showsSignIn = false
-    @ViewState private var showsReplay = false
-    /// One sheet has to be gone before the next can appear.
-    @ViewState private var signsInAfterReplay = false
     @ScaledMetric(relativeTo: .body) private var iconScale = 1.0
     @ViewState private var confirmingFalseAlarm: Incident?
 
@@ -57,11 +54,6 @@ public struct IncidentListView: View {
         .sensoryFeedback(.success, trigger: store.completedActions)
         .sensoryFeedback(.warning, trigger: store.openCount(.active)) { $1 > $0 }
         .sheet(isPresented: $showsSettings) { SettingsView(session: session, push: push) }
-        .sheet(isPresented: $showsReplay, onDismiss: { if signsInAfterReplay { (signsInAfterReplay, showsSignIn) = (false, true) } }) {
-            IncidentReplayView(api: store.api, signIn: { (signsInAfterReplay, showsReplay) = (true, false) }) { session.open(incidentID: $0) }
-        }
-        // A real incident, whether tapped here or in a notification, must never open behind the simulation.
-        .onChange(of: session.path) { if !session.path.isEmpty { showsReplay = false } }
         .sheet(isPresented: $showsSignIn) { ReauthenticationView(session: session) }
         .falseAlarmConfirmation($confirmingFalseAlarm) { incident in
             Task { await store.perform(.falseAlarm, on: incident.id) }
@@ -78,7 +70,6 @@ public struct IncidentListView: View {
                     .minimumScaleFactor(0.75)
                 Spacer(minLength: 8)
                 HStack(spacing: 4) {
-                    headerButton(L("Triage replay"), symbol: "square.stack.3d.up") { showsReplay = true }
                     headerButton(L("Settings"), symbol: "gearshape") { showsSettings = true }
                 }
             }
@@ -283,7 +274,7 @@ struct IncidentRow: View {
                 }
                     .font(.footnote).foregroundStyle(TriageTheme.textSecondary)
                 if incident.group.total > 0 {
-                    note(L("Related alerts: \(incident.group.total)"), symbol: "square.stack.3d.up")
+                    note(L("Related incidents: \(incident.group.total)"), symbol: "square.stack.3d.up")
                 }
                 if incident.status == .new, incident.hasRecovered {
                     note(L("Recovered, paging stopped"), symbol: "bell.slash")

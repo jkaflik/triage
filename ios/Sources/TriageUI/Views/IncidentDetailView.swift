@@ -35,7 +35,7 @@ public struct IncidentDetailView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(TriageTheme.background)
-        .inlineNavigationTitle(L("Incident"))
+        .inlineNavigationTitle(store.incidents[incidentID]?.group.rootID != nil ? L("Related incident") : L("Incident"))
         .triageNavigationBarVisibility(.visible)
         .task(id: incidentID) {
             if aiModel.incidentID != incidentID {
@@ -713,18 +713,18 @@ struct TimelineSection: View {
             return (L("Linked to “\(event.message)”, but still pages separately"), nil, "square.stack.3d.up", TriageTheme.slate)
         case "incident_ungrouped":
             let title = event.actor == "system:grouping"
-                ? L("The group no longer covers this alert, so it pages on its own")
+                ? L("The group no longer covers this incident, so it pages on its own")
                 : L("Separated from its group")
             return (title, nil, "arrow.triangle.branch", TriageTheme.slate)
         case "group_cause_cleared":
-            return (L("The cause cleared. Related alerts still active: \(trailingCount(event))."), nil, "moon.fill", TriageTheme.slate)
+            return (L("The cause cleared. Related incidents still active: \(trailingCount(event))."), nil, "moon.fill", TriageTheme.slate)
         case "group_symptoms_persist":
             return (
-                L("Reopened: the cause cleared, but related alerts are still active (\(trailingCount(event)))"), nil,
+                L("Reopened: the cause cleared, but related incidents are still active (\(trailingCount(event)))"), nil,
                 "bell.badge.fill", TriageTheme.accentText
             )
         case "group_recovered":
-            return (L("The cause and all related alerts have cleared"), nil, "checkmark.circle.fill", TriageTheme.positive)
+            return (L("The cause and all related incidents have cleared"), nil, "checkmark.circle.fill", TriageTheme.positive)
         case "incident_acked":
             return (L("Acknowledged [event]"), nil, "checkmark", TriageTheme.caution)
         case "incident_resolved":

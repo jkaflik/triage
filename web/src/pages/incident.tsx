@@ -501,10 +501,14 @@ function IncidentView({ detail }: { detail: IncidentDetail }) {
   const { highlights, primary, technical } = partitionIncidentAttributes(incident.attributes);
   const showCamera = hasCameraSurface(incident);
   const otherEvidence = incident.evidence_refs.filter((ref) => !isCameraEvidenceRef(ref));
+  const isRelatedMember = Boolean(groupInfo(incident).rootId);
 
   return (
     <>
       <header className="flex flex-col gap-3">
+        {isRelatedMember && (
+          <p className="text-xs font-medium tracking-wide text-muted-foreground uppercase">{t("group.relatedIncident")}</p>
+        )}
         <h1 className="max-w-[28ch] text-[2rem]/9 font-semibold tracking-[-0.026em]">{incident.title}</h1>
         {incident.summary && <p className="max-w-[65ch] text-lg/7 text-muted-foreground">{incident.summary}</p>}
         <div className="flex flex-wrap items-center gap-x-4 gap-y-2">

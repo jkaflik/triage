@@ -12,7 +12,7 @@ struct RelatedAlertsSection: View {
     var body: some View {
         if incident.group.isCause, incident.group.total > 0 || !related.isEmpty {
             VStack(alignment: .leading, spacing: 10) {
-                SectionTitle(L("Related alerts"))
+                SectionTitle(L("Related incidents"))
                 if incident.group.total > 0 {
                     Text(L("Covered by this incident: \(incident.group.total). Still active: \(incident.group.active). They send no pages of their own."))
                         .font(.subheadline).foregroundStyle(TriageTheme.textSecondary)
@@ -109,8 +109,8 @@ struct GroupMembershipCard: View {
                 }
                 .buttonStyle(.plain)
                 Text(incident.group.isSilent
-                    ? L("Pages go out for that incident only. Acknowledging it also covers this alert.")
-                    : L("This alert still pages separately and needs its own acknowledgment."))
+                    ? L("Pages go out for that incident only. Acknowledging it also covers this incident.")
+                    : L("This incident still pages separately and needs its own acknowledgment."))
                     .font(.subheadline).foregroundStyle(TriageTheme.textSecondary)
                 if incident.isActive {
                     Button { confirms = true } label: {
@@ -123,7 +123,7 @@ struct GroupMembershipCard: View {
                 }
             }
         }
-        .alert(L("Separate this alert from the group?"), isPresented: $confirms) {
+        .alert(L("Separate this incident from the group?"), isPresented: $confirms) {
             Button(L("Separate"), action: split)
             Button(L("Cancel"), role: .cancel) {}
         } message: {
