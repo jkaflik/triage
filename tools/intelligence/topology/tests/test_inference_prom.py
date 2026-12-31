@@ -10,8 +10,7 @@ _INTELLIGENCE_DIR = str(Path(__file__).resolve().parent.parent.parent)
 if _INTELLIGENCE_DIR not in sys.path:
     sys.path.insert(0, _INTELLIGENCE_DIR)
 
-from topology.inference import MAX_PROM_PROJECTION_MS, infer_from_prometheus_metrics
-from topology.sources import load_prom_fixture
+from topology.kubernetes.prometheus import MAX_PROM_PROJECTION_MS, infer_from_prometheus_metrics, load_prom_fixture
 
 FIXTURE_PATH = Path(__file__).resolve().parent / "fixtures" / "prom_node_outage.json"
 

@@ -24,11 +24,21 @@ if __package__ in (None, ""):
         load_secret_token,
         make_urllib_transport,
     )
-    from topology.inference import (
+    from topology.kubernetes.api import (
+        DEFAULT_K8S_MAX_OBJECTS,
+        DEFAULT_K8S_MAX_PAGES,
+        DEFAULT_K8S_PAGE_LIMIT,
         DEFAULT_SNAPSHOT_TTL_MS,
-        InferenceStats,
+        fetch_k8s_snapshot,
         infer_from_k8s_snapshot,
+        load_k8s_fixture,
+    )
+    from topology.kubernetes.placement import InferenceStats
+    from topology.kubernetes.prometheus import (
+        DEFAULT_STEPS_PER_CHUNK,
+        fetch_prometheus_ksm_metrics,
         infer_from_prometheus_metrics,
+        load_prom_fixture,
     )
     from topology.models import (
         MAX_EDGES,
@@ -46,16 +56,6 @@ if __package__ in (None, ""):
         serialize_replay_payload,
         submit_intelligence_replay,
     )
-    from topology.sources import (
-        DEFAULT_K8S_MAX_OBJECTS,
-        DEFAULT_K8S_MAX_PAGES,
-        DEFAULT_K8S_PAGE_LIMIT,
-        DEFAULT_STEPS_PER_CHUNK,
-        fetch_k8s_snapshot,
-        fetch_prometheus_ksm_metrics,
-        load_k8s_fixture,
-        load_prom_fixture,
-    )
 else:
     from .http_client import (
         DEFAULT_MAX_RESPONSE_BYTES,
@@ -65,11 +65,21 @@ else:
         load_secret_token,
         make_urllib_transport,
     )
-    from .inference import (
+    from .kubernetes.api import (
+        DEFAULT_K8S_MAX_OBJECTS,
+        DEFAULT_K8S_MAX_PAGES,
+        DEFAULT_K8S_PAGE_LIMIT,
         DEFAULT_SNAPSHOT_TTL_MS,
-        InferenceStats,
+        fetch_k8s_snapshot,
         infer_from_k8s_snapshot,
+        load_k8s_fixture,
+    )
+    from .kubernetes.placement import InferenceStats
+    from .kubernetes.prometheus import (
+        DEFAULT_STEPS_PER_CHUNK,
+        fetch_prometheus_ksm_metrics,
         infer_from_prometheus_metrics,
+        load_prom_fixture,
     )
     from .models import (
         MAX_EDGES,
@@ -86,16 +96,6 @@ else:
         build_replay_payload,
         serialize_replay_payload,
         submit_intelligence_replay,
-    )
-    from .sources import (
-        DEFAULT_K8S_MAX_OBJECTS,
-        DEFAULT_K8S_MAX_PAGES,
-        DEFAULT_K8S_PAGE_LIMIT,
-        DEFAULT_STEPS_PER_CHUNK,
-        fetch_k8s_snapshot,
-        fetch_prometheus_ksm_metrics,
-        load_k8s_fixture,
-        load_prom_fixture,
     )
 
 

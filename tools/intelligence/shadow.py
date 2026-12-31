@@ -25,11 +25,11 @@ from .bench.replay import parse_replay_report_with_meta
 from .bench.runner import run_benchmark
 from .observations import delivery_baseline, finish_poll, install_views, poll_status, reserve_space, start_poll
 from .topology.http_client import HttpClientError, load_secret_token, make_urllib_transport, validate_endpoint_url
-from .topology.inference import infer_from_prometheus_metrics
+from .topology.kubernetes.placement import validate_k8s_namespace
+from .topology.kubernetes.prometheus import (PROM_KSM_METRICS, compute_query_chunks, fetch_prometheus_ksm_metrics,
+                                             infer_from_prometheus_metrics, validate_prom_label_name)
 from .topology.models import apply_edge_limit, coalesce_edges, parse_topology_document, validate_non_empty_text
 from .topology.replay import build_replay_payload, submit_intelligence_replay
-from .topology.sources import (PROM_KSM_METRICS, compute_query_chunks, fetch_prometheus_ksm_metrics,
-                               validate_k8s_namespace, validate_prom_label_name)
 
 LEAD_IN_MS = 1_800_000
 GRACE_MS = 30_000

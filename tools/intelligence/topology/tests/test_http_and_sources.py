@@ -21,13 +21,13 @@ from topology.http_client import (
     load_secret_token,
     validate_endpoint_url,
 )
-from topology.models import TopologyValidationError
-from topology.sources import (
+from topology.kubernetes.api import fetch_k8s_snapshot
+from topology.kubernetes.prometheus import (
     build_promql_query,
     compute_query_chunks,
-    fetch_k8s_snapshot,
     fetch_prometheus_ksm_metrics,
 )
+from topology.models import TopologyValidationError
 
 
 class TestHttpSecurityAndSources(unittest.TestCase):

@@ -10,8 +10,7 @@ _INTELLIGENCE_DIR = str(Path(__file__).resolve().parent.parent.parent)
 if _INTELLIGENCE_DIR not in sys.path:
     sys.path.insert(0, _INTELLIGENCE_DIR)
 
-from topology.inference import _k8s_generation_consistent, infer_from_k8s_snapshot
-from topology.sources import load_k8s_fixture
+from topology.kubernetes.api import _k8s_generation_consistent, infer_from_k8s_snapshot, load_k8s_fixture
 
 FIXTURE_PATH = Path(__file__).resolve().parent / "fixtures" / "k8s_snapshot.json"
 
