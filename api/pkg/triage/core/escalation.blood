@@ -202,7 +202,7 @@ pub fn start_escalation_run(
 
 /// Returns true if the escalation run has a step due at `now_ms`.
 pub fn is_step_due(run: EscalationRun, inc: Incident, now_ms: i64) -> bool {
-    if inc.status != .New {
+    if inc.status != .New || has_recovered(inc) {
         return false
     }
     match run.status {
@@ -276,6 +276,26 @@ pub fn advance_escalation_run(
             ..run.clone()
         },
     }
+}
+
+priv const RETRY_FIRST_MS: i64 = 10_000
+priv const RETRY_LIMIT: u64 = 5
+
+/// Retries the last step of a path after a temporary failure, when nobody was reached and no
+/// later step can help: after 10, 20, 40, 80 and 160 seconds. Afterwards the normal schedule
+/// applies again. `failures` counts consecutive failed rounds of this step, including this one.
+pub fn retry_escalation_step(run: EscalationRun, path: EscalationPath, failures: u64, now_ms: i64) -> Option<EscalationRun> {
+    let idx = run.current_step_index.to_u64()
+    if (run.status != .Active && run.status != .PendingGrace) || idx + 1u64 != path.steps.len()
+        || failures == 0u64 || failures > RETRY_LIMIT {
+        return .None
+    }
+    let delay = RETRY_FIRST_MS
+    for _ in 1u64..failures { delay = delay * 2 }
+    if path.steps[idx].repeat_every_sec is .Some(sec) && sec > 0u64 {
+        delay = std.num.min(delay, (sec * 1_000u64).to_i64())
+    }
+    .Some(EscalationRun { status: .Active, next_step_due_at_ms: .Some(now_ms + delay), updated_at_ms: now_ms, ..run.clone() })
 }
 
 /// Computes exact-once cancellation notifications (`sms_cancel`) for all previously notified

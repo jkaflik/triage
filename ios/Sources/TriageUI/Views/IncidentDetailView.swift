@@ -68,7 +68,17 @@ public struct IncidentDetailView: View {
                         IncidentAiBriefCard(model: aiModel) { showsCopilot = true }
                     }
                 }
-                if let context {
+                if let rootID = incident.group.rootID {
+                    GroupMembershipCard(
+                        incident: incident, rootID: rootID,
+                        rootTitle: context?.rootTitle ?? store.incidents[rootID]?.title,
+                        isBusy: store.pending[incidentID] == .split
+                    ) {
+                        Task { await store.perform(.split, on: incidentID) }
+                    }
+                }
+                // While a group covers the alert, it has no escalation of its own.
+                if let context, incident.status != .new || !incident.group.isSilent {
                     EscalationCard(
                         incident: incident, run: context.run, profiles: store.profiles,
                         isBusy: store.pending[incidentID] == .escalate
@@ -76,6 +86,7 @@ public struct IncidentDetailView: View {
                         confirmsEscalation = true
                     }
                 }
+                RelatedAlertsSection(incident: incident, related: context?.related ?? [])
                 EvidenceSection(incident: incident, media: store.media) { openCamera = $0 }
                 if incident.hasPromqlTrigger { PromqlCardView(incident: incident, api: store.api) }
                 if incident.hasClickHouseContext { ClickHouseCardView(incident: incident, api: store.api) }
@@ -147,7 +158,11 @@ public struct IncidentDetailView: View {
 
     @ViewBuilder
     private func badges(_ incident: Incident) -> some View {
-        StatusBadge(status: incident.status)
+        if incident.status == .new, incident.group.isSilent {
+            Badge(text: L("In a group"), symbol: "square.stack.3d.up.fill")
+        } else {
+            StatusBadge(status: incident.status)
+        }
         SeverityBadge(severity: incident.severity)
         if incident.isTest { TestBadge() }
         if incident.isActive { ActivityPill(state: incident.activityState).padding(.leading, 2) }
@@ -177,7 +192,14 @@ struct ActionBar: View {
 
     var body: some View {
         VStack(spacing: 10) {
-            if incident.status == .new || incident.status == .unknown {
+            if incident.isActive, incident.group.isSilent {
+                // Acknowledging belongs to the main incident, linked above.
+                HStack(spacing: 8) {
+                    secondary(L("False alarm"), "bell.slash", .falseAlarm)
+                    secondary(L("Resolve"), "checkmark.circle", .resolve)
+                    secondary(L("Add Note"), "square.and.pencil", .addNote)
+                }
+            } else if incident.status == .new || incident.status == .unknown {
                 primary(L("Acknowledge"), "checkmark", .acknowledge).buttonStyle(.triagePrimary)
                 HStack(spacing: 8) {
                     secondary(L("False alarm"), "bell.slash", .falseAlarm)
@@ -277,7 +299,7 @@ struct EscalationCard: View {
     let escalateNow: () -> Void
 
     var body: some View {
-        if incident.status == .new, let run, run.status.isRunning, let due = run.nextEscalationAt {
+        if incident.status == .new, !incident.hasRecovered, let run, run.status.isRunning, let due = run.nextEscalationAt {
             Card(isUrgent: true) { countdown(run: run, due: due) }
         } else {
             Card {
@@ -367,6 +389,8 @@ struct EscalationCard: View {
         case .falseAlarm:
             actorName.map { L("Marked as a false alarm by \($0).") } ?? L("Marked as false alarm")
         case .autoSuppressed: L("Suppressed automatically. Nobody was paged.")
+        case .new where incident.hasRecovered:
+            L("The source reports that this is over, so paging has stopped. The incident stays open until someone acknowledges or resolves it.")
         case .new, .unknown:
             run == nil
                 ? L("No escalation path is attached. Nobody else will be paged.")
@@ -376,6 +400,7 @@ struct EscalationCard: View {
 
     private var summarySymbol: String {
         switch incident.status {
+        case .new where incident.hasRecovered: "bell.slash"
         case .new, .unknown: "exclamationmark.triangle"
         case .acked: "hand.raised"
         default: incident.status.symbol
@@ -682,6 +707,24 @@ struct TimelineSection: View {
             return (L("Suppression arrived too late"), nil, "bell.slash", TriageTheme.slate)
         case "auto_suppressed":
             return (L("Suppressed automatically"), nil, "bell.slash.fill", TriageTheme.slate)
+        case "incident_grouped":
+            return (L("Joined “\(event.message)”, which pages for both"), nil, "square.stack.3d.up", TriageTheme.slate)
+        case "incident_linked":
+            return (L("Linked to “\(event.message)”, but still pages separately"), nil, "square.stack.3d.up", TriageTheme.slate)
+        case "incident_ungrouped":
+            let title = event.actor == "system:grouping"
+                ? L("The group no longer covers this alert, so it pages on its own")
+                : L("Separated from its group")
+            return (title, nil, "arrow.triangle.branch", TriageTheme.slate)
+        case "group_cause_cleared":
+            return (L("The cause cleared. Related alerts still active: \(trailingCount(event))."), nil, "moon.fill", TriageTheme.slate)
+        case "group_symptoms_persist":
+            return (
+                L("Reopened: the cause cleared, but related alerts are still active (\(trailingCount(event)))"), nil,
+                "bell.badge.fill", TriageTheme.accentText
+            )
+        case "group_recovered":
+            return (L("The cause and all related alerts have cleared"), nil, "checkmark.circle.fill", TriageTheme.positive)
         case "incident_acked":
             return (L("Acknowledged [event]"), nil, "checkmark", TriageTheme.caution)
         case "incident_resolved":
@@ -699,6 +742,11 @@ struct TimelineSection: View {
         default:
             return (event.message.isEmpty ? event.eventType : event.message, nil, "circle.fill", TriageTheme.slate)
         }
+    }
+
+    /// The server ends these messages with the number of alerts.
+    private static func trailingCount(_ event: IncidentEvent) -> Int {
+        event.message.split(separator: " ").last.flatMap { Int($0) } ?? 0
     }
 
     private static func silenceTitle(_ event: IncidentEvent) -> String {
@@ -800,10 +848,10 @@ struct AlertContextSection: View {
                     Label(L("Silence"), systemImage: "moon.zzz").font(.subheadline.weight(.semibold))
                 }
             }
-            if !incident.attributes.isEmpty {
+            if !incident.sourceAttributes.isEmpty {
                 Card {
                     VStack(alignment: .leading, spacing: 10) {
-                        ForEach(incident.attributes.sorted { $0.key < $1.key }, id: \.key) { key, value in
+                        ForEach(incident.sourceAttributes.sorted { $0.key < $1.key }, id: \.key) { key, value in
                             VStack(alignment: .leading, spacing: 1) {
                                 Text(key).font(.caption).foregroundStyle(TriageTheme.textSecondary)
                                 Text(value).font(.subheadline).foregroundStyle(TriageTheme.text).textSelection(.enabled)

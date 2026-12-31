@@ -42,6 +42,8 @@ public enum IncidentAction: Hashable, Sendable {
     case escalate
     case addNote
     case silence(SilenceDuration)
+    /// Takes the alert out of its group.
+    case split
 }
 
 /// Everything shown on the incident screen beyond the incident itself.
@@ -49,6 +51,10 @@ public struct IncidentContext: Hashable, Sendable {
     public var run: EscalationRun?
     public var deliveries: [DeliveryAttempt]
     public var timeline: [IncidentEvent]
+    /// Alerts that belong to this incident.
+    public var related: [Incident] = []
+    /// Title of the main incident, when this one belongs to a group.
+    public var rootTitle: String?
 }
 
 /// Mirrors a Live Activity to an incident. Implemented on iOS only.
@@ -205,9 +211,10 @@ public final class IncidentStore {
 
     // MARK: Reading
 
-    /// Open incidents by urgency, real ones before drills, then everything else by recency.
+    /// Open incidents by urgency, real ones before drills, then everything else by recency. Alerts covered by
+    /// another incident appear only there.
     public func incidents(matching filter: IncidentFilter) -> [Incident] {
-        incidents.values.filter(filter.includes).sorted(by: Self.isMoreUrgent)
+        incidents.values.filter { filter.includes($0) && !$0.group.isSilent }.sorted(by: Self.isMoreUrgent)
     }
 
     private static func isMoreUrgent(_ a: Incident, _ b: Incident) -> Bool {
@@ -218,7 +225,7 @@ public final class IncidentStore {
     }
 
     public func openCount(_ filter: IncidentFilter) -> Int {
-        incidents.values.count { filter.includes($0) && $0.status == .new }
+        incidents.values.count { filter.includes($0) && $0.status == .new && !$0.group.isSilent }
     }
 
     /// Whether an empty list means that there is nothing, and not merely that nobody knows.
@@ -422,6 +429,10 @@ public final class IncidentStore {
     /// An event that arrived while a request was in flight is newer than its response.
     private func hasChanged(_ id: String, since requestedAt: Int) -> Bool { lastChange[id, default: 0] > requestedAt }
 
+    /// The server's lists leave out alerts covered by another incident, so their absence says nothing. Those that
+    /// someone has opened stay, and ``loadContext(_:)`` keeps them current.
+    private func isOpenedMember(_ incident: Incident) -> Bool { incident.group.isSilent && contexts[incident.id] != nil }
+
     /// Returns the incidents that were open until now but are missing from a complete list.
     private func merge(_ open: OpenIncidents, requestedAt: Int) -> Set<String> {
         lastChange = lastChange.filter { $0.value > requestedAt }
@@ -433,7 +444,7 @@ public final class IncidentStore {
         }
         guard open.isComplete else { return [] }
         return Set(incidents.values.lazy
-            .filter { $0.isActive && !$0.isTest && listed[$0.id] == nil && !self.hasChanged($0.id, since: requestedAt) }
+            .filter { $0.isActive && !$0.isTest && listed[$0.id] == nil && !self.hasChanged($0.id, since: requestedAt) && !self.isOpenedMember($0) }
             .map(\.id))
     }
 
@@ -443,7 +454,7 @@ public final class IncidentStore {
         }
         // Closed incidents are kept only as far back as the history goes.
         let listed = Set(history.map(\.id))
-        incidents = incidents.filter { $1.isActive || listed.contains($0) || hasChanged($0, since: requestedAt) }
+        incidents = incidents.filter { $1.isActive || listed.contains($0) || hasChanged($0, since: requestedAt) || isOpenedMember($1) }
     }
 
     private func merge(drills: OpenIncidents, requestedAt: Int) {
@@ -470,11 +481,14 @@ public final class IncidentStore {
             contexts[id] = IncidentContext(
                 run: loaded.escalationRun,
                 deliveries: loaded.deliveryAttempts.sorted { $0.createdAtMs < $1.createdAtMs },
-                timeline: events.sorted { ($0.createdAtMs, $0.id) < ($1.createdAtMs, $1.id) }
+                timeline: events.sorted { ($0.createdAtMs, $0.id) < ($1.createdAtMs, $1.id) },
+                related: contexts[id]?.related ?? [],
+                rootTitle: contexts[id]?.rootTitle
             )
             if isLatest { contextErrors[id] = nil }
             // The response may be older than an event we already applied, so mirror the merged state.
-            await activitySink?.sync(incidents[id] ?? loaded.incident, run: loaded.escalationRun, account: account)
+            await mirror(incidents[id] ?? loaded.incident, run: loaded.escalationRun)
+            await loadGroup(of: loaded.incident, request: request)
         } catch is CancellationError {
         } catch {
             guard !isInvalidated, contextLoads[id]?.fail(request) == true else { return }
@@ -482,11 +496,35 @@ public final class IncidentStore {
         }
     }
 
+    /// Only adds to a screen that already works without it, so failures stay quiet and change nothing.
+    private func loadGroup(of incident: Incident, request: Int) async {
+        let id = incident.id
+        if incident.group.isCause {
+            guard let related = try? await api.with(retry: .none, timeout: 8).fetchGroup(rootID: id) else { return }
+            guard !isInvalidated, contextLoads[id]?.isCurrent(request) == true else { return }
+            contexts[id]?.related = related
+        } else if let rootID = incident.group.rootID {
+            var title = incidents[rootID]?.title
+            if title == nil { title = try? await api.with(retry: .none, timeout: 8).fetchIncident(id: rootID).incident.title }
+            guard let title, !isInvalidated, contextLoads[id]?.isCurrent(request) == true else { return }
+            contexts[id]?.rootTitle = title
+        }
+    }
+
+    /// Shows an incident on the Lock Screen only while someone has to respond to it.
+    private func mirror(_ incident: Incident, run: EscalationRun?) async {
+        if incident.status == .new, !incident.needsResponse {
+            await activitySink?.end([incident.id])
+        } else {
+            await activitySink?.sync(incident, run: run, account: account)
+        }
+    }
+
     func apply(_ event: TriageLiveEvent) async {
         guard !isInvalidated else { return }
         if let incident = event.incident {
             merge(incident)
-            if !incident.isActive || incident.status == .acked { await activitySink?.sync(incident, run: nil, account: account) }
+            if !incident.needsResponse { await mirror(incident, run: nil) }
         }
         switch event {
         case .unknown: await reload()
@@ -537,6 +575,7 @@ public final class IncidentStore {
             case .falseAlarm: merge(try await api.markFalseAlarm(incidentID: id, note: note).incident)
             case .resolve: merge(try await api.resolve(incidentID: id, note: note))
             case .escalate: merge(try await api.escalateNow(incidentID: id, note: note).incident)
+            case .split: merge(try await api.ungroup(incidentID: id))
             case .addNote: try await api.addNote(incidentID: id, note: note)
             case .silence(let duration): try await api.createSilence(incidentID: id, duration: duration, note: note)
             }

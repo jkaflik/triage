@@ -1,5 +1,5 @@
 /** Invented ClickHouse demo data. Hosts use the reserved example.com domain. */
-import type { ClickHouseColumn, ClickHouseMonitorSpec, RoutingRule, SourceConfig, SourceMonitor } from "@/lib/types";
+import type { ClickHouseColumn, ClickHouseMonitorSpec, Incident, RoutingRule, SourceConfig, SourceMonitor } from "@/lib/types";
 
 export const DEMO_CLICKHOUSE_SOURCE_ID = "default";
 
@@ -222,3 +222,16 @@ export function demoClickHouseIncidentDataset(queryId: string, sql: string, refr
   if (queryId === DEMO_CLICKHOUSE_QUERY_IDS.failedJobs) return demoClickHouseDataset(FAILED_JOBS_SQL, refresh);
   return demoClickHouseDataset(sql || "", refresh);
 }
+
+const lost = (alertname: string, attributes: Record<string, string>, severity: Incident["severity"] = "Warning") =>
+  ({ severity, title: alertname, summary: "", attributes: { alertname, cluster: "production", ...attributes } });
+
+/** What Prometheus reports about workloads on a node that just disappeared. */
+export const lostNodeAlerts = [
+  lost("CheckoutUnavailable", { namespace: "shop", deployment: "checkout" }, "Critical"),
+  ...["cart-7d9c5", "search-5f6bb", "mailer-0", "reports-6c4d9"].map((pod) => lost("KubePodNotReady", { namespace: "shop", pod })),
+  ...["log-shipper", "node-exporter", "network-agent"].map((daemonset) => lost("KubeDaemonSetRolloutStuck", { namespace: "platform", daemonset })),
+  lost("KubeDeploymentReplicasMismatch", { namespace: "shop", deployment: "reports" }),
+  lost("KubeStatefulSetReplicasMismatch", { namespace: "shop", statefulset: "mailer" }),
+  lost("TargetDown", { namespace: "platform", job: "kubelet" }),
+];

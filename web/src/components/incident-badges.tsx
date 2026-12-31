@@ -4,6 +4,7 @@ import { Badge } from "@/components/ui/badge";
 import { severityRank } from "@/lib/domain";
 import { fullTime, relativeTime, severityLabel, statusLabel } from "@/lib/format";
 import { useNow } from "@/lib/hooks";
+import { groupInfo } from "@/lib/groups";
 import { useI18n } from "@/lib/i18n";
 import type { ChannelKind, Incident, IncidentStatus, Severity } from "@/lib/types";
 
@@ -58,6 +59,13 @@ const STATUS_VARIANT = {
 export function StatusBadge({ status }: { status: IncidentStatus }) {
   const { locale } = useI18n();
   return <Badge variant={STATUS_VARIANT[status]}>{statusLabel(status, locale)}</Badge>;
+}
+
+/** Nobody has to acknowledge an alert that its group covers, so it must not look unanswered. */
+export function IncidentStatusBadge({ incident }: { incident: Incident }) {
+  const { t } = useI18n();
+  if (incident.status === "New" && groupInfo(incident).isSilent) return <Badge variant="outline">{t("status.grouped")}</Badge>;
+  return <StatusBadge status={incident.status} />;
 }
 
 /** Whether the source still sees the problem, which is separate from whether a person has responded. */

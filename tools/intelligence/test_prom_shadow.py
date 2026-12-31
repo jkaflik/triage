@@ -9,7 +9,7 @@ from urllib.parse import parse_qs, urlsplit
 from unittest.mock import patch
 
 from .observations import poll_status
-from .shadow import inspect_run, observe, open_journal, parse_args, poll
+from .shadow import inspect_run, observe, open_journal, parse_args, poll, publish
 from .test_shadow import sample
 from .topology.http_client import HttpClientError, HttpResponse
 
@@ -71,6 +71,37 @@ class PromShadowTests(unittest.TestCase):
             result["pages"][0]["at_ms"] = END - 20_000
             result["delivery_counts"] = [{"alert_id": "a", "attempts": 2, "first_at_ms": END - 20_000}]
         return HttpResponse(200, json.dumps(result).encode())
+
+    def test_publishes_only_current_placements(self):
+        cli = ["--publish-topology"] + [x for x in self.cli[2:] if x != "--include-delivery-counts"]
+        args = parse_args(cli + ["--prom-single-cluster", "--alert-prometheus", "demo/metrics"])
+        self.assertEqual((args.window_minutes, args.step_seconds), (10, 30))
+        fresh, gone = series(), series(pod="old", uid="old")
+        fresh["values"] = [[t, "1"] for t in range(6600, 7201, 30)]
+        gone["values"] = [[t, "1"] for t in range(6600, 6901, 30)]
+        sent = []
+
+        def transport(req):
+            if req.method == "GET":
+                data = [fresh, gone] if "kube_pod_info" in req.url else []
+                return HttpResponse(200, json.dumps(dict(status="success", data=dict(resultType="matrix", result=data))).encode())
+            self.assertEqual(req.url, "https://triage.example.com/api/ops/intelligence_topology_publish")
+            self.assertEqual(req.headers["Authorization"], "Bearer replay-placeholder")
+            sent.append(json.loads(req.body))
+            return HttpResponse(status[0], json.dumps(dict(placements=1, expires_at_ms=END + 180_000)).encode())
+
+        status = [200]
+        self.assertEqual(publish(args, END, transport)["placements"], 1)
+        self.assertEqual(sent[0]["observed_at_ms"], END)
+        self.assertEqual(sent[0]["single_cluster"]["prometheus"], "demo/metrics")
+        self.assertEqual([(e["name"], e["node"], e["until_ms"]) for e in sent[0]["placements"]],
+                         [("app", "worker", END + 150_000)])
+        status[0] = 403
+        with self.assertRaises(HttpClientError):
+            publish(args, END, transport)
+        for bad in (["--publish-topology"], cli + ["--db", "journal"], self.cli[2:]):
+            with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                parse_args(bad)
 
     def test_service_http_is_scoped_and_unauthenticated(self):
         url = "http://metrics.monitoring.svc.cluster.local:9090"

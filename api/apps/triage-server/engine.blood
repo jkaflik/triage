@@ -51,6 +51,7 @@ pub struct RuntimeConfig {
     /// Shadow decisions are disabled unless both are set.
     pub shadow_profile_id: str = "",
     pub shadow_decision_model: str = "",
+    pub grouping: triage.core.GroupingPolicy = triage.core.GroupingPolicy {},
     pub default_correlation_window_ms: i64 = 900_000,
     pub enable_stream_pipe: bool = false,
     pub simulate_push_failure: bool = false,
@@ -404,6 +405,7 @@ pub linear struct Runtime {
     pub recent_dispatches: Vec<DispatchedNotification>,
     pub callback_log: Vec<triage.core.SourceCallback>,
     pub oidc_refresh_grace: Vec<OidcRefreshGraceEntry>,
+    pub topology: LiveTopology,
     pub cluster: ClusterRuntime,
 }
 
@@ -540,6 +542,7 @@ pub fn Runtime.open(config: RuntimeConfig) -> Runtime needs { std.sys.Fs, std.sy
         recent_dispatches: [],
         callback_log: [],
         oidc_refresh_grace: [],
+        topology: LiveTopology {},
         cluster,
     }
     rt.sync_raft_metrics()
@@ -671,20 +674,19 @@ pub fn minute_of_day_utc(now_ms: i64) -> u16 {
 /// Returns `(outcome, maybe_txn_plan, pending_sse_events)`.
 pub fn Runtime.stage_signal_for_raft(
     mut rt: Runtime,
-    sig: triage.core.Signal,
+    raw_sig: triage.core.Signal,
     now_ms: i64,
     dry_run: bool,
     time_scale: u32,
 ) -> (IngestOutcome, Option<triage.store.TxnPlan>, Vec<LiveEvent>) needs { std.sys.Fs } fails { triage.store.Error } {
+    let sig = triage.core.strip_group_attributes(raw_sig)
     let rules = rt.store.list_routing_rules()?
     let min_of_day = minute_of_day_utc(now_ms)
     let decision = triage.core.evaluate_routing(rules, sig.source_type, sig.severity, sig.attributes, min_of_day)
 
     // Stateful sources and scheduled source monitors correlate their alerts for their entire
     // lifetime (including repeat/re-poll cycles and resolved/cleared notifications).
-    let lifetime_correlated = sig.attributes.lookup("monitor_id") is .Some(_)
-        || sig.source_type == "alertmanager"
-        || sig.source_type == "clickhouse"
+    let lifetime_correlated = triage.core.reports_recovery(sig.source_type, sig.attributes)
     let effective_window_ms = if lifetime_correlated {
         0
     } else {
@@ -772,22 +774,36 @@ pub fn Runtime.stage_signal_for_raft(
                 }
             }
 
+            let grouped = rt.group_updated_alert(
+                existing, updated_inc, updated_run, outcome.event_type == "signal_activity_resumed", now_ms,
+            )?
+            // Members of a group follow their source, and a root outlives its own alert.
+            let ev_type = if updated_inc.status == grouped.incident.status { outcome.event_type.clone() }
+                else if grouped.incident.status.is_terminal() { "signal_clear_resolved" } else { "signal_clear_quiet" }
+            let ev_message = if ev_type == outcome.event_type { outcome.event_message.clone() }
+                else if grouped.incident.status.is_terminal() { "Source cleared" }
+                else { "Source cleared, related alerts still active: ${triage.core.group_active(grouped.incident)}" }
+            updated_inc = grouped.incident
+            updated_run = grouped.run
             let evs: Vec<triage.core.IncidentEvent> = if outcome.record_event || upgraded_escalation {
                 [triage.core.IncidentEvent {
                     id: rt.next_id("ev", now_ms),
                     incident_id: updated_inc.id.clone(),
-                    event_type: outcome.event_type,
+                    event_type: ev_type,
                     actor: "source:${sig.source_type}",
-                    message: outcome.event_message,
+                    message: ev_message,
                     payload_json: std.json.encode(sig),
                     created_at_ms: now_ms,
                 }]
             } else {
                 []
             }
+            for ev in grouped.changes.events { evs.push(ev.clone()) }
             let plan = triage.store.TxnPlan {
                 kind: "signal_update",
                 incident: .Some(updated_inc.clone()),
+                extra_incidents: grouped.changes.incidents,
+                extra_escalation_runs: grouped.changes.runs,
                 incident_events: evs,
                 escalation_run: updated_run,
                 replicated_now_ms: now_ms,
@@ -822,6 +838,9 @@ pub fn Runtime.stage_signal_for_raft(
             }
         }
     }
+    let grouped = rt.group_new_alert(inc, init_run, sig, now_ms)?
+    inc = grouped.incident
+    init_run = grouped.run
 
     let ev = triage.core.IncidentEvent {
         id: rt.next_id("ev", now_ms),
@@ -832,10 +851,14 @@ pub fn Runtime.stage_signal_for_raft(
         payload_json: std.json.encode(sig),
         created_at_ms: now_ms,
     }
+    let evs: Vec<triage.core.IncidentEvent> = [ev]
+    for extra in grouped.changes.events { evs.push(extra.clone()) }
     let plan = triage.store.TxnPlan {
         kind: "signal_create",
         incident: .Some(inc.clone()),
-        incident_events: [ev],
+        extra_incidents: grouped.changes.incidents,
+        extra_escalation_runs: grouped.changes.runs,
+        incident_events: evs,
         escalation_run: init_run,
         replicated_now_ms: now_ms,
         ..triage.store.TxnPlan {}
@@ -854,7 +877,7 @@ pub fn Runtime.stage_signal_for_raft(
 /// before quorum commitment (commit-before-visibility: C1).
 pub fn Runtime.ingest_signal(
     mut rt: Runtime,
-    sig: triage.core.Signal,
+    raw_sig: triage.core.Signal,
     now_ms: i64,
     dry_run: bool,
     time_scale: u32,
@@ -864,7 +887,7 @@ pub fn Runtime.ingest_signal(
         if !rt.can_accept_mutations() {
             fail triage.store.Error.Conflict("cluster node is not an active Raft leader")
         }
-        let (outcome, plan_opt, sse_evs) = rt.stage_signal_for_raft(sig, now_ms, dry_run, time_scale)?
+        let (outcome, plan_opt, sse_evs) = rt.stage_signal_for_raft(raw_sig, now_ms, dry_run, time_scale)?
         if plan_opt is .Some(plan) {
             if rt.propose_raft_plan_tracked(plan, now_ms) is .None {
                 fail triage.store.Error.Conflict("raft proposal rejected")
@@ -884,15 +907,14 @@ pub fn Runtime.ingest_signal(
         }
         return outcome
     }
+    let sig = triage.core.strip_group_attributes(raw_sig)
     let rules = rt.store.list_routing_rules()?
     let min_of_day = minute_of_day_utc(now_ms)
     let decision = triage.core.evaluate_routing(rules, sig.source_type, sig.severity, sig.attributes, min_of_day)
 
     // Stateful sources and scheduled source monitors correlate their alerts for their entire
     // lifetime (including repeat/re-poll cycles and resolved/cleared notifications).
-    let lifetime_correlated = sig.attributes.lookup("monitor_id") is .Some(_)
-        || sig.source_type == "alertmanager"
-        || sig.source_type == "clickhouse"
+    let lifetime_correlated = triage.core.reports_recovery(sig.source_type, sig.attributes)
     let effective_window_ms = if lifetime_correlated {
         0
     } else {
@@ -983,20 +1005,31 @@ pub fn Runtime.ingest_signal(
                 }
             }
 
-            let maybe_ev: Option<triage.core.IncidentEvent> = if outcome.record_event || upgraded_escalation {
-                .Some(triage.core.IncidentEvent {
+            let grouped = rt.group_updated_alert(
+                existing, updated_inc, updated_run, outcome.event_type == "signal_activity_resumed", now_ms,
+            )?
+            // Members of a group follow their source, and a root outlives its own alert.
+            let ev_type = if updated_inc.status == grouped.incident.status { outcome.event_type.clone() }
+                else if grouped.incident.status.is_terminal() { "signal_clear_resolved" } else { "signal_clear_quiet" }
+            let ev_message = if ev_type == outcome.event_type { outcome.event_message.clone() }
+                else if grouped.incident.status.is_terminal() { "Source cleared" }
+                else { "Source cleared, related alerts still active: ${triage.core.group_active(grouped.incident)}" }
+            updated_inc = grouped.incident
+            updated_run = grouped.run
+            let evs: Vec<triage.core.IncidentEvent> = if outcome.record_event || upgraded_escalation {
+                [triage.core.IncidentEvent {
                     id: rt.next_id("ev", now_ms),
                     incident_id: updated_inc.id.clone(),
-                    event_type: outcome.event_type,
+                    event_type: ev_type,
                     actor: "source:${sig.source_type}",
-                    message: outcome.event_message,
+                    message: ev_message,
                     payload_json: std.json.encode(sig),
                     created_at_ms: now_ms,
-                })
+                }]
             } else {
-                .None
+                []
             }
-            rt.store.commit_incident_state(updated_inc, maybe_ev, updated_run, .None, .None)?
+            rt.commit_grouped(updated_inc, evs, updated_run, grouped.changes)?
             if !existing.status.is_terminal() && updated_inc.status.is_terminal() {
                 rt.metrics.active_incidents.dec()
             }
@@ -1034,6 +1067,9 @@ pub fn Runtime.ingest_signal(
             }
         }
     }
+    let grouped = rt.group_new_alert(inc, init_run, sig, now_ms)?
+    inc = grouped.incident
+    init_run = grouped.run
 
     let ev = triage.core.IncidentEvent {
         id: rt.next_id("ev", now_ms),
@@ -1044,7 +1080,7 @@ pub fn Runtime.ingest_signal(
         payload_json: std.json.encode(sig),
         created_at_ms: now_ms,
     }
-    rt.store.commit_incident_transition(inc, ev, init_run, .None, .None)?
+    rt.commit_grouped(inc, [ev], init_run, grouped.changes)?
     rt.metrics.incidents_created.inc()
     if !inc.status.is_terminal() {
         rt.metrics.active_incidents.inc()
@@ -1410,6 +1446,33 @@ pub fn classify_delivery_error(msg: str) -> str {
         return "connection_failed"
     }
     "delivery_failed"
+}
+
+/// Errors that a quick retry can fix. An SMS that timed out may have been sent, so it is not repeated.
+priv fn is_temporary_delivery_error(channel: triage.core.ChannelKind, code: str) -> bool {
+    code == "connection_failed" || (channel != .HardwareSms && (code == "timeout" || code == "rate_limited" || code == "upstream_5xx"))
+}
+
+/// Consecutive rounds of the current step that reached nobody, ending with `latest`.
+priv fn Runtime.failed_rounds(
+    mut rt: Runtime, run: triage.core.EscalationRun, latest: [triage.core.DeliveryAttempt],
+) -> u64 needs { std.sys.Fs } fails { triage.store.Error } {
+    let rounds: Set<i64> = Set.new()
+    let last_success: i64 = -1
+    let attempts = rt.store.list_delivery_attempts(run.incident_id)?
+    for att in latest { attempts.push(att.clone()) }
+    for att in attempts {
+        if att.escalation_run_id == run.id && att.step_index == run.current_step_index && !att.is_cancel && att.status != .Failed {
+            last_success = std.num.max(last_success, att.created_at_ms)
+        }
+    }
+    for att in attempts {
+        if att.escalation_run_id == run.id && att.step_index == run.current_step_index && !att.is_cancel
+            && att.status == .Failed && att.created_at_ms > last_success {
+            rounds.insert(att.created_at_ms)
+        }
+    }
+    rounds.len()
 }
 
 /// Preserves Triage's own static, non-sensitive internal diagnostic messages for operator UX
@@ -1854,11 +1917,13 @@ pub fn Runtime.commit_planned_dispatches(
         }
 
         let owned_results_count = 0u64
+        let temporary_failure = false
         for res in result.dispatch_results {
             let d = res.dispatch
             let ok = res.status == .Sent || res.status == .SkippedDryRun
             let state = if ok { "done" } else { "failed" }
             let safe_err = classify_delivery_error(res.error_message.clone())
+            let failure_code = safe_err.clone()
             let redacted = std.json.encode(RedactedEffectResult {
                 status: res.status.as_str(),
                 channel: d.channel.as_str(),
@@ -1968,6 +2033,7 @@ pub fn Runtime.commit_planned_dispatches(
                 _ => {
                     rt.metrics.deliveries_failed.inc()
                     any_failure = true
+                    if is_temporary_delivery_error(d.channel, failure_code) { temporary_failure = true }
                 },
             }
         }
@@ -1980,7 +2046,12 @@ pub fn Runtime.commit_planned_dispatches(
         // no targets remain in-flight (H2), and we actually owned the results (#6).
         let maybe_next_run: Option<triage.core.EscalationRun> = if can_advance_run && batch.in_flight_count == 0u64 && !stale_only_batch {
             let step_failed = deliverable_count == 0u64 || (any_failure && !any_success)
-            .Some(triage.core.advance_escalation_run(run.clone(), path.clone(), inc.time_scale, step_failed, now_ms))
+            let retry: Option<triage.core.EscalationRun> = if step_failed && temporary_failure {
+                triage.core.retry_escalation_step(run, path, rt.failed_rounds(run, all_attempts)?, now_ms)
+            } else {
+                .None
+            }
+            .Some(retry ?? triage.core.advance_escalation_run(run.clone(), path.clone(), inc.time_scale, step_failed, now_ms))
         } else {
             .None
         }
@@ -2062,8 +2133,35 @@ fn Runtime.plan_due_runs(
 
     for run in due_runs {
         let .Some(inc) = rt.store.get_incident(run.incident_id.clone())? else { continue }
+        if inc.status == .Acked && triage.core.group_outlived_cause(inc) {
+            // Acknowledged while the cause was active. It is gone now, but its symptoms are not.
+            if rt.raft_log_caught_up() {
+                let reopened = triage.core.Incident { status: .New, acked_at_ms: .None, acked_by: .None, updated_at_ms: now_ms, ..inc.clone() }
+                let ev = triage.core.IncidentEvent {
+                    id: "ev_reopen_${run.id}",
+                    incident_id: inc.id.clone(),
+                    event_type: "group_symptoms_persist",
+                    actor: "system:grouping",
+                    message: "Related alerts still active after the cause cleared: ${triage.core.group_active(inc)}",
+                    created_at_ms: now_ms,
+                }
+                if rt.config.cluster.enabled {
+                    let _ = rt.propose_raft_plan_tracked(triage.store.TxnPlan {
+                        kind: "group_reopen",
+                        incident: .Some(reopened),
+                        incident_events: [ev],
+                        replicated_now_ms: now_ms,
+                        ..triage.store.TxnPlan {}
+                    }, now_ms)
+                } else {
+                    rt.store.commit_incident_changes([reopened.clone()], [ev], [])?
+                    rt.queue_sse("incident.updated", std.json.encode(reopened), now_ms)
+                }
+            }
+            continue
+        }
         if !triage.core.is_step_due(run.clone(), inc.clone(), now_ms) {
-            if inc.status != .New {
+            if inc.status != .New || triage.core.has_recovered(inc) {
                 let stop_status: triage.core.EscalationRunStatus = if inc.status == .Acked { .Acked } else { .Cancelled }
                 let stopped = triage.core.EscalationRun {
                     status: stop_status,
@@ -2173,6 +2271,10 @@ pub fn Runtime.plan_step_dispatch(
     let rendered_body = match tpl {
         .Some(t) => triage.core.render_template(t.body_template, inc.clone(), t.max_length),
         .None => triage.core.sanitize_plain_text("Incident ${inc.id}: ${inc.title}", 320u64),
+    }
+    if triage.core.group_outlived_cause(inc) {
+        rendered_body = triage.core.sanitize_plain_text(
+            "Cause cleared, related alerts still active: ${triage.core.group_active(inc)}. ${rendered_body}", 512u64)
     }
     let fence_header = "${term}:${epoch}"
 

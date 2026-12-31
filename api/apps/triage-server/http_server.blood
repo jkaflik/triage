@@ -7552,11 +7552,13 @@ priv fn handle_protected_mcp_and_ops_http_routes(
                     },
                     .None => 100u64,
                 }
-                let p = match st_opt {
-                    .Some(st) => "{\"status\":${std.json.encode(st)},\"include_test\":${inc_test},\"limit\":${lim}}",
-                    .None => "{\"include_test\":${inc_test},\"limit\":${lim}}",
-                }
-                ("incidents_list", p)
+                ("incidents_list", std.json.encode(IncidentsListInput {
+                    status: st_opt,
+                    include_test: inc_test,
+                    limit: lim,
+                    include_grouped: query_param_str(req, "include_grouped") == .Some("true"),
+                    group_id: query_param_str(req, "group_id"),
+                }))
             },
             R_INCIDENTS_GET => ("incidents_get", "{\"incident_id\":${std.json.encode(p0)}}"),
             R_INCIDENTS_TIMELINE => ("incidents_timeline", "{\"incident_id\":${std.json.encode(p0)}}"),
@@ -7671,7 +7673,11 @@ priv fn handle_protected_mcp_and_ops_http_routes(
         }
         let cluster_ctx = runtime.with { mut rt => rt.cluster_context() }
         let can_write = runtime.with { mut rt => rt.can_accept_mutations() }
-        if cluster_ctx.enabled && (is_command || is_ai_worker) && (!cluster_ctx.is_leader || !can_write) {
+        // Placement evidence lives in the leader's memory. Without a leader, a replica can still
+        // answer the status question from its own configuration.
+        let needs_leader = op_id == TOPOLOGY_PUBLISH_OP
+            || (op_id == INTELLIGENCE_STATUS_OP && cluster_ctx.leader_id.is_some() && !cluster_ctx.leader_url.is_empty())
+        if cluster_ctx.enabled && (is_command || is_ai_worker || needs_leader) && (!cluster_ctx.is_leader || !can_write) {
             if cluster_ctx.degraded_minority {
                 return .Reply(no_raft_leader_response(cluster_ctx, cors))
             }

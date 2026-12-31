@@ -8,10 +8,12 @@ import {
   ChevronRightIcon,
   CircleDotIcon,
   FastForwardIcon,
+  LayersIcon,
   MapPinIcon,
   MessageCircleIcon,
   RadioIcon,
   SirenIcon,
+  SplitIcon,
   Undo2Icon,
   UserCheckIcon,
   XIcon,
@@ -186,6 +188,21 @@ function describe(event: IncidentEvent, i18n: I18nContextValue): Omit<TimelineEn
       };
     case "auto_suppressed":
       return { icon: BellOffIcon, text: interpolateActor(t("timeline.autoSuppressed", { actor: ACTOR_TOKEN }), actor), camera };
+    case "incident_grouped":
+      return { icon: LayersIcon, text: t("timeline.grouped", { title: event.message }) };
+    case "incident_linked":
+      return { icon: LayersIcon, text: t("timeline.linked", { title: event.message }) };
+    case "incident_ungrouped":
+      return {
+        icon: SplitIcon,
+        text: event.actor === "system:grouping" ? t("timeline.ungroupedBySystem") : interpolateActor(t("timeline.ungrouped", { actor: ACTOR_TOKEN }), actor),
+      };
+    case "group_cause_cleared":
+      return { icon: CircleDotIcon, text: t("timeline.causeCleared", { count: /(\d+)$/.exec(event.message)?.[1] ?? "" }) };
+    case "group_symptoms_persist":
+      return { icon: RadioIcon, tone: "critical", text: t("timeline.symptomsPersist", { count: /(\d+)$/.exec(event.message)?.[1] ?? "" }) };
+    case "group_recovered":
+      return { icon: CheckIcon, tone: "ok", text: t("timeline.groupRecovered") };
     case "incident_acked":
       return { icon: CheckIcon, tone: "acked", text: interpolateActor(t("timeline.acknowledged", { actor: ACTOR_TOKEN }), actor) };
     case "incident_resolved":

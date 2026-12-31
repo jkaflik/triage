@@ -29,6 +29,13 @@ export const newModelTrial = (): ModelTrial => ({
   downloaded: "",
 });
 
+/** Starts the form with the model that runs in production, unless someone already chose something. */
+export function withActiveModel(trial: ModelTrial, model: string, profileId: string): ModelTrial {
+  const isUntouched = !trial.profileId && trial.modelType === "chat" && !trial.models.chat && !trial.models.decision;
+  if (!isUntouched || !isModelRef(model)) return trial;
+  return { ...trial, profileId, modelType: "decision", models: { ...trial.models, decision: model } };
+}
+
 /** `provider/model` or `provider/model#variant`. A model name may itself contain slashes. */
 export function isModelRef(value: string): boolean {
   const [base, variant, extra] = value.trim().split("#");

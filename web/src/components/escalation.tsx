@@ -4,6 +4,7 @@ import type { ReactNode } from "react";
 import { CHANNEL_ICON } from "@/components/incident-badges";
 import { Badge } from "@/components/ui/badge";
 import { resolveStepTargets, scaledDelayMs } from "@/lib/domain";
+import { groupInfo, hasRecovered } from "@/lib/groups";
 import { channelLabel, clock, deliveryLabel, duration, listOf, time } from "@/lib/format";
 import { useNow } from "@/lib/hooks";
 import { useI18n, type Locale } from "@/lib/i18n";
@@ -26,7 +27,9 @@ export function escalationState(
   if (!detail || !run) return null;
   const canReadConfig = options?.canReadConfig ?? true;
   const path = canReadConfig ? paths.find((p) => p.id === run.escalation_path_id) : undefined;
-  const pending = detail.incident.status === "New" && (run.status === "Active" || run.status === "PendingGrace");
+  // The server ends the run at its next step. Until then it still looks active.
+  const recovered = detail.incident.status === "New" && hasRecovered(detail.incident);
+  const pending = !recovered && detail.incident.status === "New" && (run.status === "Active" || run.status === "PendingGrace");
   const next = pending ? path?.steps[run.current_step_index] : undefined;
   const stepIndex = next?.step_index ?? run.current_step_index;
   const repeating = Boolean(
@@ -37,6 +40,7 @@ export function escalationState(
     path,
     pathRestricted: !canReadConfig,
     pending,
+    recovered,
     canEscalate: pending,
     next,
     repeating,
@@ -136,6 +140,7 @@ export function EscalationLadder({ detail }: { detail: IncidentDetail }) {
   const { locale, t } = useI18n();
   const state = escalationState(detail, paths, { canReadConfig });
   const { incident, delivery_attempts: attempts } = detail;
+  if (groupInfo(incident).isSilent) return <p className="text-sm text-muted-foreground">{t("escalation.covered")}</p>;
   if (!state) return <p className="text-sm text-muted-foreground">{t("escalation.noRule")}</p>;
 
   const { run, path, pathRestricted, next, dueMs } = state;

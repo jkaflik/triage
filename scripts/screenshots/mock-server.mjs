@@ -496,6 +496,59 @@ function buildDataset(now) {
     },
   ];
 
+  // A lost node: one incident pages for the alerts it causes, and the critical one still pages by itself.
+  const grouped = (id, title, minutesAgo, attributes, extra = {}) => ({
+    id,
+    source_type: "alertmanager",
+    source_id: "default",
+    correlation_key: `alertmanager:${id}`,
+    title,
+    summary: "",
+    severity: "Warning",
+    status: "New",
+    activity_state: "Live",
+    requires_ack: true,
+    is_test: false,
+    dry_run: false,
+    auto_resolve_on_clear: true,
+    time_scale: 1,
+    escalation_path_id: null,
+    routing_rule_id: "monitoring",
+    grace_until_ms: null,
+    attributes: { cluster: "example", "triage.group_node": "worker-3", "triage.group_scope": "example", ...attributes },
+    evidence_refs: [],
+    signal_count: 1,
+    created_at_ms: now - minutesAgo * min,
+    updated_at_ms: now - minutesAgo * min,
+    last_signal_at_ms: now - minutesAgo * min,
+    acked_at_ms: null,
+    acked_by: null,
+    closed_at_ms: null,
+    closed_by: null,
+    ...extra,
+  });
+  const covered = { "triage.group_id": "inc_node_lost", "triage.group_silent": "1", "triage.group_role": "effect" };
+  incidents.push(
+    grouped(
+      "inc_node_lost",
+      "Node worker-3 is not ready",
+      14,
+      { alertname: "KubeNodeNotReady", node: "worker-3", "triage.group_role": "cause", "triage.group_total": "4", "triage.group_active": "3" },
+      { summary: "The node has stopped reporting to the cluster.", escalation_path_id: "infrastructure" },
+    ),
+    grouped("inc_pod_checkout", "Pod is not ready", 12, { alertname: "KubePodNotReady", namespace: "shop", pod: "checkout-7c9f", ...covered }),
+    grouped("inc_pod_search", "Pod is not ready", 12, { alertname: "KubePodNotReady", namespace: "shop", pod: "search-0", ...covered }),
+    grouped("inc_ds_agent", "Rollout of a DaemonSet is stuck", 9, { alertname: "KubeDaemonSetRolloutStuck", namespace: "monitoring", daemonset: "log-agent", ...covered }),
+    grouped("inc_target_down", "Metrics endpoint is down", 11, { alertname: "TargetDown", namespace: "monitoring", job: "node-exporter", ...covered }, { status: "Resolved", activity_state: "Quiet", closed_at_ms: now - 4 * min, closed_by: "source:alertmanager" }),
+    grouped(
+      "inc_db_primary",
+      "Database has no primary",
+      10,
+      { alertname: "DatabaseNoPrimary", namespace: "databases", statefulset: "orders-db", "triage.group_id": "inc_node_lost", "triage.group_role": "effect" },
+      { severity: "Critical", status: "Acked", acked_at_ms: now - 8 * min, acked_by: "jan.kowalski", escalation_path_id: "infrastructure" },
+    ),
+  );
+
   // Wire contract: EscalationRun { id, incident_id, escalation_path_id, status, current_step_index, next_step_due_at_ms, started_at_ms, updated_at_ms }
   const escalationRuns = {
     inc_front_entrance: {
@@ -507,6 +560,16 @@ function buildDataset(now) {
       next_step_due_at_ms: now + 45_000,
       started_at_ms: now - 2 * min - 15_000,
       updated_at_ms: now - 1 * min - 15_000,
+    },
+    inc_node_lost: {
+      id: "run_node_lost",
+      incident_id: "inc_node_lost",
+      escalation_path_id: "infrastructure",
+      status: "Active",
+      current_step_index: 1,
+      next_step_due_at_ms: now + 4 * min + 20_000,
+      started_at_ms: now - 14 * min,
+      updated_at_ms: now - min,
     },
     inc_disk_pressure: {
       id: "run_disk_pressure",
@@ -610,6 +673,24 @@ function buildDataset(now) {
         rendered_text: "Unacknowledged: Person at front entrance — Repeats until acknowledged.",
         error_message: "",
         created_at_ms: now - 1 * min - 15_000,
+      },
+    ],
+    inc_node_lost: [
+      {
+        id: "del_node_1",
+        incident_id: "inc_node_lost",
+        escalation_run_id: "run_node_lost",
+        step_index: 0,
+        channel: "IosPush",
+        contact_id: "jan.kowalski",
+        destination: "Jan's iPhone",
+        template_id: "push-standard",
+        cancel_template_id: null,
+        is_cancel: false,
+        status: "Sent",
+        rendered_text: "[Warning] Node worker-3 is not ready",
+        error_message: "",
+        created_at_ms: now - 14 * min + 600,
       },
     ],
     inc_disk_pressure: [
@@ -716,6 +797,14 @@ function buildDataset(now) {
         payload_json: "{}",
         created_at_ms: now - 35_000,
       },
+    ],
+    inc_node_lost: [
+      { id: "ev_node_1", incident_id: "inc_node_lost", event_type: "incident_created", actor: "source:alertmanager", message: "KubeNodeNotReady firing on worker-3", payload_json: "{}", created_at_ms: now - 14 * min },
+      { id: "ev_node_2", incident_id: "inc_node_lost", event_type: "escalation_step_executed", actor: "escalation", message: "Step 1 executed via IosPush", payload_json: JSON.stringify({ step_index: 0, channel: "IosPush", failed: false }), created_at_ms: now - 14 * min + 600 },
+    ],
+    inc_pod_checkout: [
+      { id: "ev_pod_1", incident_id: "inc_pod_checkout", event_type: "incident_created", actor: "source:alertmanager", message: "KubePodNotReady firing", payload_json: "{}", created_at_ms: now - 12 * min },
+      { id: "ev_pod_2", incident_id: "inc_pod_checkout", event_type: "incident_grouped", actor: "system:grouping", message: "Node worker-3 is not ready", payload_json: "{}", created_at_ms: now - 12 * min + 50 },
     ],
     inc_disk_pressure: [
       {
@@ -1552,7 +1641,10 @@ const server = http.createServer((req, res) => {
   if (p === "/api/incidents") {
     const statusParam = (url.searchParams.get("status") || "").toLowerCase();
     const includeTest = url.searchParams.get("include_test") !== "false";
+    const groupId = url.searchParams.get("group_id");
     let list = data.incidents.filter((i) => includeTest || !i.is_test);
+    if (groupId) list = list.filter((i) => i.attributes["triage.group_id"] === groupId);
+    else if (url.searchParams.get("include_grouped") !== "true") list = list.filter((i) => i.attributes["triage.group_silent"] !== "1");
     if (statusParam) {
       const map = { new: "New", acked: "Acked", resolved: "Resolved", false_alarm: "FalseAlarm", suppressed: "Suppressed" };
       const wanted = map[statusParam] || statusParam;

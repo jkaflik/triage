@@ -219,6 +219,11 @@ pub fn load_config_from_env_strict() -> (u16, RuntimeConfig) needs { std.sys.Env
     let shadow_model = env_or("TRIAGE_SHADOW_DECISION_MODEL", "")
     let shadow_decisions = validate_shadow_decision_config(shadow_profile_id, shadow_model)?
     cfg.shadow_profile_id = shadow_profile_id
+    let grouping = env_or("TRIAGE_GROUPING", "on")
+    if grouping != "on" && grouping != "off" {
+        fail triage.store.Error.Conflict("TRIAGE_GROUPING must be on or off")
+    }
+    cfg.grouping.enabled = grouping == "on"
     cfg.shadow_decision_model = shadow_model
     let observer_token = env_or("TRIAGE_SHADOW_READ_TOKEN", "")
     if !observer_token.is_empty() {
@@ -233,7 +238,8 @@ pub fn load_config_from_env_strict() -> (u16, RuntimeConfig) needs { std.sys.Env
         cfg.auth.tokens.push(TokenSpec {
             token: observer_token,
             actor: "shadow-observer",
-            scopes: if shadow_decisions { [.IntelligenceReplay, .IntelligenceDecision] } else { [.IntelligenceReplay] },
+            scopes: if shadow_decisions { [.IntelligenceReplay, .IntelligenceTopology, .IntelligenceDecision] }
+                else { [.IntelligenceReplay, .IntelligenceTopology] },
         })
     }
     if cfg.cluster.enabled {
@@ -251,18 +257,21 @@ pub fn load_config_from_env_strict() -> (u16, RuntimeConfig) needs { std.sys.Env
     (port, cfg)
 }
 
-test "shadow observer credential only permits replay in the operation registry" {
-    let observer = Principal { actor: "shadow-observer", scopes: [.IntelligenceReplay], auth_method: "bearer" }
+test "observer credential only permits replay and topology in the operation registry" {
+    let observer = Principal { actor: "shadow-observer", scopes: [.IntelligenceReplay, .IntelligenceTopology], auth_method: "bearer" }
+    let admin = Principal { actor: "admin", scopes: [.Admin], auth_method: "bearer" }
     assert !observer.has_scope(.IncidentsRead)
     assert scope_from_str("intelligence:replay").is_none()
     let count = 0u64
     for spec in list_operations() {
         if spec.permits(observer) {
-            assert spec.operation_id == "intelligence_replay"
+            assert spec.operation_id == "intelligence_replay" || spec.operation_id == TOPOLOGY_PUBLISH_OP
             count += 1
         }
+        // Evidence that can silence alerts comes only from the observer, not from a person's token.
+        if spec.operation_id == TOPOLOGY_PUBLISH_OP { assert !spec.permits(admin) }
     }
-    assert count == 1
+    assert count == 2
 }
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots } {

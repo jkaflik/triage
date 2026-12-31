@@ -185,6 +185,15 @@ public struct TriageAPIClient: Sendable {
         try await get(["api", "incidents", id])
     }
 
+    /// Every alert that belongs to the main incident `rootID`, those hidden from the ordinary list included.
+    public func fetchGroup(rootID: String) async throws -> [Incident] {
+        let alerts: [Incident] = try await get(["api", "incidents"], query: [
+            URLQueryItem(name: "group_id", value: rootID),
+            URLQueryItem(name: "limit", value: String(Self.maximumPageSize)),
+        ])
+        return alerts.filter { $0.group.rootID == rootID }
+    }
+
     public func fetchTimeline(incidentID: String) async throws -> [IncidentEvent] {
         try await get(["api", "incidents", incidentID, "timeline"])
     }
@@ -232,6 +241,12 @@ public struct TriageAPIClient: Sendable {
     @discardableResult
     public func addNote(incidentID: String, note: String, key: IdempotencyKey? = nil) async throws -> IncidentEvent {
         try await command("POST", ["api", "incidents", incidentID, "notes"], body: NoteBody(note), key: key)
+    }
+
+    /// Takes an alert out of its group for good. If it is still active, it pages right away.
+    @discardableResult
+    public func ungroup(incidentID: String, key: IdempotencyKey? = nil) async throws -> Incident {
+        try await command("POST", ["api", "ops", "incidents_ungroup"], body: IncidentBody(incidentID: incidentID), key: key)
     }
 
     /// Silences the alert behind an Alertmanager incident through the generic operation route.
@@ -391,6 +406,10 @@ public struct TriageAPIClient: Sendable {
         }
     }
     private struct TestPushBody: Encodable, Sendable { let critical: Bool }
+    private struct IncidentBody: Encodable, Sendable {
+        let incidentID: String
+        enum CodingKeys: String, CodingKey { case incidentID = "incident_id" }
+    }
     private struct SilenceBody: Encodable, Sendable {
         let incidentID: String
         let durationSec: Int

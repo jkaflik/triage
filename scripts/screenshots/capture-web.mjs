@@ -70,6 +70,11 @@ try {
       ready: `document.body.innerText.includes("Person at front entrance") && document.body.innerText.includes("Site security") && Array.from(document.querySelectorAll("img")).some((img) => img.complete && img.naturalWidth > 100) && ${noErrors}`,
     },
     {
+      name: "web-incident-group.png",
+      url: `${BASE_URL}/#/incidents/inc_node_lost`,
+      ready: `document.body.innerText.includes("Related alerts") && document.body.innerText.includes("orders-db") && document.body.innerText.includes("Pages separately") && ${noErrors}`,
+    },
+    {
       name: "web-escalations.png",
       url: `${BASE_URL}/#/paths`,
       ready: `document.body.innerText.includes("Site security") && document.body.innerText.includes("Critical alert") && document.body.innerText.includes("Responders") && !Array.from(document.querySelectorAll("span, div, p")).some((el) => el.children.length === 0 && /^\\d+\\s+problems?$/i.test((el.textContent || "").trim())) && ${noErrors}`,

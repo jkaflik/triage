@@ -29,6 +29,7 @@ from .topology.kubernetes.placement import validate_k8s_namespace
 from .topology.kubernetes.prometheus import (PROM_KUBERNETES_METRICS, compute_query_chunks, fetch_prometheus_metrics,
                                              infer_from_prometheus_metrics, validate_prom_label_name)
 from .topology.models import apply_edge_limit, coalesce_edges, parse_topology_document, validate_non_empty_text
+from .topology.publish import current_placements, publish_topology
 from .topology.replay import build_replay_payload, submit_intelligence_replay
 
 LEAD_IN_MS = 1_800_000
@@ -224,11 +225,11 @@ def capture(db, url, start, end, topology, transport, *, context_tokens=None, tr
     return summary
 
 
-def discover(args, start, end, transport):
+def discover(args, start, end, transport, lead_in_ms=LEAD_IN_MS):
     """Fetch only configured infrastructure metrics, never incident labels or text."""
     step = args.step_seconds * 1000
     # Anchor successive polls to the same grid even after restarts or retries.
-    prefix = max(0, start - LEAD_IN_MS)
+    prefix = max(0, start - lead_in_ms)
     first = prefix - prefix % step
     options = dict(from_ms=first, until_ms=end + 1, cluster=args.cluster, step_ms=step,
                    namespaces=args.namespace)
@@ -296,6 +297,22 @@ def failure_code(error):
     return "transport" if isinstance(error, (HttpClientError, OSError, http.client.HTTPException)) else "invalid"
 
 
+def alert_mapping(args):
+    return (dict(source_id=args.source_id, cluster=args.cluster, prometheus=args.alert_prometheus)
+            if args.alert_prometheus else None)
+
+
+def publish(args, now, transport):
+    """Send the placements that hold now. Unlike a replay, this affects real grouping."""
+    data, diagnostics = discover(args, now - args.window_minutes * 60_000, now, transport, lead_in_ms=0)
+    # Samples land on a fixed grid and arrive with scrape delay.
+    placements = current_placements(parse_topology_document(data), now, 2 * args.step_seconds * 1000 + 30_000)
+    result = publish_topology(triage_url=args.triage_url, transport=transport, placements=placements,
+                              observed_at_ms=now, single_cluster=alert_mapping(args),
+                              token=load_secret_token(token_file=args.triage_token_file, token_env="TRIAGE_API_TOKEN"))
+    return result | {"conflicted_pods": diagnostics["conflicted_pods"], "missing_metrics": diagnostics["missing_metrics"]}
+
+
 def poll(db, args, end, transport):
     start = end - args.window_minutes * 60_000
     config = digest([args.triage_url, args.prom_url, args.source_id, args.cluster, args.namespace,
@@ -312,11 +329,9 @@ def poll(db, args, end, transport):
         else:
             data = json.loads(args.topology.read_bytes()) if args.topology else {"topology": []}
         stage = "replay_error"
-        mapping = (dict(source_id=args.source_id, cluster=args.cluster, prometheus=args.alert_prometheus)
-                   if args.alert_prometheus else None)
         summary = capture(db, args.triage_url, start, end, data, transport, context_tokens=args.context_tokens,
                           decision_model=args.decision_model, decision_daily_limit=args.decision_daily_limit,
-                          single_cluster=mapping, correlate_pending=args.correlate_pending,
+                          single_cluster=alert_mapping(args), correlate_pending=args.correlate_pending,
                           triage_token_file=args.triage_token_file, include_delivery_counts=args.include_delivery_counts)
     except OBSERVATION_ERRORS as error:
         finish_poll(db, poll_id, stage + ":" + failure_code(error), discovery=diagnostics)
@@ -337,7 +352,9 @@ def poll(db, args, end, transport):
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--db", type=Path, required=True)
+    parser.add_argument("--db", type=Path, help="Private journal; required except with --publish-topology.")
+    parser.add_argument("--publish-topology", action="store_true",
+                        help="Only send current placements to Triage for live grouping. Repeat with --every 30.")
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--report", type=Path)
     source.add_argument("--triage-url")
@@ -366,10 +383,17 @@ def parse_args(argv=None):
     parser.add_argument("--namespace", action="append")
     parser.add_argument("--pods-only", action="store_true", help="Query pod placement and phase only.")
     parser.add_argument("--step-seconds", type=int)
-    parser.add_argument("--window-minutes", type=int, default=60)
+    parser.add_argument("--window-minutes", type=int, help="Default 60, or 10 with --publish-topology.")
     parser.add_argument("--context-tokens", type=int, help="Estimated input budget per offline alert (1–32000).")
     parser.add_argument("--every", type=int, help="Repeat every N seconds (minimum 30); default once")
     args = parser.parse_args(argv)
+    if args.publish_topology:
+        if not (args.triage_url and args.prom_url) or args.db or args.decision_model or args.include_delivery_counts:
+            parser.error("--publish-topology requires --triage-url and --prom-url, and keeps no journal")
+        args.step_seconds = args.step_seconds or 30
+    elif not args.db:
+        parser.error("--db is required")
+    args.window_minutes = args.window_minutes if args.window_minutes is not None else 10 if args.publish_topology else 60
     if args.decision_model is not None and (
             not args.triage_url or not args.triage_token_file or not args.every or
             not re.fullmatch(r"[a-zA-Z0-9._-]+/[a-zA-Z0-9._~:/-]+", args.decision_model)):
@@ -419,10 +443,44 @@ def parse_args(argv=None):
     return args
 
 
+def make_transport(args):
+    secure = make_urllib_transport()
+    if not args.prom_service_http:
+        return secure
+    metrics = make_urllib_transport(allow_insecure_http=True)
+
+    def transport(request):
+        if request.method == "GET":
+            if not request.url.startswith(args.prom_url.rstrip("/") + "/api/v1/query_range?") or "Authorization" in request.headers:
+                raise HttpClientError("Unexpected cluster metrics request")
+            return metrics(request)
+        return secure(request)
+    return transport
+
+
+def repeat(every, action):
+    """Run once, or keep going through failures. Logs carry a code, never upstream text."""
+    while True:
+        started = time.monotonic()
+        try:
+            print(canonical(action(time.time_ns() // 1_000_000)), flush=True)
+        except OBSERVATION_ERRORS as error:
+            if not every:
+                raise
+            print(f"Skipped observation: {failure_code(error)}", file=sys.stderr, flush=True)
+        if not every:
+            break
+        time.sleep(max(1, every - (time.monotonic() - started)))
+
+
 def main():
     args = parse_args()
     os.umask(0o077)
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    if args.publish_topology:
+        transport = make_transport(args)
+        repeat(args.every, lambda now: publish(args, now, transport))
+        return
     readonly = args.status or args.advice or args.list or (args.show is not None and not args.review)
     with closing(open_journal(args.db, readonly=readonly)) as db:
         if args.triage_url and not args.decision_model:
@@ -442,27 +500,8 @@ def main():
         elif args.report:
             print(canonical(observe(db, json.loads(args.report.read_bytes()), context_tokens=args.context_tokens)))
         else:
-            secure = make_urllib_transport()
-            metrics = make_urllib_transport(allow_insecure_http=True) if args.prom_service_http else secure
-
-            def transport(request):
-                if request.method == "GET" and args.prom_service_http:
-                    if not request.url.startswith(args.prom_url.rstrip("/") + "/api/v1/query_range?") or "Authorization" in request.headers:
-                        raise HttpClientError("Unexpected cluster metrics request")
-                    return metrics(request)
-                return secure(request)
-            while True:
-                end = time.time_ns() // 1_000_000
-                try:
-                    summary = poll(db, args, end, transport)
-                    print(canonical(summary), flush=True)
-                except OBSERVATION_ERRORS as error:
-                    if not args.every:
-                        raise
-                    print(f"Skipped observation: {failure_code(error)}", file=sys.stderr, flush=True)
-                if not args.every:
-                    break
-                time.sleep(args.every)
+            transport = make_transport(args)
+            repeat(args.every, lambda now: poll(db, args, now, transport))
 
 
 OBSERVATION_ERRORS = (ValueError, KeyError, TypeError, AttributeError, OSError,

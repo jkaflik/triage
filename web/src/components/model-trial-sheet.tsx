@@ -1,5 +1,5 @@
 import { CheckIcon, DownloadIcon, InfoIcon, RefreshCwIcon, SlidersHorizontalIcon } from "lucide-react";
-import { Fragment, useId, useState, type ReactNode } from "react";
+import { Fragment, useEffect, useId, useState, type ReactNode } from "react";
 import { CopyButton, Picker } from "@/components/kit";
 import { OpenCodeModelField } from "@/components/opencode-autocomplete";
 import { Button } from "@/components/ui/button";
@@ -12,10 +12,11 @@ import { formatNumber } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
 import {
   BENCH_COMMAND, isModelRef, MAX_CONTEXT_TOKENS, MIN_CONTEXT_TOKENS, parseContextTokens, settingsJson, SETTINGS_FILE, SUGGESTED_CONTEXT_TOKENS,
-  type ModelTrial, type ModelType,
+  withActiveModel, type ModelTrial, type ModelType,
 } from "@/lib/model-trial";
-import { useAiProfiles, useAiProfileModelsOfType } from "@/lib/queries";
+import { useAiProfiles, useAiProfileModelsOfType, useIntelligenceStatus } from "@/lib/queries";
 import { useApi, useCan } from "@/lib/session";
+import type { IntelligenceStatus } from "@/lib/types";
 
 function download(json: string) {
   const url = URL.createObjectURL(new Blob([json], { type: "application/json" }));
@@ -36,6 +37,28 @@ const Note = ({ children }: { children: ReactNode }) => (
   </p>
 );
 
+/** The advisor that already runs on real alerts, so the reader does not have to look for it below. */
+function ActiveModel({ status }: { status: IntelligenceStatus }) {
+  const { t } = useI18n();
+  const { enabled, model, profile_name } = status.advisor;
+  return (
+    <section className="flex flex-col gap-1 border-b bg-muted/40 px-6 py-5 max-sm:px-4">
+      <h3 className="text-sm text-muted-foreground">{t("modelTrial.activeTitle")}</h3>
+      {enabled ? (
+        <>
+          <p className="font-mono text-[0.9375rem] font-medium break-all" translate="no">{model}</p>
+          <p className="text-sm text-muted-foreground">
+            {profile_name && `${t("modelTrial.activeProfile", { name: profile_name })} `}
+            {t("modelTrial.activeHelp")}
+          </p>
+        </>
+      ) : (
+        <p className="text-sm">{t("modelTrial.activeNone")}</p>
+      )}
+    </section>
+  );
+}
+
 /** Mounted only while the sheet is open, so nothing is listed until someone asks for it. */
 function ModelTrialForm({ value, onChange }: { value: ModelTrial; onChange: (next: ModelTrial) => void }) {
   const { locale, t, tp } = useI18n();
@@ -44,6 +67,12 @@ function ModelTrialForm({ value, onChange }: { value: ModelTrial; onChange: (nex
   const id = useId();
   const [submitted, setSubmitted] = useState(false);
   const patch = (next: Partial<ModelTrial>) => onChange({ ...value, ...next });
+  const status = useIntelligenceStatus().data;
+  const active = status?.advisor.enabled ? status.advisor : undefined;
+  useEffect(() => {
+    if (active) onChange(withActiveModel(value, active.model, active.profile_id));
+    // Only when the answer arrives: later edits belong to the reader.
+  }, [active?.model, active?.profile_id]);
 
   const profilesQuery = useAiProfiles();
   // A disabled query can still contain cached results from before a scope change.
@@ -92,6 +121,7 @@ function ModelTrialForm({ value, onChange }: { value: ModelTrial; onChange: (nex
   return (
     // Not a form: Enter in the model field confirms the text and must not start a download.
     <div className="flex min-h-0 flex-1 flex-col overflow-y-auto overscroll-contain">
+      {status && <ActiveModel status={status} />}
       <FieldGroup className="px-6 py-6 max-sm:px-4">
         {profiles.length > 0 && (
           <Field>

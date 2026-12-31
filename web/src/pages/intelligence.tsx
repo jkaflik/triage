@@ -26,7 +26,7 @@ import {
   type ReplayResult, type ReplayScenario, type TrialSteps,
 } from "@/lib/intelligence";
 import { newModelTrial } from "@/lib/model-trial";
-import { useIntelligenceReplay, type ReplayTopology } from "@/lib/queries";
+import { useIntelligenceReplay, useIntelligenceStatus, type ReplayTopology } from "@/lib/queries";
 import { useApi } from "@/lib/session";
 import { REPLAY } from "@/lib/simulator";
 
@@ -997,6 +997,24 @@ function ScenarioTabs({ scenario, onChange }: { scenario: ReplayScenario; onChan
   );
 }
 
+/** What happens to real alerts right now. The replay below only simulates. */
+function LiveGrouping() {
+  const { t } = useI18n();
+  const status = useIntelligenceStatus().data;
+  if (!status) return null;
+  const { grouping, topology } = status;
+  const isWorking = grouping.enabled && topology.fresh;
+  return (
+    <p role="status" className="-mt-3 flex items-start gap-2 text-sm text-muted-foreground max-sm:mt-0">
+      <LayersIcon className={cn("mt-0.5 size-4 shrink-0", isWorking ? "text-ok" : grouping.enabled ? "text-warning" : "")} aria-hidden="true" />
+      <span>
+        <span className="font-medium text-foreground">{t(grouping.enabled ? "replay.liveOn" : "replay.liveOff")}</span>{" "}
+        {t(!grouping.enabled ? "replay.liveOffNote" : topology.fresh ? "replay.liveOnNote" : "replay.liveNoTopology")}
+      </span>
+    </p>
+  );
+}
+
 interface SavedTrial {
   scope: string;
   from_ms: number;
@@ -1049,6 +1067,7 @@ export function IntelligencePage({ scenario: requested }: { scenario?: string })
       </>
     }>
       <div className="flex flex-col gap-4">
+        <LiveGrouping />
         <p className="-mt-3 flex items-start gap-2 text-sm text-muted-foreground max-sm:mt-0">
           <EyeIcon className="mt-0.5 size-4 shrink-0 text-ok" aria-hidden="true" />
           <span>

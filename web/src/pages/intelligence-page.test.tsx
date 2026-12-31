@@ -21,6 +21,7 @@ let sent: ReplayRequest[] = [];
 function setup(scenario?: string, mode: "live" | "demo" = "live") {
   const demo = new DemoTransport();
   const send = (req: ApiRequest) => {
+    if (!req.path.endsWith("/intelligence_replay")) return demo.send(req);
     const { topology, ...body } = req.body as ReplayRequest;
     sent.push({ ...body, ...(topology && { topology }) });
     return demo.send({ ...req, body });

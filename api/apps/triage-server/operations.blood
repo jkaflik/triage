@@ -15,8 +15,8 @@ pub struct OperationSpec {
 
 pub fn OperationSpec.permits(spec: OperationSpec, principal: Principal) -> bool {
     // Only the dedicated observer token holds this scope. Admin does not imply it.
-    if spec.required_scope == .IntelligenceDecision {
-        return principal.auth_method != "ai_mcp_key" && principal.scopes.contains(.IntelligenceDecision)
+    if spec.required_scope == .IntelligenceDecision || spec.required_scope == .IntelligenceTopology {
+        return principal.auth_method != "ai_mcp_key" && principal.scopes.contains(spec.required_scope)
     }
     principal.has_scope(spec.required_scope)
         || (spec.operation_id == "intelligence_replay" && !spec.is_command && principal.has_scope(.IntelligenceReplay))
@@ -64,6 +64,8 @@ pub struct IncidentsListInput {
     pub status: Option<str> = .None,
     pub include_test: bool = true,
     pub limit: u64 = 100u64,
+    pub include_grouped: bool = false,
+    pub group_id: Option<str> = .None,
 }
 
 @derive(Eq, Show, std.Json)
@@ -300,6 +302,24 @@ pub fn list_operations() -> Vec<OperationSpec> {
             input_schema_json: replay_schema(),
         },
         OperationSpec {
+            operation_id: INTELLIGENCE_STATUS_OP,
+            description: "Show whether alerts are grouped, how fresh the placement evidence is, and which decision model runs in shadow mode.",
+            http_method: "POST",
+            http_path: "/api/ops/intelligence_status",
+            required_scope: .IncidentsRead,
+            is_command: false,
+            input_schema_json: "{\"type\":\"object\",\"properties\":{}}",
+        },
+        OperationSpec {
+            operation_id: TOPOLOGY_PUBLISH_OP,
+            description: "Replace the placement evidence used to group alerts. Observer only. It expires after three minutes.",
+            http_method: "POST",
+            http_path: "/api/ops/intelligence_topology_publish",
+            required_scope: .IntelligenceTopology,
+            is_command: false,
+            input_schema_json: topology_publish_schema(),
+        },
+        OperationSpec {
             operation_id: SHADOW_DECISION_OP,
             description: "Ask the configured decision model how it would page and group one anonymous alert. Shadow observer only. Never changes incidents or paging.",
             http_method: "POST",
@@ -310,12 +330,12 @@ pub fn list_operations() -> Vec<OperationSpec> {
         },
         OperationSpec {
             operation_id: "incidents_list",
-            description: "List incidents filtered by optional status and test flag.",
+            description: "List the latest incidents. Alerts covered by another incident are left out unless include_grouped is set. With group_id, list every alert of that incident instead.",
             http_method: "GET",
             http_path: "/api/incidents",
             required_scope: .IncidentsRead,
             is_command: false,
-            input_schema_json: "{\"type\":\"object\",\"properties\":{\"status\":{\"type\":\"string\"},\"include_test\":{\"type\":\"boolean\"},\"limit\":{\"type\":\"integer\"}}}",
+            input_schema_json: "{\"type\":\"object\",\"properties\":{\"status\":{\"type\":\"string\"},\"include_test\":{\"type\":\"boolean\"},\"limit\":{\"type\":\"integer\"},\"include_grouped\":{\"type\":\"boolean\",\"default\":false},\"group_id\":{\"type\":\"string\"}}}",
         },
         OperationSpec {
             operation_id: "incidents_get",
@@ -370,6 +390,15 @@ pub fn list_operations() -> Vec<OperationSpec> {
             required_scope: .IncidentsWrite,
             is_command: true,
             input_schema_json: "{\"type\":\"object\",\"required\":[\"incident_id\"],\"properties\":{\"incident_id\":{\"type\":\"string\"},\"note\":{\"type\":\"string\"}}}",
+        },
+        OperationSpec {
+            operation_id: "incidents_ungroup",
+            description: "Separate an alert from its group. It pages on its own from now on and never joins a group again.",
+            http_method: "POST",
+            http_path: "/api/ops/incidents_ungroup",
+            required_scope: .IncidentsWrite,
+            is_command: true,
+            input_schema_json: "{\"type\":\"object\",\"required\":[\"incident_id\"],\"properties\":{\"incident_id\":{\"type\":\"string\"}}}",
         },
         OperationSpec {
             operation_id: "incidents_add_note",
@@ -2338,6 +2367,26 @@ pub fn execute_operation(
     }
 }
 
+/// Shared by standalone and cluster mode. Only the commit differs.
+priv fn prepare_ungroup(
+    mut rt: Runtime, principal: Principal, params_json: str, now_ms: i64,
+) -> (OperationResult, str, Option<GroupedAlert>) needs { std.sys.Fs } fails { triage.store.Error } {
+    let input = try { std.json.decode<IncidentIdInput>(params_json)? } catch {
+        std.json.Bad { .. } => return (err_result(400u16, "invalid_input", "Invalid JSON for incidents_ungroup"), "", .None),
+    }
+    let .Some(inc) = rt.store.get_incident(input.incident_id)? else {
+        return (err_result(404u16, "not_found", "Incident not found"), input.incident_id, .None)
+    }
+    if triage.core.group_id(inc).is_empty() {
+        return (err_result(409u16, "not_grouped", "This alert does not belong to a group"), input.incident_id, .None)
+    }
+    if inc.status.is_terminal() {
+        return (err_result(409u16, "already_terminal", "Incident is already closed"), input.incident_id, .None)
+    }
+    let grouped = rt.ungroup(inc, principal.actor, now_ms)?
+    (ok_json(200u16, grouped.incident), input.incident_id, .Some(grouped))
+}
+
 priv fn stage_incident_op_for_raft(
     mut rt: Runtime,
     principal: Principal,
@@ -2390,9 +2439,13 @@ priv fn stage_incident_op_for_raft(
             } else {
                 []
             }
+            let grouped = if outcome.changed { rt.group_after_command(outcome.incident, .Ack, principal.actor, now_ms)? } else { GroupChanges {} }
+            for ev in grouped.events { evs.push(ev.clone()) }
             let plan = triage.store.TxnPlan {
                 kind: "incidents_ack",
                 incident: .Some(outcome.incident.clone()),
+                extra_incidents: grouped.incidents,
+                extra_escalation_runs: grouped.runs,
                 incident_events: evs,
                 escalation_run: next_run,
                 replicated_now_ms: now_ms,
@@ -2442,9 +2495,13 @@ priv fn stage_incident_op_for_raft(
             } else {
                 []
             }
+            let grouped = if outcome.changed { rt.group_after_command(outcome.incident, .FalseAlarm, principal.actor, now_ms)? } else { GroupChanges {} }
+            for ev in grouped.events { evs.push(ev.clone()) }
             let plan = triage.store.TxnPlan {
                 kind: "incidents_mark_false_alarm",
                 incident: .Some(outcome.incident.clone()),
+                extra_incidents: grouped.incidents,
+                extra_escalation_runs: grouped.runs,
                 incident_events: evs,
                 escalation_run: next_run,
                 replicated_now_ms: now_ms,
@@ -2463,6 +2520,12 @@ priv fn stage_incident_op_for_raft(
             }
             if inc.status != .New {
                 return (err_result(409u16, "not_escalatable", "Only NEW incidents can be escalated"), input.incident_id, no_plan, no_sse, false, false, false)
+            }
+            if triage.core.is_silent_member(inc) {
+                return (err_result(409u16, "covered_by_group", "Another incident already notifies about this alert. Separate it from the group first."), input.incident_id, no_plan, no_sse, false, false, false)
+            }
+            if triage.core.has_recovered(inc) {
+                return (err_result(409u16, "already_recovered", "The source reports that this problem is over"), input.incident_id, no_plan, no_sse, false, false, false)
             }
             let .Some(run) = rt.store.get_escalation_run_for_incident(inc.id)? else {
                 return (err_result(409u16, "no_escalation_run", "Incident has no escalation path attached"), input.incident_id, no_plan, no_sse, false, false, false)
@@ -2524,15 +2587,39 @@ priv fn stage_incident_op_for_raft(
             } else {
                 []
             }
+            let grouped = if outcome.changed { rt.group_after_command(outcome.incident, .Resolve, principal.actor, now_ms)? } else { GroupChanges {} }
+            for ev in grouped.events { evs.push(ev.clone()) }
             let plan = triage.store.TxnPlan {
                 kind: "incidents_resolve",
                 incident: .Some(outcome.incident.clone()),
+                extra_incidents: grouped.incidents,
+                extra_escalation_runs: grouped.runs,
                 incident_events: evs,
                 escalation_run: next_run,
                 replicated_now_ms: now_ms,
                 ..triage.store.TxnPlan {}
             }
             (ok_json(200u16, outcome.incident), input.incident_id, .Some(plan), sse, false, false, false)
+        },
+        "incidents_ungroup" => {
+            let (res, target, grouped) = prepare_ungroup(mut rt, principal, params_json, now_ms)?
+            let .Some(g) = grouped else { return (res, target, no_plan, no_sse, false, false, false) }
+            let plan = triage.store.TxnPlan {
+                kind: "incidents_ungroup",
+                incident: .Some(g.incident.clone()),
+                escalation_run: g.run.clone(),
+                extra_incidents: g.changes.incidents.clone(),
+                extra_escalation_runs: g.changes.runs.clone(),
+                incident_events: g.changes.events.clone(),
+                replicated_now_ms: now_ms,
+                ..triage.store.TxnPlan {}
+            }
+            let sse: Vec<LiveEvent> = [LiveEvent {
+                event: "incident.updated",
+                id: rt.next_id("sse", now_ms),
+                data: std.json.encode(g.incident.clone()),
+            }]
+            (res, target, .Some(plan), sse, false, true, false)
         },
         "incidents_add_note" => {
             let input = try { std.json.decode<IncidentAddNoteInput>(params_json)? } catch {
@@ -3581,7 +3668,7 @@ priv fn stage_op_for_raft(
 ) -> (OperationResult, str, Option<triage.store.TxnPlan>, Vec<LiveEvent>, bool, bool, bool) needs { std.sys.Fs, http.Client, std.sys.Clock, std.sys.Random } fails { triage.store.Error } {
     let no_sse: Vec<LiveEvent> = []
     match operation_id {
-        "incidents_ack" | "incidents_mark_false_alarm" | "incidents_escalate_now" | "incidents_resolve" | "incidents_add_note" => {
+        "incidents_ack" | "incidents_mark_false_alarm" | "incidents_escalate_now" | "incidents_resolve" | "incidents_add_note" | "incidents_ungroup" => {
             stage_incident_op_for_raft(mut rt, principal, operation_id, params_json, now_ms)?
         },
         "devices_register" | "devices_unregister" | "profile_update" => {
@@ -3655,11 +3742,29 @@ priv fn dispatch_op_inner(
             }
             (run_intelligence_replay(mut rt.store, params_json, now_ms)?, "")
         },
+        "intelligence_status" => {
+            if principal.auth_method == "ai_mcp_key" {
+                return (err_result(403u16, "forbidden", "Status requires a user incident reader"), "")
+            }
+            (rt.intelligence_status(now_ms)?, "")
+        },
+        "intelligence_topology_publish" => (rt.publish_topology(params_json, now_ms), ""),
+        "incidents_ungroup" => {
+            let (res, target, grouped) = prepare_ungroup(mut rt, principal, params_json, now_ms)?
+            if grouped is .Some(g) {
+                rt.commit_grouped(g.incident, [], g.run, g.changes)?
+                rt.queue_sse("incident.updated", std.json.encode(g.incident), now_ms)
+            }
+            (res, target)
+        },
         "incidents_list" => {
             let input = try { std.json.decode<IncidentsListInput>(params_json)? } catch {
                 std.json.Bad { .. } => return (err_result(400u16, "invalid_input", "Invalid JSON for incidents_list"), ""),
             }
-            let items = rt.store.list_incidents(input.status, input.include_test, input.limit)?
+            let items = match input.group_id {
+                .Some(root_id) => rt.store.list_group_members(root_id)?,
+                .None => rt.store.list_incidents(input.status, input.include_test, input.limit, input.include_grouped)?,
+            }
             if ai_mcp_key_profile_id(principal) is .Some(pid) {
                 let filtered: Vec<triage.core.Incident> = []
                 for inc in items {
@@ -3732,7 +3837,8 @@ priv fn dispatch_op_inner(
                     message: outcome.event_message,
                     created_at_ms: now_ms,
                 }
-                rt.store.commit_incident_transition(outcome.incident, ev, next_run, .None, .None)?
+                let grouped = rt.group_after_command(outcome.incident, .Ack, principal.actor, now_ms)?
+                rt.commit_grouped(outcome.incident, [ev], next_run, grouped)?
                 rt.metrics.incidents_acked.inc()
                 if outcome.callback is .Some(cb_kind) {
                     rt.record_source_callback(outcome.incident, cb_kind, principal.actor, input.note)
@@ -3771,7 +3877,8 @@ priv fn dispatch_op_inner(
                     message: outcome.event_message,
                     created_at_ms: now_ms,
                 }
-                rt.store.commit_incident_transition(outcome.incident, ev, next_run, .None, .None)?
+                let grouped = rt.group_after_command(outcome.incident, .FalseAlarm, principal.actor, now_ms)?
+                rt.commit_grouped(outcome.incident, [ev], next_run, grouped)?
                 rt.metrics.incidents_false_alarm.inc()
                 rt.metrics.active_incidents.dec()
                 if outcome.callback is .Some(cb_kind) {
@@ -3791,6 +3898,12 @@ priv fn dispatch_op_inner(
             }
             if inc.status != .New {
                 return (err_result(409u16, "not_escalatable", "Only NEW incidents can be escalated"), input.incident_id)
+            }
+            if triage.core.is_silent_member(inc) {
+                return (err_result(409u16, "covered_by_group", "Another incident already notifies about this alert. Separate it from the group first."), input.incident_id)
+            }
+            if triage.core.has_recovered(inc) {
+                return (err_result(409u16, "already_recovered", "The source reports that this problem is over"), input.incident_id)
             }
             let .Some(run) = rt.store.get_escalation_run_for_incident(inc.id)? else {
                 return (err_result(409u16, "no_escalation_run", "Incident has no escalation path attached"), input.incident_id)
@@ -3837,7 +3950,8 @@ priv fn dispatch_op_inner(
                     message: outcome.event_message,
                     created_at_ms: now_ms,
                 }
-                rt.store.commit_incident_transition(outcome.incident, ev, next_run, .None, .None)?
+                let grouped = rt.group_after_command(outcome.incident, .Resolve, principal.actor, now_ms)?
+                rt.commit_grouped(outcome.incident, [ev], next_run, grouped)?
                 rt.metrics.incidents_resolved.inc()
                 rt.metrics.active_incidents.dec()
                 if outcome.callback is .Some(cb_kind) {

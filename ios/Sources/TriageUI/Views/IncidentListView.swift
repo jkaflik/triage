@@ -254,10 +254,10 @@ struct IncidentRow: View {
     let pending: IncidentAction?
     let acknowledge: () -> Void
 
-    private var needsResponse: Bool { incident.status == .new }
+    private var canAcknowledge: Bool { incident.status == .new }
 
     var body: some View {
-        Card(isUrgent: needsResponse) {
+        Card(isUrgent: canAcknowledge && !incident.hasRecovered) {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 8) {
                     if incident.isActive {
@@ -282,7 +282,13 @@ struct IncidentRow: View {
                     Text(context)
                 }
                     .font(.footnote).foregroundStyle(TriageTheme.textSecondary)
-                if needsResponse {
+                if incident.group.total > 0 {
+                    note(L("Related alerts: \(incident.group.total)"), symbol: "square.stack.3d.up")
+                }
+                if incident.status == .new, incident.hasRecovered {
+                    note(L("Recovered, paging stopped"), symbol: "bell.slash")
+                }
+                if canAcknowledge {
                     Button(action: acknowledge) {
                         BusyLabel(title: L("Acknowledge"), symbol: "checkmark", isBusy: pending == .acknowledge, tint: TriageTheme.accentText)
                     }
@@ -293,6 +299,14 @@ struct IncidentRow: View {
             }
         }
         .contentShape(.rect)
+    }
+
+    private func note(_ text: String, symbol: String) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: symbol).accessibilityHidden(true)
+            Text(text).fontWeight(.semibold)
+        }
+        .font(.footnote).foregroundStyle(TriageTheme.text)
     }
 
     private var context: String {

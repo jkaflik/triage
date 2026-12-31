@@ -210,6 +210,31 @@ pub fn Store.commit_incident_state(
     }
 }
 
+/// Atomically persists related changes to several incidents, such as an alert and its group.
+/// A new run supersedes any earlier active run of the same incident.
+pub fn Store.commit_incident_changes(
+    mut store: Store,
+    incidents: Vec<triage.core.Incident>,
+    events: Vec<triage.core.IncidentEvent>,
+    runs: Vec<triage.core.EscalationRun>,
+) needs { std.sys.Fs } fails { Error } {
+    try {
+        store.db.transaction_immediate { mut tx =>
+            for inc in incidents { upsert_incident_tx(mut tx, inc)? }
+            for ev in events { insert_event_tx(mut tx, ev)? }
+            for run in runs {
+                let _ = tx.exec_params(
+                    "UPDATE escalation_runs SET status = 'cancelled', next_step_due_at_ms = NULL, updated_at_ms = ? WHERE incident_id = ? AND id != ? AND status IN ('pending_grace', 'active')",
+                    [val_i64(run.updated_at_ms), val_text(run.incident_id), val_text(run.id)],
+                )?
+                upsert_escalation_run_tx(mut tx, run)?
+            }
+        }?
+    } catch {
+        e => fail Error.Db(bsqlite.error_text(e)),
+    }
+}
+
 /// Atomically persists an incident mutation together with its timeline event,
 /// optional escalation run update (automatically superseding any prior active run for the same incident),
 /// optional idempotency record, and audit entry.
@@ -263,32 +288,36 @@ pub fn Store.find_active_by_correlation(
     .Some(decode_incident_row(rows, 0u64)?)
 }
 
+/// Latest incidents. Alerts that a group root speaks for are left out unless requested.
 pub fn Store.list_incidents(
     mut store: Store,
     status_filter: Option<str>,
     include_test: bool,
     limit: u64,
+    include_silent: bool = false,
 ) -> Vec<triage.core.Incident> needs { std.sys.Fs } fails { Error } {
     let lim = if limit == 0u64 { 100u64 } else { limit }
+    // Sources cannot set this key, and quotes inside a value are escaped.
+    let visible = if include_silent { "1 = 1" } else { "attributes_json NOT LIKE '%\"${triage.core.GROUP_SILENT}\":\"1\"%'" }
     let rows = match (status_filter, include_test) {
         (.Some(st), true) => query_sql(
             mut store.db,
-            "SELECT ${INCIDENT_SELECT_COLS} FROM incidents WHERE status = ? ORDER BY updated_at_ms DESC LIMIT ?",
+            "SELECT ${INCIDENT_SELECT_COLS} FROM incidents WHERE status = ? AND ${visible} ORDER BY updated_at_ms DESC LIMIT ?",
             [val_text(st), val_i64(lim.to_i64())],
         )?,
         (.Some(st), false) => query_sql(
             mut store.db,
-            "SELECT ${INCIDENT_SELECT_COLS} FROM incidents WHERE status = ? AND is_test = 0 ORDER BY updated_at_ms DESC LIMIT ?",
+            "SELECT ${INCIDENT_SELECT_COLS} FROM incidents WHERE status = ? AND is_test = 0 AND ${visible} ORDER BY updated_at_ms DESC LIMIT ?",
             [val_text(st), val_i64(lim.to_i64())],
         )?,
         (.None, true) => query_sql(
             mut store.db,
-            "SELECT ${INCIDENT_SELECT_COLS} FROM incidents ORDER BY updated_at_ms DESC LIMIT ?",
+            "SELECT ${INCIDENT_SELECT_COLS} FROM incidents WHERE ${visible} ORDER BY updated_at_ms DESC LIMIT ?",
             [val_i64(lim.to_i64())],
         )?,
         (.None, false) => query_sql(
             mut store.db,
-            "SELECT ${INCIDENT_SELECT_COLS} FROM incidents WHERE is_test = 0 ORDER BY updated_at_ms DESC LIMIT ?",
+            "SELECT ${INCIDENT_SELECT_COLS} FROM incidents WHERE is_test = 0 AND ${visible} ORDER BY updated_at_ms DESC LIMIT ?",
             [val_i64(lim.to_i64())],
         )?,
     }
@@ -312,6 +341,41 @@ pub fn Store.list_new_incidents_by_source(
     let out: Vec<triage.core.Incident> = []
     for i in 0..rows.len() {
         out.push(decode_incident_row(rows, i)?)
+    }
+    out
+}
+
+/// Open production incidents of one source type, oldest first.
+pub fn Store.list_open_incidents_by_source(
+    mut store: Store,
+    source_type: str,
+) -> Vec<triage.core.Incident> needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(
+        mut store.db,
+        "SELECT ${INCIDENT_SELECT_COLS} FROM incidents WHERE source_type = ? AND status IN ('new', 'acked') AND is_test = 0 ORDER BY created_at_ms, id",
+        [val_text(source_type)],
+    )?
+    let out: Vec<triage.core.Incident> = []
+    for i in 0..rows.len() { out.push(decode_incident_row(rows, i)?) }
+    out
+}
+
+/// All alerts of a group except its root, open or closed, oldest first.
+pub fn Store.list_group_members(
+    mut store: Store,
+    root_id: str,
+) -> Vec<triage.core.Incident> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<triage.core.Incident> = []
+    if root_id.is_empty() { return out }
+    let rows = query_sql(
+        mut store.db,
+        "SELECT ${INCIDENT_SELECT_COLS} FROM incidents WHERE attributes_json LIKE ? ORDER BY created_at_ms, id",
+        [val_text("%\"${triage.core.GROUP_ID}\":\"${root_id}\"%")],
+    )?
+    for i in 0..rows.len() {
+        let inc = decode_incident_row(rows, i)?
+        // LIKE treats an underscore as any character.
+        if triage.core.group_id(inc) == root_id { out.push(inc) }
     }
     out
 }

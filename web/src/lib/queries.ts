@@ -2,6 +2,7 @@ import { useMutation, useQueries, useQuery, useQueryClient, type QueryClient } f
 import { useEffect } from "react";
 import { toast } from "sonner";
 import { severityLabel } from "./format";
+import { groupInfo } from "./groups";
 import { serverNow, type ApiClient, type ConnectionState } from "./http";
 import { tStatic } from "./i18n";
 import { replayBody, type ReplayOverride, type ReplayPlacement, type ReplayRange, type ReplayResult, type ReplayScenario } from "./intelligence";
@@ -45,6 +46,7 @@ import type {
   IncidentAiSessionView,
   IncidentDetail,
   IncidentEvent,
+  IntelligenceStatus,
   MessageTemplate,
   MonitorPreviewInput,
   MonitorPreviewResult,
@@ -74,6 +76,8 @@ export const keys = {
   /** `topology` is a number standing in for the file, so its contents never become a key. */
   intelligenceReplay: (scenario: ReplayScenario, range: ReplayRange, topology: number, trial: ReplayTrial | null) =>
     ["intelligence-replay", scenario, range, topology, trial] as const,
+  incidentGroup: (rootId: string) => ["incident-group", rootId] as const,
+  intelligenceStatus: ["intelligence-status"] as const,
   aiProfiles: ["ai-profiles"] as const,
   aiProfileAgents: (id: string) => ["ai-profile-agents", id] as const,
   aiProfileModels: (id: string) => ["ai-profile-models", id] as const,
@@ -171,6 +175,28 @@ export function useIntelligenceReplay(scenario: ReplayScenario, range: ReplayRan
     staleTime: 60_000,
     refetchOnWindowFocus: false,
     refetchOnReconnect: false,
+  });
+}
+
+/** Every other alert in the group of this main incident, oldest first. */
+export function useIncidentGroup(rootId: string, enabled: boolean) {
+  const { client } = useApi();
+  return useQuery({
+    queryKey: keys.incidentGroup(rootId),
+    queryFn: () => client.query<Incident[]>(`/api/incidents?group_id=${encodeURIComponent(rootId)}`),
+    enabled,
+    refetchInterval: pollEvery(useConnection()),
+  });
+}
+
+/** Older servers do not have this operation, so callers must cope without an answer. */
+export function useIntelligenceStatus() {
+  const { client } = useApi();
+  return useQuery({
+    queryKey: keys.intelligenceStatus,
+    queryFn: () => client.read<IntelligenceStatus>("intelligence_status", {}),
+    refetchInterval: 60_000,
+    retry: false,
   });
 }
 
@@ -572,9 +598,12 @@ export function useCommand<I = void, O = unknown>(
 }
 
 export function storeIncident(queryClient: QueryClient, incident: Incident) {
+  // The list shows what pages. An alert covered by another incident appears there instead.
+  const own = groupInfo(incident).isSilent ? [] : [incident];
   queryClient.setQueryData<IncidentList>(keys.incidents, (list) =>
-    list && { ...list, incidents: [incident, ...list.incidents.filter((i) => i.id !== incident.id)].sort(byNewest) },
+    list && { ...list, incidents: [...own, ...list.incidents.filter((i) => i.id !== incident.id)].sort(byNewest) },
   );
+  void queryClient.invalidateQueries({ queryKey: ["incident-group"] });
   queryClient.setQueryData<IncidentDetail>(keys.incident(incident.id), (d) => d && { ...d, incident });
 }
 
@@ -1300,7 +1329,7 @@ export function applyLiveEvent(queryClient: QueryClient, name: string, data: str
     const incident = payload as Incident;
     storeIncident(queryClient, incident);
     refreshIncident(queryClient, incident.id);
-    if (name === "incident.created" && incident.status === "New" && !incident.is_test) {
+    if (name === "incident.created" && incident.status === "New" && !incident.is_test && !groupInfo(incident).isSilent) {
       toast.error(incident.title, {
         description: tStatic("toast.newIncident", { severity: severityLabel(incident.severity).toLowerCase() }),
         action: { label: tStatic("common.open"), onClick: () => (window.location.hash = `/incidents/${incident.id}`) },

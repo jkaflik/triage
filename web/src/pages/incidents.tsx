@@ -1,6 +1,6 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { cn } from "cn";
-import { CheckIcon, InfoIcon, SearchIcon } from "lucide-react";
+import { CheckIcon, InfoIcon, LayersIcon, SearchIcon } from "lucide-react";
 import { useMemo, useState, type ReactNode } from "react";
 import { Link } from "wouter";
 import { Countdown, escalationState, useStepSummary } from "@/components/escalation";
@@ -12,6 +12,7 @@ import { Switch } from "@/components/ui/switch";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { isClosed, SEVERITIES, severityRank } from "@/lib/domain";
 import { duration, listOf, severityLabel, sourceLabel, statusLabel } from "@/lib/format";
+import { groupInfo } from "@/lib/groups";
 import { useI18n, type I18nContextValue } from "@/lib/i18n";
 import { INCIDENT_LIMIT, refreshIncident, storeIncident, useCappedIncidents, useCommand, type IncidentList, useDirectory, useIncidentDetails, useIncidents } from "@/lib/queries";
 import { useCan, useIsAdmin } from "@/lib/session";
@@ -40,6 +41,7 @@ function NextPage({ detail }: { detail: IncidentDetail | undefined }) {
   const state = escalationState(detail, paths, { canReadConfig });
   if (!detail) return null;
   if (!state) return <span className="text-muted-foreground">{t("incidents.nobodyPaged")}</span>;
+  if (state.recovered) return <span className="text-muted-foreground">{t("incidents.recovered")}</span>;
   if (!state.pending) return <span className="font-medium text-critical">{t("incidents.everyonePaged")}</span>;
   if (state.next && state.dueMs !== null) {
     const { channel, names } = summarize(state.next);
@@ -64,8 +66,9 @@ function NextPage({ detail }: { detail: IncidentDetail | undefined }) {
 
 function IncidentRow({ incident, detail }: { incident: Incident; detail?: IncidentDetail }) {
   const ack = useAck();
-  const { locale, t } = useI18n();
+  const { locale, t, tp } = useI18n();
   const closed = isClosed(incident.status);
+  const related = groupInfo(incident).total;
   return (
     <li className="group relative grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-x-4 gap-y-2.5 px-4 py-3.5 transition-colors hover:bg-muted/50 sm:px-5">
       <SeverityMeter severity={incident.severity} className={cn("self-start mt-1", closed && "opacity-60")} />
@@ -78,6 +81,12 @@ function IncidentRow({ incident, detail }: { incident: Incident; detail?: Incide
             {incident.title}
           </Link>
           {incident.is_test && <TestBadge />}
+          {related > 0 && (
+            <span className="inline-flex items-center gap-1 text-sm text-muted-foreground tabular-nums">
+              <LayersIcon className="size-3.5" aria-hidden="true" />
+              {tp(related, { one: "group.relatedOne", few: "group.relatedFew", many: "group.relatedMany" })}
+            </span>
+          )}
         </div>
         <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-sm text-muted-foreground">
           {!closed && <ActivityIndicator incident={incident} />}

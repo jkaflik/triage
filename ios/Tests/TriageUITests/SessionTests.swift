@@ -174,6 +174,63 @@ private func makeStore(_ server: FakeServer) throws -> IncidentStore {
         #expect(store.openCount(.active) == 2)
     }
 
+    private func alert(_ id: String, _ attributes: [String: String], state: ActivityState = .live) -> Incident {
+        var alert = incident(id)
+        alert.sourceType = "alertmanager"
+        alert.activityState = state
+        alert.attributes = attributes.reduce(into: [:]) { $0["triage.group_" + $1.key] = $1.value }
+        return alert
+    }
+
+    @Test func alertsCoveredByAnotherIncidentAreShownOnlyThere() async throws {
+        let root = alert("root", ["role": "cause", "total": "1", "active": "1"])
+        let member = alert("member", ["id": "root", "silent": "1"]), linked = alert("linked", ["id": "root"])
+        // Like the server, which leaves covered alerts out of the ordinary list.
+        server.set("GET /api/incidents", 200, try json([root, linked]))
+        server.set("GET /api/incidents", query: "group_id=root", 200, try json([member, linked, incident("stranger")]))
+        for item in [root, member] {
+            server.set("GET /api/incidents/\(item.id)", 200, try json(IncidentDetail(incident: item)))
+            server.set("GET /api/incidents/\(item.id)/timeline", 200, "[]")
+        }
+        let store = try makeStore(server), sink = RecordingSink()
+        store.activitySink = sink
+        await store.apply(.incidentCreated(member))
+        await store.reload()
+        #expect(store.incidents(matching: .active).map(\.id).sorted() == ["linked", "root"])
+        #expect(store.openCount(.active) == 2)
+        #expect(sink.synced["member"] == nil && sink.synced["root"] == .new)
+        #expect(store.contexts["root"]?.related.map(\.id) == ["member", "linked"])
+
+        // Its own screen survives a reload that does not list it.
+        #expect(store.incidents["member"] != nil)
+        #expect(store.contexts["member"]?.rootTitle == "root")
+    }
+
+    @Test func splittingShowsTheAlertOnItsOwn() async throws {
+        let store = try makeStore(server)
+        await store.apply(.incidentCreated(alert("a", ["id": "root", "silent": "1"])))
+        #expect(store.incidents(matching: .active).isEmpty)
+        var split = alert("a", ["split": "1"])
+        split.updatedAtMs = 2_000
+        server.set("POST /api/ops/incidents_ungroup", 200, try json(split))
+        #expect(await store.perform(.split, on: "a"))
+        #expect(server.body("POST /api/ops/incidents_ungroup")?["incident_id"] as? String == "a")
+        #expect(store.incidents(matching: .active).map(\.id) == ["a"])
+    }
+
+    @Test func aProblemThatIsOverLeavesTheLockScreen() async throws {
+        let store = try makeStore(server), sink = RecordingSink()
+        store.activitySink = sink
+        await store.apply(.incidentUpdated(alert("over", [:], state: .quiet)))
+        await store.apply(.incidentUpdated(alert("symptoms", ["role": "cause", "total": "2", "active": "1"], state: .quiet)))
+        var camera = alert("camera", [:], state: .quiet)
+        camera.sourceType = "frigate"
+        await store.apply(.incidentUpdated(camera))
+        #expect(sink.ended == ["over"])
+        // It stays open and in the list until someone closes it.
+        #expect(store.incidents(matching: .active).count == 3)
+    }
+
     @Test func olderEventsNeverOverwriteNewerState() async throws {
         let store = try makeStore(server)
         await store.apply(.incidentAcked(incident("a", .acked, updated: 2_000)))

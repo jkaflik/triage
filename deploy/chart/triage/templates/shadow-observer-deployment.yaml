@@ -277,6 +277,65 @@ spec:
               mountPath: /tmp
           resources:
             {{- toYaml $cfg.resources | nindent 12 }}
+        {{- if $cfg.publishTopology }}
+        # Live grouping needs current placements. Without them every alert pages on its own.
+        - name: topology-publisher
+          image: {{ $imageRef | quote }}
+          imagePullPolicy: {{ $cfg.image.pullPolicy }}
+          securityContext:
+            {{- toYaml $cfg.securityContext | nindent 12 }}
+          args:
+            - --publish-topology
+            - --triage-url
+            - {{ $triageUrlRaw | quote }}
+            - --triage-token-file
+            - /run/secrets/triage-observer/token
+            - --prom-url
+            - {{ $promUrlRaw | quote }}
+            {{- if $cfg.prometheus.serviceHttp }}
+            - --prom-service-http
+            {{- end }}
+            {{- with $cfg.prometheus.alertPrometheus }}
+            - --alert-prometheus
+            - {{ . | quote }}
+            {{- end }}
+            {{- if $hasPromToken }}
+            - --prom-token-file
+            - /run/secrets/prom-observer/token
+            {{- end }}
+            - --cluster
+            - {{ $cluster | quote }}
+            - --source-id
+            - {{ $sourceId | quote }}
+            {{- if $cfg.prometheus.singleCluster }}
+            - --prom-single-cluster
+            {{- else }}
+            - --prom-cluster-label
+            - {{ $promClusterLabel | quote }}
+            {{- end }}
+            {{- if $cfg.prometheus.podsOnly }}
+            - --pods-only
+            {{- end }}
+            - --every
+            - "30"
+            {{- range $ns := $namespaces }}
+            - --namespace
+            - {{ toString $ns | quote }}
+            {{- end }}
+          volumeMounts:
+            - name: triage-token
+              mountPath: /run/secrets/triage-observer
+              readOnly: true
+            {{- if $hasPromToken }}
+            - name: prom-token
+              mountPath: /run/secrets/prom-observer
+              readOnly: true
+            {{- end }}
+            - name: tmp
+              mountPath: /tmp
+          resources:
+            {{- toYaml $cfg.resources | nindent 12 }}
+        {{- end }}
       volumes:
         - name: shadow-data
           persistentVolumeClaim:

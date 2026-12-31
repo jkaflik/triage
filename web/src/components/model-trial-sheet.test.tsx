@@ -33,6 +33,7 @@ const PROFILES = [
 ];
 
 let canRead = true;
+let hasAdvisor = false;
 let sent: ApiRequest[] = [];
 let files: Blob[] = [];
 let names: string[] = [];
@@ -41,6 +42,7 @@ function setup({ mode = "live", models = () => CHAT }: { mode?: "live" | "demo";
   const demo = new DemoTransport();
   const send = async (req: ApiRequest) => {
     sent.push(req);
+    if (req.path === "/api/ops/intelligence_status" && !hasAdvisor) return { status: 404, body: { error: "unknown_operation", message: "Unknown operation" } };
     if (req.path === "/api/ai/profiles") return { status: 200, body: PROFILES };
     if (req.path === "/api/ops/ai_profiles_models_list") return { status: 200, body: { models: models(req.body as never) } };
     return demo.send(req);
@@ -73,6 +75,7 @@ beforeAll(() => {
 });
 beforeEach(() => {
   canRead = true;
+  hasAdvisor = false;
   sent = [];
   files = [];
   names = [];
@@ -110,7 +113,7 @@ describe("benchmark settings", () => {
 describe("model and context sheet", () => {
   it("asks for nothing until it is opened, then lists models of the default profile from every provider", async () => {
     setup();
-    await waitFor(() => expect(sent).toHaveLength(1));
+    await waitFor(() => expect(sent.some((r) => r.path.endsWith("/intelligence_replay"))).toBe(true));
     expect(aiRequests()).toEqual([]);
     open();
     expect(await screen.findByText(/3 models from 3 providers/)).toBeTruthy();
@@ -241,5 +244,19 @@ describe("model and context sheet", () => {
     expect(screen.getByRole("group", { name: "Model: wariant" }).textContent).toContain("Domyślny");
     type(field(), "zzz");
     expect(screen.getByRole("listbox").textContent).toContain("Żaden model OpenCode nie pasuje");
+  });
+
+  it("shows the model that runs in production and starts with it, without undoing later choices", async () => {
+    hasAdvisor = true;
+    setup();
+    open();
+    expect(await screen.findByText("typesafe/jev-1.16.0")).toBeTruthy();
+    await waitFor(() => expect(field().value).toBe("typesafe/jev-1.16.0"));
+    expect(screen.getByRole("radio", { name: "Decision" }).getAttribute("aria-checked")).toBe("true");
+    fireEvent.click(screen.getByRole("radio", { name: "Chat" }));
+    await waitFor(() => expect(field().value).toBe(""));
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    open();
+    expect(field().value).toBe("");
   });
 });

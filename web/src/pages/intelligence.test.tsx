@@ -290,7 +290,7 @@ describe("demo replay", () => {
   });
 
   it("replays only production incidents, honours the period and changes nothing", async () => {
-    const list = () => api.query<Incident[]>("/api/incidents?include_test=true");
+    const list = () => api.query<Incident[]>("/api/incidents?include_test=true&include_grouped=true");
     const before = await list();
     const week = await replay({ scenario: "history", from_ms: Date.now() - MAX_RANGE_MS, until_ms: Date.now() });
     const recent = await replay({ scenario: "history", from_ms: Date.now() - HOUR_MS, until_ms: Date.now() });
