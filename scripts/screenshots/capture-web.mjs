@@ -98,7 +98,11 @@ try {
       name: "web-ai-profiles.png",
       url: `${BASE_URL}/#/settings`,
       ready: `document.body.innerText.includes("Primary OpenCode") && document.body.innerText.includes("Read-Only Watchdog") && document.body.innerText.includes("https://opencode.example.com") && ${noErrors}`,
-      scrollTo: `(() => { const h = Array.from(document.querySelectorAll("h1, h2, h3")).find((el) => /AI|OpenCode/i.test(el.textContent || "")); if (h) h.scrollIntoView({ block: "start" }); window.scrollBy(0, -108); return true; })()`,
+    },
+    {
+      name: "web-profile.png",
+      url: `${BASE_URL}/#/profile`,
+      ready: `document.body.innerText.includes("Jan Kowalski") && document.body.innerText.includes("Appearance") && document.body.innerText.includes("Language") && ${noErrors}`,
     },
     {
       name: "web-incident-ai-brief.png",
@@ -119,7 +123,10 @@ try {
     },
   ];
 
-  for (const shot of shots) {
+  const filter = process.env.SHOTS ? new Set(process.env.SHOTS.split(",").map((s) => s.trim()).filter(Boolean)) : null;
+  const activeShots = filter ? shots.filter((s) => filter.has(s.name)) : shots;
+
+  for (const shot of activeShots) {
     await browser.navigate(shot.url);
     await waitForReady(browser, shot.ready);
     await browser.eval("document.fonts.ready.then(() => true)");
