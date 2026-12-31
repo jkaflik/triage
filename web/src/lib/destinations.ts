@@ -515,7 +515,7 @@ export function buildMikrotikPermissionCommands(username: string, port: string):
   return [
     `/user/group/add name=${user} policy=${MIKROTIK_SMS_POLICIES}`,
     `/user/add name=${user} group=${user} password="<strong-password>" address=192.0.2.10/32`,
-    `/tool/sms/set port=${modemPort} receive-enabled=yes polling=yes allowed-number="" auto-erase=no`,
+    `/tool/sms/set port=${modemPort} receive-enabled=yes polling=yes allowed-number=""`,
   ].join("\n");
 }
 

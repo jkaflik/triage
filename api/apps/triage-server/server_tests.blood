@@ -8779,6 +8779,40 @@ test "RouterOS probe and provisioning HTTP endpoints" {
             }
             assert user_set_count == 1u64
 
+            // RouterOS 7.25+ removes `/tool/sms` `auto-erase` (exposing `remove-sent-sms-after-send`
+            // instead); provisioning must omit `auto-erase` from `/rest/tool/sms/set` so it succeeds.
+            http.ClientStubCtrl.clear_routes()
+            let v725_sms_json = "[{\"port\":\"lte1\",\"receive-enabled\":\"true\",\"polling\":\"true\",\"remove-sent-sms-after-send\":\"false\",\"status\":\"running\"}]"
+            for route in mikrotik_provision_stub_routes("7.25.3 (stable)", "[]", "[]", v725_sms_json) {
+                http.ClientStubCtrl.add_route(route)
+            }
+            http.ClientStubCtrl.clear_requests()
+            let r_v725 = srv.call(
+                http.TestReq.post("/api/destinations/mikrotik/provision")
+                    .bearer("tok-admin")
+                    .body_json(provision_json.clone())
+            )
+            assert r_v725.status == 200u16
+            let v725_res = std.json.decode<MikrotikProvisionResult>(body_str(r_v725))?
+            assert v725_res.ok
+            assert v725_res.sms_configured
+            assert v725_res.sms_polling_supported
+            let v725_sms_set_count: u64 = 0u64
+            for req in http.ClientStubCtrl.requests() {
+                if req.method == .Post && req.url.ends_with("/rest/tool/sms/set") {
+                    v725_sms_set_count = v725_sms_set_count + 1u64
+                    let body_text = match req.body {
+                        .Json { data } | .Text { data } => data.clone(),
+                        .Bytes { data } => std.text.from_utf8_lossy(data),
+                        .Empty => "",
+                    }
+                    assert body_text.contains("\"port\":\"lte1\"")
+                    assert body_text.contains("\"polling\":\"yes\"")
+                    assert !body_text.contains("auto-erase")
+                }
+            }
+            assert v725_sms_set_count == 1u64
+
             // Malformed upstream group/user/SMS responses fail closed instead of pretending success.
             http.ClientStubCtrl.clear_routes()
             for route in mikrotik_provision_stub_routes("7.16.2 (stable)", "<html>login</html>", "[]", valid_sms_json) {

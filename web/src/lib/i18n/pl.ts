@@ -1634,7 +1634,7 @@ export const pl: TranslationDict = {
   "destinations.mikrotikProvisionEnablePolling": "Włącz odpytywanie SMS",
   "destinations.mikrotikProvisionEnablePollingDesc": "Zleca RouterOS odpytywanie modemu o nowe wiadomości (RouterOS 7.16+).",
   "destinations.mikrotikProvisionAutoErase": "Automatycznie usuwaj najstarsze wiadomości",
-  "destinations.mikrotikProvisionAutoEraseDesc": "RouterOS usuwa najstarsze odebrane wiadomości, gdy kończy się miejsce, nawet jeśli Triage ich nie przetworzył. Pozostaw wyłączone przy odpytywaniu z Triage.",
+  "destinations.mikrotikProvisionAutoEraseDesc": "Tylko w starszych wersjach RouterOS (pomijane w RouterOS 7.17+, gdzie parametr auto-erase został usunięty). Usuwa najstarsze odebrane wiadomości, gdy kończy się miejsce; pozostaw wyłączone przy odpytywaniu z Triage.",
   "destinations.mikrotikProvisionOverwrite": "Zaktualizuj istniejącą grupę lub użytkownika",
   "destinations.mikrotikProvisionOverwriteDesc": "Bez tego konfiguracja zatrzyma się, jeśli grupa lub użytkownik już istnieje.",
   "destinations.mikrotikProvisionSubmit": "Skonfiguruj router",

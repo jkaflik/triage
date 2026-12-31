@@ -69,14 +69,14 @@ Triage's Web Console **Destinations → Add gateway → MikroTik RouterOS** show
 Configure the SMS tool on the router:
 
 ```routeros
-/tool/sms/set port=lte1 receive-enabled=yes polling=yes allowed-number="" auto-erase=no
+/tool/sms/set port=lte1 receive-enabled=yes polling=yes allowed-number=""
 ```
 
 - `port=lte1` must be the modem port (from `/port/print`); it must match `modem_port` in Triage.
 - `receive-enabled=yes` allows RouterOS to receive incoming SMS (delivery reports and replies) into `/tool/sms/inbox`.
 - `polling=yes` asks RouterOS to poll the modem for new messages (available since RouterOS v7.16; some modems/firmware need it to receive messages reliably).
 - `allowed-number=""` leaves RouterOS SMS script execution disabled (no authorized sender numbers); Triage authorizes 2-way replies against registered contacts itself.
-- `auto-erase=no` keeps messages until Triage polls and deletes the processed ones. With `auto-erase=yes`, RouterOS deletes the oldest received messages when storage fills up, even if Triage has not processed them yet. Because SIM/modem storage is finite, leave `poll_inbox: true` enabled in Triage (or clean `/tool/sms/inbox` manually) so new incoming SMS are not refused once storage fills.
+- On older RouterOS 7.x releases that expose `auto-erase`, keep `auto-erase=no` so RouterOS does not delete the oldest received messages before Triage polls and deletes processed ones. Newer RouterOS 7.x releases (e.g. 7.17+ / 7.25.x) removed `auto-erase` (and instead expose `remove-sent-sms-after-send` for sent messages). Because SIM/modem storage is finite, leave `poll_inbox: true` enabled in Triage (or clean `/tool/sms/inbox` manually) so new incoming SMS are not refused once storage fills.
 
 Delivery reports:
 
@@ -226,7 +226,7 @@ Fields and behavior:
 - `username`, `group_name` — 1–64 characters of letters, digits, `.`, `_`, `-`, starting and ending with a letter or digit. The username must differ from `admin_username`; the group cannot be a built-in `read`, `write`, or `full` group. The created group receives exactly `read,write,test,api,rest-api`.
 - `password` — optional. Blank generates a random 32-character hex password (`password_generated: true`); an explicit password must be 8–128 characters without control characters. Leading and trailing whitespace is trimmed so it matches the saved destination secret.
 - `allowed_address` — optional RouterOS user `address` restriction: a comma-separated list of valid IPv4/IPv6 addresses or CIDR prefixes (no spaces or empty entries), validated before any router change so the account can only authenticate from the Triage server.
-- `configure_sms` — when `true`, sets `/tool/sms` with `port=<modem_port>`, `receive-enabled`, `polling`, `allowed-number=""`, and `auto-erase`. The `polling` parameter is sent only when RouterOS 7.16 or newer is positively identified from `/rest/system/resource`; older or unrecognized versions omit it and get the `polling_unsupported_routeros` warning.
+- `configure_sms` — when `true`, sets `/tool/sms` with `port=<modem_port>`, `receive-enabled`, `polling`, `allowed-number=""`, and (when present in the router's `/rest/tool/sms` response) `auto-erase`. The `polling` parameter is sent only when RouterOS 7.16 or newer is positively identified from `/rest/system/resource`; older or unrecognized versions omit it and get the `polling_unsupported_routeros` warning. The `auto-erase` parameter is omitted on newer RouterOS 7.x releases (e.g. 7.17+ / 7.25.x) where RouterOS removed `auto-erase` in favor of `remove-sent-sms-after-send` for sent messages.
 - `overwrite` — when `false` (default), provisioning stops with `group_exists` or `user_exists` before changing an existing group/user. When `true`, an existing group is accepted **only** if its policies are exactly `read,write,test,api,rest-api`; a group with extra or missing policies is rejected with `group_policy_mismatch` before modifying the user. A matching group is kept unchanged (warning `group_existing_unchanged`) and an existing user is updated with the new password, group, and address restriction.
 - RouterOS list and `/tool/sms` responses are parsed strictly: malformed JSON or unexpected object shapes fail with `group_lookup_failed`, `user_lookup_failed`, or `verification_failed` instead of being treated as empty lists or success.
 - The route is a one-shot router helper, not a Triage command: it does not require an `Idempotency-Key` header and does not write to Triage state. Group and user lookups plus overwrite conflicts are validated before any write, but RouterOS does not provide a multi-command transaction; a failure during the write phase may leave the group or user already created, so retry with `overwrite: true` to reconcile. The Web Console uses a 180-second timeout and does not auto-retry; if a request times out, check `/user` and `/tool/sms` on the router before retrying.

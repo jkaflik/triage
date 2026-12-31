@@ -1596,12 +1596,31 @@ pub fn provision_mikrotik_routeros_body(
         if input.enable_polling && !polling_supported {
             result.warnings.push("polling_unsupported_routeros")
         }
+        // Newer RouterOS 7.x releases (e.g. 7.17+ / 7.25+) removed `/tool/sms` `auto-erase`
+        // (using `remove-sent-sms-after-send` for sent messages instead). Only send `auto-erase`
+        // when the router's current `/rest/tool/sms` object exposes that field.
+        let (cur_sms_ok, cur_sms_body, _) = fetch_sms_http_get(
+            "${base}/rest/tool/sms",
+            "Authorization",
+            admin_auth.clone(),
+            apns_relay_url.clone(),
+            apns_relay_auth_token.clone(),
+        )
+        let include_auto_erase = if cur_sms_ok {
+            match parse_mikrotik_tool_sms_json(cur_sms_body) {
+                .Some(st) => st.has_auto_erase,
+                .None => false,
+            }
+        } else {
+            false
+        }
         let sms_payload = build_mikrotik_tool_sms_set_payload(
             modem_port.clone(),
             input.enable_receive,
             input.enable_polling,
             polling_supported,
             input.auto_erase,
+            include_auto_erase,
         )
         let (s_ok, s_err) = send_sms_http_call(
             SmsHttpCall {

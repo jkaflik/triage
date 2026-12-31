@@ -432,6 +432,7 @@ pub struct MikrotikToolSmsState {
     pub receive_enabled: bool = false,
     pub polling_enabled: bool = false,
     pub auto_erase: bool = false,
+    pub has_auto_erase: bool = false,
     pub status: str = "",
     pub allowed_number: str = "",
 }
@@ -886,10 +887,13 @@ pub fn mikrotik_policy_matches_required(policy: str, required: str) -> bool {
 }
 
 priv fn mikrotik_tool_sms_from_object(keys: buf<str>, values: buf<std.json.Value>) -> Option<MikrotikToolSmsState> {
+    let auto_erase_val = mikrotik_json_obj_get(keys.clone(), values.clone(), "auto-erase")
+    let has_auto_erase = auto_erase_val is .Some(_)
     let has_known = mikrotik_json_obj_get(keys.clone(), values.clone(), "port") is .Some(_)
         || mikrotik_json_obj_get(keys.clone(), values.clone(), "receive-enabled") is .Some(_)
         || mikrotik_json_obj_get(keys.clone(), values.clone(), "polling") is .Some(_)
-        || mikrotik_json_obj_get(keys.clone(), values.clone(), "auto-erase") is .Some(_)
+        || has_auto_erase
+        || mikrotik_json_obj_get(keys.clone(), values.clone(), "remove-sent-sms-after-send") is .Some(_)
         || mikrotik_json_obj_get(keys.clone(), values.clone(), "allowed-number") is .Some(_)
     if !has_known {
         return .None
@@ -898,7 +902,8 @@ priv fn mikrotik_tool_sms_from_object(keys: buf<str>, values: buf<std.json.Value
         port: mikrotik_json_val_str(mikrotik_json_obj_get(keys.clone(), values.clone(), "port")).trim().clone(),
         receive_enabled: mikrotik_json_bool(mikrotik_json_obj_get(keys.clone(), values.clone(), "receive-enabled")),
         polling_enabled: mikrotik_json_bool(mikrotik_json_obj_get(keys.clone(), values.clone(), "polling")),
-        auto_erase: mikrotik_json_bool(mikrotik_json_obj_get(keys.clone(), values.clone(), "auto-erase")),
+        auto_erase: mikrotik_json_bool(auto_erase_val),
+        has_auto_erase,
         status: mikrotik_json_val_str(mikrotik_json_obj_get(keys.clone(), values.clone(), "status")).trim().clone(),
         allowed_number: mikrotik_json_val_str(mikrotik_json_obj_get(keys, values, "allowed-number")).trim().clone(),
     })
@@ -1022,16 +1027,22 @@ pub fn build_mikrotik_tool_sms_set_payload(
     enable_polling: bool,
     include_polling: bool,
     auto_erase: bool,
+    include_auto_erase: bool,
 ) -> str {
     let receive_val = if enable_receive { "yes" } else { "no" }
     let erase_val = if auto_erase { "yes" } else { "no" }
+    let erase_part = if include_auto_erase {
+        ",\"auto-erase\":${std.json.encode(erase_val)}"
+    } else {
+        ""
+    }
     let poll_val = if enable_polling { "yes" } else { "no" }
     let poll_part = if include_polling {
         ",\"polling\":${std.json.encode(poll_val)}"
     } else {
         ""
     }
-    "{\"port\":${std.json.encode(port)},\"receive-enabled\":${std.json.encode(receive_val)},\"allowed-number\":\"\",\"auto-erase\":${std.json.encode(erase_val)}${poll_part}}"
+    "{\"port\":${std.json.encode(port)},\"receive-enabled\":${std.json.encode(receive_val)},\"allowed-number\":\"\"${erase_part}${poll_part}}"
 }
 
 // ---------------------------------------------------------------------------
@@ -2033,6 +2044,7 @@ test "mikrotik validation, version parsing and provisioning payload helpers" {
     assert sms1.receive_enabled
     assert sms1.polling_enabled
     assert !sms1.auto_erase
+    assert sms1.has_auto_erase
     assert sms1.status == "running"
     assert sms1.allowed_number == ""
     let sms_list = parse_mikrotik_tool_sms_json("[{\"port\":\"usb1\",\"receive-enabled\":true,\"polling\":\"false\",\"auto-erase\":\"yes\",\"status\":\"running\"}]")
@@ -2044,8 +2056,20 @@ test "mikrotik validation, version parsing and provisioning payload helpers" {
     assert sms2.receive_enabled
     assert !sms2.polling_enabled
     assert sms2.auto_erase
+    assert sms2.has_auto_erase
     assert sms2.status == "running"
     assert sms2.allowed_number == ""
+    let sms_v725 = parse_mikrotik_tool_sms_json("{\"port\":\"lte1\",\"receive-enabled\":\"true\",\"polling\":\"true\",\"remove-sent-sms-after-send\":\"false\",\"status\":\"running\",\"allowed-number\":\"\"}")
+    let .Some(sms3) = sms_v725 else {
+        assert false
+        return
+    }
+    assert sms3.port == "lte1"
+    assert sms3.receive_enabled
+    assert sms3.polling_enabled
+    assert !sms3.auto_erase
+    assert !sms3.has_auto_erase
+    assert sms3.status == "running"
     assert parse_mikrotik_tool_sms_json("[]") is .None
     assert parse_mikrotik_tool_sms_json("{}") is .None
     assert parse_mikrotik_tool_sms_json("{\".id\":\"*1\"}") is .None
@@ -2067,7 +2091,8 @@ test "mikrotik validation, version parsing and provisioning payload helpers" {
     assert build_mikrotik_user_add_payload("triage-sms", "p\"w", "triage-sms", "") == "{\"name\":\"triage-sms\",\"password\":\"p\\\"w\",\"group\":\"triage-sms\",\"comment\":\"Triage SMS gateway\"}"
     assert build_mikrotik_user_add_payload("triage-sms", "pw123456", "triage-sms", "192.0.2.10/32") == "{\"name\":\"triage-sms\",\"password\":\"pw123456\",\"group\":\"triage-sms\",\"comment\":\"Triage SMS gateway\",\"address\":\"192.0.2.10/32\"}"
     assert build_mikrotik_user_set_payload("triage-sms", "pw123456", "triage-sms", "") == "{\"numbers\":\"triage-sms\",\"password\":\"pw123456\",\"group\":\"triage-sms\",\"comment\":\"Triage SMS gateway\",\"address\":\"\"}"
-    assert build_mikrotik_tool_sms_set_payload("lte1", true, true, true, false) == "{\"port\":\"lte1\",\"receive-enabled\":\"yes\",\"allowed-number\":\"\",\"auto-erase\":\"no\",\"polling\":\"yes\"}"
-    assert build_mikrotik_tool_sms_set_payload("lte1", true, false, true, true) == "{\"port\":\"lte1\",\"receive-enabled\":\"yes\",\"allowed-number\":\"\",\"auto-erase\":\"yes\",\"polling\":\"no\"}"
-    assert build_mikrotik_tool_sms_set_payload("lte1", true, true, false, false) == "{\"port\":\"lte1\",\"receive-enabled\":\"yes\",\"allowed-number\":\"\",\"auto-erase\":\"no\"}"
+    assert build_mikrotik_tool_sms_set_payload("lte1", true, true, true, false, true) == "{\"port\":\"lte1\",\"receive-enabled\":\"yes\",\"allowed-number\":\"\",\"auto-erase\":\"no\",\"polling\":\"yes\"}"
+    assert build_mikrotik_tool_sms_set_payload("lte1", true, false, true, true, true) == "{\"port\":\"lte1\",\"receive-enabled\":\"yes\",\"allowed-number\":\"\",\"auto-erase\":\"yes\",\"polling\":\"no\"}"
+    assert build_mikrotik_tool_sms_set_payload("lte1", true, true, false, false, true) == "{\"port\":\"lte1\",\"receive-enabled\":\"yes\",\"allowed-number\":\"\",\"auto-erase\":\"no\"}"
+    assert build_mikrotik_tool_sms_set_payload("lte1", true, true, true, false, false) == "{\"port\":\"lte1\",\"receive-enabled\":\"yes\",\"allowed-number\":\"\",\"polling\":\"yes\"}"
 }

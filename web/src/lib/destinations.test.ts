@@ -613,7 +613,7 @@ describe("MikroTik RouterOS discovery and provisioning model", () => {
     expect(commands.split("\n")).toEqual([
       "/user/group/add name=triage-sms policy=read,write,test,api,rest-api",
       '/user/add name=triage-sms group=triage-sms password="<strong-password>" address=192.0.2.10/32',
-      '/tool/sms/set port=lte2 receive-enabled=yes polling=yes allowed-number="" auto-erase=no',
+      '/tool/sms/set port=lte2 receive-enabled=yes polling=yes allowed-number=""',
     ]);
     // Invalid draft values must never be injected into the snippet.
     const fallback = buildMikrotikPermissionCommands("bad name\nrm", "bad port");

@@ -1632,7 +1632,7 @@ export const en = {
   "destinations.mikrotikProvisionEnablePolling": "Enable SMS polling",
   "destinations.mikrotikProvisionEnablePollingDesc": "Asks RouterOS to poll the modem for new messages (RouterOS 7.16+).",
   "destinations.mikrotikProvisionAutoErase": "Auto-erase oldest inbox messages",
-  "destinations.mikrotikProvisionAutoEraseDesc": "RouterOS deletes the oldest received messages when storage fills up, even if Triage has not processed them. Keep off when polling with Triage.",
+  "destinations.mikrotikProvisionAutoEraseDesc": "Older RouterOS versions only (skipped on RouterOS 7.17+ where auto-erase was removed). Deletes the oldest received messages when storage fills up; keep off when polling with Triage.",
   "destinations.mikrotikProvisionOverwrite": "Update existing group or user",
   "destinations.mikrotikProvisionOverwriteDesc": "Without this, provisioning stops if the group or user already exists.",
   "destinations.mikrotikProvisionSubmit": "Provision router",

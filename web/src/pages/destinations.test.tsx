@@ -89,7 +89,7 @@ describe("destination mode fields", () => {
       '/user/add name=triage-sms group=triage-sms password=&quot;&lt;strong-password&gt;&quot; address=192.0.2.10/32',
     );
     expect(html).toContain(
-      '/tool/sms/set port=lte2 receive-enabled=yes polling=yes allowed-number=&quot;&quot; auto-erase=no',
+      '/tool/sms/set port=lte2 receive-enabled=yes polling=yes allowed-number=&quot;&quot;',
     );
     expect(html).toContain("incidents:write");
     expect(html).toContain("Test connection &amp; discover");
