@@ -81,6 +81,17 @@ pub struct IncidentAddNoteInput {
 }
 
 @derive(Eq, Show, std.Json)
+pub struct IntelligenceConfigUpdateInput {
+    pub enabled: bool,
+    pub warning_hold_ms: i64,
+    pub high_hold_ms: i64,
+    pub window_ms: i64,
+    pub persistence_ms: i64,
+    pub advisor_profile_id: str = "",
+    pub advisor_model: str = "",
+}
+
+@derive(Eq, Show, std.Json)
 pub struct IncidentDetailOutput {
     pub incident: triage.core.Incident,
     pub escalation_run: Option<triage.core.EscalationRun>,
@@ -303,6 +314,24 @@ pub fn list_operations() -> Vec<OperationSpec> {
             http_path: "/api/ops/intelligence_status",
             required_scope: .IncidentsRead,
             is_command: false,
+            input_schema_json: "{\"type\":\"object\",\"properties\":{}}",
+        },
+        OperationSpec {
+            operation_id: INTELLIGENCE_CONFIG_UPDATE_OP,
+            description: "Update runtime intelligence grouping and default advisor settings.",
+            http_method: "POST",
+            http_path: "/api/ops/intelligence_config_update",
+            required_scope: .ConfigWrite,
+            is_command: true,
+            input_schema_json: "{\"type\":\"object\",\"required\":[\"enabled\",\"warning_hold_ms\",\"high_hold_ms\",\"window_ms\",\"persistence_ms\"],\"properties\":{\"enabled\":{\"type\":\"boolean\"},\"warning_hold_ms\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":120000},\"high_hold_ms\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":60000},\"window_ms\":{\"type\":\"integer\",\"minimum\":300000,\"maximum\":7200000},\"persistence_ms\":{\"type\":\"integer\",\"minimum\":30000,\"maximum\":600000},\"advisor_profile_id\":{\"type\":\"string\"},\"advisor_model\":{\"type\":\"string\"}}}",
+        },
+        OperationSpec {
+            operation_id: INTELLIGENCE_CONFIG_RESET_OP,
+            description: "Reset runtime intelligence settings back to environment defaults.",
+            http_method: "POST",
+            http_path: "/api/ops/intelligence_config_reset",
+            required_scope: .ConfigWrite,
+            is_command: true,
             input_schema_json: "{\"type\":\"object\",\"properties\":{}}",
         },
         OperationSpec {
@@ -3032,6 +3061,33 @@ priv fn stage_source_monitor_op_for_raft(
             }
             (ok_json(200u16, OkDeletedOutput { deleted: exists, id: composite_id.clone() }), composite_id, .Some(plan), no_sse, false, false, trig_mqtt)
         },
+        "intelligence_config_update" => {
+            let input = try { std.json.decode<IntelligenceConfigUpdateInput>(params_json)? } catch {
+                std.json.Bad { .. } => return (err_result(400u16, "invalid_input", "Invalid JSON for intelligence_config_update"), "", no_plan, no_sse, false, false, false),
+            }
+            let rec = match rt.validate_intelligence_config_update(input, now_ms)? {
+                .Ok(r) => r,
+                .Err(msg) => return (err_result(400u16, "invalid_input", msg), "intelligence_config", no_plan, no_sse, false, false, false),
+            }
+            let plan = triage.store.TxnPlan {
+                kind: "intelligence_config_update",
+                intelligence_config: .Some(rec.clone()),
+                replicated_now_ms: now_ms,
+                ..triage.store.TxnPlan {}
+            }
+            let res = rt.intelligence_status_for(effective_intelligence_config_from_record(rec), now_ms)?
+            (res, "intelligence_config", .Some(plan), no_sse, false, false, false)
+        },
+        "intelligence_config_reset" => {
+            let plan = triage.store.TxnPlan {
+                kind: "intelligence_config_reset",
+                delete_entity: .Some("intelligence_config"),
+                replicated_now_ms: now_ms,
+                ..triage.store.TxnPlan {}
+            }
+            let res = rt.intelligence_status_for(rt.env_intelligence_config(), now_ms)?
+            (res, "intelligence_config", .Some(plan), no_sse, false, false, false)
+        },
         "source_monitors_create" => {
             let input = try { std.json.decode<MonitorUpsertInput>(params_json)? } catch {
                 std.json.Bad { .. } => return (err_result(400u16, "invalid_input", "Invalid JSON for source_monitors_create"), "", no_plan, no_sse, false, false, false),
@@ -3655,7 +3711,7 @@ priv fn stage_op_for_raft(
         "contacts_create" | "contacts_update" | "contacts_delete" | "contact_groups_create" | "message_templates_create" | "message_templates_update" | "message_templates_delete" | "escalation_paths_create" | "escalation_paths_update" | "escalation_paths_delete" | "routing_rules_create" | "routing_rules_update" | "routing_rules_delete" => {
             stage_config_crud_op_for_raft(mut rt, principal, operation_id, params_json, now_ms)?
         },
-        "sources_config_update" | "sources_config_delete" | "source_monitors_create" | "source_monitors_update" | "source_monitors_delete" => {
+        "sources_config_update" | "sources_config_delete" | "source_monitors_create" | "source_monitors_update" | "source_monitors_delete" | "intelligence_config_update" | "intelligence_config_reset" => {
             stage_source_monitor_op_for_raft(mut rt, principal, operation_id, params_json, now_ms)?
         },
         "destinations_create" | "destinations_update" | "destinations_delete" | "test_incidents_start" | "test_incidents_inject_signal" => {
@@ -3725,6 +3781,21 @@ priv fn dispatch_op_inner(
                 return (err_result(403u16, "forbidden", "Status requires a user incident reader"), "")
             }
             (rt.intelligence_status(now_ms)?, "")
+        },
+        "intelligence_config_update" => {
+            let input = try { std.json.decode<IntelligenceConfigUpdateInput>(params_json)? } catch {
+                std.json.Bad { .. } => return (err_result(400u16, "invalid_input", "Invalid JSON for intelligence_config_update"), ""),
+            }
+            let rec = match rt.validate_intelligence_config_update(input, now_ms)? {
+                .Ok(r) => r,
+                .Err(msg) => return (err_result(400u16, "invalid_input", msg), "intelligence_config"),
+            }
+            rt.store.upsert_intelligence_config(rec.clone())?
+            (rt.intelligence_status_for(effective_intelligence_config_from_record(rec), now_ms)?, "intelligence_config")
+        },
+        "intelligence_config_reset" => {
+            let _ = rt.store.delete_intelligence_config()?
+            (rt.intelligence_status_for(rt.env_intelligence_config(), now_ms)?, "intelligence_config")
         },
         "incidents_ungroup" => {
             let (res, target, grouped) = prepare_ungroup(mut rt, principal, params_json, now_ms)?

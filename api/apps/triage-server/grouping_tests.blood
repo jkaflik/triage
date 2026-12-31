@@ -466,3 +466,161 @@ test "joining alerts schedule bounded root AI brief refresh and causes accelerat
         assert rt.take_due_group_brief_refresh(G0 + 100_000).is_none()
     }
 }
+
+test "intelligence_config_update and reset manage runtime grouping, advisor, validation, and RBAC" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}) } {
+        let dir = std.r#test.TempDir.with_prefix("triage-intel-cfg-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let rt = Runtime.open(test_config(dir.join("t.db")?))?
+        defer { Runtime.close(move rt) }
+        grouping_seed(mut rt)?
+
+        let admin = Principal {
+            actor: "admin",
+            subject: "admin",
+            scopes: [.Admin, .ConfigRead, .ConfigWrite, .IncidentsRead, .IncidentsWrite],
+            role: "admin",
+            auth_method: "bearer",
+        }
+        let responder = Principal {
+            actor: "resp",
+            subject: "resp",
+            scopes: [.IncidentsRead, .IncidentsWrite],
+            role: "responder",
+            auth_method: "bearer",
+        }
+
+        // Default status comes from env with persistence_ms=120000.
+        let initial = execute_operation(mut rt, responder.clone(), "intelligence_status", "{}", .None, G0)
+        assert initial.status == 200u16
+        assert initial.body_json.contains("\"source\":\"env\"")
+        assert initial.body_json.contains("\"persistence_ms\":120000")
+        assert initial.body_json.contains("\"updated_at_ms\":null")
+        assert initial.body_json.contains("\"enabled\":true")
+
+        // Seed an AI profile for advisor validation tests.
+        rt.store.upsert_ai_profile(triage.core.AiProfile {
+            id: "prof-adv",
+            name: "Advisor Profile",
+            is_default: true,
+            enabled: true,
+            base_url: "https://opencode.example.com",
+            auth_mode: .Bearer,
+            auth_secret: "tok-adv",
+            auth_status: .Ready,
+            permission_policy: .ReadOnly,
+            timeout_ms: 15_000u64,
+            created_at_ms: G0,
+            updated_at_ms: G0,
+        })?
+
+        // Responder lacks ConfigWrite (403) on update and reset.
+        let valid_payload = "{\"enabled\":false,\"warning_hold_ms\":45000,\"high_hold_ms\":15000,\"window_ms\":900000,\"persistence_ms\":60000,\"advisor_profile_id\":\" prof-adv \",\"advisor_model\":\" openai/gpt-4o \"}"
+        assert execute_operation(mut rt, responder.clone(), "intelligence_config_update", valid_payload, .Some("ic-resp-1"), G0 + 1).status == 403u16
+        assert execute_operation(mut rt, responder, "intelligence_config_reset", "{}", .Some("ic-resp-2"), G0 + 2).status == 403u16
+
+        // Validation rejects bad JSON, out-of-range timings, half-set advisor, variant models, and missing profiles.
+        let invalid_cases: Vec<str> = [
+            "not-json",
+            "{\"enabled\":true,\"warning_hold_ms\":-1,\"high_hold_ms\":10000,\"window_ms\":1800000,\"persistence_ms\":120000}",
+            "{\"enabled\":true,\"warning_hold_ms\":120001,\"high_hold_ms\":10000,\"window_ms\":1800000,\"persistence_ms\":120000}",
+            "{\"enabled\":true,\"warning_hold_ms\":30000,\"high_hold_ms\":-1,\"window_ms\":1800000,\"persistence_ms\":120000}",
+            "{\"enabled\":true,\"warning_hold_ms\":30000,\"high_hold_ms\":60001,\"window_ms\":1800000,\"persistence_ms\":120000}",
+            "{\"enabled\":true,\"warning_hold_ms\":30000,\"high_hold_ms\":10000,\"window_ms\":299999,\"persistence_ms\":120000}",
+            "{\"enabled\":true,\"warning_hold_ms\":30000,\"high_hold_ms\":10000,\"window_ms\":7200001,\"persistence_ms\":120000}",
+            "{\"enabled\":true,\"warning_hold_ms\":30000,\"high_hold_ms\":10000,\"window_ms\":1800000,\"persistence_ms\":29999}",
+            "{\"enabled\":true,\"warning_hold_ms\":30000,\"high_hold_ms\":10000,\"window_ms\":1800000,\"persistence_ms\":600001}",
+            "{\"enabled\":true,\"warning_hold_ms\":30000,\"high_hold_ms\":10000,\"window_ms\":1800000,\"persistence_ms\":120000,\"advisor_profile_id\":\"prof-adv\",\"advisor_model\":\"\"}",
+            "{\"enabled\":true,\"warning_hold_ms\":30000,\"high_hold_ms\":10000,\"window_ms\":1800000,\"persistence_ms\":120000,\"advisor_profile_id\":\"\",\"advisor_model\":\"openai/gpt-4o\"}",
+            "{\"enabled\":true,\"warning_hold_ms\":30000,\"high_hold_ms\":10000,\"window_ms\":1800000,\"persistence_ms\":120000,\"advisor_profile_id\":\"prof-adv\",\"advisor_model\":\"openai/gpt-4o#high\"}",
+            "{\"enabled\":true,\"warning_hold_ms\":30000,\"high_hold_ms\":10000,\"window_ms\":1800000,\"persistence_ms\":120000,\"advisor_profile_id\":\"prof-adv\",\"advisor_model\":\"provider/model#fast\"}",
+            "{\"enabled\":true,\"warning_hold_ms\":30000,\"high_hold_ms\":10000,\"window_ms\":1800000,\"persistence_ms\":120000,\"advisor_profile_id\":\"prof-adv\",\"advisor_model\":\"/model\"}",
+            "{\"enabled\":true,\"warning_hold_ms\":30000,\"high_hold_ms\":10000,\"window_ms\":1800000,\"persistence_ms\":120000,\"advisor_profile_id\":\"prof-adv\",\"advisor_model\":\"provider/\"}",
+            "{\"enabled\":true,\"warning_hold_ms\":30000,\"high_hold_ms\":10000,\"window_ms\":1800000,\"persistence_ms\":120000,\"advisor_profile_id\":\"prof-adv\",\"advisor_model\":\"   /model\"}",
+            "{\"enabled\":true,\"warning_hold_ms\":30000,\"high_hold_ms\":10000,\"window_ms\":1800000,\"persistence_ms\":120000,\"advisor_profile_id\":\"prof-adv\",\"advisor_model\":\"provider/   \"}",
+            "{\"enabled\":true,\"warning_hold_ms\":30000,\"high_hold_ms\":10000,\"window_ms\":1800000,\"persistence_ms\":120000,\"advisor_profile_id\":\"prof-adv\",\"advisor_model\":\"nomodel\"}",
+            "{\"enabled\":true,\"warning_hold_ms\":30000,\"high_hold_ms\":10000,\"window_ms\":1800000,\"persistence_ms\":120000,\"advisor_profile_id\":\"missing-prof\",\"advisor_model\":\"openai/gpt-4o\"}",
+        ]
+        for i in 0..invalid_cases.len() {
+            let res = execute_operation(mut rt, admin, "intelligence_config_update", invalid_cases[i], .Some("ic-bad-${i}"), G0 + 10 + i.to_i64())
+            assert res.status == 400u16
+            assert res.body_json.contains("invalid_input")
+            assert !res.body_json.contains("TRIAGE_SHADOW_")
+        }
+
+        // Router-style provider/vendor/model refs are accepted by both env and API validation.
+        assert validate_shadow_decision_config("prof-adv", "openrouter/vendor/small")?
+        let env_bad: Vec<str> = ["provider/model#fast", "/model", "provider/"]
+        for i in 0..env_bad.len() {
+            let rejected = try {
+                let _ = validate_shadow_decision_config("prof-adv", env_bad[i].clone())?
+                false
+            } catch {
+                triage.store.Error.Conflict(msg) => msg.contains("TRIAGE_SHADOW_DECISION_MODEL"),
+                triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) => false,
+            }
+            assert rejected
+        }
+        let half_res = execute_operation(
+            mut rt,
+            admin.clone(),
+            "intelligence_config_update",
+            "{\"enabled\":true,\"warning_hold_ms\":30000,\"high_hold_ms\":10000,\"window_ms\":1800000,\"persistence_ms\":120000,\"advisor_profile_id\":\"prof-adv\",\"advisor_model\":\"\"}",
+            .Some("ic-bad-half"),
+            G0 + 50,
+        )
+        assert half_res.status == 400u16
+        assert half_res.body_json.contains("advisor_profile_id")
+        assert half_res.body_json.contains("advisor_model")
+        assert !half_res.body_json.contains("TRIAGE_SHADOW_")
+
+        let router_res = execute_operation(
+            mut rt,
+            admin.clone(),
+            "intelligence_config_update",
+            "{\"enabled\":true,\"warning_hold_ms\":30000,\"high_hold_ms\":10000,\"window_ms\":1800000,\"persistence_ms\":120000,\"advisor_profile_id\":\"prof-adv\",\"advisor_model\":\"openrouter/vendor/small\"}",
+            .Some("ic-upd-router"),
+            G0 + 60,
+        )
+        assert router_res.status == 200u16
+        assert router_res.body_json.contains("\"model\":\"openrouter/vendor/small\"")
+
+        // Disabling grouping via intelligence_config_update takes effect immediately without restart.
+        let upd = execute_operation(mut rt, admin.clone(), "intelligence_config_update", valid_payload, .Some("ic-upd-1"), G0 + 100)
+        assert upd.status == 200u16
+        assert upd.body_json.contains("\"source\":\"stored\"")
+        assert upd.body_json.contains("\"updated_at_ms\":${G0 + 100}")
+        assert upd.body_json.contains("\"warning_hold_ms\":45000")
+        assert upd.body_json.contains("\"high_hold_ms\":15000")
+        assert upd.body_json.contains("\"window_ms\":900000")
+        assert upd.body_json.contains("\"persistence_ms\":60000")
+        assert upd.body_json.contains("\"profile_id\":\"prof-adv\"")
+        assert upd.body_json.contains("\"profile_name\":\"Advisor Profile\"")
+        assert upd.body_json.contains("\"model\":\"openai/gpt-4o\"")
+
+        let _ = rt.receive(node_alert("node-off"), G0 + 100)?
+        let ungrouped = rt.receive(pod_alert("web-1", .Warning), G0 + 1_000)?
+        assert triage.core.group_id(ungrouped).is_empty() && !triage.core.is_silent_member(ungrouped)
+        let _ = rt.run_due_escalations(G0 + 1_000)?
+        assert rt.paged("web-1")? == 1
+
+        // Re-enabling grouping via intelligence_config_update resumes silencing immediately.
+        let reenable = "{\"enabled\":true,\"warning_hold_ms\":30000,\"high_hold_ms\":10000,\"window_ms\":1800000,\"persistence_ms\":120000,\"advisor_profile_id\":\"\",\"advisor_model\":\"\"}"
+        let upd2 = execute_operation(mut rt, admin.clone(), "intelligence_config_update", reenable, .Some("ic-upd-2"), G0 + 2_000)
+        assert upd2.status == 200u16
+        assert upd2.body_json.contains("\"source\":\"stored\"")
+        let root_on = rt.receive(node_alert("node-on"), G0 + 2_200)?
+        let member_on = rt.receive(pod_alert("web-3", .Warning), G0 + 2_300)?
+        assert triage.core.group_id(member_on) == root_on.id && triage.core.is_silent_member(member_on)
+
+        // Reset reverts to env defaults and removes the stored override.
+        let reset = execute_operation(mut rt, admin, "intelligence_config_reset", "{}", .Some("ic-rst-1"), G0 + 3_000)
+        assert reset.status == 200u16
+        assert reset.body_json.contains("\"source\":\"env\"")
+        assert reset.body_json.contains("\"updated_at_ms\":null")
+        assert reset.body_json.contains("\"persistence_ms\":120000")
+        assert rt.store.get_intelligence_config()?.is_none()
+        let after_reset = rt.intelligence_status(G0 + 3_000)?.body_json
+        assert after_reset.contains("\"source\":\"env\"")
+    }
+}

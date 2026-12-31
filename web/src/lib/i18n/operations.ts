@@ -254,6 +254,14 @@ const OPERATIONS_EN = {
     label: "Show live grouping status",
     description: "Show whether alerts are grouped, how fresh placement data is, and which decision model is active.",
   },
+  intelligence_config_update: {
+    label: "Update grouping settings",
+    description: "Update live intelligent grouping settings, timing windows, and optional background advisor model.",
+  },
+  intelligence_config_reset: {
+    label: "Reset grouping settings",
+    description: "Clear stored intelligent grouping overrides and revert to server defaults.",
+  },
 } as const satisfies Record<string, OperationCopy>;
 
 export type KnownOperationId = keyof typeof OPERATIONS_EN;
@@ -506,6 +514,14 @@ const OPERATIONS_PL: Record<KnownOperationId, OperationCopy> = {
   intelligence_status: {
     label: "Stan grupowania alertów",
     description: "Pokazuje, czy alerty są grupowane, czy dane o rozmieszczeniu są aktualne i jaki model decyzyjny działa.",
+  },
+  intelligence_config_update: {
+    label: "Aktualizacja ustawień grupowania",
+    description: "Aktualizuje ustawienia inteligentnego grupowania na żywo, okna czasowe oraz opcjonalny model doradczy w tle.",
+  },
+  intelligence_config_reset: {
+    label: "Przywrócenie domyślnego grupowania",
+    description: "Usuwa zapisane nadpisania inteligentnego grupowania i przywraca wartości domyślne serwera.",
   },
 };
 

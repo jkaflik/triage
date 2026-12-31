@@ -50,11 +50,30 @@ export interface Incident {
 
 /** What runs in production now, from `intelligence_status`. */
 export interface IntelligenceStatus {
-  grouping: { enabled: boolean; warning_hold_ms: number; high_hold_ms: number; window_ms: number };
+  source?: "stored" | "env";
+  updated_at_ms?: Maybe<number>;
+  grouping: {
+    enabled: boolean;
+    warning_hold_ms: number;
+    high_hold_ms: number;
+    window_ms: number;
+    persistence_ms?: number;
+  };
   /** Without fresh placements nothing is grouped and every alert pages on its own. */
   topology: { fresh: boolean; placements: number; received_at_ms?: Maybe<number> };
-  /** The model asked for advice in the background. Its answers never change paging. */
+  /** Default decision model preselected in Simulator → Model Trial. It never runs live inference or affects paging. */
   advisor: { enabled: boolean; model: string; profile_id: string; profile_name: string };
+}
+
+/** Input payload for `intelligence_config_update`. */
+export interface IntelligenceConfigInput {
+  enabled: boolean;
+  warning_hold_ms: number;
+  high_hold_ms: number;
+  window_ms: number;
+  persistence_ms: number;
+  advisor_profile_id: string;
+  advisor_model: string;
 }
 
 export interface IncidentEvent {

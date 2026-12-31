@@ -130,7 +130,7 @@ priv fn topology_sleep_cancelable(
 pub fn run_topology_poller_loop(
     runtime_shared: std.sync.Shared<std.sync.Mutex<Runtime>>,
     cancel: std.tasks.CancelToken,
-) needs { std.tasks.Tasks, tls.Tls, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+) needs { std.tasks.Tasks, tls.Tls, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs } {
     let cfg = std.sync.Shared.with_mutex(runtime_shared, |mut rt| {
         rt.config.topology.clone()
     })
@@ -146,7 +146,7 @@ pub fn run_topology_poller_loop(
     topology_sleep_cancelable(1_500, cancel)
     while !cancel.is_cancelled() {
         let should_poll = std.sync.Shared.with_mutex(runtime_shared, |mut rt| {
-            rt.config.grouping.enabled && (!rt.config.cluster.enabled || rt.can_run_escalations())
+            rt.should_poll_topology()
         })
         if should_poll {
             let now_ms = current_wall_ms()
@@ -157,7 +157,7 @@ pub fn run_topology_poller_loop(
             if snap is .Some(live) {
                 let commit_ms = current_wall_ms()
                 std.sync.Shared.with_mutex(runtime_shared, |mut rt| {
-                    if rt.config.grouping.enabled && (!rt.config.cluster.enabled || rt.can_run_escalations()) {
+                    if rt.should_poll_topology() {
                         rt.topology = LiveTopology {
                             received_at_ms: commit_ms,
                             ..live
@@ -167,5 +167,16 @@ pub fn run_topology_poller_loop(
             }
         }
         topology_sleep_cancelable(interval_ms, cancel)
+    }
+}
+
+priv fn Runtime.should_poll_topology(mut rt: Runtime) -> bool needs { std.sys.Fs } {
+    if rt.config.cluster.enabled && !rt.can_run_escalations() {
+        return false
+    }
+    try {
+        rt.effective_grouping_policy()?.enabled
+    } catch {
+        triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => rt.config.grouping.enabled,
     }
 }

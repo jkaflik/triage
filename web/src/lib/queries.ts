@@ -46,6 +46,7 @@ import type {
   IncidentAiSessionView,
   IncidentDetail,
   IncidentEvent,
+  IntelligenceConfigInput,
   IntelligenceStatus,
   MessageTemplate,
   MonitorPreviewInput,
@@ -190,13 +191,39 @@ export function useIncidentGroup(rootId: string, enabled: boolean) {
 }
 
 /** Older servers do not have this operation, so callers must cope without an answer. */
-export function useIntelligenceStatus() {
+export function useIntelligenceStatus(enabled = true) {
   const { client } = useApi();
   return useQuery({
     queryKey: keys.intelligenceStatus,
     queryFn: () => client.read<IntelligenceStatus>("intelligence_status", {}),
+    enabled,
     refetchInterval: 60_000,
     retry: false,
+  });
+}
+
+export function useUpdateIntelligenceConfig() {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (input: IntelligenceConfigInput) =>
+      client.command<IntelligenceStatus>("POST", "/api/ops/intelligence_config_update", input),
+    onSuccess: (updated) => {
+      queryClient.setQueryData<IntelligenceStatus>(keys.intelligenceStatus, updated);
+      void queryClient.invalidateQueries({ queryKey: keys.intelligenceStatus });
+    },
+  });
+}
+
+export function useResetIntelligenceConfig() {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: () => client.command<IntelligenceStatus>("POST", "/api/ops/intelligence_config_reset", {}),
+    onSuccess: (updated) => {
+      queryClient.setQueryData<IntelligenceStatus>(keys.intelligenceStatus, updated);
+      void queryClient.invalidateQueries({ queryKey: keys.intelligenceStatus });
+    },
   });
 }
 

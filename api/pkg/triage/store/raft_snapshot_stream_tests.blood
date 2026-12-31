@@ -50,6 +50,7 @@ priv fn seed_snapshot_stream_tables(mut store: Store) needs { std.sys.Fs } fails
         "INSERT INTO routing_rules (id, name, priority, enabled, source_type, min_severity, conditions_json, escalation_path_id, grace_window_sec, requires_ack, updated_at_ms, auto_resolve_on_clear)
          VALUES ('rule', 'Example Rule', 10, 1, 'test', 'critical', '[]', 'path', 60, 1, 200, 1)",
         "INSERT INTO sources_config VALUES ('test', 'default', 1, '{}', 200)",
+        "INSERT INTO intelligence_config VALUES (1, 0, 45000, 15000, 900000, 60000, 'profile', 'example/model', 200)",
         "INSERT INTO source_monitors VALUES ('monitor', 'test', 'default', 'Example Monitor', 1, 60, 2, 3, 'critical', 'Title', 'Summary', '{}', '{}', 200)",
         "INSERT INTO source_states VALUES ('test', 'default', 'key', '{\"active\":true}', 200)",
         "INSERT INTO destinations VALUES ('dest', 'hardware_sms', 'Example Destination', 1, '{}', 200)",
@@ -149,6 +150,44 @@ test "snapshot_stream round trips all logical tables over small chunks" {
         // The legacy exporter inspects every replicated table, including embedded steps.
         let actual = dst.export_logical_snapshot(12u64, 4u64, 600)?
         assert actual.data_json == expected.data_json
+        assert dst.get_intelligence_config()? == .Some(IntelligenceConfigRecord {
+            enabled: false,
+            warning_hold_ms: 45_000,
+            high_hold_ms: 15_000,
+            window_ms: 900_000,
+            persistence_ms: 60_000,
+            advisor_profile_id: "profile",
+            advisor_model: "example/model",
+            updated_at_ms: 200,
+        })
+    }
+}
+
+test "snapshot_stream clears intelligence_config when absent in snapshot" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-snapshot-intel-clear-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let src = Store.open(dir.join("source.db")?)?
+        defer { Store.close(move src) }
+        let dst = Store.open(dir.join("destination.db")?)?
+        defer { Store.close(move dst) }
+
+        dst.upsert_intelligence_config(IntelligenceConfigRecord {
+            enabled: false,
+            warning_hold_ms: 55_000,
+            high_hold_ms: 20_000,
+            window_ms: 1_200_000,
+            persistence_ms: 90_000,
+            advisor_profile_id: "old-profile",
+            advisor_model: "example/old-model",
+            updated_at_ms: 100,
+        })?
+        assert dst.get_intelligence_config()? is .Some(_)
+
+        let file = dir.join("empty-intel.ndjson")?
+        let snap = src.export_snapshot_ndjson_file(file, 3u64, 1u64, 300)?
+        dst.install_snapshot_ndjson_file_checked(file, snap.idx, snap.term, snap.state_hash, false, 300)?
+        assert dst.get_intelligence_config()? is .None
     }
 }
 

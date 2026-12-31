@@ -135,6 +135,7 @@ pub struct TxnPlan {
     pub escalation_path: Option<triage.core.EscalationPath> = .None,
     pub routing_rule: Option<triage.core.RoutingRule> = .None,
     pub source_config: Option<SourceConfigRecord> = .None,
+    pub intelligence_config: Option<IntelligenceConfigRecord> = .None,
     pub source_monitor: Option<SourceMonitorRecord> = .None,
     pub source_state: Option<SourceStateRecord> = .None,
     pub extra_source_states: Vec<SourceStateRecord> = [],
@@ -205,6 +206,7 @@ pub struct LogicalSnapshotPayload {
     pub escalation_paths: Vec<triage.core.EscalationPath> = [],
     pub routing_rules: Vec<triage.core.RoutingRule> = [],
     pub source_configs: Vec<SourceConfigRecord> = [],
+    pub intelligence_config: Option<IntelligenceConfigRecord> = .None,
     pub source_monitors: Vec<SourceMonitorRecord> = [],
     pub source_states: Vec<SourceStateRecord> = [],
     pub destinations: Vec<DestinationRecord> = [],
@@ -679,6 +681,22 @@ priv fn upsert_source_config_tx(mut tx: bsqlite.Database, config: SourceConfigRe
             val_bool(config.enabled),
             val_text(config.config_json),
             val_i64(config.updated_at_ms),
+        ],
+    )?
+}
+
+priv fn upsert_intelligence_config_tx(mut tx: bsqlite.Database, cfg: IntelligenceConfigRecord) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = tx.exec_params(
+        "INSERT OR REPLACE INTO intelligence_config (id, enabled, warning_hold_ms, high_hold_ms, window_ms, persistence_ms, advisor_profile_id, advisor_model, updated_at_ms) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            val_bool(cfg.enabled),
+            val_i64(cfg.warning_hold_ms),
+            val_i64(cfg.high_hold_ms),
+            val_i64(cfg.window_ms),
+            val_i64(cfg.persistence_ms),
+            val_text(cfg.advisor_profile_id),
+            val_text(cfg.advisor_model),
+            val_i64(cfg.updated_at_ms),
         ],
     )?
 }
@@ -1467,6 +1485,9 @@ priv fn apply_plan_in_tx(mut tx: bsqlite.Database, idx: u64, plan: TxnPlan) -> A
     if plan.source_config.clone() is .Some(cfg) {
         upsert_source_config_tx(mut tx, cfg)?
     }
+    if plan.intelligence_config.clone() is .Some(cfg) {
+        upsert_intelligence_config_tx(mut tx, cfg)?
+    }
     if plan.source_monitor.clone() is .Some(mon) {
         upsert_source_monitor_tx(mut tx, mon)?
     }
@@ -1735,7 +1756,9 @@ priv fn apply_plan_in_tx(mut tx: bsqlite.Database, idx: u64, plan: TxnPlan) -> A
     }
 
     if plan.delete_entity.clone() is .Some(entity) {
-        if plan.delete_id.clone() is .Some(id) {
+        if entity == "intelligence_config" {
+            let _ = tx.exec("DELETE FROM intelligence_config WHERE id = 1")?
+        } else if plan.delete_id.clone() is .Some(id) {
             if entity == "contact" {
                 let _ = tx.exec_params("DELETE FROM contacts WHERE id = ?", [val_text(id)])?
             } else if entity == "contact_group" {
@@ -1755,6 +1778,10 @@ priv fn apply_plan_in_tx(mut tx: bsqlite.Database, idx: u64, plan: TxnPlan) -> A
             } else if entity == "ai_profile" {
                 invalidate_ai_sessions_for_profile_tx(mut tx, id.clone(), now_ms)?
                 let _ = tx.exec_params("DELETE FROM ai_profile_mcp_keys WHERE ai_profile_id = ?", [val_text(id.clone())])?
+                let _ = tx.exec_params(
+                    "UPDATE intelligence_config SET advisor_profile_id = '', advisor_model = '' WHERE advisor_profile_id = ?",
+                    [val_text(id.clone())],
+                )?
                 let _ = tx.exec_params("DELETE FROM ai_profiles WHERE id = ?", [val_text(id)])?
             } else if entity == "incident_ai_session" {
                 let _ = tx.exec_params("DELETE FROM incident_ai_sessions WHERE incident_id = ?", [val_text(id)])?
@@ -2182,6 +2209,27 @@ priv fn load_source_configs_for_snapshot(mut db: bsqlite.Database) -> Vec<Source
         })
     }
     out
+}
+
+priv fn load_intelligence_config_for_snapshot(mut db: bsqlite.Database) -> Option<IntelligenceConfigRecord> needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(
+        mut db,
+        "SELECT enabled, warning_hold_ms, high_hold_ms, window_ms, persistence_ms, advisor_profile_id, advisor_model, updated_at_ms FROM intelligence_config WHERE id = 1",
+        [],
+    )?
+    if rows.is_empty() {
+        return .None
+    }
+    .Some(IntelligenceConfigRecord {
+        enabled: col_bool(rows, 0u64, 0u64),
+        warning_hold_ms: col_i64_req(rows, 0u64, 1u64)?,
+        high_hold_ms: col_i64_req(rows, 0u64, 2u64)?,
+        window_ms: col_i64_req(rows, 0u64, 3u64)?,
+        persistence_ms: col_i64_req(rows, 0u64, 4u64)?,
+        advisor_profile_id: col_str(rows, 0u64, 5u64)?,
+        advisor_model: col_str(rows, 0u64, 6u64)?,
+        updated_at_ms: col_i64_req(rows, 0u64, 7u64)?,
+    })
 }
 
 priv fn load_source_states_for_snapshot(mut db: bsqlite.Database) -> Vec<SourceStateRecord> needs { std.sys.Fs } fails { Error } {
@@ -2697,6 +2745,7 @@ pub fn Store.export_logical_snapshot(
     let escalation_paths = load_paths_for_snapshot(mut store.db)?
     let routing_rules = load_rules_for_snapshot(mut store.db)?
     let source_configs = load_source_configs_for_snapshot(mut store.db)?
+    let intelligence_config = load_intelligence_config_for_snapshot(mut store.db)?
     let source_monitors = load_source_monitors_for_snapshot(mut store.db)?
     let source_states = load_source_states_for_snapshot(mut store.db)?
     let destinations = load_destinations_for_snapshot(mut store.db)?
@@ -2732,6 +2781,7 @@ pub fn Store.export_logical_snapshot(
         escalation_paths,
         routing_rules,
         source_configs,
+        intelligence_config,
         source_monitors,
         source_states,
         destinations,
@@ -2828,6 +2878,7 @@ pub fn Store.install_logical_snapshot_checked(
             let _ = tx.exec("DELETE FROM devices")?
             let _ = tx.exec("DELETE FROM message_templates")?
             let _ = tx.exec("DELETE FROM sources_config")?
+            let _ = tx.exec("DELETE FROM intelligence_config")?
             let _ = tx.exec("DELETE FROM source_monitors")?
             let _ = tx.exec("DELETE FROM source_states")?
             let _ = tx.exec("DELETE FROM destinations")?
@@ -2889,6 +2940,9 @@ pub fn Store.install_logical_snapshot_checked(
             for i in 0..payload.source_configs.len() {
                 let cfg = payload.source_configs[i].clone()
                 upsert_source_config_tx(mut tx, cfg)?
+            }
+            if payload.intelligence_config.clone() is .Some(cfg) {
+                upsert_intelligence_config_tx(mut tx, cfg)?
             }
             for i in 0..payload.source_monitors.len() {
                 let mon = payload.source_monitors[i].clone()
