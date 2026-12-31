@@ -6,7 +6,7 @@ export type IncidentStatus = "New" | "Acked" | "Resolved" | "FalseAlarm" | "Auto
 export type ActivityState = "Live" | "Quiet";
 export type SignalKind = "Trigger" | "Update" | "Clear" | "Suppress";
 export type ChannelKind = "IosPush" | "IosCritical" | "HardwareSms";
-export type DeliveryStatus = "Pending" | "Sent" | "Failed" | "SkippedDryRun" | "Cancelled";
+export type DeliveryStatus = "Pending" | "Sent" | "Delivered" | "Failed" | "SkippedDryRun" | "Cancelled";
 export type EscalationRunStatus = "PendingGrace" | "Active" | "Acked" | "Completed" | "Cancelled";
 export type OnDeliveryError = "AdvanceImmediately" | "WaitNormal";
 export type MatchOp = "Equals" | "InList" | "Prefix" | "Contains";
@@ -112,6 +112,7 @@ export interface DeliveryAttempt {
   rendered_text: string;
   error_message: string;
   created_at_ms: number;
+  delivered_at_ms?: Maybe<number>;
 }
 
 export interface IncidentDetail {
@@ -477,7 +478,14 @@ export interface HardwareSmsStatus {
   healthy: boolean;
 }
 
-export type SmsGatewayMode = "mock" | "hilink" | "android_sms_gateway" | "http_json" | "twilio" | "at_serial";
+export type SmsGatewayMode =
+  | "mock"
+  | "hilink"
+  | "android_sms_gateway"
+  | "http_json"
+  | "twilio"
+  | "at_serial"
+  | "mikrotik_routeros";
 
 export interface SmsDestinationConfigView {
   mode: SmsGatewayMode;
@@ -490,6 +498,10 @@ export interface SmsDestinationConfigView {
   from_number: string;
   device_path: string;
   baud_rate: number;
+  modem_port?: string;
+  request_delivery_report?: boolean;
+  poll_inbox?: boolean;
+  poll_interval_sec?: number;
 }
 
 export interface SmsDestinationConfigInput {
@@ -504,6 +516,10 @@ export interface SmsDestinationConfigInput {
   from_number: string;
   device_path: string;
   baud_rate: number;
+  modem_port?: string;
+  request_delivery_report?: boolean;
+  poll_inbox?: boolean;
+  poll_interval_sec?: number;
 }
 
 export interface Destination {
@@ -529,6 +545,64 @@ export interface DestinationTestResult {
   mode: string;
   plan: SmsDispatchPlan;
   status: DeliveryStatus;
+  error: string;
+}
+
+export interface MikrotikProbeInput {
+  gateway_url: string;
+  auth_username: string;
+  auth_secret: string;
+  destination_id?: string;
+  use_saved_secret?: boolean;
+  modem_port?: string;
+}
+
+export interface MikrotikProbeResult {
+  ok: boolean;
+  routeros_version: string;
+  lte_ports: string[];
+  port_names: string[];
+  suggested_port: string;
+  sms_port: string;
+  sms_receive_enabled: boolean;
+  sms_polling_enabled: boolean;
+  sms_auto_erase: boolean;
+  sms_status: string;
+  sms_allowed_number: string;
+  warnings: string[];
+  error: string;
+}
+
+export interface MikrotikProvisionInput {
+  gateway_url: string;
+  admin_username: string;
+  admin_password: string;
+  username: string;
+  password: string;
+  group_name: string;
+  allowed_address: string;
+  modem_port: string;
+  configure_sms: boolean;
+  enable_receive: boolean;
+  enable_polling: boolean;
+  auto_erase: boolean;
+  overwrite: boolean;
+}
+
+export interface MikrotikProvisionResult {
+  ok: boolean;
+  username: string;
+  group_name: string;
+  password: string;
+  password_generated: boolean;
+  routeros_version: string;
+  group_created: boolean;
+  user_created: boolean;
+  user_updated: boolean;
+  sms_configured: boolean;
+  sms_polling_supported: boolean;
+  warnings: string[];
+  error_code: string;
   error: string;
 }
 

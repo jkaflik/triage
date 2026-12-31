@@ -314,6 +314,7 @@ public struct DeliveryAttempt: Codable, Hashable, Sendable, Identifiable {
     public var renderedText: String
     public var errorMessage: String
     public var createdAtMs: Int64
+    public var deliveredAtMs: Int64?
 
     enum CodingKeys: String, CodingKey {
         case id, channel, destination, status
@@ -327,13 +328,14 @@ public struct DeliveryAttempt: Codable, Hashable, Sendable, Identifiable {
         case renderedText = "rendered_text"
         case errorMessage = "error_message"
         case createdAtMs = "created_at_ms"
+        case deliveredAtMs = "delivered_at_ms"
     }
 
     public init(
         id: String, incidentID: String, escalationRunID: String, stepIndex: Int, channel: ChannelKind,
         contactID: String, destination: String, templateID: String = "", cancelTemplateID: String? = nil,
         isCancel: Bool = false, status: DeliveryStatus, renderedText: String = "", errorMessage: String = "",
-        createdAtMs: Int64
+        createdAtMs: Int64, deliveredAtMs: Int64? = nil
     ) {
         self.id = id
         self.incidentID = incidentID
@@ -349,6 +351,7 @@ public struct DeliveryAttempt: Codable, Hashable, Sendable, Identifiable {
         self.renderedText = renderedText
         self.errorMessage = errorMessage
         self.createdAtMs = createdAtMs
+        self.deliveredAtMs = deliveredAtMs
     }
 
     public init(from decoder: any Decoder) throws {
@@ -367,9 +370,11 @@ public struct DeliveryAttempt: Codable, Hashable, Sendable, Identifiable {
         renderedText = try c.value(.renderedText, default: "")
         errorMessage = try c.value(.errorMessage, default: "")
         createdAtMs = try c.decode(Int64.self, forKey: .createdAtMs)
+        deliveredAtMs = try c.decodeIfPresent(Int64.self, forKey: .deliveredAtMs)
     }
 
     public var createdAt: Date { Date(epochMilliseconds: createdAtMs) }
+    public var deliveredAt: Date? { deliveredAtMs.map { Date(epochMilliseconds: $0) } }
     public var stepNumber: Int { StepNumber(index: stepIndex).rawValue }
 
     /// Destination safe to show on screen: an SMS destination with a number in it keeps only the last three

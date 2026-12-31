@@ -117,6 +117,8 @@ priv const R_RAFT_FORWARD: u32 = 142u32
 priv const R_RAFT_RECONCILE_MINORITY: u32 = 143u32
 priv const R_RAFT_SSE_RELAY: u32 = 144u32
 priv const R_RAFT_SNAPSHOT_CHUNK: u32 = 145u32
+priv const R_DESTINATIONS_MIKROTIK_PROBE: u32 = 146u32
+priv const R_DESTINATIONS_MIKROTIK_PROVISION: u32 = 147u32
 
 priv const R_AI_PROFILES_LIST: u32 = 200u32
 priv const R_AI_PROFILES_GET: u32 = 201u32
@@ -1093,6 +1095,18 @@ pub fn register_triage_routes_with_cluster(
     add_maybe_worker(mut b, .Delete, "/api/sources/{source_type}/{source_id}/config", R_SOURCES_CFG_DELETE, cluster_offload)?
     b.add(.Get, "/api/destinations", R_DESTINATIONS_LIST)?
     add_maybe_worker(mut b, .Post, "/api/destinations", R_DESTINATIONS_CREATE, cluster_offload)?
+    b.add_with_plan(
+        .Post,
+        "/api/destinations/mikrotik/probe",
+        R_DESTINATIONS_MIKROTIK_PROBE,
+        http.BodyPlan.Worker { max_bytes: .Some(8192u64) },
+    )?
+    b.add_with_plan(
+        .Post,
+        "/api/destinations/mikrotik/provision",
+        R_DESTINATIONS_MIKROTIK_PROVISION,
+        http.BodyPlan.Worker { max_bytes: .Some(8192u64) },
+    )?
     add_maybe_worker(mut b, .Put, "/api/destinations/{id}", R_DESTINATIONS_UPDATE, cluster_offload)?
     add_maybe_worker(mut b, .Delete, "/api/destinations/{id}", R_DESTINATIONS_DELETE, cluster_offload)?
     add_maybe_worker(mut b, .Post, "/api/destinations/{id}/test", R_DESTINATIONS_TEST, cluster_offload)?
@@ -5354,6 +5368,54 @@ pub layer TriageClusterWorker(
         if ai_outcome is .Some(out) {
             return out
         }
+        if meta.route_id == R_DESTINATIONS_MIKROTIK_PROBE {
+            let body = req_body_str(req)
+            let input = match decode_mikrotik_probe_input(body) {
+                .Some(i) => i,
+                .None => return .Reply(
+                    json_response(400u16, "{\"error\":\"invalid_input\",\"message\":\"Invalid JSON for MikroTik RouterOS probe\"}", cors)
+                        .with_header("Cache-Control", "no-store")
+                ),
+            }
+            let (resolved, relay_url, relay_token) = std.sync.Shared.with(runtime, |mtx| {
+                mtx.with { mut rt =>
+                    let r: (Option<(str, str, str)>, str) = try {
+                        resolve_mikrotik_probe_target(mut rt.store, input.clone())?
+                    } catch {
+                        triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => (.None, "Failed to read destination configuration"),
+                    }
+                    (r, rt.config.apns_relay_url.clone(), rt.config.apns_relay_auth_token.clone())
+                }
+            })
+            let (target_opt, err_msg) = resolved
+            let .Some((base, username, secret)) = target_opt else {
+                let body_json = "{\"error\":\"invalid_input\",\"message\":${std.json.encode(err_msg)}}"
+                return .Reply(json_response(400u16, body_json, cors).with_header("Cache-Control", "no-store"))
+            }
+            let result = probe_mikrotik_routeros_target(
+                base,
+                username,
+                secret,
+                input.modem_port.trim().clone(),
+                relay_url,
+                relay_token,
+            )
+            return .Reply(
+                json_response(200u16, std.json.encode(result), cors)
+                    .with_header("Cache-Control", "no-store")
+            )
+        }
+        if meta.route_id == R_DESTINATIONS_MIKROTIK_PROVISION {
+            let body = req_body_str(req)
+            let cfg = std.sync.Shared.with(runtime, |mtx| {
+                mtx.with { rt => (rt.config.apns_relay_url.clone(), rt.config.apns_relay_auth_token.clone()) }
+            })
+            let (status, body_json) = provision_mikrotik_routeros_body(body, cfg.0, cfg.1)
+            return .Reply(
+                json_response(status, body_json, cors)
+                    .with_header("Cache-Control", "no-store")
+            )
+        }
         let acquired = ProposalGate.acquire()
         if !acquired {
             return .Reply(json_response(503u16, "{\"error\":\"server_shutting_down\",\"message\":\"Cluster worker shutting down\"}", cors))
@@ -5626,6 +5688,8 @@ priv fn triage_check_head(
         || meta.route_id == R_OPS_ALERTMANAGER_PROM_TEST
         || meta.route_id == R_OPS_CLICKHOUSE_TEST
         || meta.route_id == R_SOURCE_MONITORS_PREVIEW
+        || meta.route_id == R_DESTINATIONS_MIKROTIK_PROBE
+        || meta.route_id == R_DESTINATIONS_MIKROTIK_PROVISION
     let is_worker_config_read = meta.route_id == R_CLICKHOUSE_SCHEMA
     let is_worker_media = meta.route_id == R_FRIGATE_CAMERAS
         || meta.route_id == R_OPS_FRIGATE_CAMERAS
@@ -7090,6 +7154,37 @@ priv fn handle_protected_special_http_routes(
             return .Reply(apply_cluster_headers(json_response(st, resp_body, cors).with_header("Cache-Control", "no-store"), ctx))
         }
 
+        if meta.route_id == R_DESTINATIONS_MIKROTIK_PROBE {
+            if !principal.has_scope(.ConfigWrite) {
+                return .Reply(
+                    json_response(403u16, "{\"error\":\"forbidden\",\"message\":\"Missing config:write scope\"}", cors)
+                        .with_header("Cache-Control", "no-store")
+                )
+            }
+            let body = req_body_str(req)
+            let (status, body_json) = runtime.with { mut rt =>
+                let relay_url = rt.config.apns_relay_url.clone()
+                let relay_token = rt.config.apns_relay_auth_token.clone()
+                probe_mikrotik_routeros_body(mut rt.store, body, relay_url, relay_token)
+            }
+            return .Reply(json_response(status, body_json, cors).with_header("Cache-Control", "no-store"))
+        }
+
+        if meta.route_id == R_DESTINATIONS_MIKROTIK_PROVISION {
+            if !principal.has_scope(.ConfigWrite) {
+                return .Reply(
+                    json_response(403u16, "{\"error\":\"forbidden\",\"message\":\"Missing config:write scope\"}", cors)
+                        .with_header("Cache-Control", "no-store")
+                )
+            }
+            let body = req_body_str(req)
+            let relay = runtime.with { mut rt =>
+                (rt.config.apns_relay_url.clone(), rt.config.apns_relay_auth_token.clone())
+            }
+            let (status, body_json) = provision_mikrotik_routeros_body(body, relay.0, relay.1)
+            return .Reply(json_response(status, body_json, cors).with_header("Cache-Control", "no-store"))
+        }
+
         if meta.route_id == R_FRIGATE_MQTT_DISCOVER {
             if !principal.has_scope(.ConfigWrite) {
                 return .Reply(
@@ -7907,6 +8002,8 @@ priv fn handle_triage_http_request(
             || meta.route_id == R_FRIGATE_EVENT_SNAPSHOT
             || meta.route_id == R_FRIGATE_CAM_SNAPSHOT
             || meta.route_id == R_FRIGATE_CAM_STREAM
+            || meta.route_id == R_DESTINATIONS_MIKROTIK_PROBE
+            || meta.route_id == R_DESTINATIONS_MIKROTIK_PROVISION
         {
             return handle_protected_special_http_routes(runtime, meta, mut req, principal, cors, now_ms, mut pending_commit)
         }
@@ -8451,7 +8548,10 @@ pub layer TriageTicker(
     mon_cfg_box: view std.sync.Mutex<MonitorPollerSnapshot>,
     ai_job_tx: view std.sync.Channel<AutoBriefJob>,
     ai_done_rx: view std.sync.Channel<AutoBriefCompleted>,
-): http.Ticker needs { http.SseHub, http.Client, RaftOutboundQueue, BgIoQueue, ProposalGate, FrigateMediaState, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    sms_poll_rx: view std.sync.Channel<SmsInboxPollBatch>,
+    sms_del_tx: view std.sync.Channel<SmsInboxDeleteCmd>,
+    sms_cfg_box: view std.sync.Mutex<SmsPollerSnapshot>,
+): http.Ticker needs { http.SseHub, http.Client, RaftOutboundQueue, BgIoQueue, ProposalGate, FrigateMediaState, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     fn on_tick(_mono_ms: u64) -> http.TickAction {
         let now_ms = current_wall_ms()
         let mono_ms = current_raft_mono_ms()
@@ -8469,6 +8569,8 @@ pub layer TriageTicker(
         if can_drain_mon {
             let _ = std.sync.Channel.drain(mon_rx, mut inbound_mon)
         }
+        let inbound_sms: Vec<SmsInboxPollBatch> = []
+        let _ = std.sync.Channel.drain(sms_poll_rx, mut inbound_sms)
         // Serialize ticker Raft proposals against HTTP/MCP workers without blocking the reactor.
         let ticker_gate = ProposalGate.try_acquire()
         let completed_briefs: Vec<AutoBriefCompleted> = []
@@ -8483,6 +8585,7 @@ pub layer TriageTicker(
             mqtt_update,
             media_update,
             mon_update,
+            sms_out,
             batches,
             cancels,
             follower_reconcile,
@@ -8494,7 +8597,7 @@ pub layer TriageTicker(
             rt.raft_tick(mono_ms)
 
             // #3: Automatically activate MQTT persistent session on leader promotion and
-            // scheduled monitor polling ONLY while the strict leader lease holds (`can_run_escalations()`).
+            // scheduled monitor / SMS inbox polling ONLY while the strict leader lease holds (`can_run_escalations()`).
             if rt.config.cluster.enabled {
                 let should_mqtt = rt.can_accept_mutations()
                 if should_mqtt != rt.mqtt_leader_active {
@@ -8511,6 +8614,11 @@ pub layer TriageTicker(
                 if should_monitors != rt.monitors_leader_active {
                     rt.monitors_leader_active = should_monitors
                     rt.mark_monitors_dirty()
+                }
+                let should_sms = rt.can_run_escalations()
+                if should_sms != rt.sms_poller_leader_active {
+                    rt.sms_poller_leader_active = should_sms
+                    rt.sms_poller_config_dirty = true
                 }
             }
             let auto_brief_ready_job: Option<AutoBriefJob> = .None
@@ -8612,6 +8720,21 @@ pub layer TriageTicker(
                     rt.monitors_config_dirty = false
                 } else {
                     rt.monitors_config_dirty = true
+                }
+                rebuilt
+            } else {
+                .None
+            }
+            let sms_update: Option<SmsPollerSnapshot> = if rt.sms_poller_config_dirty {
+                let rebuilt: Option<SmsPollerSnapshot> = try {
+                    .Some(rt.try_build_sms_poller_snapshot()?)
+                } catch {
+                    triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => .None,
+                }
+                if rebuilt.is_some() {
+                    rt.sms_poller_config_dirty = false
+                } else {
+                    rt.sms_poller_config_dirty = true
                 }
                 rebuilt
             } else {
@@ -8767,6 +8890,19 @@ pub layer TriageTicker(
                     rt.ticker_prefer_monitors = true
                 }
             }
+            let sms_deletes: Vec<SmsInboxDeleteCmd> = if !rt.config.cluster.enabled || rt.can_run_escalations() {
+                let out_deletes: Vec<SmsInboxDeleteCmd> = std.mem.take(mut rt.pending_sms_deletes)
+                for batch in inbound_sms {
+                    let batch_deletes = rt.apply_sms_inbox_batch(batch)
+                    for d in batch_deletes {
+                        out_deletes.push(d.clone())
+                    }
+                }
+                out_deletes
+            } else {
+                rt.pending_sms_deletes.clear()
+                []
+            }
             let acks_out: Vec<MqttAck> = if rt.mqtt_connected {
                 std.mem.take(mut rt.pending_mqtt_acks)
             } else {
@@ -8893,11 +9029,12 @@ pub layer TriageTicker(
             for ev in tail_events {
                 base_events.push(ev.clone())
             }
-            (base_events, should_keepalive, hb, acks_out, mqtt_update, media_update, mon_update, planned_batches, planned_cancels, f_reconcile, outbound_rpcs, auto_brief_job)
+            (base_events, should_keepalive, hb, acks_out, mqtt_update, media_update, mon_update, (sms_update, sms_deletes), planned_batches, planned_cancels, f_reconcile, outbound_rpcs, auto_brief_job)
         })
         if ticker_gate {
             ProposalGate.release()
         }
+        let (sms_update, sms_deletes) = sms_out
         if media_update is .Some((f_en, f_cfg)) {
             FrigateMediaState.update(f_en, f_cfg)
         }
@@ -8922,6 +9059,38 @@ pub layer TriageTicker(
         }
         if !outbound.is_empty() {
             RaftOutboundQueue.enqueue(outbound)
+        }
+        if sms_update is .Some(desired_sms) {
+            let _ = sms_cfg_box.with { mut c =>
+                c.jobs = desired_sms.jobs.clone()
+                c.config_ver = desired_sms.config_ver
+                true
+            }
+        }
+        let sms_overflow: Vec<SmsInboxDeleteCmd> = []
+        for del_cmd in sms_deletes {
+            match std.sync.Channel.try_send(sms_del_tx, move del_cmd.clone()) {
+                .Ok(_) => {},
+                .Err(.Full { item }) => sms_overflow.push(item),
+                .Err(.Closed { item: _ }) => {},
+            }
+        }
+        if !sms_overflow.is_empty() {
+            let _ = std.sync.Shared.with_mutex(runtime, |mut rt| {
+                for item in sms_overflow {
+                    rt.pending_sms_deletes.push(item.clone())
+                }
+                if rt.pending_sms_deletes.len() > 512u64 {
+                    let start = rt.pending_sms_deletes.len() - 512u64
+                    let end = rt.pending_sms_deletes.len()
+                    let trimmed = rt.pending_sms_deletes.slice(start, end)
+                    rt.pending_sms_deletes.clear()
+                    for item in trimmed {
+                        rt.pending_sms_deletes.push(item.clone())
+                    }
+                }
+                true
+            })
         }
         if !acks_to_send.is_empty() {
             let unsent: Vec<MqttAck> = []

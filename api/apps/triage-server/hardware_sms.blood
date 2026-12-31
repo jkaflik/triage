@@ -22,6 +22,9 @@ pub struct InboundSmsInput {
     pub message_id: str,
     pub sender_phone: str,
     pub body: str,
+    pub pdu: str = "",
+    pub destination_id: Option<str> = .None,
+    pub received_at_ms: Option<i64> = .None,
 }
 
 @derive(Copy, Eq, Show, std.Json)
@@ -44,6 +47,10 @@ pub struct SmsDestinationConfigStored {
     pub from_number: str = "",
     pub device_path: str = "",
     pub baud_rate: u32 = 115200u32,
+    pub modem_port: str = "",
+    pub request_delivery_report: bool = false,
+    pub poll_inbox: bool = false,
+    pub poll_interval_sec: u32 = 15u32,
 }
 
 @derive(Eq, Show, std.Json)
@@ -58,6 +65,10 @@ pub struct SmsDestinationConfigView {
     pub from_number: str = "",
     pub device_path: str = "",
     pub baud_rate: u32 = 115200u32,
+    pub modem_port: str = "",
+    pub request_delivery_report: bool = false,
+    pub poll_inbox: bool = false,
+    pub poll_interval_sec: u32 = 15u32,
 }
 
 @derive(Eq, Show, std.Json)
@@ -73,6 +84,10 @@ pub struct SmsDestinationConfigInput {
     pub from_number: str = "",
     pub device_path: str = "",
     pub baud_rate: u32 = 115200u32,
+    pub modem_port: str = "",
+    pub request_delivery_report: bool = false,
+    pub poll_inbox: bool = false,
+    pub poll_interval_sec: u32 = 15u32,
 }
 
 @derive(Eq, Show, std.Json)
@@ -136,6 +151,10 @@ pub fn sms_destination_config_to_view(cfg: SmsDestinationConfigStored) -> SmsDes
         from_number: cfg.from_number.clone(),
         device_path: cfg.device_path.clone(),
         baud_rate: cfg.baud_rate,
+        modem_port: cfg.modem_port.clone(),
+        request_delivery_report: cfg.request_delivery_report,
+        poll_inbox: cfg.poll_inbox,
+        poll_interval_sec: cfg.poll_interval_sec,
     }
 }
 
@@ -337,15 +356,19 @@ pub fn prepare_destination_config(
         || mode == "http_json"
         || mode == "twilio"
         || mode == "at_serial"
+        || mode == "mikrotik_routeros"
     if !mode_ok {
-        return (.None, "sms.mode must be one of mock, hilink, android_sms_gateway, http_json, twilio, at_serial")
+        return (.None, "sms.mode must be one of mock, hilink, android_sms_gateway, http_json, twilio, at_serial, mikrotik_routeros")
     }
     let gateway_url: str = if input.gateway_url.trim().is_empty() { "" } else { input.gateway_url.clone() }
     if !gateway_url.is_empty() && !is_valid_http_url(gateway_url, true) {
         return (.None, "sms.gateway_url must be a valid http:// or https:// URL without credentials or control characters")
     }
-    if (mode == "hilink" || mode == "android_sms_gateway" || mode == "http_json") && gateway_url.is_empty() {
+    if (mode == "hilink" || mode == "android_sms_gateway" || mode == "http_json" || mode == "mikrotik_routeros") && gateway_url.is_empty() {
         return (.None, "sms.gateway_url is required for mode ${mode}")
+    }
+    if mode == "mikrotik_routeros" && (gateway_url.trim().contains("?") || gateway_url.trim().contains("#")) {
+        return (.None, "sms.gateway_url for mikrotik_routeros must not contain query string or fragment")
     }
     let test_redirect: str = if input.test_redirect_phone.trim().is_empty() { "" } else { input.test_redirect_phone.clone() }
     if !test_redirect.is_empty() && !is_valid_e164_destination(test_redirect) {
@@ -373,6 +396,38 @@ pub fn prepare_destination_config(
             return (.None, "sms.from_number is required for mode twilio")
         }
     }
+    if mode == "mikrotik_routeros" && auth_username.is_empty() {
+        return (.None, "sms.auth_username is required for mode mikrotik_routeros")
+    }
+    let modem_port: str = if mode == "mikrotik_routeros" {
+        let raw_port = input.modem_port.trim()
+        let port = if raw_port.is_empty() { "lte1" } else { raw_port.clone() }
+        if !is_valid_mikrotik_port(port.clone()) {
+            return (.None, "sms.modem_port must be 1-64 characters of [A-Za-z0-9._-]")
+        }
+        port
+    } else {
+        ""
+    }
+    let request_delivery_report = if mode == "mikrotik_routeros" {
+        input.request_delivery_report
+    } else {
+        false
+    }
+    let poll_inbox = if mode == "mikrotik_routeros" {
+        input.poll_inbox
+    } else {
+        false
+    }
+    let poll_interval_sec: u32 = if mode == "mikrotik_routeros" {
+        let normalized: u32 = if input.poll_interval_sec == 0u32 { 15u32 } else { input.poll_interval_sec }
+        if poll_inbox && (normalized < 5u32 || normalized > 300u32) {
+            return (.None, "sms.poll_interval_sec must be between 5 and 300 seconds")
+        }
+        normalized
+    } else {
+        15u32
+    }
     let secret: str = if input.clear_auth_secret {
         ""
     } else if input.auth_secret.trim().is_empty() {
@@ -391,6 +446,10 @@ pub fn prepare_destination_config(
         from_number: from_number.clone(),
         device_path: input.device_path.trim().clone(),
         baud_rate: input.baud_rate,
+        modem_port,
+        request_delivery_report,
+        poll_inbox,
+        poll_interval_sec,
     }), "" )
 }
 
@@ -585,6 +644,54 @@ priv fn dispatch_sms(
             error: if ok { "" } else { err },
         }
     }
+    if mode == "mikrotik_routeros" {
+        if !is_valid_e164_destination(plan.destination_phone.clone()) {
+            return SmsSendOutcome { plan, status: .Failed, error: "invalid E.164 destination phone" }
+        }
+        let normalized_msg = normalize_routeros_gsm7(plan.message.clone())
+        if normalized_msg.trim().is_empty() {
+            return SmsSendOutcome { plan, status: .Failed, error: "normalized GSM-7 SMS message is empty" }
+        }
+        plan.message = normalized_msg.clone()
+        let gw = config.gateway_url.trim()
+        if gw.is_empty() {
+            return SmsSendOutcome { plan, status: .Failed, error: "sms.gateway_url not configured" }
+        }
+        let username = config.auth_username.trim()
+        if username.is_empty() {
+            return SmsSendOutcome { plan, status: .Failed, error: "sms.auth_username is required for mode mikrotik_routeros" }
+        }
+        if config.auth_secret.trim().is_empty() {
+            return SmsSendOutcome { plan, status: .Failed, error: "sms.auth_secret is required for mode mikrotik_routeros" }
+        }
+        let port = if config.modem_port.trim().is_empty() { "lte1" } else { config.modem_port.trim() }
+        let url = mikrotik_send_url(gw)
+        let body = build_mikrotik_routeros_send_payload(
+            port,
+            plan.destination_phone.clone(),
+            normalized_msg.clone(),
+            config.request_delivery_report,
+        )
+        let auth_value = sms_basic_auth_value(username, config.auth_secret)
+        let (ok, err) = send_sms_http_call(
+            SmsHttpCall {
+                url,
+                content_type: "application/json",
+                auth_header: "Authorization",
+                auth_value,
+                body,
+                is_hilink: false,
+                timeout_ms: 30_000u64,
+            },
+            apns_relay_url,
+            apns_relay_auth_token,
+        )
+        return SmsSendOutcome {
+            plan,
+            status: if ok { .Sent } else { .Failed },
+            error: if ok { "" } else { err },
+        }
+    }
     SmsSendOutcome {
         plan,
         status: .Failed,
@@ -740,12 +847,121 @@ pub fn parse_inbound_sms_command(body: str) -> Option<ParsedSmsCommand> {
     })
 }
 
-/// Processes an inbound 2-way SMS message from a known responder contact against the active incident.
+priv fn gsm_delivery_outcome_label(outcome: GsmDeliveryOutcome) -> str {
+    match outcome {
+        .Delivered => "delivered",
+        .Pending => "pending",
+        .Failed => "failed",
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum DlrHandleOutcome {
+    Processed,
+    Duplicate,
+    Unmatched,
+    InvalidPdu,
+    StoreError,
+}
+
+/// Decodes a GSM 03.40 SMS-STATUS-REPORT PDU and atomically applies it against the newest
+/// outstanding `Sent` Hardware SMS attempt. Deduplicates replays by deterministic PDU fields,
+/// emits metrics/SSE only once, and never exposes raw phone numbers in timeline events.
+pub fn handle_sms_delivery_report(
+    mut rt: Runtime,
+    destination_id: Option<str>,
+    fallback_phone: str,
+    pdu_hex: str,
+    now_ms: i64,
+) -> (OperationResult, DlrHandleOutcome) needs { std.sys.Fs } {
+    let .Some(report) = parse_gsm_status_report_pdu(pdu_hex) else {
+        return (err_result(400u16, "invalid_delivery_report", "PDU is not a valid GSM SMS-STATUS-REPORT"), .InvalidPdu)
+    }
+    let recipient = report.recipient_phone.trim()
+    let fallback = fallback_phone.trim()
+    let phone: str = if recipient.starts_with("+") {
+        recipient.clone()
+    } else if fallback.starts_with("+") {
+        fallback.clone()
+    } else {
+        report.recipient_phone.clone()
+    }
+    let outcome_str = gsm_delivery_outcome_label(report.outcome)
+    let dest_scope: str = match destination_id.clone() {
+        .Some(d) if !d.trim().is_empty() => d.trim().clone(),
+        _ => "*",
+    }
+    let dedup_key = "gsm0340:${dest_scope}:${report.message_ref}:${phone}:${report.scts_hex}:${report.dt_hex}:${report.status_code}"
+    let masked = mask_sms_destination(phone.clone())
+    let code_hex = format_hex_byte(report.status_code)
+    let err_msg: str = if report.outcome == .Failed {
+        "SMS delivery failed (GSM TP-ST 0x${code_hex})"
+    } else {
+        ""
+    }
+    let min_ts = now_ms - 172_800_000
+    let ev_id = rt.next_id("ev", now_ms)
+    let result: triage.store.SmsDlrApplyResult = try {
+        rt.store.apply_sms_delivery_report_tx(
+            dedup_key,
+            phone.clone(),
+            destination_id.clone(),
+            min_ts,
+            outcome_str.clone(),
+            report.status_code.to_i64(),
+            err_msg,
+            report.message_ref.to_i64(),
+            masked,
+            ev_id,
+            "system:hardware_sms",
+            now_ms,
+        )?
+    } catch {
+        e => return (err_result(500u16, "store_error", "$e"), .StoreError),
+    }
+    match result {
+        .Duplicate => {
+            let body = "{\"matched\":true,\"duplicate\":true,\"outcome\":${std.json.encode(outcome_str)},\"status_code\":${report.status_code}}"
+            (OperationResult { status: 200u16, body_json: body }, .Duplicate)
+        },
+        .Unmatched => {
+            let body = "{\"matched\":false,\"outcome\":${std.json.encode(outcome_str)},\"status_code\":${report.status_code}}"
+            (OperationResult { status: 200u16, body_json: body }, .Unmatched)
+        },
+        .PendingRecorded { attempt_id } => {
+            let body = "{\"matched\":true,\"attempt_id\":${std.json.encode(attempt_id)},\"outcome\":\"pending\",\"status_code\":${report.status_code}}"
+            (OperationResult { status: 200u16, body_json: body }, .Processed)
+        },
+        .Applied { attempt, event } => {
+            if attempt.status == .Delivered {
+                rt.metrics.deliveries_delivered.inc()
+            } else if attempt.status == .Failed {
+                rt.metrics.deliveries_failed.inc()
+            }
+            rt.queue_sse("delivery.updated", std.json.encode(event), now_ms)
+            let outcome_label = if attempt.status == .Delivered { "delivered" } else { "failed" }
+            let body = "{\"matched\":true,\"attempt_id\":${std.json.encode(attempt.id.clone())},\"outcome\":\"${outcome_label}\",\"status_code\":${report.status_code},\"updated\":true}"
+            (OperationResult { status: 200u16, body_json: body }, .Processed)
+        },
+    }
+}
+
+/// Processes an inbound 2-way SMS message or RouterOS delivery report PDU.
 pub fn handle_inbound_sms(
     mut rt: Runtime,
     input: InboundSmsInput,
     now_ms: i64,
 ) -> OperationResult needs { std.sys.Fs, http.Client, std.sys.Clock, std.sys.Random } {
+    if input.body.trim().is_empty() && !input.pdu.trim().is_empty() {
+        let (res, _outcome) = handle_sms_delivery_report(
+            mut rt,
+            input.destination_id.clone(),
+            input.sender_phone.clone(),
+            input.pdu.clone(),
+            now_ms,
+        )
+        return res
+    }
     let .Some(cmd) = parse_inbound_sms_command(input.body) else {
         return err_result(400u16, "unrecognized_sms_command", "Unrecognized SMS command")
     }
@@ -765,24 +981,36 @@ pub fn handle_inbound_sms(
     let .Some(contact) = matched_contact else {
         return err_result(403u16, "unknown_sms_sender", "Sender phone is not a registered contact")
     }
+    if !contact.sms_enabled || contact.is_external {
+        return err_result(403u16, "sms_sender_not_authorized", "Sender contact is not authorized for 2-way SMS commands")
+    }
 
-    // Resolve target incident (explicit ID or latest open incident)
+    // Resolve target incident (explicit ID or recent SMS-paged active incident for this contact)
     let target_id: str = match cmd.incident_id {
         .Some(id) => id,
         .None => {
-            let active = try { rt.store.list_incidents(.Some("new"), true, 1u64)? } catch {
+            if input.received_at_ms is .Some(rx_ms) {
+                if now_ms - rx_ms > 3_600_000 {
+                    return err_result(400u16, "stale_sms_command", "SMS command without incident ID is too old")
+                }
+            }
+            let since_ms = now_ms - 7_200_000
+            let recent_real: Option<str> = try {
+                rt.store.find_recent_sms_incident_for_contact(contact.id.clone(), since_ms, true)?
+            } catch {
                 e => return err_result(500u16, "store_error", "$e"),
             }
-            if active.is_empty() {
-                let acked = try { rt.store.list_incidents(.Some("acked"), true, 1u64)? } catch {
+            let recent: Option<str> = match recent_real {
+                .Some(id) => .Some(id),
+                .None => try {
+                    rt.store.find_recent_sms_incident_for_contact(contact.id.clone(), since_ms, false)?
+                } catch {
                     e => return err_result(500u16, "store_error", "$e"),
-                }
-                if acked.is_empty() {
-                    return err_result(404u16, "no_active_incident", "No active incident found for SMS reply")
-                }
-                acked[0].id.clone()
-            } else {
-                active[0].id.clone()
+                },
+            }
+            match recent {
+                .Some(id) => id,
+                .None => return err_result(404u16, "no_active_incident", "No recent SMS-paged active incident found for responder"),
             }
         },
     }
@@ -800,4 +1028,639 @@ pub fn handle_inbound_sms(
     let params = "{\"incident_id\":${std.json.encode(target_id)},\"note\":${std.json.encode(cmd.note)}}"
     let idem = "sms_inbound_${input.message_id}"
     execute_operation(mut rt, principal, op_id, params, .Some(idem), now_ms)
+}
+
+/// Applies one polled RouterOS inbox batch, updating delivery attempts for DLR PDUs and
+/// running recognized 2-way responder commands. Returns inbox delete commands only for
+/// entries processed successfully or deduplicated delivery reports.
+pub fn Runtime.apply_sms_inbox_batch(
+    mut rt: Runtime,
+    batch: SmsInboxPollBatch,
+) -> Vec<SmsInboxDeleteCmd> needs { std.sys.Fs, http.Client, std.sys.Clock, std.sys.Random } {
+    let deletes: Vec<SmsInboxDeleteCmd> = []
+    let destination_id = batch.destination_id.clone()
+    let dest_rec = try { rt.store.get_destination(destination_id.clone())? } catch {
+        triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => return deletes,
+    }
+    let .Some(rec) = dest_rec else {
+        return deletes
+    }
+    if !rec.enabled || rec.kind != "hardware_sms" {
+        return deletes
+    }
+    let .Some(cfg) = decode_destination_config(rec) else {
+        return deletes
+    }
+    if cfg.mode != "mikrotik_routeros" || !cfg.poll_inbox {
+        return deletes
+    }
+    let config_ver = batch.config_ver
+    let polled_at_ms = batch.polled_at_ms
+    for i in 0..batch.entries.len() {
+        let entry = batch.entries[i].clone()
+        if entry.message.trim().is_empty() && !entry.pdu.trim().is_empty() {
+            let (_res, outcome) = handle_sms_delivery_report(
+                mut rt,
+                .Some(destination_id.clone()),
+                entry.phone.clone(),
+                entry.pdu.clone(),
+                polled_at_ms,
+            )
+            if outcome == .Processed || outcome == .Duplicate {
+                deletes.push(SmsInboxDeleteCmd {
+                    config_ver,
+                    destination_id: destination_id.clone(),
+                    entry_id: entry.id.clone(),
+                })
+            }
+        } else if !entry.message.trim().is_empty() {
+            let received_at_ms = parse_mikrotik_timestamp_ms(entry.timestamp.clone())
+            let res = handle_inbound_sms(
+                mut rt,
+                InboundSmsInput {
+                    message_id: "mikrotik:${destination_id}:${entry.id}:${entry.timestamp}",
+                    sender_phone: entry.phone.clone(),
+                    body: entry.message.clone(),
+                    pdu: entry.pdu.clone(),
+                    destination_id: .Some(destination_id.clone()),
+                    received_at_ms,
+                },
+                polled_at_ms,
+            )
+            if res.status >= 200u16 && res.status < 300u16 {
+                deletes.push(SmsInboxDeleteCmd {
+                    config_ver,
+                    destination_id: destination_id.clone(),
+                    entry_id: entry.id.clone(),
+                })
+            }
+        }
+    }
+    deletes
+}
+
+// ---------------------------------------------------------------------------
+// MikroTik RouterOS discovery (probe) & optional auto-provisioning
+// ---------------------------------------------------------------------------
+
+pub fn decode_mikrotik_probe_input(body: str) -> Option<MikrotikProbeInput> {
+    try {
+        .Some(std.json.decode<MikrotikProbeInput>(body)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+/// Validates and normalizes a RouterOS base URL, rejecting query strings and fragments.
+pub fn validate_mikrotik_gateway_base(raw: str) -> (Option<str>, str) {
+    let clean = raw.trim()
+    if clean.is_empty() {
+        return (.None, "RouterOS gateway URL is required")
+    }
+    if clean.contains("?") || clean.contains("#") {
+        return (.None, "RouterOS gateway URL must not contain query string or fragment")
+    }
+    if !is_valid_mikrotik_probe_url(clean.clone()) {
+        return (.None, "Invalid RouterOS gateway URL")
+    }
+    let base = mikrotik_base_url(clean)
+    if base.is_empty() {
+        return (.None, "Invalid RouterOS gateway URL")
+    }
+    (.Some(base), "")
+}
+
+/// Resolves RouterOS base URL, username and password for a probe, allowing reuse of a
+/// saved destination secret only for the exact same normalized endpoint and username.
+pub fn resolve_mikrotik_probe_target(
+    mut store: triage.store.Store,
+    input: MikrotikProbeInput,
+) -> (Option<(str, str, str)>, str) needs { std.sys.Fs } fails { triage.store.Error } {
+    let (base_opt, url_err) = validate_mikrotik_gateway_base(input.gateway_url)
+    let .Some(base) = base_opt else {
+        return (.None, url_err)
+    }
+    let username = input.auth_username.trim().clone()
+    let secret = input.auth_secret.clone()
+    if secret.trim().is_empty() {
+        if !input.use_saved_secret {
+            return (.None, "RouterOS password is required")
+        }
+        let did = match input.destination_id {
+            .Some(raw) => raw.trim().clone(),
+            .None => "",
+        }
+        if did.is_empty() {
+            return (.None, "Destination id is required to reuse a saved RouterOS secret")
+        }
+        let .Some(rec) = store.get_destination(did.clone())? else {
+            return (.None, "Saved destination not found")
+        }
+        let .Some(cfg) = decode_destination_config(rec) else {
+            return (.None, "Saved destination configuration is invalid")
+        }
+        if cfg.mode != "mikrotik_routeros" {
+            return (.None, "Saved destination is not a MikroTik RouterOS gateway")
+        }
+        if cfg.auth_secret.trim().is_empty() {
+            return (.None, "Saved destination has no password to reuse")
+        }
+        let saved_base = mikrotik_base_url(cfg.gateway_url.trim())
+        if saved_base != base {
+            return (.None, "Saved password cannot be sent to a different RouterOS endpoint")
+        }
+        let saved_user = cfg.auth_username.trim().clone()
+        let resolved_user = if username.is_empty() { saved_user.clone() } else { username.clone() }
+        if resolved_user != saved_user {
+            return (.None, "Saved password belongs to a different RouterOS username")
+        }
+        if resolved_user.is_empty() || resolved_user.len() > 128u64 || has_control_chars(resolved_user.clone()) {
+            return (.None, "RouterOS username is invalid")
+        }
+        return (.Some((base, resolved_user, cfg.auth_secret.clone())), "")
+    }
+    if username.is_empty() {
+        return (.None, "RouterOS username is required")
+    }
+    if username.len() > 128u64 || has_control_chars(username.clone()) {
+        return (.None, "RouterOS username is invalid")
+    }
+    (.Some((base, username, secret)), "")
+}
+
+/// Probes a RouterOS router for version, LTE interfaces, ports, and `/tool/sms` state.
+/// Never returns credentials; transport errors fail closed with `ok: false`.
+pub fn probe_mikrotik_routeros_target(
+    base_url: str,
+    username: str,
+    secret: str,
+    draft_modem_port: str,
+    apns_relay_url: str,
+    apns_relay_auth_token: str,
+) -> MikrotikProbeResult needs { http.Client } {
+    let auth_value = sms_basic_auth_value(username, secret)
+    let (res_ok, res_body, res_err) = fetch_sms_http_get(
+        "${base_url}/rest/system/resource",
+        "Authorization",
+        auth_value.clone(),
+        apns_relay_url.clone(),
+        apns_relay_auth_token.clone(),
+    )
+    if !res_ok {
+        return MikrotikProbeResult {
+            ok: false,
+            error: res_err,
+            ..MikrotikProbeResult {}
+        }
+    }
+    let routeros_version = match parse_mikrotik_resource_version(res_body) {
+        .Some(v) => v,
+        .None => return MikrotikProbeResult {
+            ok: false,
+            error: "Unexpected RouterOS resource response",
+            ..MikrotikProbeResult {}
+        },
+    }
+    let (lte_ok, lte_body, _lte_err) = fetch_sms_http_get(
+        "${base_url}/rest/interface/lte",
+        "Authorization",
+        auth_value.clone(),
+        apns_relay_url.clone(),
+        apns_relay_auth_token.clone(),
+    )
+    let lte_ports: Vec<str> = if lte_ok {
+        parse_mikrotik_named_records_json(lte_body)
+    } else {
+        []
+    }
+    let (ports_ok, ports_body, _ports_err) = fetch_sms_http_get(
+        "${base_url}/rest/port",
+        "Authorization",
+        auth_value.clone(),
+        apns_relay_url.clone(),
+        apns_relay_auth_token.clone(),
+    )
+    let port_names: Vec<str> = if ports_ok {
+        parse_mikrotik_named_records_json(ports_body)
+    } else {
+        []
+    }
+    let (sms_ok, sms_body, _sms_err) = fetch_sms_http_get(
+        "${base_url}/rest/tool/sms",
+        "Authorization",
+        auth_value,
+        apns_relay_url,
+        apns_relay_auth_token,
+    )
+    let sms_state_opt: Option<MikrotikToolSmsState> = if sms_ok {
+        parse_mikrotik_tool_sms_json(sms_body)
+    } else {
+        .None
+    }
+    let state = match sms_state_opt.clone() {
+        .Some(s) => s,
+        .None => MikrotikToolSmsState {},
+    }
+    let suggested = select_mikrotik_suggested_port(lte_ports.clone(), port_names.clone())
+    if suggested.is_empty() && !state.port.is_empty() {
+        suggested = state.port.clone()
+    }
+    let warnings: Vec<str> = []
+    if lte_ports.is_empty() {
+        warnings.push("no_lte_interface")
+    }
+    if sms_state_opt is .None {
+        warnings.push("tool_sms_unavailable")
+    } else {
+        if !state.receive_enabled {
+            warnings.push("sms_receive_disabled")
+        }
+        if !state.polling_enabled {
+            warnings.push("sms_polling_disabled")
+        }
+        if state.auto_erase {
+            warnings.push("sms_auto_erase_enabled")
+        }
+    }
+    let draft_port = draft_modem_port.trim().clone()
+    if !draft_port.is_empty() {
+        let known_ports = !lte_ports.is_empty() || !port_names.is_empty()
+        if known_ports
+            && !mikrotik_names_contain(lte_ports.clone(), draft_port.clone())
+            && !mikrotik_names_contain(port_names.clone(), draft_port.clone())
+        {
+            warnings.push("port_not_found")
+        }
+        if !state.port.is_empty() && state.port != draft_port {
+            warnings.push("sms_port_mismatch")
+        }
+    }
+    MikrotikProbeResult {
+        ok: true,
+        routeros_version,
+        lte_ports,
+        port_names,
+        suggested_port: suggested,
+        sms_port: state.port,
+        sms_receive_enabled: state.receive_enabled,
+        sms_polling_enabled: state.polling_enabled,
+        sms_auto_erase: state.auto_erase,
+        sms_status: state.status,
+        sms_allowed_number: state.allowed_number,
+        warnings,
+        error: "",
+    }
+}
+
+/// High-level probe entry point used by synchronous test/fallback HTTP routing.
+pub fn probe_mikrotik_routeros_body(
+    mut store: triage.store.Store,
+    body: str,
+    apns_relay_url: str,
+    apns_relay_auth_token: str,
+) -> (u16, str) needs { std.sys.Fs, http.Client } {
+    let input = match decode_mikrotik_probe_input(body) {
+        .Some(i) => i,
+        .None => return (400u16, "{\"error\":\"invalid_input\",\"message\":\"Invalid JSON for MikroTik RouterOS probe\"}"),
+    }
+    let (target_opt, err_msg): (Option<(str, str, str)>, str) = try {
+        resolve_mikrotik_probe_target(mut store, input.clone())?
+    } catch {
+        triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => (.None, "Failed to read destination configuration"),
+    }
+    let .Some((base, username, secret)) = target_opt else {
+        let body_json = "{\"error\":\"invalid_input\",\"message\":${std.json.encode(err_msg)}}"
+        return (400u16, body_json)
+    }
+    let result = probe_mikrotik_routeros_target(
+        base,
+        username,
+        secret,
+        input.modem_port.trim().clone(),
+        apns_relay_url,
+        apns_relay_auth_token,
+    )
+    (200u16, std.json.encode(result))
+}
+
+/// Validates and issues the optional RouterOS auto-provisioning sequence:
+/// creates a minimal-policy group and user, configures `/tool/sms`, and verifies
+/// the new credentials. Admin credentials are used transiently and never stored.
+pub fn provision_mikrotik_routeros_body(
+    body: str,
+    apns_relay_url: str,
+    apns_relay_auth_token: str,
+) -> (u16, str) needs { http.Client, std.sys.Random } {
+    let input = try { std.json.decode<MikrotikProvisionInput>(body)? } catch {
+        std.json.Bad { .. } => return (400u16, "{\"error\":\"invalid_input\",\"message\":\"Invalid JSON for MikroTik RouterOS provisioning\"}"),
+    }
+    let (base_opt, url_err) = validate_mikrotik_gateway_base(input.gateway_url)
+    let .Some(base) = base_opt else {
+        return (400u16, "{\"error\":\"invalid_input\",\"message\":${std.json.encode(url_err)}}")
+    }
+    let admin_username = input.admin_username.trim().clone()
+    if admin_username.is_empty() || admin_username.len() > 128u64 || has_control_chars(admin_username.clone()) {
+        return (400u16, "{\"error\":\"invalid_input\",\"message\":\"RouterOS admin username is invalid\"}")
+    }
+    if input.admin_password.is_empty() {
+        return (400u16, "{\"error\":\"invalid_input\",\"message\":\"RouterOS admin password is required\"}")
+    }
+    if has_control_chars(input.admin_password.clone()) {
+        return (400u16, "{\"error\":\"invalid_input\",\"message\":\"RouterOS admin password contains invalid control characters\"}")
+    }
+    let username = input.username.trim().clone()
+    if !is_valid_mikrotik_account_name(username.clone()) {
+        return (400u16, "{\"error\":\"invalid_input\",\"message\":\"Target RouterOS username is invalid\"}")
+    }
+    if username == admin_username {
+        return (400u16, "{\"error\":\"invalid_input\",\"message\":\"Target RouterOS username must differ from the admin username\"}")
+    }
+    let group_name = input.group_name.trim().clone()
+    if !is_valid_mikrotik_group_name(group_name.clone()) {
+        return (400u16, "{\"error\":\"invalid_input\",\"message\":\"RouterOS group name is invalid or reserved\"}")
+    }
+    let allowed_address = input.allowed_address.trim().clone()
+    if !is_valid_mikrotik_allowed_address(allowed_address.clone()) {
+        return (400u16, "{\"error\":\"invalid_input\",\"message\":\"Allowed address must be an IP address, CIDR, or comma-separated list\"}")
+    }
+    let password_generated = input.password.trim().is_empty()
+    let target_password: str = if password_generated {
+        try { random_token_hex("", 16u64)? } catch {
+            std.os.Errno { .. } => return (500u16, "{\"error\":\"server_error\",\"message\":\"OS entropy unavailable\"}"),
+        }
+    } else {
+        // Destination secrets are trimmed on save, so provision the same trimmed value.
+        input.password.trim().clone()
+    }
+    if !password_generated && !is_valid_mikrotik_password(target_password.clone()) {
+        return (400u16, "{\"error\":\"invalid_input\",\"message\":\"Password must be 8-128 characters and contain no control characters\"}")
+    }
+    let configure_sms = input.configure_sms
+    let modem_port = input.modem_port.trim().clone()
+    if configure_sms && !is_valid_mikrotik_port(modem_port.clone()) {
+        return (400u16, "{\"error\":\"invalid_input\",\"message\":\"Modem port must be 1-64 characters of [A-Za-z0-9._-]\"}")
+    }
+
+    let admin_auth = sms_basic_auth_value(admin_username, input.admin_password.clone())
+    let (res_ok, res_body, res_err) = fetch_sms_http_get(
+        "${base}/rest/system/resource",
+        "Authorization",
+        admin_auth.clone(),
+        apns_relay_url.clone(),
+        apns_relay_auth_token.clone(),
+    )
+    if !res_ok {
+        return (200u16, std.json.encode(MikrotikProvisionResult {
+            ok: false,
+            username,
+            group_name,
+            password_generated,
+            error_code: "router_unreachable",
+            error: res_err,
+            ..MikrotikProvisionResult {}
+        }))
+    }
+    let routeros_version = match parse_mikrotik_resource_version(res_body) {
+        .Some(v) => v,
+        .None => return (200u16, std.json.encode(MikrotikProvisionResult {
+            ok: false,
+            username,
+            group_name,
+            password_generated,
+            error_code: "router_unreachable",
+            error: "Unexpected RouterOS resource response",
+            ..MikrotikProvisionResult {}
+        })),
+    }
+    let polling_supported = routeros_supports_sms_polling(routeros_version.clone())
+    let result = MikrotikProvisionResult {
+        ok: false,
+        username: username.clone(),
+        group_name: group_name.clone(),
+        password_generated,
+        routeros_version: routeros_version.clone(),
+        sms_polling_supported: polling_supported,
+        ..MikrotikProvisionResult {}
+    }
+
+    let (groups_ok, groups_body, groups_err) = fetch_sms_http_get(
+        "${base}/rest/user/group",
+        "Authorization",
+        admin_auth.clone(),
+        apns_relay_url.clone(),
+        apns_relay_auth_token.clone(),
+    )
+    if !groups_ok {
+        result.error_code = "group_lookup_failed"
+        result.error = groups_err
+        return (200u16, std.json.encode(result))
+    }
+    let .Some(groups) = parse_mikrotik_user_groups_json(groups_body) else {
+        result.error_code = "group_lookup_failed"
+        result.error = "Unexpected RouterOS groups response"
+        return (200u16, std.json.encode(result))
+    }
+    let existing_group: Option<MikrotikUserGroupInfo> = for i in 0..groups.len() {
+        if groups[i].name == group_name {
+            break .Some(groups[i].clone())
+        }
+    } else {
+        .None
+    }
+    match existing_group.clone() {
+        .Some(group_info) => {
+            if !input.overwrite {
+                result.error_code = "group_exists"
+                result.error = "RouterOS group already exists: ${group_name}. Enable overwrite to keep it and continue."
+                return (200u16, std.json.encode(result))
+            }
+            if !mikrotik_policy_matches_required(group_info.policy.clone(), MIKROTIK_SMS_USER_POLICIES) {
+                result.error_code = "group_policy_mismatch"
+                result.error = "RouterOS group ${group_name} exists with different policies; expected exactly ${MIKROTIK_SMS_USER_POLICIES}. Use another group name or fix its policies."
+                return (200u16, std.json.encode(result))
+            }
+        },
+        .None => {},
+    }
+
+    // Validate the user lookup and overwrite conflict before mutating anything on the router.
+    let (users_ok, users_body, users_err) = fetch_sms_http_get(
+        "${base}/rest/user",
+        "Authorization",
+        admin_auth.clone(),
+        apns_relay_url.clone(),
+        apns_relay_auth_token.clone(),
+    )
+    if !users_ok {
+        result.error_code = "user_lookup_failed"
+        result.error = users_err
+        return (200u16, std.json.encode(result))
+    }
+    let .Some(users) = parse_mikrotik_named_records_strict(users_body) else {
+        result.error_code = "user_lookup_failed"
+        result.error = "Unexpected RouterOS users response"
+        return (200u16, std.json.encode(result))
+    }
+    let user_exists = mikrotik_names_contain(users, username.clone())
+    if user_exists && !input.overwrite {
+        result.error_code = "user_exists"
+        result.error = "RouterOS user already exists: ${username}. Enable overwrite to update its password and group."
+        return (200u16, std.json.encode(result))
+    }
+
+    match existing_group {
+        .Some(_) => result.warnings.push("group_existing_unchanged"),
+        .None => {
+            let group_payload = build_mikrotik_user_group_add_payload(group_name.clone())
+            let (g_ok, g_err) = send_sms_http_call(
+                SmsHttpCall {
+                    url: "${base}/rest/user/group/add",
+                    content_type: "application/json",
+                    auth_header: "Authorization",
+                    auth_value: admin_auth.clone(),
+                    body: group_payload,
+                    is_hilink: false,
+                    timeout_ms: 30_000u64,
+                },
+                apns_relay_url.clone(),
+                apns_relay_auth_token.clone(),
+            )
+            if !g_ok {
+                result.error_code = "group_create_failed"
+                result.error = g_err
+                return (200u16, std.json.encode(result))
+            }
+            result.group_created = true
+        },
+    }
+
+    if user_exists {
+        let user_payload = build_mikrotik_user_set_payload(
+            username.clone(),
+            target_password.clone(),
+            group_name.clone(),
+            allowed_address.clone(),
+        )
+        let (u_ok, u_err) = send_sms_http_call(
+            SmsHttpCall {
+                url: "${base}/rest/user/set",
+                content_type: "application/json",
+                auth_header: "Authorization",
+                auth_value: admin_auth.clone(),
+                body: user_payload,
+                is_hilink: false,
+                timeout_ms: 30_000u64,
+            },
+            apns_relay_url.clone(),
+            apns_relay_auth_token.clone(),
+        )
+        if !u_ok {
+            result.error_code = "user_update_failed"
+            result.error = u_err
+            return (200u16, std.json.encode(result))
+        }
+        result.user_updated = true
+    } else {
+        let user_payload = build_mikrotik_user_add_payload(
+            username.clone(),
+            target_password.clone(),
+            group_name.clone(),
+            allowed_address.clone(),
+        )
+        let (u_ok, u_err) = send_sms_http_call(
+            SmsHttpCall {
+                url: "${base}/rest/user/add",
+                content_type: "application/json",
+                auth_header: "Authorization",
+                auth_value: admin_auth.clone(),
+                body: user_payload,
+                is_hilink: false,
+                timeout_ms: 30_000u64,
+            },
+            apns_relay_url.clone(),
+            apns_relay_auth_token.clone(),
+        )
+        if !u_ok {
+            result.error_code = "user_create_failed"
+            result.error = u_err
+            return (200u16, std.json.encode(result))
+        }
+        result.user_created = true
+    }
+    if password_generated {
+        // Returned exactly once so the administrator can copy it into the destination form.
+        result.password = target_password.clone()
+    }
+
+    if configure_sms {
+        if input.enable_polling && !polling_supported {
+            result.warnings.push("polling_unsupported_routeros")
+        }
+        // Newer RouterOS 7.x releases (e.g. 7.17+ / 7.25+) removed `/tool/sms` `auto-erase`
+        // (using `remove-sent-sms-after-send` for sent messages instead). Only send `auto-erase`
+        // when the router's current `/rest/tool/sms` object exposes that field.
+        let (cur_sms_ok, cur_sms_body, _) = fetch_sms_http_get(
+            "${base}/rest/tool/sms",
+            "Authorization",
+            admin_auth.clone(),
+            apns_relay_url.clone(),
+            apns_relay_auth_token.clone(),
+        )
+        let include_auto_erase = if cur_sms_ok {
+            match parse_mikrotik_tool_sms_json(cur_sms_body) {
+                .Some(st) => st.has_auto_erase,
+                .None => false,
+            }
+        } else {
+            false
+        }
+        let sms_payload = build_mikrotik_tool_sms_set_payload(
+            modem_port.clone(),
+            input.enable_receive,
+            input.enable_polling,
+            polling_supported,
+            input.auto_erase,
+            include_auto_erase,
+        )
+        let (s_ok, s_err) = send_sms_http_call(
+            SmsHttpCall {
+                url: "${base}/rest/tool/sms/set",
+                content_type: "application/json",
+                auth_header: "Authorization",
+                auth_value: admin_auth,
+                body: sms_payload,
+                is_hilink: false,
+                timeout_ms: 30_000u64,
+            },
+            apns_relay_url.clone(),
+            apns_relay_auth_token.clone(),
+        )
+        if !s_ok {
+            result.error_code = "sms_config_failed"
+            result.error = s_err
+            return (200u16, std.json.encode(result))
+        }
+        result.sms_configured = true
+    }
+
+    let new_auth = sms_basic_auth_value(username.clone(), target_password.clone())
+    let (verify_ok, verify_body, verify_err) = fetch_sms_http_get(
+        "${base}/rest/tool/sms",
+        "Authorization",
+        new_auth,
+        apns_relay_url,
+        apns_relay_auth_token,
+    )
+    if !verify_ok {
+        result.error_code = "verification_failed"
+        result.error = "User was created, but verification with the new credentials failed: ${verify_err}"
+        return (200u16, std.json.encode(result))
+    }
+    if parse_mikrotik_tool_sms_json(verify_body) is .None {
+        result.error_code = "verification_failed"
+        result.error = "User was created, but the verification response from /rest/tool/sms was not recognized"
+        return (200u16, std.json.encode(result))
+    }
+    result.ok = true
+    (200u16, std.json.encode(result))
 }

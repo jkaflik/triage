@@ -52,6 +52,7 @@ priv fn run_migrations(mut store: Store) needs { std.sys.Fs } fails { Error } {
             apply_v12(mut store.db)?
             apply_v13(mut store.db)?
             apply_v14(mut store.db)?
+            apply_v15(mut store.db)?
             return
         }
     }
@@ -96,6 +97,34 @@ priv fn run_migrations(mut store: Store) needs { std.sys.Fs } fails { Error } {
     }
     if current < 14 {
         apply_v14(mut store.db)?
+    }
+    if current < 15 {
+        apply_v15(mut store.db)?
+    }
+}
+
+priv fn apply_v15(mut db: bsqlite.Database) needs { std.sys.Fs } fails { Error } {
+    let has_delivered_col = table_has_column(mut db, "delivery_attempts", "delivered_at_ms")?
+    try {
+        db.transaction_immediate { mut tx =>
+            if !has_delivered_col {
+                let _ = tx.exec("ALTER TABLE delivery_attempts ADD COLUMN delivered_at_ms INTEGER")?
+            }
+            let _ = tx.exec("CREATE INDEX IF NOT EXISTS idx_delivery_attempts_sms_dlr ON delivery_attempts(channel, status, destination, created_at_ms)")?
+            let _ = tx.exec("CREATE TABLE IF NOT EXISTS processed_sms_dlrs (
+                dedup_key TEXT PRIMARY KEY,
+                attempt_id TEXT NOT NULL DEFAULT '',
+                outcome TEXT NOT NULL,
+                status_code INTEGER NOT NULL,
+                processed_at_ms INTEGER NOT NULL
+            )")?
+            let _ = tx.exec_params(
+                "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at_ms) VALUES (?, ?, ?)",
+                [val_i64(15), val_text("v15_delivery_status_delivered"), val_i64(0)],
+            )?
+        }?
+    } catch {
+        e => fail Error.Db(bsqlite.error_text(e)),
     }
 }
 

@@ -330,6 +330,21 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net,
             MonitorPollerSnapshot {}
         },
     }
+    let initial_sms_built: Option<SmsPollerSnapshot> = try {
+        Option.Some(rt.try_build_sms_poller_snapshot()?)
+    } catch {
+        triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => Option.None,
+    }
+    let initial_sms_snapshot = match initial_sms_built {
+        .Some(snap) => {
+            rt.sms_poller_config_dirty = false
+            snap
+        },
+        .None => {
+            rt.sms_poller_config_dirty = true
+            SmsPollerSnapshot {}
+        },
+    }
     let runtime_shared = std.sync.Shared.new_mutex(move rt)
     defer {
         std.sync.Shared.release_mutex_with(move runtime_shared, |move r| {
@@ -343,6 +358,10 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net,
     let mon_cfg_box = std.sync.Mutex.new(initial_mon_snapshot)
     defer {
         let _ = std.sync.Mutex.into_inner(move mon_cfg_box)
+    }
+    let sms_cfg_box = std.sync.Mutex.new(initial_sms_snapshot)
+    defer {
+        let _ = std.sync.Mutex.into_inner(move sms_cfg_box)
     }
 
     let mqtt_ch = std.sync.Channel.new<MqttWorkerMsg>(256u64)
@@ -371,6 +390,14 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net,
             let AiBridgeRequest { reply, cmd: _ } = item
             std.sync.Sink.release<AiBridgeResponse>(move reply)
         })
+    }
+    let sms_poll_ch = std.sync.Channel.new<SmsInboxPollBatch>(128u64)
+    defer {
+        std.sync.Channel.release(move sms_poll_ch)
+    }
+    let sms_del_ch = std.sync.Channel.new<SmsInboxDeleteCmd>(256u64)
+    defer {
+        std.sync.Channel.release(move sms_del_ch)
     }
     let _ = try { std.sys.Stdio.write_out(banner())?; true } catch { std.sys.IoError { .. } => false }
     log_err("triage-server listening on 0.0.0.0:${port}")
@@ -417,7 +444,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net,
             http.PipeLane.Live(pipe_cfg),
             TriageClusterWorker(std.sync.Shared.share(runtime_shared), discover_cors, discover_allowed_hosts, discover_frigate_allowed_hosts, discover_prometheus_allowed_hosts),
             TriageClusterExchange(runtime_shared),
-            TriageTicker(runtime_shared, mqtt_ch, mqtt_ack_ch, mqtt_cfg_box, mon_ch, mon_cfg_box, ai_job_ch, ai_done_ch),
+            TriageTicker(runtime_shared, mqtt_ch, mqtt_ack_ch, mqtt_cfg_box, mon_ch, mon_cfg_box, ai_job_ch, ai_done_ch, sms_poll_ch, sms_del_ch, sms_cfg_box),
         } {
             let discover_pool = try {
                 http.WorkerPool.new(http.WorkerConfig {
@@ -490,6 +517,13 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net,
                             })
                         }
                     }
+                    let sms_task = fork {
+                        scope {
+                            let sms_tok = std.tasks.scope_token()
+                            let sms_sink = std.sync.Channel.sink(sms_poll_ch)
+                            run_sms_poller_loop(sms_cfg_box, move sms_sink, sms_del_ch, sms_tok)
+                        }
+                    }
                     let raft_w1 = fork { run_raft_outbound_worker(runtime_shared) }
                     let raft_w2 = fork { run_raft_outbound_worker(runtime_shared) }
                     let raft_w3 = fork { run_raft_outbound_worker(runtime_shared) }
@@ -521,6 +555,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net,
                     BgIoQueue.close()
                     AiSseRelayLane.close()
                     std.tasks.Task.cancel(move topology_task)
+                    std.tasks.Task.cancel(move sms_task)
                     std.tasks.Task.cancel(move mon_task)
                     std.tasks.Task.cancel(move mqtt_task)
                     std.tasks.Task.cancel(move ai_brief_task)
@@ -546,7 +581,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net,
 }
 
 test "banner formats core and schema versions" {
-    assert banner() == "triage-server v0.1.0 (schema v14)\n"
+    assert banner() == "triage-server v0.1.0 (schema v15)\n"
 }
 
 priv layer TestClusterMqttEnv(node_id: str): std.sys.Env {

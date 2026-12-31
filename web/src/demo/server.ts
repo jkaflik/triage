@@ -4,7 +4,12 @@
  * everything in memory and sends nothing anywhere.
  */
 import { isSafeAvatarUrl } from "@/lib/avatar";
-import { pathsReferencingDestination } from "@/lib/destinations";
+import {
+  MIKROTIK_SMS_POLICIES,
+  isValidMikrotikPassword,
+  normalizeMikrotikGatewayBase,
+  pathsReferencingDestination,
+} from "@/lib/destinations";
 import { evaluateRouting, isClosed, minuteOfDayUtc, planCancels, renderTemplate, resolveStepTargets, sanitizePlainText, scaledDelayMs, severityRank, snake } from "@/lib/domain";
 import { ApiError, type ApiRequest, type StreamHandlers, type Transport } from "@/lib/http";
 import { tStatic } from "@/lib/i18n";
@@ -36,6 +41,8 @@ import type {
   IncidentEvent,
   IntelligenceStatus,
   MessageTemplate,
+  MikrotikProbeResult,
+  MikrotikProvisionResult,
   MonitorPreviewInput,
   MonitorPreviewResult,
   MonitorPreviewSampleSignal,
@@ -627,6 +634,8 @@ export class DemoServer {
   private devices = new Map(fixtures.devices(Date.now()).map((d) => [d.id, d]));
   private profiles = new Map(fixtures.profiles(Date.now()).map((p) => [p.owner_key, p]));
   private destinations = new Map(fixtures.destinations(Date.now()).map((d) => [d.id, d]));
+  private mikrotikGroups = new Map<string, string>();
+  private mikrotikUsers = new Map<string, { groupName: string }>();
   private sources: SourceConfig[];
   private listeners = new Set<StreamHandlers>();
   private intelligenceConfig = {
@@ -1419,13 +1428,27 @@ export class DemoServer {
   }
 
   private resolveSmsView(input: Partial<SmsDestinationConfigInput>, existing?: Destination): SmsDestinationConfigView | null {
-    const modes: SmsGatewayMode[] = ["mock", "hilink", "android_sms_gateway", "http_json", "twilio", "at_serial"];
+    const modes: SmsGatewayMode[] = [
+      "mock",
+      "hilink",
+      "android_sms_gateway",
+      "http_json",
+      "twilio",
+      "at_serial",
+      "mikrotik_routeros",
+    ];
     const mode = (input.mode ?? existing?.sms.mode ?? "mock") as SmsGatewayMode;
     if (!modes.includes(mode)) return null;
     const previous = existing?.sms;
+    const mikrotik = mode === "mikrotik_routeros";
     let hasAuthSecret = previous?.has_auth_secret ?? false;
     if (input.clear_auth_secret === true) hasAuthSecret = false;
     else if (typeof input.auth_secret === "string" && input.auth_secret.length > 0) hasAuthSecret = true;
+    const modemPort = typeof input.modem_port === "string" ? input.modem_port.trim() : (previous?.modem_port ?? "");
+    const pollIntervalSec =
+      typeof input.poll_interval_sec === "number" && Number.isFinite(input.poll_interval_sec)
+        ? input.poll_interval_sec
+        : (previous?.poll_interval_sec ?? 15);
     return {
       mode,
       gateway_url: typeof input.gateway_url === "string" ? input.gateway_url : (previous?.gateway_url ?? ""),
@@ -1437,6 +1460,20 @@ export class DemoServer {
       from_number: typeof input.from_number === "string" ? input.from_number : (previous?.from_number ?? ""),
       device_path: typeof input.device_path === "string" ? input.device_path : (previous?.device_path ?? "/dev/ttyUSB2"),
       baud_rate: typeof input.baud_rate === "number" && Number.isFinite(input.baud_rate) ? input.baud_rate : (previous?.baud_rate ?? 115200),
+      modem_port: mikrotik ? modemPort || "lte1" : "",
+      request_delivery_report:
+        mikrotik
+          ? typeof input.request_delivery_report === "boolean"
+            ? input.request_delivery_report
+            : (previous?.request_delivery_report ?? false)
+          : false,
+      poll_inbox:
+        mikrotik
+          ? typeof input.poll_inbox === "boolean"
+            ? input.poll_inbox
+            : (previous?.poll_inbox ?? false)
+          : false,
+      poll_interval_sec: mikrotik ? pollIntervalSec : 15,
     };
   }
 
@@ -1978,9 +2015,188 @@ export class DemoServer {
     });
   }
 
+  private mikrotikProbe(body: Body): Answer {
+    const gatewayUrl = typeof body.gateway_url === "string" ? body.gateway_url.trim() : "";
+    let username = typeof body.auth_username === "string" ? body.auth_username.trim() : "";
+    const secret = typeof body.auth_secret === "string" ? body.auth_secret : "";
+    const useSaved = body.use_saved_secret === true;
+    if (!gatewayUrl || !/^https?:\/\//.test(gatewayUrl) || /[?#]/.test(gatewayUrl)) {
+      return fail(400, "invalid_input", "Invalid RouterOS gateway URL.");
+    }
+    if (!secret.trim()) {
+      if (!useSaved) {
+        return fail(400, "invalid_input", "RouterOS username and password are required.");
+      }
+      const destinationId = typeof body.destination_id === "string" ? body.destination_id.trim() : "";
+      const destination = this.destinations.get(destinationId);
+      if (!destination) return fail(400, "invalid_input", "Saved destination not found.");
+      if (destination.sms.mode !== "mikrotik_routeros") {
+        return fail(400, "invalid_input", "Saved destination is not a MikroTik RouterOS gateway.");
+      }
+      if (!destination.sms.has_auth_secret) {
+        return fail(400, "invalid_input", "Saved destination has no password to reuse.");
+      }
+      if (normalizeMikrotikGatewayBase(destination.sms.gateway_url) !== normalizeMikrotikGatewayBase(gatewayUrl)) {
+        return fail(400, "invalid_input", "Saved password cannot be sent to a different RouterOS endpoint.");
+      }
+      const savedUsername = destination.sms.auth_username.trim();
+      if (username && username !== savedUsername) {
+        return fail(400, "invalid_input", "Saved password belongs to a different RouterOS username.");
+      }
+      username = savedUsername;
+      if (!username) return fail(400, "invalid_input", "RouterOS username is required.");
+    } else if (!username) {
+      return fail(400, "invalid_input", "RouterOS username is required.");
+    }
+    const modemPort = typeof body.modem_port === "string" ? body.modem_port.trim() : "";
+    const warnings = modemPort && modemPort !== "lte1" ? ["port_not_found", "sms_port_mismatch"] : [];
+    const result: MikrotikProbeResult = {
+      ok: true,
+      routeros_version: "7.16.2 (stable)",
+      lte_ports: ["lte1"],
+      port_names: ["ether1", "lte1", "usb1"],
+      suggested_port: "lte1",
+      sms_port: "lte1",
+      sms_receive_enabled: true,
+      sms_polling_enabled: true,
+      sms_auto_erase: false,
+      sms_status: "running",
+      sms_allowed_number: "",
+      warnings,
+      error: "",
+    };
+    return ok(result);
+  }
+
+  private mikrotikProvision(body: Body): Answer {
+    const gatewayUrl = typeof body.gateway_url === "string" ? body.gateway_url.trim() : "";
+    const adminUsername = typeof body.admin_username === "string" ? body.admin_username.trim() : "";
+    const adminPassword = typeof body.admin_password === "string" ? body.admin_password : "";
+    const username = typeof body.username === "string" ? body.username.trim() : "";
+    const groupName = typeof body.group_name === "string" ? body.group_name.trim() : "";
+    const accountPattern = /^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,62}[A-Za-z0-9])?$/;
+    if (!gatewayUrl || !/^https?:\/\//.test(gatewayUrl) || /[?#]/.test(gatewayUrl)) {
+      return fail(400, "invalid_input", "Invalid RouterOS gateway URL.");
+    }
+    if (!adminUsername || !adminPassword) {
+      return fail(400, "invalid_input", "RouterOS admin username and password are required.");
+    }
+    if (!accountPattern.test(username) || username === adminUsername) {
+      return fail(400, "invalid_input", "Invalid target RouterOS username.");
+    }
+    if (!accountPattern.test(groupName) || ["read", "write", "full"].includes(groupName.toLowerCase())) {
+      return fail(400, "invalid_input", "Invalid RouterOS group name.");
+    }
+    const enteredPassword = typeof body.password === "string" ? body.password.trim() : "";
+    if (enteredPassword && !isValidMikrotikPassword(enteredPassword)) {
+      return fail(400, "invalid_input", "Password must be 8-128 characters without control characters.");
+    }
+    const passwordGenerated = enteredPassword.length === 0;
+    const overwrite = body.overwrite === true;
+    const configureSms = body.configure_sms !== false;
+    const warnings: string[] = [];
+    let groupCreated = false;
+    const routerKey = normalizeMikrotikGatewayBase(gatewayUrl);
+    const groupKey = `${routerKey}\n${groupName}`;
+    const userKey = `${routerKey}\n${username}`;
+    const existingPolicy = this.mikrotikGroups.get(groupKey);
+    const groupExists = existingPolicy !== undefined;
+    if (existingPolicy !== undefined) {
+      if (!overwrite) {
+        const result: MikrotikProvisionResult = {
+          ok: false,
+          username,
+          group_name: groupName,
+          password: "",
+          password_generated: passwordGenerated,
+          routeros_version: "7.16.2 (stable)",
+          group_created: false,
+          user_created: false,
+          user_updated: false,
+          sms_configured: false,
+          sms_polling_supported: true,
+          warnings: [],
+          error_code: "group_exists",
+          error: `RouterOS group already exists: ${groupName}. Enable overwrite to keep it and continue.`,
+        };
+        return ok(result);
+      }
+      if (existingPolicy !== MIKROTIK_SMS_POLICIES) {
+        const result: MikrotikProvisionResult = {
+          ok: false,
+          username,
+          group_name: groupName,
+          password: "",
+          password_generated: passwordGenerated,
+          routeros_version: "7.16.2 (stable)",
+          group_created: false,
+          user_created: false,
+          user_updated: false,
+          sms_configured: false,
+          sms_polling_supported: true,
+          warnings: [],
+          error_code: "group_policy_mismatch",
+          error: `RouterOS group ${groupName} exists with different policies; expected exactly ${MIKROTIK_SMS_POLICIES}.`,
+        };
+        return ok(result);
+      }
+      warnings.push("group_existing_unchanged");
+    }
+    const existingUser = this.mikrotikUsers.has(userKey);
+    if (existingUser && !overwrite) {
+      const result: MikrotikProvisionResult = {
+        ok: false,
+        username,
+        group_name: groupName,
+        password: "",
+        password_generated: passwordGenerated,
+        routeros_version: "7.16.2 (stable)",
+        group_created: false,
+        user_created: false,
+        user_updated: false,
+        sms_configured: false,
+        sms_polling_supported: true,
+        warnings,
+        error_code: "user_exists",
+        error: `RouterOS user already exists: ${username}. Enable overwrite to update its password and group.`,
+      };
+      return ok(result);
+    }
+    if (!groupExists) {
+      this.mikrotikGroups.set(groupKey, MIKROTIK_SMS_POLICIES);
+      groupCreated = true;
+    }
+    this.mikrotikUsers.set(userKey, { groupName });
+    const result: MikrotikProvisionResult = {
+      ok: true,
+      username,
+      group_name: groupName,
+      password: passwordGenerated ? `demo-${username}-password` : "",
+      password_generated: passwordGenerated,
+      routeros_version: "7.16.2 (stable)",
+      group_created: groupCreated,
+      user_created: !existingUser,
+      user_updated: existingUser,
+      sms_configured: configureSms,
+      sms_polling_supported: true,
+      warnings,
+      error_code: "",
+      error: "",
+    };
+    return ok(result);
+  }
+
   handle(req: ApiRequest): Answer {
     const now = Date.now();
     const url = new URL(req.path, "http://demo.invalid");
+    if (url.pathname === "/api/destinations/mikrotik/probe") {
+      if (req.method !== "POST") return fail(404, "not_found", tStatic("demo.errRouteNotFound"));
+      return this.mikrotikProbe((req.body ?? {}) as Body);
+    }
+    if (url.pathname === "/api/destinations/mikrotik/provision") {
+      if (req.method !== "POST") return fail(404, "not_found", tStatic("demo.errRouteNotFound"));
+      return this.mikrotikProvision((req.body ?? {}) as Body);
+    }
     if (url.pathname === "/api/ops/sources_clickhouse_test") {
       if (req.method !== "POST") return fail(404, "not_found", tStatic("demo.errRouteNotFound"));
       return this.clickHouseTest((req.body ?? {}) as Body);

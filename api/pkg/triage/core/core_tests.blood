@@ -1118,3 +1118,128 @@ test "resolve_effective_ai_config selects profile, enforces double opt-in and ap
     ]
     assert resolve_effective_ai_config(.Some(EscalationAiConfig { enabled: true }), only_disabled) is .None
 }
+
+test "DeliveryStatus Delivered string roundtrip" {
+    assert DeliveryStatus.Delivered.as_str() == "delivered"
+    assert delivery_status_from_str("delivered") == .Some(.Delivered)
+    assert delivery_status_from_str("sent") == .Some(.Sent)
+    assert delivery_status_from_str("unknown") is .None
+}
+
+test "plan_false_alarm_cancels treats Delivered as notified and skips duplicate Delivered cancel" {
+    let inc = Incident {
+        id: "inc-delivered",
+        source_type: "sensor",
+        correlation_key: "dlr-key",
+        title: "Person detected",
+        severity: .High,
+        status: .FalseAlarm,
+        activity_state: .Quiet,
+        created_at_ms: 1_000,
+        updated_at_ms: 2_000,
+        last_signal_at_ms: 1_000,
+    }
+    let alert = DeliveryAttempt {
+        id: "att-alert",
+        incident_id: "inc-delivered",
+        escalation_run_id: "run-1",
+        step_index: 2u32,
+        channel: .HardwareSms,
+        contact_id: "external-1",
+        destination: "+15550100001",
+        template_id: "tpl-sms",
+        cancel_template_id: .Some("tpl-cancel"),
+        status: .Delivered,
+        rendered_text: "Alert",
+        created_at_ms: 1_500,
+        delivered_at_ms: .Some(1_800),
+    }
+    let cancels = plan_false_alarm_cancels(inc, [alert.clone()])
+    assert cancels.len() == 1u64
+    assert cancels[0].contact_id == "external-1"
+    assert cancels[0].cancel_template_id == "tpl-cancel"
+
+    let delivered_cancel = DeliveryAttempt {
+        id: "att-cancel",
+        incident_id: "inc-delivered",
+        escalation_run_id: "run-1",
+        step_index: 2u32,
+        channel: .HardwareSms,
+        contact_id: "external-1",
+        destination: "+15550100001",
+        template_id: "tpl-cancel",
+        is_cancel: true,
+        status: .Delivered,
+        rendered_text: "False alarm",
+        created_at_ms: 2_100,
+        delivered_at_ms: .Some(2_200),
+    }
+    let duplicate = plan_false_alarm_cancels(inc, [alert, delivered_cancel])
+    assert duplicate.is_empty()
+}
+
+test "plan_false_alarm_cancels does not resend after permanent GSM DLR failure but retries local send failure" {
+    let inc = Incident {
+        id: "inc-cancel-dlr",
+        source_type: "sensor",
+        correlation_key: "cancel-dlr-key",
+        title: "Person detected",
+        severity: .High,
+        status: .FalseAlarm,
+        activity_state: .Quiet,
+        created_at_ms: 1_000,
+        updated_at_ms: 2_000,
+        last_signal_at_ms: 1_000,
+    }
+    let alert = DeliveryAttempt {
+        id: "att-alert",
+        incident_id: "inc-cancel-dlr",
+        escalation_run_id: "run-1",
+        step_index: 2u32,
+        channel: .HardwareSms,
+        contact_id: "external-1",
+        destination: "+15550100001",
+        template_id: "tpl-sms",
+        cancel_template_id: .Some("tpl-cancel"),
+        status: .Sent,
+        rendered_text: "Alert",
+        created_at_ms: 1_500,
+    }
+    let permanent_failed_cancel = DeliveryAttempt {
+        id: "att-cancel-perm",
+        incident_id: "inc-cancel-dlr",
+        escalation_run_id: "run-1",
+        step_index: 2u32,
+        channel: .HardwareSms,
+        contact_id: "external-1",
+        destination: "+15550100001",
+        template_id: "tpl-cancel",
+        is_cancel: true,
+        status: .Failed,
+        rendered_text: "False alarm",
+        error_message: "SMS delivery failed (GSM TP-ST 0x46)",
+        created_at_ms: 2_100,
+    }
+    let after_permanent = plan_false_alarm_cancels(inc, [alert.clone(), permanent_failed_cancel])
+    assert after_permanent.is_empty()
+
+    let transient_failed_cancel = DeliveryAttempt {
+        id: "att-cancel-transient",
+        incident_id: "inc-cancel-dlr",
+        escalation_run_id: "run-1",
+        step_index: 2u32,
+        channel: .HardwareSms,
+        contact_id: "external-1",
+        destination: "+15550100001",
+        template_id: "tpl-cancel",
+        is_cancel: true,
+        status: .Failed,
+        rendered_text: "False alarm",
+        error_message: "SMS gateway HTTP 503",
+        created_at_ms: 2_100,
+    }
+    let after_transient = plan_false_alarm_cancels(inc, [alert, transient_failed_cancel])
+    assert after_transient.len() == 1u64
+    assert after_transient[0].contact_id == "external-1"
+    assert after_transient[0].cancel_template_id == "tpl-cancel"
+}

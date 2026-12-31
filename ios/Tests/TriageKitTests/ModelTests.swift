@@ -105,6 +105,22 @@ import Testing
         #expect(IncidentStatus.autoSuppressed.snakeCaseValue == "auto_suppressed")
         #expect(IncidentStatus.new.snakeCaseValue == "new")
         #expect(DeliveryStatus.skippedDryRun.snakeCaseValue == "skipped_dry_run")
+        #expect(try decode(#"["Delivered","delivered"]"#, as: [DeliveryStatus].self) == [.delivered, .delivered])
+        #expect(DeliveryStatus.delivered.snakeCaseValue == "delivered")
+    }
+
+    @Test func decodesDeliveredAtTimestampOnDeliveryAttempt() throws {
+        func attempt(_ extra: String) throws -> DeliveryAttempt {
+            try decode(#"{"id":"d","incident_id":"i","channel":"IosPush","status":"Delivered"\#(extra),"created_at_ms":1000}"#)
+        }
+        let delivered = try attempt(#","delivered_at_ms":2500"#)
+        #expect(delivered.status == .delivered)
+        #expect(delivered.deliveredAtMs == 2500)
+        #expect(delivered.deliveredAt == Date(timeIntervalSince1970: 2.5))
+        let legacy = try attempt("")
+        #expect(legacy.status == .delivered)
+        #expect(legacy.deliveredAtMs == nil)
+        #expect(legacy.deliveredAt == nil)
     }
 
     @Test func terminalStates() {

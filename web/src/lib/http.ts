@@ -9,6 +9,7 @@ export interface ApiRequest {
   path: string;
   body?: unknown;
   idempotencyKey?: string;
+  /** Optional request timeout in milliseconds; defaults to 15 seconds. */
   timeoutMs?: number;
 }
 
@@ -232,7 +233,7 @@ export class ApiClient {
     return this.unwrap<T>(await this.transport.send({ method: "POST", path: `/api/ops/${operationId}`, body }));
   }
 
-  /** Runs a one-shot read-only discovery probe with no idempotency key and no automatic retry. */
+  /** Runs a one-shot helper call with no idempotency key and no automatic retry. */
   async probe<T>(path: string, body: unknown, opts?: { timeoutMs?: number }): Promise<T> {
     const request: ApiRequest = { method: "POST", path, body };
     if (opts?.timeoutMs !== undefined) request.timeoutMs = opts.timeoutMs;

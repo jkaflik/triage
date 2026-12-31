@@ -165,6 +165,7 @@ extension DeliveryStatus {
         switch self {
         case .pending: L("Pending")
         case .sent: L("Sent")
+        case .delivered: L("Delivered")
         case .failed: L("Failed")
         case .skippedDryRun: L("Dry run")
         case .cancelled: L("Cancelled")
@@ -174,7 +175,7 @@ extension DeliveryStatus {
 
     var tint: Color {
         switch self {
-        case .sent: TriageTheme.positive
+        case .sent, .delivered: TriageTheme.positive
         case .failed: TriageTheme.accentText
         case .pending: TriageTheme.caution
         case .skippedDryRun, .cancelled, .unknown: TriageTheme.slate

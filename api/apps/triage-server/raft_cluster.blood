@@ -1229,6 +1229,8 @@ fn Runtime.drive_raft_effects_capture(
                                     .None
                                 }
                                 let plan_now_ms = plan.replicated_now_ms
+                                let touches_destinations = plan.destination.is_some()
+                                    || plan.delete_entity == .Some("destination")
                                 let out_opt: Option<triage.store.RaftEntryApplyOutcome> = try {
                                     Option.Some(rt.store.apply_raft_entry_outcome(entry.index, plan)?)
                                 } catch {
@@ -1247,6 +1249,9 @@ fn Runtime.drive_raft_effects_capture(
                                         }
                                         if touches_monitors {
                                             rt.mark_monitors_dirty()
+                                        }
+                                        if touches_destinations {
+                                            rt.sms_poller_config_dirty = true
                                         }
                                         if ao == .Applied {
                                             if !applied_brief_incidents.is_empty() {
@@ -1414,9 +1419,10 @@ fn Runtime.drive_raft_effects_capture(
                     break
                 }
                 rt.mark_raft_node_applied(meta.last_included_index)
-                // #16 & #20: Refresh source/MQTT/monitor config and prune old applied_terms on snapshot install.
+                // #16 & #20: Refresh source/MQTT/monitor/SMS poller config and prune old applied_terms on snapshot install.
                 rt.mqtt_config_dirty = true
                 rt.mark_monitors_dirty()
+                rt.sms_poller_config_dirty = true
                 prune_applied_terms(mut rt.cluster.applied_terms, meta.last_included_index, meta.last_included_term)
             },
             .RequestSnapshotForPeer { to, snapshot_index } => {

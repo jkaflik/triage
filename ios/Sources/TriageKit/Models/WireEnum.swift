@@ -96,6 +96,7 @@ public enum ChannelKind: String, TriageWireEnum {
 public enum DeliveryStatus: String, TriageWireEnum {
     case pending = "Pending"
     case sent = "Sent"
+    case delivered = "Delivered"
     case failed = "Failed"
     case skippedDryRun = "SkippedDryRun"
     case cancelled = "Cancelled"

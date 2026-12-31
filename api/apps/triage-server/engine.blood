@@ -359,6 +359,9 @@ pub linear struct Runtime {
     pub monitors_config_ver: u64 = 1u64,
     pub monitors_leader_active: bool = false,
     pub mqtt_leader_active: bool,
+    pub sms_poller_config_dirty: bool = false,
+    pub sms_poller_config_ver: u64 = 1u64,
+    pub sms_poller_leader_active: bool = false,
     pub active_mqtt_broker: str,
     pub active_mqtt_topic_prefix: str,
     pub discover_in_flight: bool,
@@ -410,6 +413,7 @@ pub linear struct Runtime {
     pub oidc_refresh_grace: Vec<OidcRefreshGraceEntry>,
     pub topology: LiveTopology,
     pub cluster: ClusterRuntime,
+    pub pending_sms_deletes: Vec<SmsInboxDeleteCmd> = [],
 }
 
 priv fn bootstrap_env_ai_profile(mut store: triage.store.Store, boot: AiBootstrapConfig) needs { std.sys.Fs } {
@@ -498,6 +502,9 @@ pub fn Runtime.open(config: RuntimeConfig) -> Runtime needs { std.sys.Fs, std.sy
         monitors_config_ver: 1u64,
         monitors_leader_active: false,
         mqtt_leader_active: false,
+        sms_poller_config_dirty: false,
+        sms_poller_config_ver: 1u64,
+        sms_poller_leader_active: false,
         active_mqtt_broker: "",
         active_mqtt_topic_prefix: "",
         discover_in_flight: false,
@@ -549,13 +556,14 @@ pub fn Runtime.open(config: RuntimeConfig) -> Runtime needs { std.sys.Fs, std.sy
         oidc_refresh_grace: [],
         topology: LiveTopology {},
         cluster,
+        pending_sms_deletes: [],
     }
     rt.sync_raft_metrics()
     rt
 }
 
 pub fn Runtime.close(move rt: Runtime) needs { std.sys.Fs } {
-    let Runtime { store, config: _, metrics: m, seq: _, last_heartbeat_ms: _, last_sse_keepalive_ms: _, last_retention_prune_ms: _, mqtt_connected: _, mqtt_session_id: _, mqtt_config_gen: _, mqtt_config_dirty: _, monitors_config_dirty: _, monitors_config_ver: _, monitors_leader_active: _, mqtt_leader_active: _, active_mqtt_broker: _, active_mqtt_topic_prefix: _, discover_in_flight: _, frigate_available: _, frigate_session_profile: _, pending_mqtt_acks: _, pending_mqtt_commit_acks: _, queued_mqtt_msgs: _, queued_monitor_results: _, pending_monitor_commit_events: _, ticker_prefer_monitors: _, piped_conns: _, blocked_pipe_conns: _, pending_sse: _, pending_auto_briefs: _, group_brief_refresh_due: _, group_brief_refresh_count: _, pending_auto_brief_events: _, pending_auto_brief_jobs: _, ai_briefs_in_flight: _, ai_worker_in_flight: _, ai_control_in_flight: _, active_ai_work_ids: _, in_flight_ai_incidents: _, active_idem_leases: _, oauth_refresh_in_flight: _, ai_commit_events: _, ai_commit_artifacts: _, ai_commit_approvals: _, ai_commit_audit: _, ai_commit_extra_audits: _, ai_commit_profile_mutated: _, ai_commit_profile_clear_oauth: _, ai_commit_profile_invalidate_sessions: _, ai_commit_profile_expected_gen: _, ai_commit_profile_staged: _, ai_commit_oauth_token_staged: _, ai_commit_oauth_state_staged: _, ai_commit_incident_mutated: _, ai_commit_incident_id: _, ai_commit_session_staged: _, ai_commit_session_delete: _, ai_commit_generation_staged: _, ai_commit_generation_expected: _, ai_commit_approvals_expired_incident: _, ai_last_raft_proposal: _, recent_dispatches: _, callback_log: _, oidc_refresh_grace: _, topology: _, cluster: _ } = rt
+    let Runtime { store, config: _, metrics: m, seq: _, last_heartbeat_ms: _, last_sse_keepalive_ms: _, last_retention_prune_ms: _, mqtt_connected: _, mqtt_session_id: _, mqtt_config_gen: _, mqtt_config_dirty: _, monitors_config_dirty: _, monitors_config_ver: _, monitors_leader_active: _, mqtt_leader_active: _, sms_poller_config_dirty: _, sms_poller_config_ver: _, sms_poller_leader_active: _, active_mqtt_broker: _, active_mqtt_topic_prefix: _, discover_in_flight: _, frigate_available: _, frigate_session_profile: _, pending_mqtt_acks: _, pending_mqtt_commit_acks: _, queued_mqtt_msgs: _, queued_monitor_results: _, pending_monitor_commit_events: _, ticker_prefer_monitors: _, piped_conns: _, blocked_pipe_conns: _, pending_sse: _, pending_auto_briefs: _, group_brief_refresh_due: _, group_brief_refresh_count: _, pending_auto_brief_events: _, pending_auto_brief_jobs: _, ai_briefs_in_flight: _, ai_worker_in_flight: _, ai_control_in_flight: _, active_ai_work_ids: _, in_flight_ai_incidents: _, active_idem_leases: _, oauth_refresh_in_flight: _, ai_commit_events: _, ai_commit_artifacts: _, ai_commit_approvals: _, ai_commit_audit: _, ai_commit_extra_audits: _, ai_commit_profile_mutated: _, ai_commit_profile_clear_oauth: _, ai_commit_profile_invalidate_sessions: _, ai_commit_profile_expected_gen: _, ai_commit_profile_staged: _, ai_commit_oauth_token_staged: _, ai_commit_oauth_state_staged: _, ai_commit_incident_mutated: _, ai_commit_incident_id: _, ai_commit_session_staged: _, ai_commit_session_delete: _, ai_commit_generation_staged: _, ai_commit_generation_expected: _, ai_commit_approvals_expired_incident: _, ai_last_raft_proposal: _, recent_dispatches: _, callback_log: _, oidc_refresh_grace: _, topology: _, cluster: _, pending_sms_deletes: _ } = rt
     triage.store.Store.close(move store)
     ServerMetrics.close(move m)
 }
@@ -2760,6 +2768,49 @@ pub fn Runtime.try_build_monitor_poller_snapshot(mut rt: Runtime) -> MonitorPoll
 
     let config_ver = rt.monitors_config_ver
     MonitorPollerSnapshot { config_ver, jobs }
+}
+
+/// Builds a fresh RouterOS SMS inbox poller snapshot from enabled persisted hardware_sms
+/// destinations configured for `mikrotik_routeros` inbox polling.
+pub fn Runtime.try_build_sms_poller_snapshot(mut rt: Runtime) -> SmsPollerSnapshot needs { std.sys.Fs } fails { triage.store.Error } {
+    // HA cluster invariant: only the active Raft leader with a fresh exclusive quorum lease
+    // (`can_run_escalations()`) polls MikroTik SMS inboxes or deletes processed entries.
+    if rt.config.cluster.enabled && !rt.can_run_escalations() {
+        return SmsPollerSnapshot {
+            config_ver: rt.sms_poller_config_ver,
+            jobs: [],
+        }
+    }
+    let records = rt.store.list_destinations()?
+    let jobs: Vec<SmsPollerJob> = []
+    for rec in records {
+        if !rec.enabled || rec.kind != "hardware_sms" {
+            continue
+        }
+        let dest_id = rec.id.clone()
+        let .Some(cfg) = decode_destination_config(rec) else {
+            continue
+        }
+        if cfg.mode == "mikrotik_routeros"
+            && cfg.poll_inbox
+            && !cfg.gateway_url.trim().is_empty()
+            && !cfg.auth_username.trim().is_empty()
+            && !cfg.auth_secret.trim().is_empty()
+        {
+            jobs.push(SmsPollerJob {
+                destination_id: dest_id,
+                gateway_url: cfg.gateway_url.clone(),
+                auth_username: cfg.auth_username.clone(),
+                auth_secret: cfg.auth_secret.clone(),
+                poll_interval_sec: cfg.poll_interval_sec,
+                apns_relay_url: rt.config.apns_relay_url.clone(),
+                apns_relay_auth_token: rt.config.apns_relay_auth_token.clone(),
+            })
+        }
+    }
+    rt.sms_poller_config_ver = rt.sms_poller_config_ver + 1u64
+    let config_ver = rt.sms_poller_config_ver
+    SmsPollerSnapshot { config_ver, jobs }
 }
 
 /// Applies a background source monitor poll result via per-monitor hysteresis state and ingests

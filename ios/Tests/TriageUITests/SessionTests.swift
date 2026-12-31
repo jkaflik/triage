@@ -1803,6 +1803,49 @@ private func makeStore(_ server: FakeServer) throws -> IncidentStore {
         #expect(TimelineSection.actor("source:frigate") == "Frigate" && TimelineSection.actor("owner") == "owner")
     }
 
+    @Test func describesSMSDeliveryEventsWithoutRawNumbers() {
+        let confirmed = IncidentEvent(
+            id: "1", incidentID: "i", eventType: "sms_delivery_confirmed", actor: "system:hardware_sms",
+            message: "SMS delivered to +15550100001",
+            payloadJSON: #"{"destination":"+15550100001","masked_destination":"••• 001"}"#, createdAtMs: 0
+        )
+        let confirmedStyle = TimelineSection.style(confirmed)
+        #expect(confirmedStyle.title == "SMS to ••• 001 delivered")
+        #expect(confirmedStyle.detail == nil)
+        #expect(confirmedStyle.symbol == "checkmark.circle.fill")
+        #expect(confirmedStyle.tint == TriageTheme.positive)
+        #expect(!confirmedStyle.title.contains("15550100001"))
+
+        let confirmedFallback = IncidentEvent(
+            id: "2", incidentID: "i", eventType: "sms_delivery_confirmed", actor: "system:hardware_sms",
+            message: "SMS delivered to +15550100001", payloadJSON: #"{"destination":"+15550100001"}"#, createdAtMs: 0
+        )
+        let confirmedFallbackStyle = TimelineSection.style(confirmedFallback)
+        #expect(confirmedFallbackStyle.title == "SMS delivered")
+        #expect(!confirmedFallbackStyle.title.contains("1555"))
+
+        let failed = IncidentEvent(
+            id: "3", incidentID: "i", eventType: "sms_delivery_failed", actor: "system:hardware_sms",
+            message: "SMS delivery failed for +15550100001 (GSM TP-ST 0x46)",
+            payloadJSON: #"{"destination":"+15550100001","masked_destination":"••• 001","error":"GSM TP-ST 0x46"}"#, createdAtMs: 0
+        )
+        let failedStyle = TimelineSection.style(failed)
+        #expect(failedStyle.title == "SMS to ••• 001 failed")
+        #expect(failedStyle.detail == "GSM TP-ST 0x46")
+        #expect(failedStyle.symbol == "xmark.circle.fill")
+        #expect(failedStyle.tint == TriageTheme.accentText)
+        #expect(!failedStyle.title.contains("15550100001"))
+
+        let failedFallback = IncidentEvent(
+            id: "4", incidentID: "i", eventType: "sms_delivery_failed", actor: "system:hardware_sms",
+            message: "SMS delivery failed for +15550100001 (GSM TP-ST 0x46)",
+            payloadJSON: #"{"destination":"+15550100001"}"#, createdAtMs: 0
+        )
+        let failedFallbackStyle = TimelineSection.style(failedFallback)
+        #expect(failedFallbackStyle.title == "SMS delivery failed")
+        #expect(!failedFallbackStyle.title.contains("1555"))
+    }
+
     @Test func groupsConsecutiveRoutineSignalUpdates() {
         let events = [
             IncidentEvent(id: "1", incidentID: "i", eventType: "incident_created", actor: "source:frigate", message: "Person", createdAtMs: 1000),

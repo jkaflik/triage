@@ -1,0 +1,2098 @@
+namespace triage.server
+
+// MikroTik RouterOS v7 SMS adapter (REST `/rest/tool/sms/send` + inbox polling):
+// - Base URL normalization with reverse-proxy prefix preservation
+// - GSM-7 normalization/transliteration with 160-septet truncation
+// - GSM 03.40 SMS-STATUS-REPORT PDU delivery confirmation decoder
+// - Background RouterOS inbox poller loop and deletion command stream
+
+pub const ROUTEROS_SMS_MAX_SEPTETS: u64 = 160u64
+pub const SMS_POLL_STEP_MS: i64 = 1_000
+
+const SMS_POLL_MAX_ENTRIES: u64 = 100u64
+const SMS_INBOX_PARSE_MAX: u64 = 2_000u64
+const SMS_PENDING_DELETES_CAP: u64 = 512u64
+
+// ---------------------------------------------------------------------------
+// RouterOS URL and identifier validation
+// ---------------------------------------------------------------------------
+
+/// Validates a RouterOS LTE/USB modem `port` identifier (e.g. `lte1`, `usb.0_1`).
+pub fn is_valid_mikrotik_port(port: str) -> bool {
+    if port.is_empty() || port.len() > 64u64 {
+        return false
+    }
+    for i in 0..port.len() {
+        let b = port.byte(i)
+        let is_alpha = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+        let is_digit = b >= 48u8 && b <= 57u8
+        let is_mark = b == 46u8 || b == 95u8 || b == 45u8
+        if !(is_alpha || is_digit || is_mark) {
+            return false
+        }
+    }
+    true
+}
+
+/// Validates a RouterOS inbox `.id` identifier (e.g. `*1`, `*1A`) and rejects traversal.
+pub fn is_valid_mikrotik_inbox_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 64u64 || id.contains("..") {
+        return false
+    }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        let is_alpha = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+        let is_digit = b >= 48u8 && b <= 57u8
+        let is_mark = b == 42u8 || b == 95u8 || b == 45u8
+        if !(is_alpha || is_digit || is_mark) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn mikrotik_trim_trailing_slashes(raw: str) -> str {
+    let out = raw.trim().clone()
+    while out.len() > 1u64 && out.ends_with("/") && !out.ends_with("://") {
+        out = out[0u64..out.len() - 1u64].clone()
+    }
+    out
+}
+
+/// Normalizes a RouterOS gateway URL to its base, stripping any `/rest`, `/rest/tool/sms`,
+/// or `/rest/tool/sms/send` suffix (case-insensitive) while preserving reverse-proxy prefixes.
+pub fn mikrotik_base_url(gateway_url: str) -> str {
+    let base = mikrotik_trim_trailing_slashes(gateway_url)
+    let suffixes = ["/rest/tool/sms/send", "/rest/tool/sms", "/rest"]
+    let changed = true
+    while changed {
+        changed = false
+        let lower = ascii_lower(base.clone())
+        for suffix in suffixes {
+            if lower.ends_with(suffix) {
+                let cut = base.len() - suffix.len()
+                base = mikrotik_trim_trailing_slashes(base[0u64..cut].clone())
+                changed = true
+                break
+            }
+        }
+    }
+    base
+}
+
+pub fn mikrotik_send_url(gateway_url: str) -> str {
+    "${mikrotik_base_url(gateway_url)}/rest/tool/sms/send"
+}
+
+pub fn mikrotik_inbox_url(gateway_url: str) -> str {
+    "${mikrotik_base_url(gateway_url)}/rest/tool/sms/inbox"
+}
+
+pub fn mikrotik_inbox_delete_url(gateway_url: str, entry_id: str) -> Option<str> {
+    if !is_valid_mikrotik_inbox_id(entry_id) {
+        return .None
+    }
+    .Some("${mikrotik_base_url(gateway_url)}/rest/tool/sms/inbox/${entry_id}")
+}
+
+/// Masks a phone number for logs/timeline events, retaining at most the last 3 digits.
+pub fn mask_sms_destination(phone: str) -> str {
+    let digits = ""
+    for i in 0..phone.len() {
+        let b = phone.byte(i)
+        if b >= 48u8 && b <= 57u8 {
+            std.text.push_scalar(mut digits, b.to_u32())
+        }
+    }
+    if digits.is_empty() {
+        return ""
+    }
+    if digits.len() > 3u64 {
+        let tail = digits[digits.len() - 3u64..digits.len()].clone()
+        return "••• ${tail}"
+    }
+    "•••"
+}
+
+priv fn sms_parse_digits(s: str, start: u64, count: u64) -> Option<i64> {
+    if count == 0u64 || start + count > s.len() {
+        return .None
+    }
+    let acc: i64 = 0
+    for i in 0..count {
+        let b = s.byte(start + i)
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        acc = acc * 10 + (b - 48u8).to_i64()
+    }
+    .Some(acc)
+}
+
+priv fn sms_month_from_name(raw: str) -> Option<i64> {
+    let lower = ascii_lower(raw)
+    match lower {
+        "jan" => .Some(1),
+        "feb" => .Some(2),
+        "mar" => .Some(3),
+        "apr" => .Some(4),
+        "may" => .Some(5),
+        "jun" => .Some(6),
+        "jul" => .Some(7),
+        "aug" => .Some(8),
+        "sep" => .Some(9),
+        "oct" => .Some(10),
+        "nov" => .Some(11),
+        "dec" => .Some(12),
+        _ => .None,
+    }
+}
+
+/// Converts a proleptic Gregorian civil date to days since 1970-01-01 (Howard Hinnant algorithm).
+priv fn sms_days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = if y >= 0 { y / 400 } else { (y - 399) / 400 }
+    let yoe = y - era * 400
+    let m_adj = if month > 2 { month - 3 } else { month + 9 }
+    let doy = (153 * m_adj + 2) / 5 + day - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146_097 + doe - 719_468
+}
+
+priv fn sms_days_in_month(year: i64, month: i64) -> i64 {
+    if month == 2 {
+        let leap = ((year % 4) == 0 && (year % 100) != 0) || ((year % 400) == 0)
+        if leap { 29 } else { 28 }
+    } else if month == 4 || month == 6 || month == 9 || month == 11 {
+        30
+    } else {
+        31
+    }
+}
+
+priv fn sms_parse_tz_offset_sec(s: str, pos: u64) -> Option<i64> {
+    if pos >= s.len() {
+        return .Some(0)
+    }
+    let c = s.byte(pos)
+    if c == 90u8 || c == 122u8 {
+        if pos + 1u64 != s.len() {
+            return .None
+        }
+        return .Some(0)
+    }
+    if c != 43u8 && c != 45u8 {
+        return .None
+    }
+    let rest = s.len() - pos - 1u64
+    let tz_h: i64 = 0
+    let tz_m: i64 = 0
+    if rest == 5u64 && s.byte(pos + 3u64) == 58u8 {
+        let .Some(h) = sms_parse_digits(s, pos + 1u64, 2u64) else { return .None }
+        let .Some(m) = sms_parse_digits(s, pos + 4u64, 2u64) else { return .None }
+        tz_h = h
+        tz_m = m
+    } else if rest == 4u64 {
+        let .Some(h) = sms_parse_digits(s, pos + 1u64, 2u64) else { return .None }
+        let .Some(m) = sms_parse_digits(s, pos + 3u64, 2u64) else { return .None }
+        tz_h = h
+        tz_m = m
+    } else {
+        return .None
+    }
+    if tz_h > 23 || tz_m > 59 {
+        return .None
+    }
+    let mag = tz_h * 3_600 + tz_m * 60
+    if c == 43u8 { .Some(mag) } else { .Some(-mag) }
+}
+
+/// Parses RouterOS inbox timestamps into UTC epoch milliseconds.
+/// Supports `YYYY-MM-DD HH:MM:SS` / `YYYY-MM-DDTHH:MM:SS` with optional `Z` / `±HH:MM` / `±HHMM`
+/// offsets and RouterOS month-name format `Mon/DD/YYYY HH:MM:SS` (case-insensitive month).
+pub fn parse_mikrotik_timestamp_ms(raw: str) -> Option<i64> {
+    let s = raw.trim()
+    let year: i64 = 0
+    let month: i64 = 0
+    let day: i64 = 0
+    let sep_pos: u64 = 0
+    if s.len() >= 19u64 && s.byte(4u64) == 45u8 && s.byte(7u64) == 45u8 {
+        let .Some(y) = sms_parse_digits(s, 0u64, 4u64) else { return .None }
+        let .Some(mo) = sms_parse_digits(s, 5u64, 2u64) else { return .None }
+        let .Some(d) = sms_parse_digits(s, 8u64, 2u64) else { return .None }
+        let sep = s.byte(10u64)
+        if sep != 32u8 && sep != 84u8 && sep != 116u8 {
+            return .None
+        }
+        year = y
+        month = mo
+        day = d
+        sep_pos = 10u64
+    } else if s.len() >= 20u64 && s.byte(3u64) == 47u8 && s.byte(6u64) == 47u8 {
+        let .Some(mo) = sms_month_from_name(s[0u64..3u64].clone()) else { return .None }
+        let .Some(d) = sms_parse_digits(s, 4u64, 2u64) else { return .None }
+        let .Some(y) = sms_parse_digits(s, 7u64, 4u64) else { return .None }
+        let sep = s.byte(11u64)
+        if sep != 32u8 && sep != 84u8 && sep != 116u8 {
+            return .None
+        }
+        year = y
+        month = mo
+        day = d
+        sep_pos = 11u64
+    } else {
+        return .None
+    }
+    let time_start = sep_pos + 1u64
+    if time_start + 8u64 > s.len() {
+        return .None
+    }
+    if s.byte(time_start + 2u64) != 58u8 || s.byte(time_start + 5u64) != 58u8 {
+        return .None
+    }
+    let .Some(hour) = sms_parse_digits(s, time_start, 2u64) else { return .None }
+    let .Some(minute) = sms_parse_digits(s, time_start + 3u64, 2u64) else { return .None }
+    let .Some(second) = sms_parse_digits(s, time_start + 6u64, 2u64) else { return .None }
+    if month < 1 || month > 12 || day < 1 || day > sms_days_in_month(year, month)
+        || hour > 23 || minute > 59 || second > 59
+    {
+        return .None
+    }
+    let .Some(offset_sec) = sms_parse_tz_offset_sec(s, time_start + 8u64) else { return .None }
+    let days = sms_days_from_civil(year, month, day)
+    let utc_secs = days * 86_400 + hour * 3_600 + minute * 60 + second - offset_sec
+    .Some(utc_secs * 1_000)
+}
+
+// ---------------------------------------------------------------------------
+// GSM-7 normalization (RouterOS LTE modems require GSM-7-safe text)
+// ---------------------------------------------------------------------------
+
+/// Returns the GSM-7 septet cost of a character (`2` for extension-table chars, `1` otherwise).
+pub fn gsm7_char_septets(ch: u32) -> u64 {
+    if ch == 94u32 || ch == 123u32 || ch == 125u32 || ch == 92u32
+        || ch == 91u32 || ch == 126u32 || ch == 93u32 || ch == 124u32
+    {
+        return 2u64
+    }
+    1u64
+}
+
+/// Sums the GSM-7 septet length of `s`.
+pub fn gsm7_septet_len(s: str) -> u64 {
+    let total: u64 = 0u64
+    for ch in s.chars() {
+        total = total + gsm7_char_septets(ch)
+    }
+    total
+}
+
+priv fn transliterate_gsm7_char(ch: u32) -> Option<str> {
+    // Polish diacritics
+    if ch == 0x104u32 { return .Some("A") }
+    if ch == 0x105u32 { return .Some("a") }
+    if ch == 0x106u32 { return .Some("C") }
+    if ch == 0x107u32 { return .Some("c") }
+    if ch == 0x118u32 { return .Some("E") }
+    if ch == 0x119u32 { return .Some("e") }
+    if ch == 0x141u32 { return .Some("L") }
+    if ch == 0x142u32 { return .Some("l") }
+    if ch == 0x143u32 { return .Some("N") }
+    if ch == 0x144u32 { return .Some("n") }
+    if ch == 0x15Au32 { return .Some("S") }
+    if ch == 0x15Bu32 { return .Some("s") }
+    if ch == 0x179u32 { return .Some("Z") }
+    if ch == 0x17Au32 { return .Some("z") }
+    if ch == 0x17Bu32 { return .Some("Z") }
+    if ch == 0x17Cu32 { return .Some("z") }
+
+    // Latin-1 diacritics and common extended Latin letters
+    if ch == 0xC0u32 || ch == 0xC1u32 || ch == 0xC2u32 || ch == 0xC3u32 || ch == 0xC4u32 || ch == 0xC5u32 { return .Some("A") }
+    if ch == 0xE0u32 || ch == 0xE1u32 || ch == 0xE2u32 || ch == 0xE3u32 || ch == 0xE4u32 || ch == 0xE5u32 { return .Some("a") }
+    if ch == 0xC6u32 { return .Some("AE") }
+    if ch == 0xE6u32 { return .Some("ae") }
+    if ch == 0xC7u32 { return .Some("C") }
+    if ch == 0xE7u32 { return .Some("c") }
+    if ch == 0xC8u32 || ch == 0xC9u32 || ch == 0xCAu32 || ch == 0xCBu32 { return .Some("E") }
+    if ch == 0xE8u32 || ch == 0xE9u32 || ch == 0xEAu32 || ch == 0xEBu32 { return .Some("e") }
+    if ch == 0xCCu32 || ch == 0xCDu32 || ch == 0xCEu32 || ch == 0xCFu32 { return .Some("I") }
+    if ch == 0xECu32 || ch == 0xEDu32 || ch == 0xEEu32 || ch == 0xEFu32 { return .Some("i") }
+    if ch == 0xD1u32 { return .Some("N") }
+    if ch == 0xF1u32 { return .Some("n") }
+    if ch == 0xD2u32 || ch == 0xD3u32 || ch == 0xD4u32 || ch == 0xD5u32 || ch == 0xD6u32 || ch == 0xD8u32 { return .Some("O") }
+    if ch == 0xF2u32 || ch == 0xF3u32 || ch == 0xF4u32 || ch == 0xF5u32 || ch == 0xF6u32 || ch == 0xF8u32 { return .Some("o") }
+    if ch == 0x152u32 { return .Some("OE") }
+    if ch == 0x153u32 { return .Some("oe") }
+    if ch == 0xDFu32 { return .Some("ss") }
+    if ch == 0xD9u32 || ch == 0xDAu32 || ch == 0xDBu32 || ch == 0xDCu32 { return .Some("U") }
+    if ch == 0xF9u32 || ch == 0xFAu32 || ch == 0xFBu32 || ch == 0xFCu32 { return .Some("u") }
+    if ch == 0xDDu32 || ch == 0x178u32 { return .Some("Y") }
+    if ch == 0xFDu32 || ch == 0xFFu32 { return .Some("y") }
+
+    // Typographic punctuation
+    if ch == 0x2013u32 || ch == 0x2014u32 || ch == 0x2212u32 { return .Some("-") }
+    if ch == 0x2018u32 || ch == 0x2019u32 || ch == 0x60u32 { return .Some("'") }
+    if ch == 0x201Cu32 || ch == 0x201Du32 || ch == 0x201Eu32 { return .Some("\"") }
+    if ch == 0x2026u32 { return .Some("...") }
+    if ch == 0x20ACu32 { return .Some("EUR") }
+    if ch == 0x2022u32 { return .Some("-") }
+    .None
+}
+
+/// Normalizes arbitrary Unicode text into a GSM-7-safe string capped at 160 septets.
+/// Transliterates Polish/Latin diacritics, maps typographic punctuation, strips emojis
+/// and control chars, and ends truncated text with `...` within the 160-septet budget.
+pub fn normalize_routeros_gsm7(raw: str) -> str {
+    let mapped = ""
+    for ch in raw.chars() {
+        // Line whitespace and NBSP become a space.
+        if ch == 13u32 || ch == 10u32 || ch == 9u32 || ch == 0xA0u32 {
+            mapped.push(" ")
+            continue
+        }
+        match transliterate_gsm7_char(ch) {
+            .Some(repl) => {
+                mapped.push(repl)
+            },
+            .None => {
+                // Drop control chars and unmapped non-GSM-7 characters (e.g. emojis).
+                if ch < 32u32 || ch == 127u32 || ch > 126u32 {
+                    continue
+                }
+                if ch == 96u32 {
+                    mapped.push("'")
+                } else {
+                    std.text.push_scalar(mut mapped, ch)
+                }
+            },
+        }
+    }
+
+    // Collapse runs of spaces and trim leading/trailing whitespace.
+    let cleaned = ""
+    let prev_space = false
+    for ch in mapped.chars() {
+        if ch == 32u32 {
+            if !prev_space && !cleaned.is_empty() {
+                std.text.push_scalar(mut cleaned, ch)
+            }
+            prev_space = true
+        } else {
+            std.text.push_scalar(mut cleaned, ch)
+            prev_space = false
+        }
+    }
+    while cleaned.ends_with(" ") {
+        cleaned = cleaned[0u64..cleaned.len() - 1u64].clone()
+    }
+
+    if gsm7_septet_len(cleaned) <= ROUTEROS_SMS_MAX_SEPTETS {
+        return cleaned
+    }
+
+    // Truncated output ends with "..." so total septets remain <= 160.
+    let budget = ROUTEROS_SMS_MAX_SEPTETS - 3u64
+    let prefix = ""
+    let used: u64 = 0u64
+    for ch in cleaned.chars() {
+        let cost = gsm7_char_septets(ch)
+        if used + cost > budget {
+            break
+        }
+        std.text.push_scalar(mut prefix, ch)
+        used = used + cost
+    }
+    while prefix.ends_with(" ") {
+        prefix = prefix[0u64..prefix.len() - 1u64].clone()
+    }
+    "${prefix}..."
+}
+
+/// Builds the RouterOS `/rest/tool/sms/send` JSON body with every string JSON-encoded.
+pub fn build_mikrotik_routeros_send_payload(
+    port: str,
+    phone: str,
+    normalized_message: str,
+    request_delivery_report: bool,
+) -> str {
+    let sr = if request_delivery_report { "yes" } else { "no" }
+    "{\"port\":${std.json.encode(port)},\"phone-number\":${std.json.encode(phone)},\"message\":${std.json.encode(normalized_message)},\"status-report-request\":${std.json.encode(sr)}}"
+}
+
+// ---------------------------------------------------------------------------
+// RouterOS discovery & provisioning helpers
+// ---------------------------------------------------------------------------
+
+pub const MIKROTIK_SMS_USER_POLICIES: str = "read,write,test,api,rest-api"
+pub const MIKROTIK_MIN_POLLING_MINOR_VERSION: u64 = 16u64
+
+@derive(Eq, Show, std.Json)
+pub struct MikrotikToolSmsState {
+    pub port: str = "",
+    pub receive_enabled: bool = false,
+    pub polling_enabled: bool = false,
+    pub auto_erase: bool = false,
+    pub has_auto_erase: bool = false,
+    pub status: str = "",
+    pub allowed_number: str = "",
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MikrotikProbeInput {
+    pub gateway_url: str = "",
+    pub auth_username: str = "",
+    pub auth_secret: str = "",
+    pub destination_id: Option<str> = .None,
+    pub use_saved_secret: bool = false,
+    pub modem_port: str = "",
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MikrotikProbeResult {
+    pub ok: bool = false,
+    pub routeros_version: str = "",
+    pub lte_ports: Vec<str> = [],
+    pub port_names: Vec<str> = [],
+    pub suggested_port: str = "",
+    pub sms_port: str = "",
+    pub sms_receive_enabled: bool = false,
+    pub sms_polling_enabled: bool = false,
+    pub sms_auto_erase: bool = false,
+    pub sms_status: str = "",
+    pub sms_allowed_number: str = "",
+    pub warnings: Vec<str> = [],
+    pub error: str = "",
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MikrotikProvisionInput {
+    pub gateway_url: str = "",
+    pub admin_username: str = "admin",
+    pub admin_password: str = "",
+    pub username: str = "triage-sms",
+    pub password: str = "",
+    pub group_name: str = "triage-sms",
+    pub allowed_address: str = "",
+    pub modem_port: str = "lte1",
+    pub configure_sms: bool = true,
+    pub enable_receive: bool = true,
+    pub enable_polling: bool = true,
+    pub auto_erase: bool = false,
+    pub overwrite: bool = false,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MikrotikProvisionResult {
+    pub ok: bool = false,
+    pub username: str = "",
+    pub group_name: str = "",
+    pub password: str = "",
+    pub password_generated: bool = false,
+    pub routeros_version: str = "",
+    pub group_created: bool = false,
+    pub user_created: bool = false,
+    pub user_updated: bool = false,
+    pub sms_configured: bool = false,
+    pub sms_polling_supported: bool = false,
+    pub warnings: Vec<str> = [],
+    pub error_code: str = "",
+    pub error: str = "",
+}
+
+priv fn is_ascii_alnum_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+/// Validates a RouterOS local user/group identifier (`[A-Za-z0-9._-]`, starts and ends alphanumeric).
+pub fn is_valid_mikrotik_account_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 64u64 {
+        return false
+    }
+    if !is_ascii_alnum_byte(name.byte(0u64)) || !is_ascii_alnum_byte(name.byte(name.len() - 1u64)) {
+        return false
+    }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !(is_ascii_alnum_byte(b) || b == 46u8 || b == 95u8 || b == 45u8) {
+            return false
+        }
+    }
+    true
+}
+
+/// Validates a custom RouterOS user group name, rejecting built-in groups.
+pub fn is_valid_mikrotik_group_name(name: str) -> bool {
+    if !is_valid_mikrotik_account_name(name) {
+        return false
+    }
+    let lower = ascii_lower(name)
+    lower != "read" && lower != "write" && lower != "full"
+}
+
+priv fn mikrotik_parse_uint(raw: str) -> Option<u64> {
+    if raw.is_empty() || raw.len() > 3u64 {
+        return .None
+    }
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+    }
+    try {
+        .Some(std.num.parse_u64(raw)?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None,
+    }
+}
+
+priv fn is_valid_mikrotik_ipv4(raw: str) -> bool {
+    let parts = raw.split(".")
+    if parts.len() != 4u64 {
+        return false
+    }
+    for part in parts {
+        if part.is_empty() || part.len() > 3u64 {
+            return false
+        }
+        if part.len() > 1u64 && part.byte(0u64) == 48u8 {
+            return false
+        }
+        let .Some(octet) = mikrotik_parse_uint(part) else {
+            return false
+        }
+        if octet > 255u64 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_hex_digit_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 70u8) || (b >= 97u8 && b <= 102u8)
+}
+
+priv fn is_valid_mikrotik_ipv6_group(raw: str) -> bool {
+    if raw.is_empty() || raw.len() > 4u64 {
+        return false
+    }
+    for i in 0..raw.len() {
+        if !is_hex_digit_byte(raw.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn count_mikrotik_ipv6_side_groups(part: str, allow_ipv4_tail: bool) -> Option<u64> {
+    if part.is_empty() {
+        return .Some(0u64)
+    }
+    let tokens = part.split(":")
+    let count = tokens.len()
+    let groups = 0u64
+    for i in 0..count {
+        let token = tokens[i].clone()
+        if token.is_empty() {
+            return .None
+        }
+        if token.contains(".") {
+            if !allow_ipv4_tail || i + 1u64 != count || !is_valid_mikrotik_ipv4(token.clone()) {
+                return .None
+            }
+            groups = groups + 2u64
+        } else {
+            if !is_valid_mikrotik_ipv6_group(token) {
+                return .None
+            }
+            groups = groups + 1u64
+        }
+    }
+    .Some(groups)
+}
+
+priv fn is_valid_mikrotik_ipv6(raw: str) -> bool {
+    if raw.is_empty() || raw.len() > 45u64 {
+        return false
+    }
+    let idx_opt: Option<u64> = try {
+        .Some(raw.find("::")?)
+    } catch {
+        NotFound => .None,
+    }
+    match idx_opt {
+        .Some(idx) => {
+            let left = raw[0u64..idx].clone()
+            let right = raw[idx + 2u64..raw.len()].clone()
+            if right.contains("::") {
+                return false
+            }
+            let .Some(left_groups) = count_mikrotik_ipv6_side_groups(left, false) else {
+                return false
+            }
+            let .Some(right_groups) = count_mikrotik_ipv6_side_groups(right, true) else {
+                return false
+            }
+            left_groups + right_groups <= 7u64
+        },
+        .None => {
+            let .Some(groups) = count_mikrotik_ipv6_side_groups(raw, true) else {
+                return false
+            }
+            groups == 8u64
+        },
+    }
+}
+
+/// Validates optional RouterOS source address restriction: a comma-separated list of IPv4/IPv6
+/// addresses or CIDR prefixes (for example `192.0.2.10/32,2001:db8::/64`).
+pub fn is_valid_mikrotik_allowed_address(raw: str) -> bool {
+    let clean = raw.trim()
+    if clean.is_empty() {
+        return true
+    }
+    if clean.len() > 256u64 {
+        return false
+    }
+    for entry in clean.split(",") {
+        if entry.is_empty() || entry.trim() != entry {
+            return false
+        }
+        let slash_parts = entry.split("/")
+        if slash_parts.len() > 2u64 {
+            return false
+        }
+        let addr = slash_parts[0u64].clone()
+        let is_v4 = is_valid_mikrotik_ipv4(addr.clone())
+        let is_v6 = if is_v4 { false } else { is_valid_mikrotik_ipv6(addr.clone()) }
+        if !is_v4 && !is_v6 {
+            return false
+        }
+        if slash_parts.len() == 2u64 {
+            let prefix_raw = slash_parts[1u64].clone()
+            if prefix_raw.is_empty() || prefix_raw.len() > 3u64 {
+                return false
+            }
+            if prefix_raw.len() > 1u64 && prefix_raw.byte(0u64) == 48u8 {
+                return false
+            }
+            let .Some(prefix) = mikrotik_parse_uint(prefix_raw) else {
+                return false
+            }
+            if is_v4 && prefix > 32u64 {
+                return false
+            }
+            if is_v6 && prefix > 128u64 {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Validates a RouterOS password (8-128 bytes, no control characters).
+pub fn is_valid_mikrotik_password(raw: str) -> bool {
+    if raw.len() < 8u64 || raw.len() > 128u64 {
+        return false
+    }
+    !has_control_chars(raw)
+}
+
+/// Validates a RouterOS base URL (http/https, no query string, no fragment).
+pub fn is_valid_mikrotik_probe_url(raw: str) -> bool {
+    let clean = raw.trim()
+    if clean.is_empty() || clean.contains("?") || clean.contains("#") {
+        return false
+    }
+    is_valid_http_url(clean.clone(), true)
+}
+
+priv fn mikrotik_json_bool(val: Option<std.json.Value>) -> bool {
+    match val {
+        .Some(.Bool { value }) => value,
+        .Some(.Str { value }) => {
+            let lower = ascii_lower(value.trim())
+            lower == "true" || lower == "yes"
+        },
+        _ => false,
+    }
+}
+
+/// Extracts the RouterOS `version` string from `/rest/system/resource` JSON (object or single-item list).
+pub fn parse_mikrotik_resource_version(raw: str) -> Option<str> {
+    let root = try { std.json.decode<std.json.Value>(raw)? } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    let version: str = match root {
+        .Object { keys, values } => mikrotik_json_val_str(mikrotik_json_obj_get(keys, values, "version")).trim().clone(),
+        .List { items } => if items.len() == 0u64 {
+            ""
+        } else {
+            match items[0u64].clone() {
+                .Object { keys, values } => mikrotik_json_val_str(mikrotik_json_obj_get(keys, values, "version")).trim().clone(),
+                _ => "",
+            }
+        },
+        _ => "",
+    }
+    if version.is_empty() { .None } else { .Some(version) }
+}
+
+/// Parses `name` fields from RouterOS list or single-object JSON responses.
+pub fn parse_mikrotik_named_records_json(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let root = try { std.json.decode<std.json.Value>(raw)? } catch {
+        std.json.Bad { .. } => return out,
+    }
+    match root {
+        .List { items } => {
+            for i in 0..items.len() {
+                if items[i] is .Object { keys: item_keys, values: item_values } {
+                    let name = mikrotik_json_val_str(mikrotik_json_obj_get(item_keys, item_values, "name")).trim().clone()
+                    if !name.is_empty() && !out.contains(name.clone()) {
+                        out.push(name)
+                    }
+                }
+            }
+        },
+        .Object { keys, values } => {
+            let name = mikrotik_json_val_str(mikrotik_json_obj_get(keys, values, "name")).trim().clone()
+            if !name.is_empty() {
+                out.push(name)
+            }
+        },
+        _ => {},
+    }
+    out
+}
+
+/// Strict parser for RouterOS list/single-object records that must each carry a non-empty `name`.
+pub fn parse_mikrotik_named_records_strict(raw: str) -> Option<Vec<str>> {
+    let root = try { std.json.decode<std.json.Value>(raw)? } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    let out: Vec<str> = []
+    match root {
+        .List { items } => {
+            for i in 0..items.len() {
+                let .Object { keys, values } = items[i].clone() else {
+                    return .None
+                }
+                let name = mikrotik_json_val_str(mikrotik_json_obj_get(keys, values, "name")).trim().clone()
+                if name.is_empty() {
+                    return .None
+                }
+                if !out.contains(name.clone()) {
+                    out.push(name)
+                }
+            }
+        },
+        .Object { keys, values } => {
+            let name = mikrotik_json_val_str(mikrotik_json_obj_get(keys, values, "name")).trim().clone()
+            if name.is_empty() {
+                return .None
+            }
+            out.push(name)
+        },
+        _ => return .None,
+    }
+    .Some(out)
+}
+
+@derive(Eq, Show)
+pub struct MikrotikUserGroupInfo {
+    pub name: str = "",
+    pub policy: str = "",
+}
+
+priv fn mikrotik_json_policy_str(val: Option<std.json.Value>) -> str {
+    match val {
+        .Some(.Str { value }) => value.trim().clone(),
+        .Some(.List { items }) => {
+            let joined = ""
+            for i in 0..items.len() {
+                match items[i].clone() {
+                    .Str { value } => {
+                        if !joined.is_empty() {
+                            joined = "${joined},"
+                        }
+                        joined = "${joined}${value.trim()}"
+                    },
+                    _ => return "",
+                }
+            }
+            joined
+        },
+        _ => "",
+    }
+}
+
+/// Parses `/rest/user/group` into strict named records with their policy strings.
+pub fn parse_mikrotik_user_groups_json(raw: str) -> Option<Vec<MikrotikUserGroupInfo>> {
+    let root = try { std.json.decode<std.json.Value>(raw)? } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    let out: Vec<MikrotikUserGroupInfo> = []
+    match root {
+        .List { items } => {
+            for i in 0..items.len() {
+                let .Object { keys, values } = items[i].clone() else {
+                    return .None
+                }
+                let name = mikrotik_json_val_str(mikrotik_json_obj_get(keys.clone(), values.clone(), "name")).trim().clone()
+                if name.is_empty() {
+                    return .None
+                }
+                let policy = mikrotik_json_policy_str(mikrotik_json_obj_get(keys, values, "policy"))
+                out.push(MikrotikUserGroupInfo { name, policy })
+            }
+        },
+        .Object { keys, values } => {
+            let name = mikrotik_json_val_str(mikrotik_json_obj_get(keys.clone(), values.clone(), "name")).trim().clone()
+            if name.is_empty() {
+                return .None
+            }
+            let policy = mikrotik_json_policy_str(mikrotik_json_obj_get(keys, values, "policy"))
+            out.push(MikrotikUserGroupInfo { name, policy })
+        },
+        _ => return .None,
+    }
+    .Some(out)
+}
+
+priv fn mikrotik_policy_tokens(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in raw.split(",") {
+        let token = ascii_lower(part.trim()).trim().clone()
+        if !token.is_empty() && !out.contains(token.clone()) {
+            out.push(token)
+        }
+    }
+    out
+}
+
+/// Returns whether a RouterOS group policy set is exactly the required policy set.
+pub fn mikrotik_policy_matches_required(policy: str, required: str) -> bool {
+    let have = mikrotik_policy_tokens(policy)
+    let need = mikrotik_policy_tokens(required)
+    if have.len() != need.len() {
+        return false
+    }
+    for token in need {
+        if !have.contains(token) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn mikrotik_tool_sms_from_object(keys: buf<str>, values: buf<std.json.Value>) -> Option<MikrotikToolSmsState> {
+    let auto_erase_val = mikrotik_json_obj_get(keys.clone(), values.clone(), "auto-erase")
+    let has_auto_erase = auto_erase_val is .Some(_)
+    let has_known = mikrotik_json_obj_get(keys.clone(), values.clone(), "port") is .Some(_)
+        || mikrotik_json_obj_get(keys.clone(), values.clone(), "receive-enabled") is .Some(_)
+        || mikrotik_json_obj_get(keys.clone(), values.clone(), "polling") is .Some(_)
+        || has_auto_erase
+        || mikrotik_json_obj_get(keys.clone(), values.clone(), "remove-sent-sms-after-send") is .Some(_)
+        || mikrotik_json_obj_get(keys.clone(), values.clone(), "allowed-number") is .Some(_)
+    if !has_known {
+        return .None
+    }
+    .Some(MikrotikToolSmsState {
+        port: mikrotik_json_val_str(mikrotik_json_obj_get(keys.clone(), values.clone(), "port")).trim().clone(),
+        receive_enabled: mikrotik_json_bool(mikrotik_json_obj_get(keys.clone(), values.clone(), "receive-enabled")),
+        polling_enabled: mikrotik_json_bool(mikrotik_json_obj_get(keys.clone(), values.clone(), "polling")),
+        auto_erase: mikrotik_json_bool(auto_erase_val),
+        has_auto_erase,
+        status: mikrotik_json_val_str(mikrotik_json_obj_get(keys.clone(), values.clone(), "status")).trim().clone(),
+        allowed_number: mikrotik_json_val_str(mikrotik_json_obj_get(keys, values, "allowed-number")).trim().clone(),
+    })
+}
+
+/// Parses `/rest/tool/sms` JSON into typed SMS state, rejecting unrecognized response shapes.
+pub fn parse_mikrotik_tool_sms_json(raw: str) -> Option<MikrotikToolSmsState> {
+    let root = try { std.json.decode<std.json.Value>(raw)? } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    match root {
+        .Object { keys, values } => mikrotik_tool_sms_from_object(keys, values),
+        .List { items } => {
+            if items.len() == 0u64 {
+                return .None
+            }
+            match items[0u64].clone() {
+                .Object { keys, values } => mikrotik_tool_sms_from_object(keys, values),
+                _ => .None,
+            }
+        },
+        _ => .None,
+    }
+}
+
+/// Parses the leading `major.minor` integer pair of a RouterOS version string (e.g. `7.16.2 (stable)`).
+pub fn parse_routeros_version_tuple(version: str) -> Option<(u64, u64)> {
+    let clean = version.trim()
+    let first_dot: u64 = try { clean.find(".")? } catch {
+        NotFound => return .None,
+    }
+    if first_dot == 0u64 {
+        return .None
+    }
+    let major = try { std.num.parse_u64(clean[0u64..first_dot].clone())? } catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None,
+    }
+    let rest = clean[first_dot + 1u64..clean.len()].clone()
+    let minor_end: u64 = for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b < 48u8 || b > 57u8 {
+            break i
+        }
+    } else {
+        rest.len()
+    }
+    if minor_end == 0u64 {
+        return .None
+    }
+    let minor = try { std.num.parse_u64(rest[0u64..minor_end].clone())? } catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None,
+    }
+    .Some((major, minor))
+}
+
+/// Returns whether the given RouterOS version positively supports `/tool/sms` `polling` (added in 7.16).
+/// Unknown or unparseable versions fail closed and omit the parameter.
+pub fn routeros_supports_sms_polling(version: str) -> bool {
+    match parse_routeros_version_tuple(version) {
+        .Some((major, minor)) => major > 7u64 || (major == 7u64 && minor >= MIKROTIK_MIN_POLLING_MINOR_VERSION),
+        .None => false,
+    }
+}
+
+/// Picks the best modem port candidate from detected LTE interfaces and `/port` names.
+pub fn select_mikrotik_suggested_port(lte_ports: Vec<str>, port_names: Vec<str>) -> str {
+    for i in 0..lte_ports.len() {
+        if lte_ports[i] == "lte1" {
+            return "lte1"
+        }
+    }
+    if !lte_ports.is_empty() {
+        return lte_ports[0u64].clone()
+    }
+    for i in 0..port_names.len() {
+        let name = port_names[i].clone()
+        if name.starts_with("lte") {
+            return name
+        }
+    }
+    for i in 0..port_names.len() {
+        let name = port_names[i].clone()
+        if name.starts_with("usb") {
+            return name
+        }
+    }
+    ""
+}
+
+/// Returns whether a list of RouterOS names contains `wanted`.
+pub fn mikrotik_names_contain(names: Vec<str>, wanted: str) -> bool {
+    for i in 0..names.len() {
+        if names[i] == wanted {
+            return true
+        }
+    }
+    false
+}
+
+pub fn build_mikrotik_user_group_add_payload(group_name: str) -> str {
+    "{\"name\":${std.json.encode(group_name)},\"policy\":${std.json.encode(MIKROTIK_SMS_USER_POLICIES)}}"
+}
+
+pub fn build_mikrotik_user_add_payload(username: str, password: str, group_name: str, allowed_address: str) -> str {
+    let base = "{\"name\":${std.json.encode(username)},\"password\":${std.json.encode(password)},\"group\":${std.json.encode(group_name)},\"comment\":\"Triage SMS gateway\""
+    if allowed_address.trim().is_empty() {
+        "${base}}"
+    } else {
+        "${base},\"address\":${std.json.encode(allowed_address.trim())}}"
+    }
+}
+
+pub fn build_mikrotik_user_set_payload(username: str, password: str, group_name: str, allowed_address: str) -> str {
+    let base = "{\"numbers\":${std.json.encode(username)},\"password\":${std.json.encode(password)},\"group\":${std.json.encode(group_name)},\"comment\":\"Triage SMS gateway\""
+    "${base},\"address\":${std.json.encode(allowed_address.trim())}}"
+}
+
+pub fn build_mikrotik_tool_sms_set_payload(
+    port: str,
+    enable_receive: bool,
+    enable_polling: bool,
+    include_polling: bool,
+    auto_erase: bool,
+    include_auto_erase: bool,
+) -> str {
+    let receive_val = if enable_receive { "yes" } else { "no" }
+    let erase_val = if auto_erase { "yes" } else { "no" }
+    let erase_part = if include_auto_erase {
+        ",\"auto-erase\":${std.json.encode(erase_val)}"
+    } else {
+        ""
+    }
+    let poll_val = if enable_polling { "yes" } else { "no" }
+    let poll_part = if include_polling {
+        ",\"polling\":${std.json.encode(poll_val)}"
+    } else {
+        ""
+    }
+    "{\"port\":${std.json.encode(port)},\"receive-enabled\":${std.json.encode(receive_val)},\"allowed-number\":\"\"${erase_part}${poll_part}}"
+}
+
+// ---------------------------------------------------------------------------
+// GSM 03.40 SMS-STATUS-REPORT PDU decoder
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum GsmDeliveryOutcome {
+    Delivered,
+    Pending,
+    Failed,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ParsedDeliveryReport {
+    pub message_ref: u8,
+    pub recipient_phone: str,
+    pub status_code: u8,
+    pub outcome: GsmDeliveryOutcome,
+    pub scts_hex: str = "",
+    pub dt_hex: str = "",
+}
+
+priv fn is_valid_gsm_timestamp(bytes: [u8], off: u64) -> bool {
+    if off + 7u64 > bytes.len() {
+        return false
+    }
+    for i in 0..6u64 {
+        let b = bytes[off + i]
+        if (b & 0x0Fu8) > 9u8 || ((b >> 4u8) & 0x0Fu8) > 9u8 {
+            return false
+        }
+    }
+    let month_b = bytes[off + 1u64]
+    let day_b = bytes[off + 2u64]
+    let hour_b = bytes[off + 3u64]
+    let min_b = bytes[off + 4u64]
+    let sec_b = bytes[off + 5u64]
+    let month = (month_b & 0x0Fu8).to_i64() * 10 + ((month_b >> 4u8) & 0x0Fu8).to_i64()
+    let day = (day_b & 0x0Fu8).to_i64() * 10 + ((day_b >> 4u8) & 0x0Fu8).to_i64()
+    let hour = (hour_b & 0x0Fu8).to_i64() * 10 + ((hour_b >> 4u8) & 0x0Fu8).to_i64()
+    let minute = (min_b & 0x0Fu8).to_i64() * 10 + ((min_b >> 4u8) & 0x0Fu8).to_i64()
+    let second = (sec_b & 0x0Fu8).to_i64() * 10 + ((sec_b >> 4u8) & 0x0Fu8).to_i64()
+    if month < 1 || month > 12 || day < 1 || day > 31
+        || hour > 23 || minute > 59 || second > 59
+    {
+        return false
+    }
+    let tz_b = bytes[off + 6u64]
+    let tz_hi = ((tz_b >> 4u8) & 0x0Fu8).to_i64()
+    if tz_hi > 9 {
+        return false
+    }
+    true
+}
+
+/// Formats a byte as uppercase two-character hex (e.g. `00`, `46`, `FF`).
+pub fn format_hex_byte(b: u8) -> str {
+    let hex = "0123456789ABCDEF"
+    let out = ""
+    std.text.push_scalar(mut out, hex.byte((b / 16u8).to_u64()).to_u32())
+    std.text.push_scalar(mut out, hex.byte((b % 16u8).to_u64()).to_u32())
+    out
+}
+
+priv fn sms_hex_nibble(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 {
+        return .Some(b - 48u8)
+    }
+    if b >= 65u8 && b <= 70u8 {
+        return .Some(b - 55u8)
+    }
+    if b >= 97u8 && b <= 102u8 {
+        return .Some(b - 87u8)
+    }
+    .None
+}
+
+/// Decodes a GSM 03.40 SMS-STATUS-REPORT PDU (hex, with or without leading SMSC length).
+pub fn parse_gsm_status_report_pdu(pdu_hex: str) -> Option<ParsedDeliveryReport> {
+    let raw = pdu_hex.trim()
+    if raw.len() < 40u64 || raw.len() % 2u64 != 0u64 {
+        return .None
+    }
+    let bytes: Vec<u8> = []
+    let nbytes = raw.len() / 2u64
+    for i in 0..nbytes {
+        let hi = sms_hex_nibble(raw.byte(i * 2u64))
+        let lo = sms_hex_nibble(raw.byte(i * 2u64 + 1u64))
+        let .Some(h) = hi else { return .None }
+        let .Some(l) = lo else { return .None }
+        bytes.push((h << 4u8) | l)
+    }
+    if bytes.len() < 20u64 {
+        return .None
+    }
+    let smsc_len = bytes[0].to_u64()
+    let tpdu_start = 1u64 + smsc_len
+    if tpdu_start + 19u64 > bytes.len() {
+        return .None
+    }
+    let tp_fo = bytes[tpdu_start]
+    if (tp_fo & 3u8) != 2u8 {
+        return .None
+    }
+    let tp_mr = bytes[tpdu_start + 1u64]
+    let ra_digits_len = bytes[tpdu_start + 2u64].to_u64()
+    if ra_digits_len < 1u64 || ra_digits_len > 20u64 {
+        return .None
+    }
+    let ra_type = bytes[tpdu_start + 3u64]
+    let ra_octets = (ra_digits_len + 1u64) / 2u64
+    if tpdu_start + 4u64 + ra_octets + 15u64 > bytes.len() {
+        return .None
+    }
+    // Reject alphanumeric TP-RA (TON=5); only numeric addresses are supported.
+    if (ra_type & 0x70u8) == 0x50u8 {
+        return .None
+    }
+    let digits = ""
+    for digit_idx in 0..ra_digits_len {
+        let octet = bytes[tpdu_start + 4u64 + (digit_idx / 2u64)]
+        let nib: u8 = if (digit_idx % 2u64) == 0u64 {
+            octet & 0x0Fu8
+        } else {
+            (octet >> 4u8) & 0x0Fu8
+        }
+        if nib > 9u8 {
+            return .None
+        }
+        std.text.push_scalar(mut digits, (48u8 + nib).to_u32())
+    }
+    if (ra_digits_len % 2u64) == 1u64 {
+        let last_octet = bytes[tpdu_start + 4u64 + ra_octets - 1u64]
+        let filler = (last_octet >> 4u8) & 0x0Fu8
+        if filler != 0x0Fu8 {
+            return .None
+        }
+    }
+    let scts_off = tpdu_start + 4u64 + ra_octets
+    let dt_off = scts_off + 7u64
+    if !is_valid_gsm_timestamp(bytes, scts_off) || !is_valid_gsm_timestamp(bytes, dt_off) {
+        return .None
+    }
+    let scts_hex = ""
+    let dt_hex = ""
+    for i in 0..7u64 {
+        scts_hex.push(format_hex_byte(bytes[scts_off + i]))
+        dt_hex.push(format_hex_byte(bytes[dt_off + i]))
+    }
+    let recipient_phone: str = if (ra_type & 0x70u8) == 0x10u8 {
+        "+${digits}"
+    } else {
+        digits.clone()
+    }
+    let tp_st = bytes[dt_off + 7u64]
+    if tp_st > 0x7Fu8 {
+        return .None
+    }
+    let outcome: GsmDeliveryOutcome = if tp_st <= 0x1Fu8 {
+        .Delivered
+    } else if tp_st <= 0x3Fu8 {
+        .Pending
+    } else {
+        .Failed
+    }
+    .Some(ParsedDeliveryReport {
+        message_ref: tp_mr,
+        recipient_phone,
+        status_code: tp_st,
+        outcome,
+        scts_hex,
+        dt_hex,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// RouterOS inbox JSON parsing and background poller
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct MikrotikInboxEntry {
+    pub id: str,
+    pub phone: str = "",
+    pub message: str = "",
+    pub timestamp: str = "",
+    pub pdu: str = "",
+    pub entry_type: str = "",
+}
+
+@derive(Eq, Show)
+pub struct SmsPollerJob {
+    pub destination_id: str,
+    pub gateway_url: str,
+    pub auth_username: str,
+    pub auth_secret: str,
+    pub poll_interval_sec: u32 = 15u32,
+    pub apns_relay_url: str = "",
+    pub apns_relay_auth_token: str = "",
+}
+
+@derive(Eq, Show)
+pub struct SmsPollerSnapshot {
+    pub config_ver: u64 = 1u64,
+    pub jobs: Vec<SmsPollerJob> = [],
+}
+
+@derive(Eq, Show)
+pub struct SmsInboxPollBatch {
+    pub config_ver: u64,
+    pub destination_id: str,
+    pub polled_at_ms: i64,
+    pub entries: Vec<MikrotikInboxEntry>,
+}
+
+@derive(Eq, Show)
+pub struct SmsInboxDeleteCmd {
+    pub config_ver: u64,
+    pub destination_id: str,
+    pub entry_id: str,
+}
+
+priv fn mikrotik_json_obj_get(keys: buf<str>, values: buf<std.json.Value>, wanted: str) -> Option<std.json.Value> {
+    for i in 0..keys.len() {
+        if keys[i] == wanted {
+            return .Some(values[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn mikrotik_json_val_str(val: Option<std.json.Value>) -> str {
+    match val {
+        .Some(.Str { value }) => value.clone(),
+        _ => "",
+    }
+}
+
+/// Parses RouterOS `/rest/tool/sms/inbox` JSON, skipping unsafe `.id` values.
+/// The HTTP body is already bounded at 256 KiB; parse up to 2000 entries safely so
+/// delivery reports behind large carrier message backlogs are still discovered.
+pub fn parse_mikrotik_inbox_json(raw_json: str) -> Vec<MikrotikInboxEntry> {
+    let out: Vec<MikrotikInboxEntry> = []
+    let root = try { std.json.decode<std.json.Value>(raw_json)? } catch {
+        std.json.Bad { .. } => return out,
+    }
+    let .List { items } = root else {
+        return out
+    }
+    for i in 0..items.len() {
+        if out.len() >= SMS_INBOX_PARSE_MAX {
+            break
+        }
+        let item = items[i].clone()
+        let .Object { keys, values } = item else {
+            continue
+        }
+        let raw_id = mikrotik_json_val_str(mikrotik_json_obj_get(keys.clone(), values.clone(), ".id"))
+        let id = raw_id.trim().clone()
+        if !is_valid_mikrotik_inbox_id(id.clone()) {
+            continue
+        }
+        out.push(MikrotikInboxEntry {
+            id,
+            phone: mikrotik_json_val_str(mikrotik_json_obj_get(keys.clone(), values.clone(), "phone")),
+            message: mikrotik_json_val_str(mikrotik_json_obj_get(keys.clone(), values.clone(), "message")),
+            timestamp: mikrotik_json_val_str(mikrotik_json_obj_get(keys.clone(), values.clone(), "timestamp")),
+            pdu: mikrotik_json_val_str(mikrotik_json_obj_get(keys.clone(), values.clone(), "pdu")),
+            entry_type: mikrotik_json_val_str(mikrotik_json_obj_get(keys.clone(), values.clone(), "type")),
+        })
+    }
+    out
+}
+
+priv fn sms_mono_ms() -> i64 needs { std.sys.Clock } {
+    (std.sys.Clock.now() / 1_000_000u64).to_i64()
+}
+
+priv fn sms_wall_ms() -> i64 needs { std.sys.Clock } {
+    let ts = std.sys.Clock.wall()
+    ts.ns / 1_000_000
+}
+
+priv fn sms_job_fingerprint(job: SmsPollerJob) -> str {
+    "${job.gateway_url}|${job.auth_username}|${job.auth_secret}|${job.poll_interval_sec}|${job.apns_relay_url}|${job.apns_relay_auth_token}"
+}
+
+@derive(Eq, Show)
+priv struct SmsScheduleEntry {
+    pub due_at_ms: i64,
+    pub fingerprint: str,
+}
+
+@derive(Eq, Show)
+priv struct PendingSmsDelete {
+    pub destination_id: str,
+    pub entry_id: str,
+    pub seen_key: str,
+    pub next_retry_mono_ms: i64,
+    pub attempts: u32,
+}
+
+priv fn sms_clear_seen_for_destination(mut seen: Map<str, i64>, destination_id: str) {
+    let prefix = "${destination_id}|"
+    let keys = seen.keys_view()
+    let to_remove: Vec<str> = []
+    for i in 0..keys.len() {
+        let k = keys[i].clone()
+        if k.starts_with(prefix) {
+            to_remove.push(k)
+        }
+    }
+    for k in to_remove {
+        let _ = seen.remove(k)
+    }
+}
+
+priv fn sms_remove_seen_entry(mut seen: Map<str, i64>, destination_id: str, entry_id: str) {
+    let prefix = "${destination_id}|${entry_id}|"
+    let keys = seen.keys_view()
+    let to_remove: Vec<str> = []
+    for i in 0..keys.len() {
+        let k = keys[i].clone()
+        if k.starts_with(prefix) {
+            to_remove.push(k)
+        }
+    }
+    for k in to_remove {
+        let _ = seen.remove(k)
+    }
+}
+
+priv fn sms_find_seen_key(seen: Map<str, i64>, destination_id: str, entry_id: str) -> str {
+    let prefix = "${destination_id}|${entry_id}|"
+    let keys = seen.keys_view()
+    for i in 0..keys.len() {
+        if keys[i].starts_with(prefix) {
+            return keys[i].clone()
+        }
+    }
+    ""
+}
+
+priv fn sms_remove_pending_for_destination(mut pending: Vec<PendingSmsDelete>, destination_id: str) {
+    let survivors: Vec<PendingSmsDelete> = []
+    for i in 0..pending.len() {
+        if pending[i].destination_id != destination_id {
+            survivors.push(pending[i].clone())
+        }
+    }
+    pending.clear()
+    for item in survivors {
+        pending.push(item.clone())
+    }
+}
+
+priv fn sms_push_pending_delete(mut pending: Vec<PendingSmsDelete>, item: PendingSmsDelete) {
+    for i in 0..pending.len() {
+        if pending[i].destination_id == item.destination_id && pending[i].entry_id == item.entry_id {
+            return
+        }
+    }
+    if pending.len() >= SMS_PENDING_DELETES_CAP {
+        let _ = try { pending.remove(0u64)?; true } catch { NotFound => false }
+    }
+    pending.push(item.clone())
+}
+
+priv fn sms_delete_backoff_ms(attempts: u32) -> i64 {
+    if attempts <= 1u32 {
+        5_000
+    } else if attempts == 2u32 {
+        15_000
+    } else if attempts == 3u32 {
+        30_000
+    } else if attempts == 4u32 {
+        60_000
+    } else {
+        120_000
+    }
+}
+
+priv fn sms_prune_seen_for_destination(
+    mut seen: Map<str, i64>,
+    destination_id: str,
+    current_keys: Set<str>,
+    pending: Vec<PendingSmsDelete>,
+) {
+    let prefix = "${destination_id}|"
+    let keys = seen.keys_view()
+    let to_remove: Vec<str> = []
+    for i in 0..keys.len() {
+        let k = keys[i].clone()
+        if !k.starts_with(prefix) {
+            continue
+        }
+        if current_keys.contains(k.clone()) {
+            continue
+        }
+        let keep_pending = for j in 0..pending.len() {
+            if pending[j].seen_key == k {
+                break true
+            }
+            let p_prefix = "${pending[j].destination_id}|${pending[j].entry_id}|"
+            if k.starts_with(p_prefix) {
+                break true
+            }
+        } else {
+            false
+        }
+        if !keep_pending {
+            to_remove.push(k)
+        }
+    }
+    for k in to_remove {
+        let _ = seen.remove(k)
+    }
+}
+
+/// Runs the background RouterOS SMS inbox poller until scope cancellation.
+/// Polls due destinations, emits unseen inbox entries on `batch_sink`, and processes
+/// deletion commands drained from `delete_rx`.
+pub fn run_sms_poller_loop(
+    snapshot_box: view std.sync.Mutex<SmsPollerSnapshot>,
+    move batch_sink: std.sync.Sink<SmsInboxPollBatch>,
+    delete_rx: view std.sync.Channel<SmsInboxDeleteCmd>,
+    cancel: std.tasks.CancelToken,
+) needs { std.tasks.Tasks, http.Client, std.sys.Clock } {
+    defer {
+        std.sync.Sink.release(move batch_sink)
+    }
+    let schedules: Map<str, SmsScheduleEntry> = Map.new()
+    let last_fingerprints: Map<str, str> = Map.new()
+    let seen_entries: Map<str, i64> = Map.new()
+    let pending_deletes: Vec<PendingSmsDelete> = []
+    let last_ver: u64 = 0u64
+    while !cancel.is_cancelled() {
+        let snap = snapshot_box.with { s => s.clone() }
+        if snap.config_ver != last_ver {
+            let current_fps: Map<str, str> = Map.new()
+            for i in 0..snap.jobs.len() {
+                let job = snap.jobs[i].clone()
+                current_fps.insert(job.destination_id.clone(), sms_job_fingerprint(job))
+            }
+            let old_keys = last_fingerprints.keys_view()
+            let stale_dests: Vec<str> = []
+            for i in 0..old_keys.len() {
+                let did = old_keys[i].clone()
+                let same: bool = match (last_fingerprints.lookup(did.clone()), current_fps.lookup(did.clone())) {
+                    (.Some(old_fp), .Some(new_fp)) => old_fp == new_fp,
+                    _ => false,
+                }
+                if !same {
+                    stale_dests.push(did)
+                }
+            }
+            for did in stale_dests {
+                let _ = schedules.remove(did.clone())
+                sms_clear_seen_for_destination(mut seen_entries, did.clone())
+                sms_remove_pending_for_destination(mut pending_deletes, did)
+            }
+            last_fingerprints.clear()
+            let new_keys = current_fps.keys_view()
+            for i in 0..new_keys.len() {
+                let did = new_keys[i].clone()
+                if current_fps.lookup(did.clone()) is .Some(fp) {
+                    last_fingerprints.insert(did, fp)
+                }
+            }
+            last_ver = snap.config_ver
+        }
+
+        let now_mono_ms = sms_mono_ms()
+
+        // Enqueue incoming delete commands (matched by destination_id, not global config_ver).
+        let deletes: Vec<SmsInboxDeleteCmd> = []
+        let _ = std.sync.Channel.drain(delete_rx, mut deletes)
+        for cmd in deletes {
+            let has_job = for i in 0..snap.jobs.len() {
+                if snap.jobs[i].destination_id == cmd.destination_id {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !has_job {
+                continue
+            }
+            let seen_key = sms_find_seen_key(seen_entries, cmd.destination_id.clone(), cmd.entry_id.clone())
+            sms_push_pending_delete(mut pending_deletes, PendingSmsDelete {
+                destination_id: cmd.destination_id.clone(),
+                entry_id: cmd.entry_id.clone(),
+                seen_key,
+                next_retry_mono_ms: now_mono_ms,
+                attempts: 0u32,
+            })
+        }
+
+        // Retry due deletes with backoff; failed deletes keep `seen_key` so entries are never re-emitted.
+        let survivors: Vec<PendingSmsDelete> = []
+        for i in 0..pending_deletes.len() {
+            let item = pending_deletes[i].clone()
+            let matched_job: Option<SmsPollerJob> = for j in 0..snap.jobs.len() {
+                if snap.jobs[j].destination_id == item.destination_id {
+                    break .Some(snap.jobs[j].clone())
+                }
+            } else {
+                .None
+            }
+            let .Some(job) = matched_job else {
+                continue
+            }
+            if item.next_retry_mono_ms > now_mono_ms {
+                survivors.push(item)
+                continue
+            }
+            let delete_opt = mikrotik_inbox_delete_url(job.gateway_url.clone(), item.entry_id.clone())
+            let ok: bool = match delete_opt {
+                .Some(delete_url) => {
+                    let auth_value = sms_basic_auth_value(job.auth_username.trim(), job.auth_secret.clone())
+                    let (del_ok, _err) = send_sms_http_delete(
+                        delete_url,
+                        "Authorization",
+                        auth_value,
+                        job.apns_relay_url.clone(),
+                        job.apns_relay_auth_token.clone(),
+                    )
+                    del_ok
+                },
+                .None => true,
+            }
+            if ok {
+                sms_remove_seen_entry(mut seen_entries, item.destination_id.clone(), item.entry_id.clone())
+            } else {
+                let next_attempts = item.attempts + 1u32
+                if next_attempts < 5u32 {
+                    survivors.push(PendingSmsDelete {
+                        next_retry_mono_ms: now_mono_ms + sms_delete_backoff_ms(next_attempts),
+                        attempts: next_attempts,
+                        ..item
+                    })
+                }
+            }
+        }
+        pending_deletes.clear()
+        for item in survivors {
+            pending_deletes.push(item.clone())
+        }
+
+        for i in 0..snap.jobs.len() {
+            let job = snap.jobs[i].clone()
+            let dest_id = job.destination_id.clone()
+            let fingerprint = sms_job_fingerprint(job.clone())
+            let due = match schedules.lookup(dest_id.clone()) {
+                .Some(entry) => if entry.fingerprint == fingerprint.clone() { entry.due_at_ms } else { 0 },
+                .None => 0,
+            }
+            if now_mono_ms < due {
+                continue
+            }
+            let raw_interval = job.poll_interval_sec
+            let clamped_sec = if raw_interval < 5u32 {
+                5u32
+            } else if raw_interval > 300u32 {
+                300u32
+            } else {
+                raw_interval
+            }
+            schedules.insert(dest_id.clone(), SmsScheduleEntry {
+                due_at_ms: now_mono_ms + (clamped_sec.to_u64() * 1_000u64).to_i64(),
+                fingerprint: fingerprint.clone(),
+            })
+            let polled_at_ms = sms_wall_ms()
+            let auth_value = sms_basic_auth_value(job.auth_username.trim(), job.auth_secret.clone())
+            let (ok, body, _err) = fetch_sms_http_get(
+                mikrotik_inbox_url(job.gateway_url.clone()),
+                "Authorization",
+                auth_value,
+                job.apns_relay_url.clone(),
+                job.apns_relay_auth_token.clone(),
+            )
+            if !ok {
+                continue
+            }
+            let entries = parse_mikrotik_inbox_json(body)
+            let current_keys: Set<str> = Set.new()
+            for entry in entries {
+                current_keys.insert("${dest_id}|${entry.id}|${entry.timestamp}")
+            }
+            sms_prune_seen_for_destination(mut seen_entries, dest_id.clone(), current_keys, pending_deletes.clone())
+            let new_entries: Vec<MikrotikInboxEntry> = []
+            let added_keys: Vec<str> = []
+            for entry in entries {
+                if new_entries.len() >= SMS_POLL_MAX_ENTRIES {
+                    break
+                }
+                let seen_key = "${dest_id}|${entry.id}|${entry.timestamp}"
+                if seen_entries.contains(seen_key.clone()) {
+                    continue
+                }
+                seen_entries.insert(seen_key.clone(), 1)
+                added_keys.push(seen_key)
+                new_entries.push(entry.clone())
+            }
+            if new_entries.is_empty() {
+                continue
+            }
+            let batch = SmsInboxPollBatch {
+                config_ver: snap.config_ver,
+                destination_id: dest_id.clone(),
+                polled_at_ms,
+                entries: new_entries.clone(),
+            }
+            match std.sync.Sink.try_send(batch_sink, move batch) {
+                .Ok(_) => {},
+                .Err(.Closed { item: _ }) => return,
+                .Err(.Full { item: _ }) => {
+                    for k in added_keys {
+                        let _ = seen_entries.remove(k)
+                    }
+                },
+            }
+        }
+
+        let _ = try {
+            std.tasks.sleep(std.time.millis(SMS_POLL_STEP_MS))?
+            true
+        } catch {
+            std.tasks.Cancelled => return,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests
+// ---------------------------------------------------------------------------
+
+test "mikrotik SMS URL helpers normalize base and validate identifiers" {
+    assert is_valid_mikrotik_port("lte1")
+    assert is_valid_mikrotik_port("usb.0_1-a")
+    assert !is_valid_mikrotik_port("")
+    assert !is_valid_mikrotik_port("lte 1")
+    assert !is_valid_mikrotik_port("lte/1")
+    let long_port = ""
+    while long_port.len() <= 64u64 {
+        long_port.push("a")
+    }
+    assert long_port.len() == 65u64
+    assert !is_valid_mikrotik_port(long_port.clone())
+
+    assert is_valid_mikrotik_inbox_id("*1")
+    assert is_valid_mikrotik_inbox_id("*1A")
+    assert is_valid_mikrotik_inbox_id("abc_DEF-09")
+    assert !is_valid_mikrotik_inbox_id("")
+    assert !is_valid_mikrotik_inbox_id("..")
+    assert !is_valid_mikrotik_inbox_id("../x")
+    assert !is_valid_mikrotik_inbox_id("a..b")
+    assert !is_valid_mikrotik_inbox_id("*1/2")
+    assert !is_valid_mikrotik_inbox_id("*1?x")
+    let long_id = ""
+    while long_id.len() <= 64u64 {
+        long_id.push("*")
+    }
+    assert !is_valid_mikrotik_inbox_id(long_id)
+
+    assert mikrotik_base_url("http://192.0.2.1") == "http://192.0.2.1"
+    assert mikrotik_base_url("  http://192.0.2.1///  ") == "http://192.0.2.1"
+    assert mikrotik_base_url("http://192.0.2.1/rest/tool/sms/send") == "http://192.0.2.1"
+    assert mikrotik_base_url("http://192.0.2.1/rest/tool/sms") == "http://192.0.2.1"
+    assert mikrotik_base_url("http://192.0.2.1/rest") == "http://192.0.2.1"
+    assert mikrotik_base_url("https://router.example.com/gw/rest/tool/sms/send/") == "https://router.example.com/gw"
+    assert mikrotik_base_url("https://router.example.com/gw/REST/TOOL/SMS/SEND") == "https://router.example.com/gw"
+
+    assert mikrotik_send_url("http://192.0.2.1") == "http://192.0.2.1/rest/tool/sms/send"
+    assert mikrotik_send_url("http://192.0.2.1/rest/tool/sms/send") == "http://192.0.2.1/rest/tool/sms/send"
+    assert mikrotik_inbox_url("http://192.0.2.1") == "http://192.0.2.1/rest/tool/sms/inbox"
+    assert mikrotik_inbox_url("http://192.0.2.1/rest/tool/sms/send") == "http://192.0.2.1/rest/tool/sms/inbox"
+    assert mikrotik_inbox_delete_url("http://192.0.2.1", "*1A") == .Some("http://192.0.2.1/rest/tool/sms/inbox/*1A")
+    assert mikrotik_inbox_delete_url("http://192.0.2.1/rest", "*1") == .Some("http://192.0.2.1/rest/tool/sms/inbox/*1")
+    assert mikrotik_inbox_delete_url("http://192.0.2.1", "../x") == .None
+    assert mikrotik_inbox_delete_url("http://192.0.2.1", "*1/../x") == .None
+}
+
+test "normalize_routeros_gsm7 transliterates diacritics, punctuation and caps at 160 septets" {
+    assert normalize_routeros_gsm7("ĄĆĘŁŃÓŚŹŻ ąęćłńóśźż") == "ACELNOSZZ aeclnoszz"
+    assert normalize_routeros_gsm7("Crème brûlée – “smart” — café… €5") == "Creme brulee - \"smart\" - cafe... EUR5"
+    assert normalize_routeros_gsm7("A\u{00A0}B") == "A B"
+    assert normalize_routeros_gsm7("Alert 🚨🔥 ok") == "Alert ok"
+    assert normalize_routeros_gsm7("  [TEST]   UPS\talert\nnow  ") == "[TEST] UPS alert now"
+    assert normalize_routeros_gsm7("don`t") == "don't"
+    assert normalize_routeros_gsm7("日本語") == ""
+    assert normalize_routeros_gsm7("[TEST] Łódź awaria") == "[TEST] Lodz awaria"
+
+    assert gsm7_char_septets(91u32) == 2u64
+    assert gsm7_char_septets(93u32) == 2u64
+    assert gsm7_char_septets(123u32) == 2u64
+    assert gsm7_char_septets(125u32) == 2u64
+    assert gsm7_char_septets(94u32) == 2u64
+    assert gsm7_char_septets(124u32) == 2u64
+    assert gsm7_char_septets(126u32) == 2u64
+    assert gsm7_char_septets(92u32) == 2u64
+    assert gsm7_char_septets(97u32) == 1u64
+    assert gsm7_char_septets(32u32) == 1u64
+    assert gsm7_char_septets(96u32) == 1u64
+    assert gsm7_septet_len("[TEST] {x}") == 14u64
+
+    let exact = ""
+    for i in 0..160u64 { exact.push("a") }
+    let norm_exact = normalize_routeros_gsm7(exact.clone())
+    assert norm_exact.len() == 160u64
+    assert norm_exact == exact
+    assert gsm7_septet_len(norm_exact) == 160u64
+
+    let too_long = ""
+    for i in 0..161u64 { too_long.push("a") }
+    let norm_trunc = normalize_routeros_gsm7(too_long)
+    assert norm_trunc.len() == 160u64
+    assert norm_trunc.ends_with("...")
+    assert gsm7_septet_len(norm_trunc) == 160u64
+
+    let ext_heavy = ""
+    for i in 0..100u64 { ext_heavy.push("[") }
+    let norm_ext = normalize_routeros_gsm7(ext_heavy)
+    assert norm_ext.ends_with("...")
+    assert gsm7_septet_len(norm_ext) <= 160u64
+
+    let payload = build_mikrotik_routeros_send_payload("lte1", "+15550111", "[TEST] \"hi\"", true)
+    assert payload == "{\"port\":\"lte1\",\"phone-number\":\"+15550111\",\"message\":\"[TEST] \\\"hi\\\"\",\"status-report-request\":\"yes\"}"
+    let payload_no_sr = build_mikrotik_routeros_send_payload("usb0", "+15550122", "hello", false)
+    assert payload_no_sr == "{\"port\":\"usb0\",\"phone-number\":\"+15550122\",\"message\":\"hello\",\"status-report-request\":\"no\"}"
+}
+
+test "parse_gsm_status_report_pdu decodes delivered pending failed and rejects malformed" {
+    let pdu_prefix = "00062A0B915155100000F14221823150210042218231502100"
+    let pdu_delivered = "${pdu_prefix}00"
+    let pdu_pending = "${pdu_prefix}20"
+    let pdu_failed = "${pdu_prefix}46"
+
+    let .Some(delivered) = parse_gsm_status_report_pdu(pdu_delivered.clone()) else {
+        assert false
+        return
+    }
+    assert delivered.message_ref == 42u8
+    assert delivered.recipient_phone == "+15550100001"
+    assert delivered.status_code == 0u8
+    assert delivered.outcome == .Delivered
+    assert delivered.scts_hex == "42218231502100"
+    assert delivered.dt_hex == "42218231502100"
+
+    let lower = ascii_lower(pdu_delivered.clone())
+    let .Some(delivered_lower) = parse_gsm_status_report_pdu(lower) else {
+        assert false
+        return
+    }
+    assert delivered_lower.recipient_phone == "+15550100001"
+    assert delivered_lower.outcome == .Delivered
+
+    let .Some(pending) = parse_gsm_status_report_pdu("  ${pdu_pending}  ") else {
+        assert false
+        return
+    }
+    assert pending.status_code == 0x20u8
+    assert pending.outcome == .Pending
+
+    let .Some(failed) = parse_gsm_status_report_pdu(pdu_failed) else {
+        assert false
+        return
+    }
+    assert failed.status_code == 0x46u8
+    assert failed.outcome == .Failed
+
+    // Non-zero SMSC length shifts the TPDU start by 1 + smsc_len bytes.
+    let with_smsc = "07915155100000F1062A0B915155100000F1422182315021004221823150210000"
+    let .Some(smsc_report) = parse_gsm_status_report_pdu(with_smsc) else {
+        assert false
+        return
+    }
+    assert smsc_report.recipient_phone == "+15550100001"
+    assert smsc_report.outcome == .Delivered
+
+    // Non-status-report PDU (SMS-DELIVER TP-MTI=0) is rejected.
+    let sms_deliver = "00002A0B915155100000F1324210214000003242102140000000"
+    assert parse_gsm_status_report_pdu(sms_deliver) is .None
+
+    // Truncated, odd-length, invalid-hex and invalid-BCD PDUs are rejected.
+    assert parse_gsm_status_report_pdu("") is .None
+    assert parse_gsm_status_report_pdu("00062A0B") is .None
+    assert parse_gsm_status_report_pdu("0") is .None
+    assert parse_gsm_status_report_pdu("00062A0B915155100000F132421021400000324210214000000") is .None
+    assert parse_gsm_status_report_pdu("ZZ062A0B915155100000F1324210214000003242102140000000") is .None
+    let invalid_bcd = "00062A0B915A55100000F1324210214000003242102140000000"
+    assert parse_gsm_status_report_pdu(invalid_bcd) is .None
+    assert parse_gsm_status_report_pdu("00062A0B915155100000F13242102140000032421021400000") is .None
+
+    // TP-RA length bounds: zero-length and >20 are rejected.
+    assert parse_gsm_status_report_pdu("00062A0091422182315021004221823150210000") is .None
+    assert parse_gsm_status_report_pdu("00062A15915155100000F1422182315021004221823150210000") is .None
+    // Premature 0xF inside digit positions and non-0xF trailing filler are rejected.
+    assert parse_gsm_status_report_pdu("00062A0B9151F5100000F1422182315021004221823150210000") is .None
+    assert parse_gsm_status_report_pdu("00062A0B91515510000001422182315021004221823150210000") is .None
+    // Invalid TP-SCTS/TP-DT timestamps (month 13, hour 25, bad timezone nibble) are rejected.
+    let bad_month = "00062A0B915155100000F1423182315021004221823150210000"
+    assert parse_gsm_status_report_pdu(bad_month) is .None
+    let bad_hour = "00062A0B915155100000F1422182525021004221823150210000"
+    assert parse_gsm_status_report_pdu(bad_hour) is .None
+    let bad_dt = "00062A0B915155100000F1422182315021004221A23150210000"
+    assert parse_gsm_status_report_pdu(bad_dt) is .None
+    let bad_tz = "00062A0B915155100000F1422182315021A04221823150210000"
+    assert parse_gsm_status_report_pdu(bad_tz) is .None
+    // Reserved TP-ST > 0x7F is rejected instead of treated as failure.
+    assert parse_gsm_status_report_pdu("${pdu_prefix}80") is .None
+    assert parse_gsm_status_report_pdu("${pdu_prefix}FF") is .None
+
+    assert format_hex_byte(0u8) == "00"
+    assert format_hex_byte(0x46u8) == "46"
+    assert format_hex_byte(255u8) == "FF"
+}
+
+test "mask_sms_destination and parse_mikrotik_timestamp_ms handle RouterOS formats" {
+    assert mask_sms_destination("+15550111") == "••• 111"
+    assert mask_sms_destination("+15550100001") == "••• 001"
+    assert mask_sms_destination("123") == "•••"
+    assert mask_sms_destination("+") == ""
+    assert mask_sms_destination("") == ""
+
+    assert parse_mikrotik_timestamp_ms("2024-12-28 13:05:12") == .Some(1735391112000)
+    assert parse_mikrotik_timestamp_ms("2024-12-28T13:05:12Z") == .Some(1735391112000)
+    assert parse_mikrotik_timestamp_ms("2024-12-28T15:05:12+02:00") == .Some(1735391112000)
+    assert parse_mikrotik_timestamp_ms("2024-12-28T15:05:12+0200") == .Some(1735391112000)
+    assert parse_mikrotik_timestamp_ms("2024-12-28T11:05:12-02:00") == .Some(1735391112000)
+    assert parse_mikrotik_timestamp_ms("Dec/28/2026 13:05:12") == .Some(1798463112000)
+    assert parse_mikrotik_timestamp_ms("dec/28/2026 13:05:12") == .Some(1798463112000)
+    assert parse_mikrotik_timestamp_ms("2024-02-29 00:00:00") == .Some(1709164800000)
+    assert parse_mikrotik_timestamp_ms("2023-02-29 00:00:00") is .None
+    assert parse_mikrotik_timestamp_ms("2024-13-01 00:00:00") is .None
+    assert parse_mikrotik_timestamp_ms("2024-12-28 25:00:00") is .None
+    assert parse_mikrotik_timestamp_ms("not-a-timestamp") is .None
+    assert parse_mikrotik_timestamp_ms("") is .None
+}
+
+test "parse_mikrotik_inbox_json parses entries and rejects unsafe ids" {
+    let raw = "[{\".id\":\"*1\",\"phone\":\"+15550199\",\"message\":\"ACK inc-1\",\"timestamp\":\"2026-01-01T00:00:00Z\",\"pdu\":\"\",\"type\":\"received\"},{\".id\":\"../x\",\"phone\":\"+15550111\",\"message\":\"bad\"},{\"phone\":\"+15550122\",\"message\":\"missing id\"},{\".id\":\"*2\",\"phone\":\"+15550133\"}]"
+    let entries = parse_mikrotik_inbox_json(raw)
+    assert entries.len() == 2u64
+    assert entries[0].id == "*1"
+    assert entries[0].phone == "+15550199"
+    assert entries[0].message == "ACK inc-1"
+    assert entries[0].timestamp == "2026-01-01T00:00:00Z"
+    assert entries[0].pdu == ""
+    assert entries[0].entry_type == "received"
+    assert entries[1].id == "*2"
+    assert entries[1].phone == "+15550133"
+    assert entries[1].message == ""
+
+    assert parse_mikrotik_inbox_json("not json").is_empty()
+    assert parse_mikrotik_inbox_json("{\".id\":\"*1\"}").is_empty()
+
+    let many = "["
+    for i in 0..105u64 {
+        if i > 0u64 {
+            many.push(",")
+        }
+        many.push("{\".id\":\"*${i}\"}")
+    }
+    many.push("]")
+    let parsed = parse_mikrotik_inbox_json(many)
+    assert parsed.len() == 105u64
+    assert parsed[0].id == "*0"
+    assert parsed[99].id == "*99"
+    assert parsed[104].id == "*104"
+}
+
+test "mikrotik validation, version parsing and provisioning payload helpers" {
+    assert is_valid_mikrotik_account_name("triage-sms")
+    assert is_valid_mikrotik_account_name("a")
+    assert !is_valid_mikrotik_account_name("")
+    assert !is_valid_mikrotik_account_name("-bad")
+    assert !is_valid_mikrotik_account_name("bad-")
+    assert !is_valid_mikrotik_account_name("bad name")
+    assert !is_valid_mikrotik_account_name("bad/name")
+    assert !is_valid_mikrotik_account_name("bad*name")
+    let long_name = ""
+    while long_name.len() <= 64u64 {
+        long_name.push("a")
+    }
+    assert !is_valid_mikrotik_account_name(long_name)
+
+    assert is_valid_mikrotik_group_name("triage-sms")
+    assert !is_valid_mikrotik_group_name("read")
+    assert !is_valid_mikrotik_group_name("write")
+    assert !is_valid_mikrotik_group_name("full")
+
+    assert is_valid_mikrotik_allowed_address("")
+    assert is_valid_mikrotik_allowed_address("192.0.2.10/32")
+    assert is_valid_mikrotik_allowed_address("192.0.2.10")
+    assert is_valid_mikrotik_allowed_address("0.0.0.0/0")
+    assert is_valid_mikrotik_allowed_address("255.255.255.255/32")
+    assert is_valid_mikrotik_allowed_address("2001:db8::/64")
+    assert is_valid_mikrotik_allowed_address("2001:DB8:0:0:0:0:2:1/128")
+    assert is_valid_mikrotik_allowed_address("::1/128")
+    assert is_valid_mikrotik_allowed_address("::ffff:192.0.2.1/128")
+    assert is_valid_mikrotik_allowed_address("192.0.2.10/32,192.0.2.11/32")
+    assert is_valid_mikrotik_allowed_address("192.0.2.10/32,2001:db8::/64")
+    assert !is_valid_mikrotik_allowed_address("192.0.2.10/32; rm")
+    assert !is_valid_mikrotik_allowed_address("not an ip")
+    assert !is_valid_mikrotik_allowed_address("999.999.999.999/99")
+    assert !is_valid_mikrotik_allowed_address("192.0.2.10/33")
+    assert !is_valid_mikrotik_allowed_address("2001:db8::/129")
+    assert !is_valid_mikrotik_allowed_address(",,,")
+    assert !is_valid_mikrotik_allowed_address("deadbeef")
+    assert !is_valid_mikrotik_allowed_address("192.0.2.10/32,")
+    assert !is_valid_mikrotik_allowed_address("192.0.2.10/32, 192.0.2.11/32")
+    assert !is_valid_mikrotik_allowed_address("192.0.2.010/32")
+    assert !is_valid_mikrotik_allowed_address("192.0.2.10/032")
+    assert !is_valid_mikrotik_allowed_address("1:2:3:4:5:6:7:8:9")
+    assert !is_valid_mikrotik_allowed_address("1:::2")
+    assert !is_valid_mikrotik_allowed_address("::1::2")
+    assert !is_valid_mikrotik_allowed_address("1:2:3:4:5:6:7")
+    assert !is_valid_mikrotik_allowed_address("2001:db8::zzzz")
+
+    assert is_valid_mikrotik_password("strong-pass-123")
+    assert !is_valid_mikrotik_password("short")
+    assert !is_valid_mikrotik_password("bad\npass-123")
+
+    assert is_valid_mikrotik_probe_url("http://192.0.2.1")
+    assert is_valid_mikrotik_probe_url("https://router.example.com/gw")
+    assert !is_valid_mikrotik_probe_url("http://192.0.2.1?x=1")
+    assert !is_valid_mikrotik_probe_url("http://192.0.2.1#frag")
+    assert !is_valid_mikrotik_probe_url("ftp://192.0.2.1")
+    assert !is_valid_mikrotik_probe_url("")
+
+    assert parse_routeros_version_tuple("7.16.2 (stable)") == .Some((7u64, 16u64))
+    assert parse_routeros_version_tuple("7.15.3") == .Some((7u64, 15u64))
+    assert parse_routeros_version_tuple("8.0") == .Some((8u64, 0u64))
+    assert parse_routeros_version_tuple("not-a-version") is .None
+    assert routeros_supports_sms_polling("7.16.2 (stable)")
+    assert routeros_supports_sms_polling("7.20")
+    assert !routeros_supports_sms_polling("7.15.3")
+    assert !routeros_supports_sms_polling("unknown")
+    assert !routeros_supports_sms_polling("")
+    assert routeros_supports_sms_polling("7.16")
+
+    assert parse_mikrotik_resource_version("{\"version\":\"7.16.2 (stable)\",\"board-name\":\"x\"}") == .Some("7.16.2 (stable)")
+    assert parse_mikrotik_resource_version("[{\"version\":\"7.18.1\"}]") == .Some("7.18.1")
+    assert parse_mikrotik_resource_version("{\"version\":\"\"}") is .None
+    assert parse_mikrotik_resource_version("not json") is .None
+
+    let ports = parse_mikrotik_named_records_json("[{\"name\":\"lte1\"},{\"name\":\"ether1\"},{\"name\":\"lte1\"}]")
+    assert ports.len() == 2u64
+    assert ports[0] == "lte1"
+    assert ports[1] == "ether1"
+    let single_port = parse_mikrotik_named_records_json("{\"name\":\"lte2\"}")
+    assert single_port.len() == 1u64
+    assert single_port[0] == "lte2"
+
+    assert parse_mikrotik_named_records_strict("[]") == .Some([])
+    assert parse_mikrotik_named_records_strict("[{\"name\":\"triage-sms\"}]") == .Some(["triage-sms"])
+    assert parse_mikrotik_named_records_strict("{\"name\":\"triage-sms\"}") == .Some(["triage-sms"])
+    assert parse_mikrotik_named_records_strict("not json") is .None
+    assert parse_mikrotik_named_records_strict("{\"foo\":\"bar\"}") is .None
+    assert parse_mikrotik_named_records_strict("[{\"name\":\"ok\"},{}]") is .None
+    assert parse_mikrotik_named_records_strict("{\"error\":500,\"message\":\"boom\"}") is .None
+
+    let parsed_groups = parse_mikrotik_user_groups_json("[{\"name\":\"write\",\"policy\":\"read,write,test,api,rest-api\",\"dynamic\":\"false\"}]")
+    let .Some(groups1) = parsed_groups else {
+        assert false
+        return
+    }
+    assert groups1.len() == 1u64
+    assert groups1[0].name == "write"
+    assert groups1[0].policy == "read,write,test,api,rest-api"
+    let parsed_group_policy_list = parse_mikrotik_user_groups_json("{\"name\":\"triage-sms\",\"policy\":[\"read\",\"write\",\"test\",\"api\",\"rest-api\"]}")
+    let .Some(groups2) = parsed_group_policy_list else {
+        assert false
+        return
+    }
+    assert groups2[0].name == "triage-sms"
+    assert groups2[0].policy == "read,write,test,api,rest-api"
+    assert parse_mikrotik_user_groups_json("not json") is .None
+    assert parse_mikrotik_user_groups_json("[]") == .Some([])
+    assert parse_mikrotik_user_groups_json("[{\"policy\":\"read\"}]") is .None
+    assert parse_mikrotik_user_groups_json("[{\"name\":\"g\",\"policy\":\"read\"}, 7]") is .None
+    assert parse_mikrotik_user_groups_json("{\"error\":500}") is .None
+
+    assert mikrotik_policy_matches_required("read,write,test,api,rest-api", MIKROTIK_SMS_USER_POLICIES)
+    assert mikrotik_policy_matches_required("api, read,rest-api,test,write", MIKROTIK_SMS_USER_POLICIES)
+    assert mikrotik_policy_matches_required("read,write,test,api,rest-api,read", MIKROTIK_SMS_USER_POLICIES)
+    assert !mikrotik_policy_matches_required("read,write,test,api", MIKROTIK_SMS_USER_POLICIES)
+    assert !mikrotik_policy_matches_required("read,write,test,api,rest-api,policy", MIKROTIK_SMS_USER_POLICIES)
+    assert !mikrotik_policy_matches_required("full", MIKROTIK_SMS_USER_POLICIES)
+    assert !mikrotik_policy_matches_required("", MIKROTIK_SMS_USER_POLICIES)
+
+    let sms_obj = parse_mikrotik_tool_sms_json("{\"port\":\"lte1\",\"receive-enabled\":\"true\",\"polling\":\"yes\",\"auto-erase\":false,\"status\":\"running\",\"allowed-number\":\"\"}")
+    let .Some(sms1) = sms_obj else {
+        assert false
+        return
+    }
+    assert sms1.port == "lte1"
+    assert sms1.receive_enabled
+    assert sms1.polling_enabled
+    assert !sms1.auto_erase
+    assert sms1.has_auto_erase
+    assert sms1.status == "running"
+    assert sms1.allowed_number == ""
+    let sms_list = parse_mikrotik_tool_sms_json("[{\"port\":\"usb1\",\"receive-enabled\":true,\"polling\":\"false\",\"auto-erase\":\"yes\",\"status\":\"running\"}]")
+    let .Some(sms2) = sms_list else {
+        assert false
+        return
+    }
+    assert sms2.port == "usb1"
+    assert sms2.receive_enabled
+    assert !sms2.polling_enabled
+    assert sms2.auto_erase
+    assert sms2.has_auto_erase
+    assert sms2.status == "running"
+    assert sms2.allowed_number == ""
+    let sms_v725 = parse_mikrotik_tool_sms_json("{\"port\":\"lte1\",\"receive-enabled\":\"true\",\"polling\":\"true\",\"remove-sent-sms-after-send\":\"false\",\"status\":\"running\",\"allowed-number\":\"\"}")
+    let .Some(sms3) = sms_v725 else {
+        assert false
+        return
+    }
+    assert sms3.port == "lte1"
+    assert sms3.receive_enabled
+    assert sms3.polling_enabled
+    assert !sms3.auto_erase
+    assert !sms3.has_auto_erase
+    assert sms3.status == "running"
+    assert parse_mikrotik_tool_sms_json("[]") is .None
+    assert parse_mikrotik_tool_sms_json("{}") is .None
+    assert parse_mikrotik_tool_sms_json("{\".id\":\"*1\"}") is .None
+    assert parse_mikrotik_tool_sms_json("{\"error\":500,\"message\":\"boom\"}") is .None
+    assert parse_mikrotik_tool_sms_json("{\"status\":\"error\"}") is .None
+    assert parse_mikrotik_tool_sms_json("<html>login</html>") is .None
+    assert parse_mikrotik_tool_sms_json("not json") is .None
+
+    assert select_mikrotik_suggested_port(["lte2", "lte1"], ["ether1"]) == "lte1"
+    assert select_mikrotik_suggested_port(["lte2"], ["ether1"]) == "lte2"
+    assert select_mikrotik_suggested_port([], ["ether1", "lte3", "lte4"]) == "lte3"
+    assert select_mikrotik_suggested_port([], ["ether1", "usb0"]) == "usb0"
+    assert select_mikrotik_suggested_port([], ["ether1"]) == ""
+    assert mikrotik_names_contain(["read", "triage-sms"], "triage-sms")
+    assert !mikrotik_names_contain(["read"], "triage-sms")
+
+    assert MIKROTIK_SMS_USER_POLICIES == "read,write,test,api,rest-api"
+    assert build_mikrotik_user_group_add_payload("triage-sms") == "{\"name\":\"triage-sms\",\"policy\":\"read,write,test,api,rest-api\"}"
+    assert build_mikrotik_user_add_payload("triage-sms", "p\"w", "triage-sms", "") == "{\"name\":\"triage-sms\",\"password\":\"p\\\"w\",\"group\":\"triage-sms\",\"comment\":\"Triage SMS gateway\"}"
+    assert build_mikrotik_user_add_payload("triage-sms", "pw123456", "triage-sms", "192.0.2.10/32") == "{\"name\":\"triage-sms\",\"password\":\"pw123456\",\"group\":\"triage-sms\",\"comment\":\"Triage SMS gateway\",\"address\":\"192.0.2.10/32\"}"
+    assert build_mikrotik_user_set_payload("triage-sms", "pw123456", "triage-sms", "") == "{\"numbers\":\"triage-sms\",\"password\":\"pw123456\",\"group\":\"triage-sms\",\"comment\":\"Triage SMS gateway\",\"address\":\"\"}"
+    assert build_mikrotik_tool_sms_set_payload("lte1", true, true, true, false, true) == "{\"port\":\"lte1\",\"receive-enabled\":\"yes\",\"allowed-number\":\"\",\"auto-erase\":\"no\",\"polling\":\"yes\"}"
+    assert build_mikrotik_tool_sms_set_payload("lte1", true, false, true, true, true) == "{\"port\":\"lte1\",\"receive-enabled\":\"yes\",\"allowed-number\":\"\",\"auto-erase\":\"yes\",\"polling\":\"no\"}"
+    assert build_mikrotik_tool_sms_set_payload("lte1", true, true, false, false, true) == "{\"port\":\"lte1\",\"receive-enabled\":\"yes\",\"allowed-number\":\"\",\"auto-erase\":\"no\"}"
+    assert build_mikrotik_tool_sms_set_payload("lte1", true, true, true, false, false) == "{\"port\":\"lte1\",\"receive-enabled\":\"yes\",\"allowed-number\":\"\",\"polling\":\"yes\"}"
+}
