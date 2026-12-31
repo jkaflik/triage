@@ -4125,7 +4125,7 @@ priv fn execute_ai_op_outcome_via_bridge(
                     if cancel_resp is .Some(AiBridgeResponse.Cancelled { events }) {
                         flush_sse_events(events)
                     }
-                    let outcome = AiOperationOutcome.from_result(ai_oauth_refresh_error(op_id, oauth_status, oauth_code, oauth_err))
+                    let outcome = AiOperationOutcome.from_result(err_result(oauth_status, oauth_code, oauth_err))
                     if oauth_status == 503u16 {
                         outcome.retry_after_secs = .Some(2u64)
                     }
@@ -4920,7 +4920,7 @@ priv fn execute_ai_op_live_with_runtime(
                         (p, evs, rt.config.cluster.enabled)
                     }
                     let cancel_wait = await_raft_proposal(runtime, cancel_prop, 2_000u64)
-                    let outcome = AiOperationOutcome.from_result(ai_oauth_refresh_error(ctx.operation_id, oauth_status, oauth_code, oauth_err))
+                    let outcome = AiOperationOutcome.from_result(err_result(oauth_status, oauth_code, oauth_err))
                     if oauth_status == 503u16 {
                         outcome.retry_after_secs = .Some(2u64)
                     }
@@ -7332,9 +7332,6 @@ priv fn handle_protected_mcp_and_ops_http_routes(
     mut pending_commit: Option<PendingRaftCommit>,
 ) -> http.Outcome needs { http.SseHub, http.Client, RaftOutboundQueue, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
         if meta.route_id == R_AUTH_ME {
-            if principal.has_scope(.IntelligenceReplay) && !principal.has_scope(.IncidentsRead) {
-                return .Reply(json_response(403u16, "{\"error\":\"forbidden\"}", cors))
-            }
             let is_admin = principal.has_scope(.Admin)
             let (eligible, watchdog_pub, profile_opt): (Vec<EligibleContact>, Option<WatchdogPublicConfig>, Option<UserProfile>) = runtime.with { mut rt =>
                 let contacts = try { rt.store.list_contacts()? } catch {
@@ -7675,8 +7672,9 @@ priv fn handle_protected_mcp_and_ops_http_routes(
         let can_write = runtime.with { mut rt => rt.can_accept_mutations() }
         // Placement evidence lives in the leader's memory. Without a leader, a replica can still
         // answer the status question from its own configuration.
-        let needs_leader = op_id == TOPOLOGY_PUBLISH_OP
-            || (op_id == INTELLIGENCE_STATUS_OP && cluster_ctx.leader_id.is_some() && !cluster_ctx.leader_url.is_empty())
+        let needs_leader = op_id == INTELLIGENCE_STATUS_OP
+            && cluster_ctx.leader_id.is_some()
+            && !cluster_ctx.leader_url.is_empty()
         if cluster_ctx.enabled && (is_command || is_ai_worker || needs_leader) && (!cluster_ctx.is_leader || !can_write) {
             if cluster_ctx.degraded_minority {
                 return .Reply(no_raft_leader_response(cluster_ctx, cors))
@@ -8785,7 +8783,13 @@ pub layer TriageTicker(
             } else if rt.ai_briefs_in_flight < 2u64
                 && (!rt.config.cluster.enabled || (can_propose_ticker && rt.can_run_escalations()))
             {
-                let next = aio_prepare_next_auto_brief(mut rt, now_ms)
+                let next: Option<AutoBriefJob> = match aio_prepare_next_auto_brief(mut rt, now_ms) {
+                    .Some(job) => .Some(job),
+                    .None => match rt.take_due_group_brief_refresh(now_ms) {
+                        .Some(root_id) => aio_prepare_group_brief_refresh(mut rt, root_id, now_ms),
+                        .None => .None,
+                    },
+                }
                 if next is .Some(job) {
                     if rt.config.cluster.enabled {
                         let prep_prop = rt.take_ai_last_raft_proposal()

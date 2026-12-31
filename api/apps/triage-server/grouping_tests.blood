@@ -35,12 +35,26 @@ fn grouping_seed(mut rt: Runtime) needs { std.sys.Fs } fails { triage.store.Erro
 }
 
 fn Runtime.publish_edges(mut rt: Runtime, now_ms: i64) {
-    let edges: Vec<str> = []
+    let placements: Vec<triage.kube_prometheus.Placement> = []
     for pod in ["web-1", "web-2", "web-3"] {
-        edges.push("{\"source_id\":\"am\",\"cluster\":\"c\",\"namespace\":\"demo\",\"kind\":\"pod\",\"name\":\"${pod}\",\"node\":\"worker-a\",\"from_ms\":${now_ms - 60_000},\"until_ms\":${now_ms + 150_000}}")
+        placements.push(triage.kube_prometheus.Placement {
+            source_id: "am",
+            cluster: "c",
+            r#namespace: "demo",
+            kind: "pod",
+            name: pod.clone(),
+            node: "worker-a",
+            from_ms: now_ms - 60_000,
+            until_ms: now_ms + 150_000,
+        })
     }
-    let res = rt.publish_topology("{\"observed_at_ms\":${now_ms},\"placements\":[${std.text.join(edges, ",")}]}", now_ms)
-    assert res.status == 200u16
+    triage.kube_prometheus.sort_placements(mut placements)
+    rt.topology = LiveTopology {
+        placements,
+        single_cluster: .None,
+        observed_at_ms: now_ms,
+        received_at_ms: now_ms,
+    }
 }
 
 fn node_alert(key: str) -> triage.core.Signal { labelled(key, "KubeNodeNotReady", .Warning, [("node", "worker-a")]) }
@@ -352,7 +366,7 @@ test "a page lost to a temporary failure is retried and then gives up" {
     }
 }
 
-test "published placements are bounded, ordered in time and expire" {
+test "polled placements expire after TTL and report freshness in intelligence_status" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("triage-group-")?
         defer { std.r#test.TempDir.close(move dir)? }
@@ -360,13 +374,95 @@ test "published placements are bounded, ordered in time and expire" {
         defer { Runtime.close(move rt) }
         rt.publish_edges(G0)
         assert rt.topology.is_fresh(G0 - 300) && rt.topology.is_fresh(G0 + 180_000) && !rt.topology.is_fresh(G0 + 180_001)
-        assert rt.publish_topology("{\"observed_at_ms\":${G0 - 1},\"placements\":[]}", G0).status == 409u16
-        assert rt.publish_topology("{\"observed_at_ms\":${G0 + 500_000},\"placements\":[]}", G0).status == 409u16
-        assert rt.publish_topology("{\"observed_at_ms\":${G0},\"placements\":[{}]}", G0).status == 400u16
-        assert rt.publish_topology("{\"observed_at_ms\":${G0},\"placements\":[],\"extra\":1}", G0).status == 400u16
         assert rt.topology.placements.len() == 3
         let status = rt.intelligence_status(G0)?.body_json
         assert status.contains("\"fresh\":true") && status.contains("\"placements\":3")
         assert rt.intelligence_status(G0 + 180_001)?.body_json.contains("\"fresh\":false")
+    }
+}
+
+test "native topology poller infers DaemonSet placement from Pending pod without ready metric and groups alert" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-topo-poll-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let rt = Runtime.open(test_config(dir.join("t.db")?))?
+        defer { Runtime.close(move rt) }
+        grouping_seed(mut rt)?
+
+        // Verify poll_topology_once honors allowed_hosts and completes cleanly over http.Client.
+        let ok_stub = http.ClientStubConfig {
+            routes: [],
+            chunk_size: 0u64,
+            default_reply: .Some(oc_test_json_reply(
+                200u16,
+                "{\"status\":\"success\",\"data\":{\"resultType\":\"vector\",\"result\":[]}}",
+            )),
+        }
+        let cfg = TopologyPollerConfig {
+            prometheus_url: "http://prom.local:9090",
+            allowed_hosts: ["prom.local"],
+            cluster: "c",
+            source_id: "am",
+            alert_prometheus: "o11y/kube-prometheus-stack",
+            poll_interval_ms: 30_000,
+        }
+        let polled = provide { http.Client.Stub(move ok_stub) } {
+            poll_topology_once(cfg.clone(), G0)
+        }
+        assert polled is .Some(live) && live.is_fresh(G0) && live.single_cluster.is_some()
+        // Disallowed host fails closed.
+        let bad_cfg = TopologyPollerConfig { allowed_hosts: ["other.local"], ..cfg }
+        let blocked = provide { http.Client.Stub(http.ClientStubConfig {}) } {
+            poll_topology_once(bad_cfg, G0)
+        }
+        assert blocked.is_none()
+
+        // Verify end-to-end Prometheus vector inference -> LiveTopology -> DaemonSet grouping.
+        let responses: Map<str, str> = Map.new()
+        responses.insert("kube_pod_info", "{\"status\":\"success\",\"data\":{\"resultType\":\"vector\",\"result\":[{\"metric\":{\"namespace\":\"sys\",\"pod\":\"ds-a\",\"node\":\"worker-a\"},\"value\":[1700000000,\"1\"]},{\"metric\":{\"namespace\":\"sys\",\"pod\":\"ds-b\",\"node\":\"worker-b\"},\"value\":[1700000000,\"1\"]}]}}")
+        responses.insert("kube_pod_owner", "{\"status\":\"success\",\"data\":{\"resultType\":\"vector\",\"result\":[{\"metric\":{\"namespace\":\"sys\",\"pod\":\"ds-a\",\"owner_kind\":\"DaemonSet\",\"owner_name\":\"net-agent\",\"owner_is_controller\":\"true\"},\"value\":[1700000000,\"1\"]},{\"metric\":{\"namespace\":\"sys\",\"pod\":\"ds-b\",\"owner_kind\":\"DaemonSet\",\"owner_name\":\"net-agent\",\"owner_is_controller\":\"true\"},\"value\":[1700000000,\"1\"]}]}}")
+        responses.insert("kube_pod_status_phase", "{\"status\":\"success\",\"data\":{\"resultType\":\"vector\",\"result\":[{\"metric\":{\"namespace\":\"sys\",\"pod\":\"ds-a\",\"phase\":\"Pending\"},\"value\":[1700000000,\"1\"]},{\"metric\":{\"namespace\":\"sys\",\"pod\":\"ds-b\",\"phase\":\"Running\"},\"value\":[1700000000,\"1\"]}]}}")
+        responses.insert("kube_pod_status_ready", "{\"status\":\"success\",\"data\":{\"resultType\":\"vector\",\"result\":[{\"metric\":{\"namespace\":\"sys\",\"pod\":\"ds-b\",\"condition\":\"true\"},\"value\":[1700000000,\"1\"]}]}}")
+        responses.insert("kube_daemonset_status_desired_number_scheduled", "{\"status\":\"success\",\"data\":{\"resultType\":\"vector\",\"result\":[{\"metric\":{\"namespace\":\"sys\",\"daemonset\":\"net-agent\"},\"value\":[1700000000,\"2\"]}]}}")
+        responses.insert("kube_daemonset_status_number_available", "{\"status\":\"success\",\"data\":{\"resultType\":\"vector\",\"result\":[{\"metric\":{\"namespace\":\"sys\",\"daemonset\":\"net-agent\"},\"value\":[1700000000,\"1\"]}]}}")
+        responses.insert("kube_daemonset_status_number_ready", "{\"status\":\"success\",\"data\":{\"resultType\":\"vector\",\"result\":[{\"metric\":{\"namespace\":\"sys\",\"daemonset\":\"net-agent\"},\"value\":[1700000000,\"1\"]}]}}")
+
+        let inferred = triage.kube_prometheus.infer_placements_from_prom_json("am", "c", G0, TOPOLOGY_TTL_MS, responses)
+        rt.topology = LiveTopology {
+            placements: inferred.placements,
+            single_cluster: .None,
+            observed_at_ms: G0,
+            received_at_ms: G0,
+        }
+
+        let root = rt.receive(node_alert("n1"), G0)?
+        let ds_inc = rt.receive(
+            labelled("ds1", "KubeDaemonSetRolloutStuck", .Warning, [("namespace", "sys"), ("daemonset", "net-agent")]),
+            G0 + 1_000,
+        )?
+        assert triage.core.group_id(ds_inc) == root.id
+        assert triage.core.is_silent_member(ds_inc)
+    }
+}
+
+test "joining alerts schedule bounded root AI brief refresh and causes accelerate it" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-group-brief-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let rt = Runtime.open(test_config(dir.join("t.db")?))?
+        defer { Runtime.close(move rt) }
+
+        rt.schedule_group_brief_refresh("inc-root", false, G0)
+        assert rt.take_due_group_brief_refresh(G0 + 29_999).is_none()
+        // A cause joining accelerates the pending refresh to 15s from now.
+        rt.schedule_group_brief_refresh("inc-root", true, G0 + 5_000)
+        assert rt.take_due_group_brief_refresh(G0 + 19_999).is_none()
+        assert rt.take_due_group_brief_refresh(G0 + 20_000) == .Some("inc-root")
+
+        // Second refresh is allowed, third is capped.
+        rt.schedule_group_brief_refresh("inc-root", true, G0 + 30_000)
+        assert rt.take_due_group_brief_refresh(G0 + 45_000) == .Some("inc-root")
+        rt.schedule_group_brief_refresh("inc-root", true, G0 + 50_000)
+        assert rt.take_due_group_brief_refresh(G0 + 100_000).is_none()
     }
 }

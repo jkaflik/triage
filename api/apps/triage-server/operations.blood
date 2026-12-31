@@ -14,12 +14,7 @@ pub struct OperationSpec {
 }
 
 pub fn OperationSpec.permits(spec: OperationSpec, principal: Principal) -> bool {
-    // Only the dedicated observer token holds this scope. Admin does not imply it.
-    if spec.required_scope == .IntelligenceDecision || spec.required_scope == .IntelligenceTopology {
-        return principal.auth_method != "ai_mcp_key" && principal.scopes.contains(spec.required_scope)
-    }
     principal.has_scope(spec.required_scope)
-        || (spec.operation_id == "intelligence_replay" && !spec.is_command && principal.has_scope(.IntelligenceReplay))
 }
 
 @derive(Eq, Show, std.Json)
@@ -303,30 +298,12 @@ pub fn list_operations() -> Vec<OperationSpec> {
         },
         OperationSpec {
             operation_id: INTELLIGENCE_STATUS_OP,
-            description: "Show whether alerts are grouped, how fresh the placement evidence is, and which decision model runs in shadow mode.",
+            description: "Show whether alerts are grouped, how fresh the placement evidence is, and which decision model is configured.",
             http_method: "POST",
             http_path: "/api/ops/intelligence_status",
             required_scope: .IncidentsRead,
             is_command: false,
             input_schema_json: "{\"type\":\"object\",\"properties\":{}}",
-        },
-        OperationSpec {
-            operation_id: TOPOLOGY_PUBLISH_OP,
-            description: "Replace the placement evidence used to group alerts. Observer only. It expires after three minutes.",
-            http_method: "POST",
-            http_path: "/api/ops/intelligence_topology_publish",
-            required_scope: .IntelligenceTopology,
-            is_command: false,
-            input_schema_json: topology_publish_schema(),
-        },
-        OperationSpec {
-            operation_id: SHADOW_DECISION_OP,
-            description: "Ask the configured decision model how it would page and group one anonymous alert. Shadow observer only. Never changes incidents or paging.",
-            http_method: "POST",
-            http_path: "/api/ops/intelligence_shadow_decision",
-            required_scope: .IntelligenceDecision,
-            is_command: false,
-            input_schema_json: shadow_decision_schema(),
         },
         OperationSpec {
             operation_id: "incidents_list",
@@ -3749,7 +3726,6 @@ priv fn dispatch_op_inner(
             }
             (rt.intelligence_status(now_ms)?, "")
         },
-        "intelligence_topology_publish" => (rt.publish_topology(params_json, now_ms), ""),
         "incidents_ungroup" => {
             let (res, target, grouped) = prepare_ungroup(mut rt, principal, params_json, now_ms)?
             if grouped is .Some(g) {
@@ -4412,10 +4388,6 @@ priv fn dispatch_op_inner(
                 })
             }
             (ok_json(200u16, healths), "")
-        },
-        "intelligence_shadow_decision" => {
-            // The model call must never run under the runtime mutex.
-            (err_result(400u16, "worker_only_operation", "This operation runs on the AI worker"), "")
         },
         "sources_frigate_discover" | "sources_frigate_cameras" | "sources_alertmanager_prometheus_test" | "sources_alertmanager_promql" | "sources_clickhouse_test" | "sources_clickhouse_schema" | "source_monitors_preview" | "incidents_clickhouse_context" => {
             // Never execute blocking upstream HTTP probes synchronously under the runtime mutex;

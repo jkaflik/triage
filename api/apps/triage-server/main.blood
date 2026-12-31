@@ -217,7 +217,7 @@ pub fn load_config_from_env_strict() -> (u16, RuntimeConfig) needs { std.sys.Env
     let (port, cfg) = load_config_from_env()
     let shadow_profile_id = env_or("TRIAGE_SHADOW_PROFILE_ID", "")
     let shadow_model = env_or("TRIAGE_SHADOW_DECISION_MODEL", "")
-    let shadow_decisions = validate_shadow_decision_config(shadow_profile_id, shadow_model)?
+    let _ = validate_shadow_decision_config(shadow_profile_id, shadow_model)?
     cfg.shadow_profile_id = shadow_profile_id
     let grouping = env_or("TRIAGE_GROUPING", "on")
     if grouping != "on" && grouping != "off" {
@@ -225,22 +225,13 @@ pub fn load_config_from_env_strict() -> (u16, RuntimeConfig) needs { std.sys.Env
     }
     cfg.grouping.enabled = grouping == "on"
     cfg.shadow_decision_model = shadow_model
-    let observer_token = env_or("TRIAGE_SHADOW_READ_TOKEN", "")
-    if !observer_token.is_empty() {
-        if observer_token.len() < 32 || constant_time_eq(observer_token, cfg.auth.webhook_token) {
-            fail triage.store.Error.Conflict("TRIAGE_SHADOW_READ_TOKEN requires a distinct token of at least 32 characters")
-        }
-        for existing in cfg.auth.tokens {
-            if constant_time_eq(observer_token, existing.token) {
-                fail triage.store.Error.Conflict("TRIAGE_SHADOW_READ_TOKEN must not reuse a Triage API token")
-            }
-        }
-        cfg.auth.tokens.push(TokenSpec {
-            token: observer_token,
-            actor: "shadow-observer",
-            scopes: if shadow_decisions { [.IntelligenceReplay, .IntelligenceTopology, .IntelligenceDecision] }
-                else { [.IntelligenceReplay, .IntelligenceTopology] },
-        })
+    cfg.topology = TopologyPollerConfig {
+        prometheus_url: cfg.prometheus_url.clone(),
+        allowed_hosts: cfg.prometheus_allowed_hosts.clone(),
+        cluster: env_or("TRIAGE_TOPOLOGY_CLUSTER", ""),
+        source_id: env_or("TRIAGE_TOPOLOGY_SOURCE_ID", "default"),
+        alert_prometheus: env_or("TRIAGE_TOPOLOGY_ALERT_PROMETHEUS", ""),
+        poll_interval_ms: parse_topology_poll_interval_ms(env_or("TRIAGE_TOPOLOGY_POLL_SEC", "30")),
     }
     if cfg.cluster.enabled {
         let strict_node_id = resolve_node_id_from_env_strict()?
@@ -255,23 +246,6 @@ pub fn load_config_from_env_strict() -> (u16, RuntimeConfig) needs { std.sys.Env
         validate_cluster_config(cfg.cluster.clone())?
     }
     (port, cfg)
-}
-
-test "observer credential only permits replay and topology in the operation registry" {
-    let observer = Principal { actor: "shadow-observer", scopes: [.IntelligenceReplay, .IntelligenceTopology], auth_method: "bearer" }
-    let admin = Principal { actor: "admin", scopes: [.Admin], auth_method: "bearer" }
-    assert !observer.has_scope(.IncidentsRead)
-    assert scope_from_str("intelligence:replay").is_none()
-    let count = 0u64
-    for spec in list_operations() {
-        if spec.permits(observer) {
-            assert spec.operation_id == "intelligence_replay" || spec.operation_id == TOPOLOGY_PUBLISH_OP
-            count += 1
-        }
-        // Evidence that can silence alerts comes only from the observer, not from a person's token.
-        if spec.operation_id == TOPOLOGY_PUBLISH_OP { assert !spec.permits(admin) }
-    }
-    assert count == 2
 }
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots } {
@@ -510,6 +484,12 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net,
                     let bg_w1 = fork { run_bg_io_worker(runtime_shared) }
                     let bg_w2 = fork { run_bg_io_worker(runtime_shared) }
                     let ai_sse_relay_task = fork { run_ai_sse_relay_worker() }
+                    let topology_task = fork {
+                        scope {
+                            let topo_tok = std.tasks.scope_token()
+                            run_topology_poller_loop(runtime_shared, topo_tok)
+                        }
+                    }
                     exit_code = try {
                         http.serve_exchange(port, opts)?
                         0u8
@@ -527,6 +507,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net,
                     RaftOutboundQueue.close()
                     BgIoQueue.close()
                     AiSseRelayLane.close()
+                    std.tasks.Task.cancel(move topology_task)
                     std.tasks.Task.cancel(move mon_task)
                     std.tasks.Task.cancel(move mqtt_task)
                     std.tasks.Task.cancel(move ai_brief_task)

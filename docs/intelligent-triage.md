@@ -4,10 +4,11 @@ Alerts caused by a lost Kubernetes node page once, through one main incident.
 This applies to real notifications and is on by default. See
 [Live grouping](#live-grouping).
 
-The rest of this page covers the replay and the shadow observer, which only
-simulate decisions. They answer two questions separately: which alerts share
-a cause, and which changes warrant another page? The replay has no delivery adapter. It cannot acknowledge an
-incident, change routing, start a Live Activity or notify anyone.
+The rest of this page covers the built-in replay, which only simulates
+decisions. It answers two questions separately: which alerts share a cause, and
+which changes warrant another page? The replay has no delivery adapter. It
+cannot acknowledge an incident, change routing, start a Live Activity or notify
+anyone.
 
 ![Web replay with 41 related alerts and an independently paged critical alert](screenshots/web-intelligence-critical.png)
 
@@ -56,12 +57,33 @@ Otherwise the alert is only linked to the main incident and pages as usual.
 
 ### Placement data
 
-The [observer](../deploy/shadow-observer.md) sends current placements every
-30 seconds with `intelligence_topology_publish`. The leader keeps them in
-memory for three minutes. If they are missing or out of date, every alert
-pages on its own. `intelligence_status` and the Intelligent triage page show
-whether grouping is on and how fresh the data is. After a leader change,
-grouping resumes with the next publication.
+Topology polling is built into `triage-server` (Blood) and runs on the Raft
+leader with no Python observer sidecar or separate deployment required. When
+`TRIAGE_PROMETHEUS_URL` is set, the leader polls Prometheus for current
+placements on the interval defined by `TRIAGE_TOPOLOGY_POLL_SEC` (default `30`)
+and keeps them in memory for three minutes. If placements are missing or out of
+date, every alert pages on its own. `intelligence_status` and the Intelligent
+triage page show whether grouping is on and how fresh the data is. After a
+leader change, grouping resumes with the next poll.
+
+| Environment variable | Default | Purpose |
+|---|---|---|
+| `TRIAGE_GROUPING` | `on` | Enables live grouping (`off` sends one page per alert). |
+| `TRIAGE_PROMETHEUS_URL` | `""` | Base URL of the read-only Prometheus endpoint (for example `https://prometheus.example.com`). |
+| `TRIAGE_TOPOLOGY_CLUSTER` | `""` | Cluster label value to scope placement queries. |
+| `TRIAGE_TOPOLOGY_ALERT_PROMETHEUS` | `""` | Optional exact Alertmanager `prometheus` label for binding alerts that omit a cluster label. |
+| `TRIAGE_TOPOLOGY_POLL_SEC` | `30` | Interval in seconds between placement polls on the Raft leader. |
+
+No Kubernetes API access or RBAC is required. `kube_pod_info` with `namespace`,
+`pod` and `node` is sufficient for pod placement; workloads use the other
+kube-state-metrics series and `TargetDown` uses `up`, all read from the same
+Prometheus endpoint.
+
+### AI briefs for grouped incidents
+
+When generating an AI brief for a main incident, the brief receives the grouped
+alerts context so responders see the full impact alongside the root cause. The
+brief refreshes once when a group grows.
 
 ### Turn it off
 
@@ -206,13 +228,10 @@ A Critical effect always pages immediately, also inside a group.
 `policy.mode` controls the suggestion horizon: `Conservative` disables
 suggestions, `Balanced` uses up to 60 seconds, and `Aggressive` uses the full
 `window_ms` (default 30 minutes). None relaxes automatic placement checks.
-`topology` accepts up to 4,096 half-open placements. The
-[discovery CLI](../tools/intelligence/topology/README.md) reads historical
-Prometheus data or current Kubernetes objects. A current snapshot cannot
-establish yesterday's placement. Controller identity alone is insufficient.
-The observer can query Prometheus directly. The optional Kubernetes API
-collector (`discover --mode k8s --history-minutes ... --every ... --out ...`)
-is useful when historical metrics are unavailable.
+`topology` accepts up to 4,096 half-open placements. For live grouping,
+`triage-server` polls Prometheus directly from the Raft leader using
+`TRIAGE_PROMETHEUS_URL`. A current snapshot cannot establish yesterday's
+placement, and controller identity alone is insufficient.
 
 Info never pages. Warning waits 30 seconds, High waits 10 seconds, and a
 new or upgraded Critical pages immediately. Repeated observations cannot
@@ -229,118 +248,18 @@ Each request can contain up to 256 `overrides`. Use `group_id` equal to
 an earlier candidate. Duplicate, stale or unrelated changes reject the request.
 Rerun without the override to undo it. These choices do not train a model.
 
-## Observe over time
-
-From the repository root, with Python 3.10+:
-
-```sh
-mkdir -m 700 -p .triage-replay
-api/triage-server --replay node_loss > .triage-replay/report.json
-python3 -m tools.intelligence.shadow --db .triage-replay/shadow.sqlite --report .triage-replay/report.json
-python3 -m tools.intelligence.shadow --db .triage-replay/shadow.sqlite --list
-python3 -m tools.intelligence.shadow --db .triage-replay/shadow.sqlite --show 1
-python3 -m tools.intelligence.shadow --db .triage-replay/shadow.sqlite --show 1 --review alert-2 agree
-```
-
-For ongoing observation with PromQL, use a read-only Triage credential
-(`incidents:read`) and a separate read-only Prometheus credential if required:
-
-```sh
-python3 -m tools.intelligence.shadow --db .triage-replay/shadow.sqlite \
-  --triage-url https://triage.example.com --triage-token-file /path/to/triage-token \
-  --prom-url https://prometheus.example.com --prom-token-file /path/to/prom-token \
-  --cluster example --source-id default --prom-cluster-label cluster \
-  --window-minutes 60 --step-seconds 60 --every 300 --include-delivery-counts
-python3 -m tools.intelligence.shadow --db .triage-replay/shadow.sqlite --status
-```
-
-No Kubernetes API access, cluster credentials or separate placement file
-are required. `kube_pod_info` with `namespace`, `pod` and `node` is sufficient
-for pod placement. Workloads need the other kube-state-metrics series, and
-`TargetDown` needs `up`; both are read from the same Prometheus. The alert's source and cluster must match the configuration.
-Only use `--prom-single-cluster` for a dedicated endpoint without a cluster
-label. To bind missing alert labels as well, add `--alert-prometheus monitoring/example`.
-The source ID and `prometheus` label must both match. `--correlate-pending`
-opts into grouping verified symptoms still awaiting their first page when
-the node failure arrives, and matching repeats of an active firing within
-the policy window. The observer excludes reassigned symptoms and the cause
-that absorbs them from model scores. The final grouping depends on later
-evidence and can involve more than one target group.
-An empty namespace list queries the whole cluster; repeat `--namespace`
-to narrow discovery. `--pods-only` queries pod info and phase, skipping
-controller inference. Choose a step at least as long as the scrape interval.
-See [discovery bounds](../tools/intelligence/topology/README.md#bounds--security)
-and [optional Helm deployment](../deploy/shadow-observer.md).
-
-Token files are reread on each poll and override `TRIAGE_API_TOKEN` and
-`TRIAGE_TOPOLOGY_PROM_TOKEN` respectively. Omit `--every` for one run.
-Replace the Prometheus options with `--topology placements.json` to reload
-a local export each time. Omit both for a replay without discovered placements.
-The observer includes 30 minutes of lead-in context and excludes the newest
-30 seconds from model comparison so initial timers can expire. Report counters
-cover the full replay; `compared` and `skipped` describe the comparison subset.
-`group_disagreements` and `page_disagreements` count each decision separately.
-One alert can contribute to both, but only once to `disagreements`.
-For replay agreement, a page includes a scheduled page attributed to the
-arrival, even if it fired later. The metric does not compare timing accuracy.
-Partial replays are rejected. By default network requests are limited to replay
-and scoped PromQL range queries when enabled. No alert payload goes to Prometheus.
-The [optional OpenCode advisor](../deploy/shadow-observer.md#live-decision-advisor)
-uses a separate, restricted operation for new arrivals. Offline reports and
-historical benchmarks cannot enable it.
-Use `--context-tokens 7900` to limit estimated model input per alert. The
-observer records the limit as part of the run identity. Different limits
-produce separate comparisons of the same history.
-
-The separate local journal stores decision IDs, timings, reasons, a topology
-digest and comparisons with two offline baselines. Protect it as incident data.
-Identical observations reuse the first run and its timestamps, including
-empty windows. The journal retains up to 500 unreviewed runs and reclaims
-the oldest unreviewed runs as SQLite approaches a 512 MiB working budget.
-Reviewed runs remain for audit; archive them if they exhaust the budget.
-Feedback is append-only (`agree`, `false_merge`,
-`missed_link`, `missed_page`, `extra_page`, `withdraw`). No verdict is applied
-to production or automatically promoted to a learned rule.
-
-### Reading observer results
-
-- `--status` uses the last configuration and up to 10,000 retained polls.
-  `covered_ms` is the union of successfully replayed scoring windows.
-  `uncovered_ms` measures gaps between the earliest start and latest cutoff.
-  Later overlapping polls can fill a gap. Check `last_poll_ms` separately
-  for a stopped process. A lingering `started` poll may have been interrupted.
-- `topology_empty` and `topology_partial` still count as completed replays.
-  They flag missing or conflicting placement evidence. `last_prometheus`
-  records missing metric families, conflicts and evaluation points with at
-  least one assigned pod versus expected points. Even a full grid cannot
-  prove every workload was observed. Failed queries or partial responses
-  skip the replay. `--status` and logs use fixed error categories.
-- In `delivery_baseline`, outcomes and attributed simulated pages use only
-  arrivals in the scoring window. Group comparisons include timer pages and
-  exclude `boundary_groups` with members outside that window. All counts
-  are as of `observed_through_ms`; later escalations may never appear if
-  their alert has left the lookback window.
-- `shadow_alerts`, `shadow_incidents`, `shadow_changes`, `shadow_pages` and
-  `observed_delivery_counts` describe individual runs. Overlapping runs
-  repeat alerts. Use `latest_delivery_counts` for a single latest count per
-  configuration and alert among retained polls. Never sum per-run snapshots.
-
 ## Validation and rollout
 
-Use the Web model selector to export an OpenCode model and input budget for
-the [model benchmark](../tools/intelligence/bench/README.md#choose-a-model-and-an-input-budget).
+Use the Web model selector to export an OpenCode model and input budget.
 The `ai_profiles_models_list` operation requires `config:read` and supports
 `model_type: "decision"` or `"chat"` (default) over HTTP and MCP. Discovery
 returns model metadata only. The profile's credentials stay on the server.
-Running the downloaded configuration is a separate, opt-in step.
-For [direct TypeSafe checks](../tools/intelligence/bench/README.md#direct-typesafe-access),
-provision a secret file separately. Neither path sends historical alerts.
+Neither path sends historical alerts.
 
 ![OpenCode model and context selection for synthetic alerts](screenshots/web-intelligence-model.png)
 
-The Python baselines are separate candidate models. The Blood reducer remains the source
-of the simulated decisions, and live grouping uses fixed rules. No model is in
-the production paging path.
+Live grouping uses fixed rules in Blood (`core/intelligence.blood` and
+`pkg/triage/kube_prometheus`). No model is in the production paging path.
 
 SQLite migration 13 adds an ordered index of event IDs, without duplicating
 signal payloads. Existing equal-time events are backfilled in SQLite row order;
@@ -350,26 +269,12 @@ This migration is forward-only. A v12 server refuses to open a v13 database.
 Before rollout, verify a consistent SQLite backup of each replica. In HA,
 start with `cluster.rollingUpdatePartition` set to the last ordinal, verify
 readiness and Raft catch-up, then lower the partition one replica at a time.
-Keep the observer off until all replicas have upgraded. For recovery prefer
-a corrected v13 build; reverting only the image will not restore service.
+For recovery prefer a corrected v13 build; reverting only the image will not
+restore service.
 
 This release projects one alert per existing incident lifetime. Source events
 already deduplicated before journaling cannot be recovered. Counts are not
 actual delivery savings. Per-route activation and shared feedback approval are
 not available yet.
 
-Update all server replicas before the observer: an older server refuses to
-receive placements. Live grouping needs no schema change of its own.
-
-To check the discovery → replay → observer contract with local fixtures,
-run these commands at the repository root after building the binary above:
-
-```sh
-TRIAGE_REPLAY_BIN="$PWD/api/triage-server" python3 -B -m unittest \
-  tools.intelligence.test_integration tools.intelligence.test_shadow tools.intelligence.test_prom_shadow
-python3 -B -m unittest discover -s tools/intelligence/bench/tests
-python3 -B -m unittest discover -s tools/intelligence/topology/tests
-# Optional: temporary local Prometheus TSDB and Triage server, synthetic webhook.
-PROMETHEUS_BIN="$(command -v prometheus)" PROMTOOL_BIN="$(command -v promtool)" \
-  TRIAGE_REPLAY_BIN="$PWD/api/triage-server" python3 -B -m unittest tools.intelligence.test_prometheus_live
-```
+Live grouping needs no schema change of its own.

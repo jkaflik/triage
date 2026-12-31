@@ -1,0 +1,396 @@
+namespace triage.kube_prometheus
+
+priv fn prom_vector(samples: Vec<str>) -> str {
+    let body = std.text.join(samples, ",")
+    "{\"status\":\"success\",\"data\":{\"resultType\":\"vector\",\"result\":[${body}]}}"
+}
+
+priv fn prom_sample(labels: str, value: str) -> str {
+    "{\"metric\":{${labels}},\"value\":[1700000000,\"${value}\"]}"
+}
+
+priv fn has_placement(result: TopologySliceResult, kind: str, ns: str, name: str, node: str) -> bool {
+    for p in result.placements {
+        if p.kind == kind && p.r#namespace == ns && p.name == name && p.node == node {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_kind_name(result: TopologySliceResult, kind: str, ns: str, name: str) -> bool {
+    for p in result.placements {
+        if p.kind == kind && p.r#namespace == ns && p.name == name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn infer(responses: Map<str, str>) -> TopologySliceResult {
+    infer_placements_from_prom_json("prom-1", "cluster-a", 1_700_000_000_000, 300_000, responses)
+}
+
+test "topology: returns the 14 canonical metric queries" {
+    let queries = topology_metric_queries()
+    assert queries.len() == 14u64
+    assert queries[0u64] == ("kube_pod_info", "kube_pod_info")
+    assert queries[1u64] == ("kube_pod_owner", "kube_pod_owner")
+    assert queries[2u64] == ("kube_replicaset_owner", "kube_replicaset_owner")
+    assert queries[3u64] == ("kube_pod_status_phase", "kube_pod_status_phase")
+    assert queries[4u64] == ("kube_pod_status_ready", "kube_pod_status_ready{condition=\"true\"}")
+    assert queries[5u64] == ("kube_deployment_spec_replicas", "kube_deployment_spec_replicas")
+    assert queries[6u64] == ("kube_deployment_status_replicas_available", "kube_deployment_status_replicas_available")
+    assert queries[7u64] == ("kube_daemonset_status_desired_number_scheduled", "kube_daemonset_status_desired_number_scheduled")
+    assert queries[8u64] == ("kube_daemonset_status_number_available", "kube_daemonset_status_number_available")
+    assert queries[9u64] == ("kube_daemonset_status_number_ready", "kube_daemonset_status_number_ready")
+    assert queries[10u64] == ("kube_statefulset_replicas", "kube_statefulset_replicas")
+    assert queries[11u64] == ("kube_statefulset_status_replicas_ready", "kube_statefulset_status_replicas_ready")
+    assert queries[12u64] == ("kube_statefulset_status_replicas_available", "kube_statefulset_status_replicas_available")
+    assert queries[13u64] == ("up", "up")
+}
+
+test "topology: single-node pod, deployment via replicaset, statefulset, daemonset, and down target" {
+    let res: Map<str, str> = Map.new()
+    res.insert("kube_pod_info", prom_vector([
+        prom_sample("\"namespace\":\"app\",\"pod\":\"web-rs-1\",\"node\":\"node-a\",\"uid\":\"u1\"", "1"),
+        prom_sample("\"namespace\":\"app\",\"pod\":\"db-0\",\"node\":\"node-b\",\"uid\":\"u2\"", "1"),
+        prom_sample("\"namespace\":\"monitoring\",\"pod\":\"agent-a\",\"node\":\"node-c\",\"uid\":\"u3\"", "1"),
+        prom_sample("\"namespace\":\"monitoring\",\"pod\":\"exporter-1\",\"node\":\"node-d\",\"uid\":\"u4\"", "1"),
+        prom_sample("\"namespace\":\"app\",\"pod\":\"done-job\",\"node\":\"node-e\",\"uid\":\"u5\"", "1"),
+    ]))
+    res.insert("kube_pod_owner", prom_vector([
+        prom_sample("\"namespace\":\"app\",\"pod\":\"web-rs-1\",\"owner_kind\":\"ReplicaSet\",\"owner_name\":\"web-rs\",\"owner_is_controller\":\"true\",\"uid\":\"u1\"", "1"),
+        // Non-controller owner must be ignored.
+        prom_sample("\"namespace\":\"app\",\"pod\":\"web-rs-1\",\"owner_kind\":\"DaemonSet\",\"owner_name\":\"ignored\",\"owner_is_controller\":\"false\",\"uid\":\"u1\"", "1"),
+        prom_sample("\"namespace\":\"app\",\"pod\":\"db-0\",\"owner_kind\":\"StatefulSet\",\"owner_name\":\"db\",\"uid\":\"u2\"", "1"),
+        prom_sample("\"namespace\":\"monitoring\",\"pod\":\"agent-a\",\"owner_kind\":\"DaemonSet\",\"owner_name\":\"agent\",\"uid\":\"u3\"", "1"),
+    ]))
+    res.insert("kube_replicaset_owner", prom_vector([
+        prom_sample("\"namespace\":\"app\",\"replicaset\":\"web-rs\",\"owner_kind\":\"Deployment\",\"owner_name\":\"web\",\"owner_is_controller\":\"true\"", "1"),
+        // <none> owner must be ignored.
+        prom_sample("\"namespace\":\"app\",\"replicaset\":\"web-rs\",\"owner_kind\":\"<none>\",\"owner_name\":\"<none>\"", "1"),
+    ]))
+    res.insert("kube_pod_status_phase", prom_vector([
+        prom_sample("\"namespace\":\"app\",\"pod\":\"web-rs-1\",\"phase\":\"Running\",\"uid\":\"u1\"", "1"),
+        prom_sample("\"namespace\":\"app\",\"pod\":\"db-0\",\"phase\":\"Running\",\"uid\":\"u2\"", "1"),
+        prom_sample("\"namespace\":\"monitoring\",\"pod\":\"agent-a\",\"phase\":\"Running\",\"uid\":\"u3\"", "1"),
+        prom_sample("\"namespace\":\"app\",\"pod\":\"done-job\",\"phase\":\"Succeeded\",\"uid\":\"u5\"", "1"),
+    ]))
+    res.insert("kube_pod_status_ready", prom_vector([
+        prom_sample("\"namespace\":\"app\",\"pod\":\"web-rs-1\",\"condition\":\"true\",\"uid\":\"u1\"", "1"),
+        prom_sample("\"namespace\":\"app\",\"pod\":\"db-0\",\"condition\":\"true\",\"uid\":\"u2\"", "1"),
+        prom_sample("\"namespace\":\"monitoring\",\"pod\":\"agent-a\",\"condition\":\"true\",\"uid\":\"u3\"", "1"),
+    ]))
+    res.insert("kube_deployment_spec_replicas", prom_vector([
+        prom_sample("\"namespace\":\"app\",\"deployment\":\"web\"", "1"),
+    ]))
+    res.insert("kube_deployment_status_replicas_available", prom_vector([
+        prom_sample("\"namespace\":\"app\",\"deployment\":\"web\"", "1"),
+    ]))
+    res.insert("kube_statefulset_replicas", prom_vector([
+        prom_sample("\"namespace\":\"app\",\"statefulset\":\"db\"", "1"),
+    ]))
+    res.insert("kube_statefulset_status_replicas_ready", prom_vector([
+        prom_sample("\"namespace\":\"app\",\"statefulset\":\"db\"", "1"),
+    ]))
+    res.insert("kube_statefulset_status_replicas_available", prom_vector([
+        prom_sample("\"namespace\":\"app\",\"statefulset\":\"db\"", "1"),
+    ]))
+    res.insert("kube_daemonset_status_desired_number_scheduled", prom_vector([
+        prom_sample("\"namespace\":\"monitoring\",\"daemonset\":\"agent\"", "1"),
+    ]))
+    res.insert("kube_daemonset_status_number_ready", prom_vector([
+        prom_sample("\"namespace\":\"monitoring\",\"daemonset\":\"agent\"", "1"),
+    ]))
+    res.insert("kube_daemonset_status_number_available", prom_vector([
+        prom_sample("\"namespace\":\"monitoring\",\"daemonset\":\"agent\"", "1"),
+    ]))
+    res.insert("up", prom_vector([
+        // Target resolved through its pod when node label is absent.
+        prom_sample("\"namespace\":\"monitoring\",\"job\":\"node-exporter\",\"pod\":\"exporter-1\"", "0"),
+        // Healthy target must not emit placement.
+        prom_sample("\"namespace\":\"monitoring\",\"job\":\"healthy-job\",\"node\":\"node-a\"", "1"),
+    ]))
+
+    let got = infer(res)
+    assert got.conflicted_pods == 0u64
+    assert got.conflicted_controllers == 0u64
+    assert has_placement(got, "pod", "app", "web-rs-1", "node-a")
+    assert has_placement(got, "pod", "app", "db-0", "node-b")
+    assert has_placement(got, "pod", "monitoring", "agent-a", "node-c")
+    assert has_placement(got, "pod", "monitoring", "exporter-1", "node-d")
+    assert !has_kind_name(got, "pod", "app", "done-job")
+    assert has_placement(got, "deployment", "app", "web", "node-a")
+    assert has_placement(got, "statefulset", "app", "db", "node-b")
+    assert has_placement(got, "daemonset", "monitoring", "agent", "node-c")
+    assert has_placement(got, "target", "monitoring", "node-exporter", "node-d")
+    assert !has_kind_name(got, "target", "monitoring", "healthy-job")
+
+    for p in got.placements {
+        assert p.source_id == "prom-1"
+        assert p.cluster == "cluster-a"
+        assert p.from_ms == 1_699_999_880_000
+        assert p.until_ms == 1_700_000_300_000
+    }
+}
+
+test "topology: multi-node daemonset with pending pod missing ready metric places on lost node" {
+    let nodes: Vec<str> = ["node-a", "node-b", "node-c", "node-d", "node-e"]
+    let info: Vec<str> = []
+    let owner: Vec<str> = []
+    let phase: Vec<str> = []
+    let ready: Vec<str> = []
+
+    for node in nodes {
+        info.push(prom_sample("\"namespace\":\"monitoring\",\"pod\":\"ds-${node}\",\"node\":\"${node}\",\"uid\":\"u-${node}\"", "1"))
+        owner.push(prom_sample("\"namespace\":\"monitoring\",\"pod\":\"ds-${node}\",\"owner_kind\":\"DaemonSet\",\"owner_name\":\"node-agent\",\"uid\":\"u-${node}\"", "1"))
+        phase.push(prom_sample("\"namespace\":\"monitoring\",\"pod\":\"ds-${node}\",\"phase\":\"Running\",\"uid\":\"u-${node}\"", "1"))
+        // Omit condition label to verify queried {condition="true"} default.
+        ready.push(prom_sample("\"namespace\":\"monitoring\",\"pod\":\"ds-${node}\",\"uid\":\"u-${node}\"", "1"))
+    }
+    // Lost node pod is Pending with NO kube_pod_status_ready series at all.
+    info.push(prom_sample("\"namespace\":\"monitoring\",\"pod\":\"ds-lost\",\"node\":\"node-f\",\"uid\":\"u-lost\"", "1"))
+    owner.push(prom_sample("\"namespace\":\"monitoring\",\"pod\":\"ds-lost\",\"owner_kind\":\"DaemonSet\",\"owner_name\":\"node-agent\",\"uid\":\"u-lost\"", "1"))
+    phase.push(prom_sample("\"namespace\":\"monitoring\",\"pod\":\"ds-lost\",\"phase\":\"Pending\",\"uid\":\"u-lost\"", "1"))
+
+    let res: Map<str, str> = Map.new()
+    res.insert("kube_pod_info", prom_vector(info))
+    res.insert("kube_pod_owner", prom_vector(owner))
+    res.insert("kube_pod_status_phase", prom_vector(phase))
+    res.insert("kube_pod_status_ready", prom_vector(ready))
+    res.insert("kube_daemonset_status_desired_number_scheduled", prom_vector([
+        prom_sample("\"namespace\":\"monitoring\",\"daemonset\":\"node-agent\"", "6"),
+    ]))
+    res.insert("kube_daemonset_status_number_ready", prom_vector([
+        prom_sample("\"namespace\":\"monitoring\",\"daemonset\":\"node-agent\"", "5"),
+    ]))
+    res.insert("kube_daemonset_status_number_available", prom_vector([
+        prom_sample("\"namespace\":\"monitoring\",\"daemonset\":\"node-agent\"", "5"),
+    ]))
+
+    let got = infer(res)
+    assert got.conflicted_pods == 0u64
+    assert got.conflicted_controllers == 0u64
+    assert has_placement(got, "daemonset", "monitoring", "node-agent", "node-f")
+}
+
+test "topology: unscheduled pending pod does not emit controller or pod placement" {
+    for node_label in ["", "<none>"] {
+        let res: Map<str, str> = Map.new()
+        res.insert("kube_pod_info", prom_vector([
+            prom_sample("\"namespace\":\"app\",\"pod\":\"api-0\",\"node\":\"node-a\"", "1"),
+            prom_sample("\"namespace\":\"app\",\"pod\":\"api-1\",\"node\":\"${node_label}\"", "1"),
+        ]))
+        res.insert("kube_pod_owner", prom_vector([
+            prom_sample("\"namespace\":\"app\",\"pod\":\"api-0\",\"owner_kind\":\"StatefulSet\",\"owner_name\":\"api\"", "1"),
+            prom_sample("\"namespace\":\"app\",\"pod\":\"api-1\",\"owner_kind\":\"StatefulSet\",\"owner_name\":\"api\"", "1"),
+        ]))
+        res.insert("kube_pod_status_phase", prom_vector([
+            prom_sample("\"namespace\":\"app\",\"pod\":\"api-0\",\"phase\":\"Running\"", "1"),
+            prom_sample("\"namespace\":\"app\",\"pod\":\"api-1\",\"phase\":\"Pending\"", "1"),
+        ]))
+        res.insert("kube_pod_status_ready", prom_vector([
+            prom_sample("\"namespace\":\"app\",\"pod\":\"api-0\",\"condition\":\"true\"", "1"),
+        ]))
+        res.insert("kube_statefulset_replicas", prom_vector([
+            prom_sample("\"namespace\":\"app\",\"statefulset\":\"api\"", "2"),
+        ]))
+        res.insert("kube_statefulset_status_replicas_ready", prom_vector([
+            prom_sample("\"namespace\":\"app\",\"statefulset\":\"api\"", "1"),
+        ]))
+
+        let got = infer(res)
+        assert !has_kind_name(got, "pod", "app", "api-1")
+        assert !has_kind_name(got, "statefulset", "app", "api")
+    }
+}
+
+test "topology: unknown phase without ready metric places; pending+ready=true and running without ready abstain" {
+    // Case A: Unknown phase without ready metric emits placement.
+    let res_unknown: Map<str, str> = Map.new()
+    res_unknown.insert("kube_pod_info", prom_vector([
+        prom_sample("\"namespace\":\"monitoring\",\"pod\":\"ds-a\",\"node\":\"node-a\"", "1"),
+        prom_sample("\"namespace\":\"monitoring\",\"pod\":\"ds-b\",\"node\":\"node-b\"", "1"),
+    ]))
+    res_unknown.insert("kube_pod_owner", prom_vector([
+        prom_sample("\"namespace\":\"monitoring\",\"pod\":\"ds-a\",\"owner_kind\":\"DaemonSet\",\"owner_name\":\"ds\"", "1"),
+        prom_sample("\"namespace\":\"monitoring\",\"pod\":\"ds-b\",\"owner_kind\":\"DaemonSet\",\"owner_name\":\"ds\"", "1"),
+    ]))
+    res_unknown.insert("kube_pod_status_phase", prom_vector([
+        prom_sample("\"namespace\":\"monitoring\",\"pod\":\"ds-a\",\"phase\":\"Running\"", "1"),
+        prom_sample("\"namespace\":\"monitoring\",\"pod\":\"ds-b\",\"phase\":\"Unknown\"", "1"),
+    ]))
+    res_unknown.insert("kube_pod_status_ready", prom_vector([
+        prom_sample("\"namespace\":\"monitoring\",\"pod\":\"ds-a\",\"condition\":\"true\"", "1"),
+    ]))
+    res_unknown.insert("kube_daemonset_status_desired_number_scheduled", prom_vector([
+        prom_sample("\"namespace\":\"monitoring\",\"daemonset\":\"ds\"", "2"),
+    ]))
+    res_unknown.insert("kube_daemonset_status_number_ready", prom_vector([
+        prom_sample("\"namespace\":\"monitoring\",\"daemonset\":\"ds\"", "1"),
+    ]))
+    assert has_placement(infer(res_unknown), "daemonset", "monitoring", "ds", "node-b")
+
+    // Case B: Conflicting Pending + ready=true abstains.
+    let res_conflict: Map<str, str> = Map.new()
+    res_conflict.insert("kube_pod_info", prom_vector([
+        prom_sample("\"namespace\":\"monitoring\",\"pod\":\"ds-a\",\"node\":\"node-a\"", "1"),
+        prom_sample("\"namespace\":\"monitoring\",\"pod\":\"ds-b\",\"node\":\"node-b\"", "1"),
+    ]))
+    res_conflict.insert("kube_pod_owner", prom_vector([
+        prom_sample("\"namespace\":\"monitoring\",\"pod\":\"ds-a\",\"owner_kind\":\"DaemonSet\",\"owner_name\":\"ds\"", "1"),
+        prom_sample("\"namespace\":\"monitoring\",\"pod\":\"ds-b\",\"owner_kind\":\"DaemonSet\",\"owner_name\":\"ds\"", "1"),
+    ]))
+    res_conflict.insert("kube_pod_status_phase", prom_vector([
+        prom_sample("\"namespace\":\"monitoring\",\"pod\":\"ds-a\",\"phase\":\"Running\"", "1"),
+        prom_sample("\"namespace\":\"monitoring\",\"pod\":\"ds-b\",\"phase\":\"Pending\"", "1"),
+    ]))
+    res_conflict.insert("kube_pod_status_ready", prom_vector([
+        prom_sample("\"namespace\":\"monitoring\",\"pod\":\"ds-a\",\"condition\":\"true\"", "1"),
+        prom_sample("\"namespace\":\"monitoring\",\"pod\":\"ds-b\",\"condition\":\"true\"", "1"),
+    ]))
+    res_conflict.insert("kube_daemonset_status_desired_number_scheduled", prom_vector([
+        prom_sample("\"namespace\":\"monitoring\",\"daemonset\":\"ds\"", "2"),
+    ]))
+    res_conflict.insert("kube_daemonset_status_number_ready", prom_vector([
+        prom_sample("\"namespace\":\"monitoring\",\"daemonset\":\"ds\"", "1"),
+    ]))
+    assert !has_kind_name(infer(res_conflict), "daemonset", "monitoring", "ds")
+
+    // Case C: Running pod missing kube_pod_status_ready still abstains on multi-node controller.
+    let res_running: Map<str, str> = Map.new()
+    res_running.insert("kube_pod_info", prom_vector([
+        prom_sample("\"namespace\":\"monitoring\",\"pod\":\"ds-a\",\"node\":\"node-a\"", "1"),
+        prom_sample("\"namespace\":\"monitoring\",\"pod\":\"ds-b\",\"node\":\"node-b\"", "1"),
+    ]))
+    res_running.insert("kube_pod_owner", prom_vector([
+        prom_sample("\"namespace\":\"monitoring\",\"pod\":\"ds-a\",\"owner_kind\":\"DaemonSet\",\"owner_name\":\"ds\"", "1"),
+        prom_sample("\"namespace\":\"monitoring\",\"pod\":\"ds-b\",\"owner_kind\":\"DaemonSet\",\"owner_name\":\"ds\"", "1"),
+    ]))
+    res_running.insert("kube_pod_status_phase", prom_vector([
+        prom_sample("\"namespace\":\"monitoring\",\"pod\":\"ds-a\",\"phase\":\"Running\"", "1"),
+        prom_sample("\"namespace\":\"monitoring\",\"pod\":\"ds-b\",\"phase\":\"Running\"", "1"),
+    ]))
+    res_running.insert("kube_pod_status_ready", prom_vector([
+        prom_sample("\"namespace\":\"monitoring\",\"pod\":\"ds-a\",\"condition\":\"true\"", "1"),
+    ]))
+    res_running.insert("kube_daemonset_status_desired_number_scheduled", prom_vector([
+        prom_sample("\"namespace\":\"monitoring\",\"daemonset\":\"ds\"", "2"),
+    ]))
+    res_running.insert("kube_daemonset_status_number_ready", prom_vector([
+        prom_sample("\"namespace\":\"monitoring\",\"daemonset\":\"ds\"", "1"),
+    ]))
+    assert !has_kind_name(infer(res_running), "daemonset", "monitoring", "ds")
+}
+
+test "topology: multi-node failure abstains" {
+    let res: Map<str, str> = Map.new()
+    res.insert("kube_pod_info", prom_vector([
+        prom_sample("\"namespace\":\"monitoring\",\"pod\":\"ds-a\",\"node\":\"node-a\"", "1"),
+        prom_sample("\"namespace\":\"monitoring\",\"pod\":\"ds-b\",\"node\":\"node-b\"", "1"),
+        prom_sample("\"namespace\":\"monitoring\",\"pod\":\"ds-c\",\"node\":\"node-c\"", "1"),
+    ]))
+    res.insert("kube_pod_owner", prom_vector([
+        prom_sample("\"namespace\":\"monitoring\",\"pod\":\"ds-a\",\"owner_kind\":\"DaemonSet\",\"owner_name\":\"ds\"", "1"),
+        prom_sample("\"namespace\":\"monitoring\",\"pod\":\"ds-b\",\"owner_kind\":\"DaemonSet\",\"owner_name\":\"ds\"", "1"),
+        prom_sample("\"namespace\":\"monitoring\",\"pod\":\"ds-c\",\"owner_kind\":\"DaemonSet\",\"owner_name\":\"ds\"", "1"),
+    ]))
+    res.insert("kube_pod_status_phase", prom_vector([
+        prom_sample("\"namespace\":\"monitoring\",\"pod\":\"ds-a\",\"phase\":\"Running\"", "1"),
+        prom_sample("\"namespace\":\"monitoring\",\"pod\":\"ds-b\",\"phase\":\"Pending\"", "1"),
+        prom_sample("\"namespace\":\"monitoring\",\"pod\":\"ds-c\",\"phase\":\"Pending\"", "1"),
+    ]))
+    res.insert("kube_pod_status_ready", prom_vector([
+        prom_sample("\"namespace\":\"monitoring\",\"pod\":\"ds-a\",\"condition\":\"true\"", "1"),
+    ]))
+    res.insert("kube_daemonset_status_desired_number_scheduled", prom_vector([
+        prom_sample("\"namespace\":\"monitoring\",\"daemonset\":\"ds\"", "3"),
+    ]))
+    res.insert("kube_daemonset_status_number_ready", prom_vector([
+        prom_sample("\"namespace\":\"monitoring\",\"daemonset\":\"ds\"", "1"),
+    ]))
+
+    let got = infer(res)
+    assert got.conflicted_controllers == 0u64
+    assert !has_kind_name(got, "daemonset", "monitoring", "ds")
+}
+
+test "topology: conflicted pods, owners, phase, and controller counts abstain" {
+    let res: Map<str, str> = Map.new()
+    res.insert("kube_pod_info", prom_vector([
+        // Conflicted node (two nodes) -> taints ds-node-conflict.
+        prom_sample("\"namespace\":\"app\",\"pod\":\"p1\",\"node\":\"node-a\"", "1"),
+        prom_sample("\"namespace\":\"app\",\"pod\":\"p1\",\"node\":\"node-b\"", "1"),
+        // Conflicted owner (two owners) -> taints ds-owner-a and ds-owner-b.
+        prom_sample("\"namespace\":\"app\",\"pod\":\"p2\",\"node\":\"node-a\"", "1"),
+        // Unknown phase -> phase_conflicted = true.
+        prom_sample("\"namespace\":\"app\",\"pod\":\"p3\",\"node\":\"node-a\"", "1"),
+        // Controller count mismatch (reported ready=2, observed ready=1).
+        prom_sample("\"namespace\":\"app\",\"pod\":\"p4\",\"node\":\"node-a\"", "1"),
+        prom_sample("\"namespace\":\"app\",\"pod\":\"p5\",\"node\":\"node-b\"", "1"),
+        // Fractional desired count -> abstains and marks controller conflicted.
+        prom_sample("\"namespace\":\"app\",\"pod\":\"p6\",\"node\":\"node-a\"", "1"),
+        // Negative desired count -> abstains and marks controller conflicted.
+        prom_sample("\"namespace\":\"app\",\"pod\":\"p7\",\"node\":\"node-a\"", "1"),
+    ]))
+    res.insert("kube_pod_owner", prom_vector([
+        prom_sample("\"namespace\":\"app\",\"pod\":\"p1\",\"owner_kind\":\"DaemonSet\",\"owner_name\":\"ds-node-conflict\"", "1"),
+        prom_sample("\"namespace\":\"app\",\"pod\":\"p2\",\"owner_kind\":\"DaemonSet\",\"owner_name\":\"ds-owner-a\"", "1"),
+        prom_sample("\"namespace\":\"app\",\"pod\":\"p2\",\"owner_kind\":\"DaemonSet\",\"owner_name\":\"ds-owner-b\"", "1"),
+        prom_sample("\"namespace\":\"app\",\"pod\":\"p4\",\"owner_kind\":\"StatefulSet\",\"owner_name\":\"sts-mismatch\"", "1"),
+        prom_sample("\"namespace\":\"app\",\"pod\":\"p5\",\"owner_kind\":\"StatefulSet\",\"owner_name\":\"sts-mismatch\"", "1"),
+        prom_sample("\"namespace\":\"app\",\"pod\":\"p6\",\"owner_kind\":\"Deployment\",\"owner_name\":\"dep-frac\"", "1"),
+        prom_sample("\"namespace\":\"app\",\"pod\":\"p7\",\"owner_kind\":\"Deployment\",\"owner_name\":\"dep-neg\"", "1"),
+    ]))
+    res.insert("kube_pod_status_phase", prom_vector([
+        prom_sample("\"namespace\":\"app\",\"pod\":\"p3\",\"phase\":\"BogusPhase\"", "1"),
+    ]))
+    res.insert("kube_pod_status_ready", prom_vector([
+        prom_sample("\"namespace\":\"app\",\"pod\":\"p4\",\"condition\":\"true\"", "1"),
+        prom_sample("\"namespace\":\"app\",\"pod\":\"p5\",\"condition\":\"true\"", "0"),
+    ]))
+    res.insert("kube_daemonset_status_desired_number_scheduled", prom_vector([
+        prom_sample("\"namespace\":\"app\",\"daemonset\":\"ds-node-conflict\"", "1"),
+        prom_sample("\"namespace\":\"app\",\"daemonset\":\"ds-owner-a\"", "1"),
+        prom_sample("\"namespace\":\"app\",\"daemonset\":\"ds-owner-b\"", "1"),
+    ]))
+    res.insert("kube_statefulset_replicas", prom_vector([
+        prom_sample("\"namespace\":\"app\",\"statefulset\":\"sts-mismatch\"", "2"),
+    ]))
+    res.insert("kube_statefulset_status_replicas_ready", prom_vector([
+        prom_sample("\"namespace\":\"app\",\"statefulset\":\"sts-mismatch\"", "2"),
+    ]))
+    res.insert("kube_deployment_spec_replicas", prom_vector([
+        prom_sample("\"namespace\":\"app\",\"deployment\":\"dep-frac\"", "1.5"),
+        prom_sample("\"namespace\":\"app\",\"deployment\":\"dep-neg\"", "-1"),
+    ]))
+
+    let got = infer(res)
+    // p1 (two nodes) + p3 (unknown phase).
+    assert got.conflicted_pods == 2u64
+    // ds-node-conflict, ds-owner-a, ds-owner-b, sts-mismatch, dep-frac, dep-neg.
+    assert got.conflicted_controllers == 6u64
+    assert !has_kind_name(got, "pod", "app", "p1")
+    assert !has_kind_name(got, "pod", "app", "p3")
+    assert !has_kind_name(got, "daemonset", "app", "ds-node-conflict")
+    assert !has_kind_name(got, "daemonset", "app", "ds-owner-a")
+    assert !has_kind_name(got, "daemonset", "app", "ds-owner-b")
+    assert !has_kind_name(got, "statefulset", "app", "sts-mismatch")
+    assert !has_kind_name(got, "deployment", "app", "dep-frac")
+    assert !has_kind_name(got, "deployment", "app", "dep-neg")
+}
+
+test "topology: malformed, error, and non-vector Prometheus JSON is safely ignored" {
+    let res: Map<str, str> = Map.new()
+    res.insert("kube_pod_info", "{not valid json")
+    res.insert("kube_pod_owner", "{\"status\":\"error\",\"errorType\":\"bad_data\"}")
+    res.insert("kube_pod_status_phase", "{\"status\":\"success\",\"data\":{\"resultType\":\"matrix\",\"result\":[]}}")
+    res.insert("kube_pod_status_ready", "{\"status\":\"success\",\"data\":{\"resultType\":\"vector\",\"result\":[{\"metric\":{\"namespace\":\"app\",\"pod\":\"p1\"},\"value\":[true,\"1\"]}]}}")
+    res.insert("up", "{\"status\":\"success\",\"data\":{\"resultType\":\"vector\",\"result\":[{\"metric\":{\"namespace\":\"app\",\"job\":\"j\"},\"value\":[1700000000,\"NaN\"]}]}}")
+
+    let got = infer(res)
+    assert got.placements.is_empty()
+    assert got.conflicted_pods == 0u64
+    assert got.conflicted_controllers == 0u64
+}

@@ -4,15 +4,16 @@ namespace triage.server
 // This file reads what they need and turns the result into writes that commit together with the
 // change that caused them, in one transaction or one Raft entry.
 
-pub const TOPOLOGY_PUBLISH_OP: str = "intelligence_topology_publish"
 pub const INTELLIGENCE_STATUS_OP: str = "intelligence_status"
 /// Placements older than this are ignored. Alerts then page one by one, as without grouping.
-priv const TOPOLOGY_TTL_MS: i64 = 180_000
+pub const TOPOLOGY_TTL_MS: i64 = 180_000
 priv const TOPOLOGY_MAX_CLOCK_SKEW_MS: i64 = 120_000
-priv const TOPOLOGY_MAX_PLACEMENTS: u64 = 4096
+priv const GROUP_BRIEF_MAX_REFRESHES: u32 = 2u32
+priv const GROUP_BRIEF_EFFECT_DELAY_MS: i64 = 30_000
+priv const GROUP_BRIEF_CAUSE_DELAY_MS: i64 = 15_000
 
-/// Latest placements from the observer. Kept in memory on the leader only: after a failover
-/// the next publication restores it, and until then nothing is silenced.
+/// Latest placements polled from Prometheus. Kept in memory on the leader only: after a failover
+/// the next poll restores it, and until then nothing is silenced.
 @derive(Eq, Show)
 pub struct LiveTopology {
     pub placements: Vec<triage.kube_prometheus.Placement> = [],
@@ -22,61 +23,69 @@ pub struct LiveTopology {
 }
 
 pub fn LiveTopology.is_fresh(topology: LiveTopology, now_ms: i64) -> bool {
-    // An alert stamped just before a publication can be handled just after it.
+    // An alert stamped just before a poll can be handled just after it.
     let age = now_ms - topology.received_at_ms
     topology.received_at_ms > 0 && age >= -TOPOLOGY_MAX_CLOCK_SKEW_MS && age <= TOPOLOGY_TTL_MS
 }
 
-@derive(std.Json)
-@std.Json(deny_unknown_fields)
-struct TopologyPublishInput {
-    observed_at_ms: i64,
-    placements: Vec<triage.kube_prometheus.Placement>,
-    single_cluster: Option<triage.kube_prometheus.SingleCluster> = .None,
+/// Validates optional default advisor model configuration (`provider/model`, no variant).
+pub fn validate_shadow_decision_config(profile_id: str, model: str) -> bool fails { triage.store.Error } {
+    if profile_id.is_empty() && model.is_empty() { return false }
+    if profile_id.is_empty() || model.is_empty() {
+        fail triage.store.Error.Conflict("TRIAGE_SHADOW_PROFILE_ID and TRIAGE_SHADOW_DECISION_MODEL must be set together")
+    }
+    let parts = model.split("/")
+    let valid_model = parts.len() == 2u64
+        && !parts[0u64].trim().is_empty()
+        && !parts[1u64].trim().is_empty()
+        && !model.contains("#")
+    if !valid_model {
+        fail triage.store.Error.Conflict("TRIAGE_SHADOW_DECISION_MODEL must be provider/model without a variant")
+    }
+    true
 }
 
-@derive(std.Json)
-struct TopologyPublishOutput {
-    placements: u64,
-    expires_at_ms: i64,
+/// Schedules a bounded automatic AI brief refresh for a group root after new alerts join it.
+pub fn Runtime.schedule_group_brief_refresh(mut rt: Runtime, root_id: str, is_cause: bool, now_ms: i64) {
+    let count = rt.group_brief_refresh_count.lookup(root_id.clone()) ?? 0u32
+    if count >= GROUP_BRIEF_MAX_REFRESHES {
+        return
+    }
+    let delay = if is_cause { GROUP_BRIEF_CAUSE_DELAY_MS } else { GROUP_BRIEF_EFFECT_DELAY_MS }
+    let desired_due = now_ms + delay
+    match rt.group_brief_refresh_due.lookup(root_id.clone()) {
+        .Some(existing_due) => {
+            if is_cause && desired_due < existing_due {
+                rt.group_brief_refresh_due.insert(root_id.clone(), desired_due)
+            }
+        },
+        .None => {
+            rt.group_brief_refresh_due.insert(root_id.clone(), desired_due)
+        },
+    }
 }
 
-pub fn topology_publish_schema() -> str {
-    "{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"observed_at_ms\",\"placements\"],\"properties\":{
-        \"observed_at_ms\":{\"type\":\"integer\",\"description\":\"When the placements were read. Older publications never replace newer ones.\"},
-        \"single_cluster\":${triage.kube_prometheus.single_cluster_schema()},
-        \"placements\":{\"type\":\"array\",\"maxItems\":4096,\"items\":${triage.kube_prometheus.placement_schema()}}
-    }}"
-}
-
-pub fn Runtime.publish_topology(mut rt: Runtime, params_json: str, now_ms: i64) -> OperationResult {
-    let input = try { std.json.decode<TopologyPublishInput>(params_json)? } catch {
-        std.json.Bad { .. } => return err_result(400u16, "invalid_input", "Invalid JSON for ${TOPOLOGY_PUBLISH_OP}"),
+/// Pops the next due group root whose AI brief should be refreshed with updated group context.
+pub fn Runtime.take_due_group_brief_refresh(mut rt: Runtime, now_ms: i64) -> Option<str> {
+    let chosen: Option<str> = .None
+    let chosen_due: i64 = 0
+    let keys = rt.group_brief_refresh_due.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i].clone()
+        if rt.group_brief_refresh_due.lookup(k.clone()) is .Some(due) && due <= now_ms {
+            if chosen.is_none() || due < chosen_due {
+                chosen = .Some(k)
+                chosen_due = due
+            }
+        }
     }
-    if input.placements.len() > TOPOLOGY_MAX_PLACEMENTS {
-        return err_result(400u16, "invalid_input", "Send at most ${TOPOLOGY_MAX_PLACEMENTS} placements")
+    if chosen is .Some(id) {
+        let _ = rt.group_brief_refresh_due.remove(id.clone())
+        let prev = rt.group_brief_refresh_count.lookup(id.clone()) ?? 0u32
+        rt.group_brief_refresh_count.insert(id.clone(), prev + 1u32)
+        return .Some(id)
     }
-    if input.single_cluster is .Some(only) && !only.valid() {
-        return err_result(400u16, "invalid_input", "Invalid single_cluster")
-    }
-    let skew = now_ms - input.observed_at_ms
-    if skew > TOPOLOGY_MAX_CLOCK_SKEW_MS || skew < -TOPOLOGY_MAX_CLOCK_SKEW_MS {
-        return err_result(409u16, "stale_topology", "observed_at_ms is too far from the server clock")
-    }
-    if input.observed_at_ms < rt.topology.observed_at_ms {
-        return err_result(409u16, "stale_topology", "A newer publication is already in use")
-    }
-    let placements: Vec<triage.kube_prometheus.Placement> = []
-    for edge in input.placements {
-        if !edge.valid() { return err_result(400u16, "invalid_input", "Invalid placement") }
-        placements.push(edge.clone())
-    }
-    triage.kube_prometheus.sort_placements(mut placements)
-    let output = TopologyPublishOutput { placements: placements.len(), expires_at_ms: now_ms + TOPOLOGY_TTL_MS }
-    rt.topology = LiveTopology {
-        placements, single_cluster: input.single_cluster, observed_at_ms: input.observed_at_ms, received_at_ms: now_ms,
-    }
-    ok_json(200u16, output)
+    .None
 }
 
 @derive(std.Json)
@@ -360,6 +369,7 @@ pub fn Runtime.group_new_alert(
         changes.events.push(rt.group_event(member.id, if silent { "incident_grouped" } else { "incident_linked" }, root.title,
             "system:grouping", root.id, now_ms))
         rt.settle_parent(root.id, [member.clone()], now_ms, mut changes)?
+        rt.schedule_group_brief_refresh(root.id.clone(), triage.core.is_group_cause(alert), now_ms)
         return GroupedAlert { incident: member, run: if silent { .None } else { run.clone() }, changes }
     }
     if !triage.core.is_group_cause(alert) {
