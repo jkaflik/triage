@@ -1,8 +1,12 @@
-# Intelligent triage: replay and shadow observation
+# Intelligent triage
 
-The preview answers two questions separately: which alerts share a cause,
-and which changes warrant another page? A page in a replay is a simulated
-decision. The replay has no delivery adapter. It cannot acknowledge an
+Alerts caused by a lost Kubernetes node page once, through one main incident.
+This applies to real notifications and is on by default. See
+[Live grouping](#live-grouping).
+
+The rest of this page covers the replay and the shadow observer, which only
+simulate decisions. They answer two questions separately: which alerts share
+a cause, and which changes warrant another page? The replay has no delivery adapter. It cannot acknowledge an
 incident, change routing, start a Live Activity or notify anyone.
 
 ![Web replay with 41 related alerts and an independently paged critical alert](screenshots/web-intelligence-critical.png)
@@ -13,6 +17,59 @@ These are screenshots of the fictional scenarios. See also the
 [single-page Web example](screenshots/web-intelligence.png),
 [repeat page after acknowledgment](screenshots/web-intelligence-timeline.png)
 and [Polish iOS dark mode](screenshots/ios-intelligence-pl.png).
+
+## Live grouping
+
+![Main incident of a lost node with the alerts it covers](screenshots/web-incident-group.png)
+
+Every alert keeps its own incident, timeline and recovery. The first alert
+about the lost node becomes the main incident. An alert it covers stays
+visible on that page but sends nothing itself. The incident list hides
+covered alerts unless you ask for them with `include_grouped=true` or
+`group_id=<main incident>`.
+
+An alert is covered only if all of this holds:
+
+- Its placement was read from Prometheus and points to the lost node. The
+  source and cluster are the same, and the main incident is at most 30 minutes old.
+- It is not Critical, and its severity is not higher than the main incident's.
+- Everyone it would notify is also on the main incident's escalation path.
+- The main incident really pages.
+
+Otherwise the alert is only linked to the main incident and pages as usual.
+**A Critical alert always pages immediately and needs its own acknowledgment.**
+
+- A verified effect that arrives before its cause waits for it: a Warning for
+  30 seconds, a High for 10. Then it pages on its own. An alert that has
+  already paged can be linked later, but never silenced.
+- Acknowledging, resolving or marking the main incident as a false alarm also
+  covers the silent alerts, not the linked ones.
+- If the node recovers but covered alerts are still active after two minutes,
+  the main incident pages again, even if someone had acknowledged it.
+- **Separate** (`incidents_ungroup`) takes an alert out of its group. It pages
+  at once if it is still active and never joins a group again.
+
+### Placement data
+
+The [observer](../deploy/shadow-observer.md) sends current placements every
+30 seconds with `intelligence_topology_publish`. The leader keeps them in
+memory for three minutes. If they are missing or out of date, every alert
+pages on its own. `intelligence_status` and the Intelligent triage page show
+whether grouping is on and how fresh the data is. After a leader change,
+grouping resumes with the next publication.
+
+### Turn it off
+
+Set `TRIAGE_GROUPING=off` on every server replica (`env.TRIAGE_GROUPING` in the
+chart) and restart. From then on every new alert pages on its own again.
+
+### Paging stops when the problem is over
+
+This is separate from grouping and always on. When Alertmanager, ClickHouse
+or a monitor reports recovery, escalation stops. An incident that requires
+acknowledgment stays open until someone closes it, and pages again if the
+problem returns. Camera alerts keep paging, because a person who leaves the
+frame may still be there.
 
 ## Try it locally
 
@@ -112,6 +169,9 @@ curl -fsS -H "Authorization: Bearer $TRIAGE_API_TOKEN" \
   us whether the on-call engineer should have been paged.
 
 ## Decision rules
+
+These rules describe the replay. Live grouping uses the same causes, effects
+and placement, but never acts on suggestions or model answers.
 
 Automatic grouping currently covers one domain: Kubernetes alerts delivered
 by Prometheus and Alertmanager. The grouping engine itself only compares
@@ -273,7 +333,8 @@ provision a secret file separately. Neither path sends historical alerts.
 ![OpenCode model and context selection for synthetic alerts](screenshots/web-intelligence-model.png)
 
 The Python baselines are separate candidate models. The Blood reducer remains the source
-of the simulated decisions. No model is in the production paging path.
+of the simulated decisions, and live grouping uses fixed rules. No model is in
+the production paging path.
 
 SQLite migration 13 adds an ordered index of event IDs, without duplicating
 signal payloads. Existing equal-time events are backfilled in SQLite row order;
@@ -288,10 +349,11 @@ a corrected v13 build; reverting only the image will not restore service.
 
 This release projects one alert per existing incident lifetime. Source events
 already deduplicated before journaling cannot be recovered. Counts are not
-actual delivery savings. Production Alert/Incident/Page migration, per-route
-activation, shared feedback approval, grouped notifications and Live Activities
-remain separate rollout steps. Review disagreements against labeled historical
-outages and independent critical controls before enabling any suppression.
+actual delivery savings. Per-route activation and shared feedback approval are
+not available yet.
+
+Update all server replicas before the observer: an older server refuses to
+receive placements. Live grouping needs no schema change of its own.
 
 To check the discovery → replay → observer contract with local fixtures,
 run these commands at the repository root after building the binary above:

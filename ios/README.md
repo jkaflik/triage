@@ -192,6 +192,13 @@ does so at most every 30 minutes until the server has been reached again.
 **This is best effort.** iOS may wait for hours, and never runs it after the app was force-quit or while Background App
 Refresh is off. An external Watchdog that sends its own alerts remains the only guarantee for outages at night.
 
+## Related alerts
+
+When the server groups alerts that share a cause, only the main incident appears in the list, with the number of
+alerts behind it. Its screen lists them, those that page separately first. A covered alert links back to the main
+incident and has no Acknowledge button, because acknowledging the main incident covers it. **Separate** takes it out
+of the group for good. Covered alerts and problems that are already over never start a Live Activity.
+
 ## Triage replay
 
 The button next to Settings in the incident list opens a shadow mode. It shows how intelligent triage would have

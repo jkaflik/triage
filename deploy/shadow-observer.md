@@ -1,4 +1,10 @@
-# PromQL Shadow Observer Deployment (Opt-In)
+# PromQL Observer Deployment (Opt-In)
+
+The observer does two independent jobs. Its `topology-publisher` container tells
+Triage where workloads run, which [live grouping](../docs/intelligent-triage.md#live-grouping)
+needs. Its `shadow-observer` container compares simulated decisions with
+recorded ones and never affects paging. Without the observer, every alert
+pages on its own.
 
 The shadow observer packaging in `deploy/` runs `python3 -B -m tools.intelligence.shadow`
 for Intelligent Triage observation using **PromQL alone** for topology discovery:
@@ -8,7 +14,20 @@ for Intelligent Triage observation using **PromQL alone** for topology discovery
 - No `Service`, `Ingress`, `ServiceMonitor`, or `NetworkPolicy` target; pod labels use a distinct `app.kubernetes.io/name: <name>-shadow-observer` and `app.kubernetes.io/component: shadow-observer` so the main Triage `Service` never selects it.
 - Singleton `Deployment` (`replicas: 1`, `strategy.type: Recreate`) with its own durable PVC (chart-managed or `existingClaim`) for the private `0600` SQLite journal.
 - Non-root (`10001:10001`), read-only root filesystem, `RuntimeDefault` seccomp profile, all Linux capabilities dropped, constrained to `kubernetes.io/os: linux`.
-- Read-only shadow observation with no live paging changes.
+- The shadow comparison is read-only. Published placements do affect real notifications: alerts caused by a lost node page once.
+
+## Topology publisher
+
+`shadowObserver.publishTopology` is `true` by default. Every 30 seconds the
+publisher queries Prometheus and calls `intelligence_topology_publish`. It uses
+the same Prometheus settings and tokens as the observer, and stores nothing.
+The operation accepts only the dedicated token from `TRIAGE_SHADOW_READ_TOKEN`,
+not an ordinary or admin token.
+
+When a query or a publication fails, the server drops the last placements after three
+minutes and alerts page one by one. Watch `intelligence_status` for that.
+Set `publishTopology: false` to stop publishing, or `env.TRIAGE_GROUPING: "off"`
+to turn off live grouping on the server.
 
 ## Live decision advisor
 
@@ -103,7 +122,7 @@ When `shadowObserver.enabled: true`, the chart requires:
 - `shadowObserver.cluster`
 - Durable storage: either `shadowObserver.persistence.enabled: true` (creates a dedicated PVC) or a non-empty `shadowObserver.persistence.existingClaim` (must not reuse Triage's main `<fullname>-data` PVC)
 
-For a separate read-only identity, generate a random token (at least 32 characters) and inject it into the server as `TRIAGE_SHADOW_READ_TOKEN` via `envFrom`. Mount only that key into the observer as `triage.tokenSecret`. This grants access to the `intelligence_replay` operation without general `incidents:read` privileges. Restart the server replicas on rotation. Release builds publish the observer under `triage-server:observer-sha-<short-sha>`; pin the digest on deployment.
+For a separate read-only identity, generate a random token (at least 32 characters) and inject it into the server as `TRIAGE_SHADOW_READ_TOKEN` via `envFrom`. Mount only that key into the observer as `triage.tokenSecret`. This grants access to the replay, the shadow decision and the topology publication without general `incidents:read` privileges. Restart the server replicas on rotation. Release builds publish the observer under `triage-server:observer-sha-<short-sha>`; pin the digest on deployment.
 
 Example `values-shadow.yaml`:
 
@@ -148,7 +167,12 @@ helm lint deploy/chart/triage -f values-shadow.yaml
 helm template triage deploy/chart/triage -f values-shadow.yaml
 ```
 
+With two containers, add `-c shadow-observer` or `-c topology-publisher` to `kubectl logs` and `kubectl exec`.
+
 ## CLI Arguments Emitted
+
+These are the arguments of the `shadow-observer` container. The publisher gets
+`--publish-topology`, the same connection options and `--every 30`.
 
 The chart keeps the image entrypoint (`python3 -B -m tools.intelligence.shadow`) and passes only the supported flags:
 
