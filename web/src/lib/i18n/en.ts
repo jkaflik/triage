@@ -105,6 +105,7 @@ export const en = {
   "nav.audit": "Audit log",
   "nav.operations": "Operations",
   "nav.settings": "Settings",
+  "nav.profile": "Profile",
   "shell.skipToContent": "Skip to content",
   "shell.openMenu": "Open menu",
   "shell.menuTitle": "Menu",
@@ -1638,8 +1639,11 @@ export const en = {
   "operations.areaSimulator": "Simulator",
 
   // Settings
+  "profile.title": "Profile",
+  "profile.description": "Your account, appearance, language and this browser's connection.",
+
   "settings.title": "Settings",
-  "settings.description": "Your profile, appearance and this browser's connection.",
+  "settings.description": "System configuration and AI backend profiles.",
   "settings.profile": "Profile",
   "settings.profileDesc": "How you appear in the console and on incident timelines.",
   "settings.profileChoosePhoto": "Choose a profile photo",

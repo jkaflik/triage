@@ -23,6 +23,7 @@ const IntelligencePage = lazy(() => import("@/pages/intelligence").then((m) => (
 const OAuthAuthorizePage = lazy(() => import("@/pages/oauth-authorize").then((m) => ({ default: m.OAuthAuthorizePage })));
 const PathPage = lazy(() => import("@/pages/paths").then((m) => ({ default: m.PathPage })));
 const PathsPage = lazy(() => import("@/pages/paths").then((m) => ({ default: m.PathsPage })));
+const ProfilePage = lazy(() => import("@/pages/profile").then((m) => ({ default: m.ProfilePage })));
 const RoutingPage = lazy(() => import("@/pages/routing").then((m) => ({ default: m.RoutingPage })));
 const SimulatorPage = lazy(() => import("@/pages/simulator").then((m) => ({ default: m.SimulatorPage })));
 const SourceDetailPage = lazy(() => import("@/pages/sources").then((m) => ({ default: m.SourceDetailPage })));
@@ -296,7 +297,12 @@ function Screens() {
             <OperationsPage />
           </RequireAdmin>
         </Route>
-        <Route path="/settings" component={SettingsPage} />
+        <Route path="/settings">
+          <RequireAdmin>
+            <SettingsPage />
+          </RequireAdmin>
+        </Route>
+        <Route path="/profile" component={ProfilePage} />
         <Route>
           <Page>
             <Panel>

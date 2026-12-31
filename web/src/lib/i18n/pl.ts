@@ -107,6 +107,7 @@ export const pl: TranslationDict = {
   "nav.audit": "Dziennik audytu",
   "nav.operations": "Operacje",
   "nav.settings": "Ustawienia",
+  "nav.profile": "Profil",
   "shell.skipToContent": "Przejdź do treści",
   "shell.openMenu": "Otwórz menu",
   "shell.menuTitle": "Menu",
@@ -1640,8 +1641,11 @@ export const pl: TranslationDict = {
   "operations.areaSimulator": "Symulator",
 
   // Settings
+  "profile.title": "Profil",
+  "profile.description": "Twoje konto, wygląd, język i połączenie tej przeglądarki.",
+
   "settings.title": "Ustawienia",
-  "settings.description": "Twój profil, wygląd i połączenie tej przeglądarki.",
+  "settings.description": "Konfiguracja systemu i profile backendów AI.",
   "settings.profile": "Profil",
   "settings.profileDesc": "Jak wyświetlasz się w konsoli i na osi czasu incydentów.",
   "settings.profileChoosePhoto": "Wybierz zdjęcie profilowe",
