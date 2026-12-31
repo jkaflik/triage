@@ -2585,5 +2585,30 @@ test "3-node Raft cluster replicates live groups and keeps paging an alert that 
         assert disk.activity_state == .Live
         let run = rt1.store.get_escalation_run_for_incident(disk.id)?
         assert run is .Some(r) && r.status == .Active
+
+        // The root's path now leads to nobody. Every replica learns that the member pages by itself.
+        for _ in 0..2 {
+            rt1.empty_path("warn", now)?
+            rt2.empty_path("warn", now)?
+            rt3.empty_path("warn", now)?
+            let _ = rt1.plan_due_escalations(now)?
+            let _ = rt2.plan_due_escalations(now)?
+            let _ = rt3.plan_due_escalations(now)?
+            for _ in 0..10 {
+                pump_round3(mut rt1, mut rt2, mut rt3, now)
+                now += 100
+            }
+        }
+        let released = rt1.by_key("web-1")?
+        assert !triage.core.is_silent_member(released) && triage.core.group_id(released) == root.id
+        assert rt2.by_key("web-1")? == released && rt3.by_key("web-1")? == released
+        assert triage.core.group_active(rt2.by_key("node")?) == 0
+        assert rt3.store.get_escalation_run_for_incident(released.id)? is .Some(own) && own.status == .Active
     }
+}
+
+/// The root keeps its path without recipients, while its member moves to another one.
+priv fn Runtime.empty_path(mut rt: Runtime, id: str, now_ms: i64) needs { std.sys.Fs } fails { triage.store.Error } {
+    rt.store.upsert_escalation_path(triage.core.EscalationPath { id: id.clone(), name: id.clone() }, now_ms)?
+    rt.store.save_incident(triage.core.Incident { escalation_path_id: .Some("crit"), ..rt.by_key("web-1")? })?
 }

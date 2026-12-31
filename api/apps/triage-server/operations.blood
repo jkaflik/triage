@@ -2409,14 +2409,15 @@ priv fn stage_incident_op_for_raft(
                 triage.core.TransitionError.EmptyActor => return (err_result(400u16, "invalid_actor", "Actor cannot be empty"), input.incident_id, no_plan, no_sse, false, false, false),
                 triage.core.TransitionError.NotInGraceWindow => return (err_result(409u16, "invalid_state", "Invalid state transition"), input.incident_id, no_plan, no_sse, false, false, false),
             }
+            // Repeating an acknowledgment must not stop a check that was scheduled after the first one.
             let next_run: Option<triage.core.EscalationRun> = match rt.store.get_escalation_run_for_incident(inc.id)? {
-                .Some(r) => .Some(triage.core.EscalationRun {
+                .Some(r) if outcome.changed => .Some(triage.core.EscalationRun {
                     status: .Acked,
                     next_step_due_at_ms: .None,
                     updated_at_ms: now_ms,
                     ..r
                 }),
-                .None => .None,
+                _ => .None,
             }
             let evs: Vec<triage.core.IncidentEvent> = if outcome.changed {
                 [triage.core.IncidentEvent {

@@ -46,6 +46,11 @@ Otherwise the alert is only linked to the main incident and pages as usual.
   covers the silent alerts, not the linked ones.
 - If the node recovers but covered alerts are still active after two minutes,
   the main incident pages again, even if someone had acknowledged it.
+- An acknowledgment given after the node recovered covers what is still active.
+  The main incident then does not page again.
+- Coverage is checked continuously. If the main incident's escalation path no
+  longer reaches the same people, or its pages keep failing for about five
+  minutes, the covered alerts page by themselves.
 - **Separate** (`incidents_ungroup`) takes an alert out of its group. It pages
   at once if it is still active and never joins a group again.
 
@@ -68,7 +73,8 @@ chart) and restart. From then on every new alert pages on its own again.
 This is separate from grouping and always on. When Alertmanager, ClickHouse
 or a monitor reports recovery, escalation stops. An incident that requires
 acknowledgment stays open until someone closes it. If the problem returns
-before that, the stopped escalation starts again from its first step. Camera alerts keep paging, because a person who leaves the
+before that, escalation continues, or starts again from its first step if it
+had already ended. Camera alerts keep paging, because a person who leaves the
 frame may still be there.
 
 ## Try it locally

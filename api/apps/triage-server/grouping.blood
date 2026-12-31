@@ -181,8 +181,79 @@ priv fn is_pending(run: triage.core.EscalationRun) -> bool { run.status == .Acti
 
 /// Nothing was sent yet and nothing is being sent now.
 priv fn Runtime.is_unpaged(mut rt: Runtime, run: triage.core.EscalationRun, now_ms: i64) -> bool needs { std.sys.Fs } fails { triage.store.Error } {
-    is_pending(run) && run.current_step_index == 0u32 && (run.next_step_due_at_ms ?? now_ms) > now_ms
-        && rt.store.list_delivery_attempts(run.incident_id)?.is_empty()
+    if !is_pending(run) || run.current_step_index != 0u32 || (run.next_step_due_at_ms ?? now_ms) <= now_ms { return false }
+    for att in rt.store.list_delivery_attempts(run.incident_id)? { if att.escalation_run_id == run.id { return false } }
+    true
+}
+
+/// Retries of a failed page end sooner than this.
+priv const UNREACHED_AFTER_MS: i64 = 320_000
+
+/// Paging of an incident has ended, or has kept failing for minutes, without reaching anyone.
+priv fn Runtime.reached_nobody(mut rt: Runtime, run: triage.core.EscalationRun, now_ms: i64) -> bool needs { std.sys.Fs } fails { triage.store.Error } {
+    let first_failure = now_ms
+    for att in rt.store.list_delivery_attempts(run.incident_id)? {
+        if att.is_cancel { continue }
+        if att.status != .Failed { return false }
+        first_failure = std.num.min(first_failure, att.created_at_ms)
+    }
+    run.status == .Completed || now_ms - first_failure >= UNREACHED_AFTER_MS
+}
+
+/// Whether the root speaks for an alert now. An acknowledgment proves that somebody knows.
+priv fn Runtime.covers(
+    mut rt: Runtime, root: triage.core.Incident, root_run: Option<triage.core.EscalationRun>,
+    member: triage.core.Incident, member_path: Option<triage.core.EscalationPath>, now_ms: i64,
+) -> bool needs { std.sys.Fs } fails { triage.store.Error } {
+    let root_path = rt.path_of(root)?
+    if !triage.core.root_covers(root, root_run, root_path, member, member_path, rt.store.list_contact_groups()?) { return false }
+    if member_path.is_none() || root.status != .New { return true }
+    match root_run {
+        .Some(run) => !rt.reached_nobody(run, now_ms)?,
+        .None => false,
+    }
+}
+
+/// Lets go of alerts that their root does not cover any more, because its escalation path changed
+/// or its pages reach nobody. They page by themselves at once.
+pub fn Runtime.release_uncovered(mut rt: Runtime, now_ms: i64) needs { std.sys.Fs } fails { triage.store.Error } {
+    if !rt.raft_log_caught_up() { return }
+    let released: Vec<triage.core.Incident> = []
+    let roots: Vec<str> = []
+    let changes = GroupChanges {}
+    for member in rt.store.list_waiting_silent_members()? {
+        let root_id = triage.core.group_id(member)
+        let covered = match rt.store.get_incident(root_id)? {
+            .Some(root) => {
+                let root_run = rt.store.get_escalation_run_for_incident(root.id)?
+                let own_path = rt.path_of(member)?
+                rt.covers(root, root_run, member, own_path, now_ms)?
+            },
+            .None => false,
+        }
+        if covered { continue }
+        let next = triage.core.Incident { updated_at_ms: now_ms, ..triage.core.unsilence(member) }
+        if rt.fresh_run(next, now_ms)? is .Some(run) { changes.runs.push(run) }
+        changes.events.push(rt.group_event(next.id, "incident_ungrouped", "Needs its own notification", "system:grouping", root_id, now_ms))
+        released.push(next.clone())
+        changes.incidents.push(next)
+        if !roots.contains(root_id) { roots.push(root_id) }
+    }
+    if released.is_empty() { return }
+    for root_id in roots { rt.settle_parent(root_id, released, now_ms, mut changes)? }
+    if rt.config.cluster.enabled {
+        let _ = rt.propose_raft_plan_tracked(triage.store.TxnPlan {
+            kind: "group_release",
+            extra_incidents: changes.incidents,
+            extra_escalation_runs: changes.runs,
+            incident_events: changes.events,
+            replicated_now_ms: now_ms,
+            ..triage.store.TxnPlan {}
+        }, now_ms)
+    } else {
+        rt.store.commit_incident_changes(changes.incidents, changes.events, changes.runs)?
+        for inc in changes.incidents { rt.queue_sse("incident.updated", std.json.encode(inc), now_ms) }
+    }
 }
 
 priv fn Runtime.alert_evidence(rt: Runtime, sig: triage.core.Signal, now_ms: i64) -> triage.core.Observation {
@@ -276,14 +347,12 @@ pub fn Runtime.group_new_alert(
     let alert = triage.core.with_evidence(inc, rt.alert_evidence(sig, now_ms), now_ms)
     if alert == inc { return unchanged }
     let open = rt.store.list_open_incidents_by_source(alert.source_type)?
-    let groups = rt.store.list_contact_groups()?
     let own_path: Option<triage.core.EscalationPath> = if run.is_some() { rt.path_of(alert)? } else { .None }
     let changes = GroupChanges {}
 
     if triage.core.find_group_root(open, alert, now_ms, policy) is .Some(root) {
         let root_run = rt.store.get_escalation_run_for_incident(root.id)?
-        let root_path = rt.path_of(root)?
-        let silent = triage.core.root_covers(root, root_run, root_path, alert, own_path, groups)
+        let silent = rt.covers(root, root_run, alert, own_path, now_ms)?
         let member = triage.core.join_group(alert, root.id, silent)
         changes.events.push(rt.group_event(member.id, if silent { "incident_grouped" } else { "incident_linked" }, root.title,
             "system:grouping", root.id, now_ms))
@@ -314,7 +383,7 @@ pub fn Runtime.group_new_alert(
             continue
         }
         let other_path: Option<triage.core.EscalationPath> = if other_run.is_some() || silent { rt.path_of(other)? } else { .None }
-        let covered = triage.core.root_covers(alert, run, own_path, other, other_path, groups)
+        let covered = rt.covers(alert, run, other, other_path, now_ms)?
         if silent && !covered { continue }
         if !silent && covered {
             covered = match other_run {
@@ -358,9 +427,8 @@ pub fn Runtime.group_updated_alert(
             let covered = match root {
                 .Some(r) => {
                     let root_run = rt.store.get_escalation_run_for_incident(r.id)?
-                    let root_path = rt.path_of(r)?
                     let own_path = rt.path_of(next)?
-                    triage.core.root_covers(r, root_run, root_path, next, own_path, rt.store.list_contact_groups()?)
+                    rt.covers(r, root_run, next, own_path, now_ms)?
                 },
                 .None => false,
             }
@@ -370,10 +438,14 @@ pub fn Runtime.group_updated_alert(
                 changes.events.push(rt.group_event(next.id, "incident_ungrouped", "Needs its own notification", "system:grouping", root_id, now_ms))
             }
         }
-    } else if resumed && next.status == .New && next_run.is_none() {
-        // Paging stopped when the alert cleared. The problem is back.
-        if rt.store.get_escalation_run_for_incident(next.id)? is .Some(current) && current.status == .Cancelled {
-            next_run = rt.fresh_run(next, now_ms)?
+    } else if resumed && next.status == .New && next_run.is_none() && triage.core.has_recovered(existing) {
+        // The problem was over and is back. An escalation that has not stopped yet goes on.
+        let goes_on = match rt.store.get_escalation_run_for_incident(next.id)? {
+            .Some(current) => is_pending(current),
+            .None => false,
+        }
+        if !goes_on && rt.fresh_run(next, now_ms)? is .Some(again) {
+            next_run = .Some(triage.core.hold_first_page(again, triage.core.first_page_hold_ms(next, rt.config.grouping)))
         }
     }
     if !root_id.is_empty() {

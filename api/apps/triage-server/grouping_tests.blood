@@ -231,6 +231,60 @@ test "recovered alerts stop paging, except cameras; the same alert pages again w
         let _ = rt.receive(service, G0 + 2_000_000)?
         let _ = rt.run_due_escalations(G0 + 2_000_000)?
         assert rt.paged("svc")? == 2
+
+        // Also when all steps had already run. An answered incident stays quiet.
+        let once = labelled("once", "Slow", .Warning, [("service", "api")])
+        let first = rt.receive(once, G0 + 2_100_000)?
+        let _ = rt.run_due_escalations(G0 + 2_100_000)?
+        rt.store.save_incident(triage.core.Incident { requires_ack: true, ..first })?
+        let _ = rt.receive(cleared(once), G0 + 2_110_000)?
+        let _ = rt.receive(once, G0 + 2_120_000)?
+        let _ = rt.run_due_escalations(G0 + 2_120_000)?
+        assert rt.paged("once")? == 2
+    }
+}
+
+test "live grouping: alerts page by themselves once their root stops covering them" {
+    let relay_down = http.ClientStubConfig { default_reply: .Some(ai_http_json_reply(503u16, "{\"ok\":false,\"status_code\":503,\"reason\":\"503\",\"retryable\":true}")) }
+    provide { std.sys.Host, http.Client.Stub(move relay_down) } {
+        let dir = std.r#test.TempDir.with_prefix("triage-group-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        // Nobody can be reached: the root gives up, so its members try as well.
+        let cfg = test_config(dir.join("t.db")?)
+        cfg.apns_relay_url = "http://127.0.0.1:1"
+        let rt = Runtime.open(cfg)?
+        defer { Runtime.close(move rt) }
+        grouping_seed(mut rt)?
+        let _ = rt.receive(node_alert("node"), G0)?
+        assert triage.core.is_silent_member(rt.receive(pod_alert("web-1", .Warning), G0 + 1_000)?)
+        for sec in 1i64..310 { let _ = rt.run_due_escalations(G0 + sec * 1_000)? }
+        assert rt.paged("web-1")? == 0
+        for sec in 310i64..325 { let _ = rt.run_due_escalations(G0 + sec * 1_000)? }
+        assert rt.paged("web-1")? > 0 && !triage.core.is_silent_member(rt.by_key("web-1")?)
+        assert triage.core.group_active(rt.by_key("node")?) == 0
+        rt.publish_edges(G0 + 330_000)
+        assert !triage.core.is_silent_member(rt.receive(pod_alert("web-2", .Warning), G0 + 330_000)?)
+
+        // The path of a root that did reach its responder now leads to somebody else.
+        let dir2 = std.r#test.TempDir.with_prefix("triage-group-")?
+        defer { std.r#test.TempDir.close(move dir2)? }
+        let ok = Runtime.open(test_config(dir2.join("t.db")?))?
+        defer { Runtime.close(move ok) }
+        grouping_seed(mut ok)?
+        ok.store.upsert_escalation_path(triage.core.EscalationPath { id: "node", name: "node", ..ok.store.get_escalation_path("warn")? ?? triage.core.EscalationPath { id: "", name: "" } }, G0)?
+        ok.store.upsert_routing_rule(triage.core.RoutingRule {
+            id: "r-node", name: "node", priority: 2, escalation_path_id: "node", requires_ack: false,
+            conditions: [triage.core.AttributeCondition { key: "node", op: .Equals, value: "worker-a" }],
+        }, G0)?
+        let _ = ok.receive(node_alert("node"), G0)?
+        let _ = ok.receive(pod_alert("web-1", .Warning), G0 + 1_000)?
+        for sec in 1i64..400 { let _ = ok.run_due_escalations(G0 + sec * 1_000)? }
+        assert ok.paged("node")? == 1 && ok.paged("web-1")? == 0
+        let team = ok.store.get_escalation_path("team")? ?? triage.core.EscalationPath { id: "", name: "" }
+        ok.store.upsert_escalation_path(triage.core.EscalationPath { id: "node", ..team }, G0)?
+        let _ = ok.run_due_escalations(G0 + 401_000)?
+        let _ = ok.run_due_escalations(G0 + 401_001)?
+        assert ok.paged("web-1")? == 1
     }
 }
 
