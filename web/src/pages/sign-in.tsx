@@ -16,6 +16,7 @@ const PROBLEM_KEYS: Record<SignInProblem, { title: TranslationKey; text: Transla
   expired: { title: "signIn.problemExpiredTitle", text: "signIn.problemExpiredText" },
   rejected: { title: "signIn.problemRejectedTitle", text: "signIn.problemRejectedText" },
   sso: { title: "signIn.problemSsoTitle", text: "signIn.problemSsoText" },
+  logout: { title: "signIn.problemLogoutTitle", text: "signIn.problemLogoutText" },
 };
 
 function LocaleToggle() {
@@ -129,6 +130,12 @@ export function SignInPage({
               <AlertTitle>{notice.title}</AlertTitle>
               <AlertDescription>{notice.text}</AlertDescription>
             </Alert>
+          )}
+          {problem === "unreachable" && config && (
+            <Button variant="outline" size="lg" className="w-full" onClick={retry}>
+              <RefreshCwIcon data-icon="inline-start" />
+              {t("common.tryAgain")}
+            </Button>
           )}
           {ssoEnabled && (
             <Button

@@ -261,6 +261,8 @@ export const pl: TranslationDict = {
   "signIn.problemRejectedText": "Sprawdź token lub poproś administratora serwera o dostęp.",
   "signIn.problemSsoTitle": "Logowanie SSO nie powiodło się",
   "signIn.problemSsoText": "Spróbuj ponownie lub użyj tokenu API.",
+  "signIn.problemLogoutTitle": "Wylogowano w tej przeglądarce",
+  "signIn.problemLogoutText": "Serwer nie potwierdził unieważnienia sesji. Spróbuj ponownie, zanim uznasz to za zakończone.",
   "signIn.languageAria": "Język",
 
   // Live toast

@@ -53,6 +53,7 @@ priv fn run_migrations(mut store: Store) needs { std.sys.Fs } fails { Error } {
             apply_v13(mut store.db)?
             apply_v14(mut store.db)?
             apply_v15(mut store.db)?
+            apply_v16(mut store.db)?
             return
         }
     }
@@ -100,6 +101,39 @@ priv fn run_migrations(mut store: Store) needs { std.sys.Fs } fails { Error } {
     }
     if current < 15 {
         apply_v15(mut store.db)?
+    }
+    if current < 16 {
+        apply_v16(mut store.db)?
+    }
+}
+
+priv fn apply_v16(mut db: bsqlite.Database) needs { std.sys.Fs } fails { Error } {
+    try {
+        db.transaction_immediate { mut tx =>
+            let _ = tx.exec("CREATE TABLE IF NOT EXISTS web_sessions (
+                session_hash TEXT PRIMARY KEY,
+                actor TEXT NOT NULL,
+                subject TEXT NOT NULL DEFAULT '',
+                email TEXT NOT NULL DEFAULT '',
+                groups_json TEXT NOT NULL,
+                scopes_json TEXT NOT NULL,
+                auth_method TEXT NOT NULL DEFAULT 'oidc_session',
+                oidc_issuer TEXT NOT NULL DEFAULT '',
+                oidc_client_id TEXT NOT NULL DEFAULT '',
+                created_at_ms INTEGER NOT NULL,
+                last_seen_at_ms INTEGER NOT NULL,
+                expires_at_ms INTEGER NOT NULL,
+                absolute_expires_at_ms INTEGER NOT NULL,
+                revoked INTEGER NOT NULL DEFAULT 0
+            )")?
+            let _ = tx.exec("CREATE INDEX IF NOT EXISTS idx_web_sessions_expires ON web_sessions(expires_at_ms)")?
+            let _ = tx.exec_params(
+                "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at_ms) VALUES (?, ?, ?)",
+                [val_i64(16), val_text("v16_web_sessions"), val_i64(0)],
+            )?
+        }?
+    } catch {
+        e => fail Error.Db(bsqlite.error_text(e)),
     }
 }
 

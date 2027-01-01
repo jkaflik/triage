@@ -13,6 +13,8 @@ priv const R_AUTH_ME: u32 = 9u32
 priv const R_AUTH_OIDC_EXCHANGE: u32 = 18u32
 priv const R_AUTH_OIDC_REFRESH: u32 = 19u32
 priv const R_AUTH_OIDC_LOGOUT: u32 = 24u32
+priv const R_AUTH_SESSION: u32 = 25u32
+priv const R_AUTH_SESSION_LOGOUT: u32 = 26u32
 
 priv const R_INCIDENTS_LIST: u32 = 10u32
 priv const R_INCIDENTS_GET: u32 = 11u32
@@ -215,6 +217,20 @@ priv fn no_raft_leader_response(ctx: ClusterRequestContext, cors: str) -> http.R
     apply_cluster_headers(json_response(503u16, payload, cors), ctx)
 }
 
+priv fn with_media_cors(move resp: http.Response, cors: str) -> http.Response {
+    let origin = cors.trim()
+    if origin.is_empty() {
+        return resp
+    }
+    let with_origin = resp.with_header("Access-Control-Allow-Origin", origin.clone())
+    if origin == "*" {
+        return with_origin
+    }
+    with_origin
+        .with_header("Access-Control-Allow-Credentials", "true")
+        .with_header("Vary", "Origin")
+}
+
 priv fn json_response(status: u16, body: str, cors_origin: str = "") -> http.Response {
     let r = http.Response.text(status, body.clone())
         .with_content_type("application/json; charset=utf-8")
@@ -347,8 +363,68 @@ priv fn is_trusted_cookie_origin(req: http.Request, public_base_url: str, cors_a
                 return true
             }
         }
+        let host_clean = ascii_lower(host.trim())
+        if req_origin == "https://${host_clean}" {
+            return true
+        }
+        if req_origin == "http://${host_clean}" && is_loopback_host_str(host_clean) {
+            return true
+        }
     }
     false
+}
+
+/// Cookie-authenticated mutations must come from the console origin. A missing Origin is rejected
+/// unless the browser explicitly reports a same-origin or non-site fetch.
+priv fn is_trusted_cookie_mutation(req: http.Request, public_base_url: str, cors_allowed_origin: str) -> bool {
+    if req.header("Sec-Fetch-Site") is .Some(sfs) {
+        let lower_sfs = ascii_lower(sfs.trim())
+        if lower_sfs == "same-origin" || lower_sfs == "none" {
+            return true
+        }
+    }
+    if req.header("Origin") is .None {
+        return false
+    }
+    is_trusted_cookie_origin(req, public_base_url, cors_allowed_origin)
+}
+
+priv fn web_session_logout_response(
+    revoked: WebSessionRevokeResult,
+    secure: bool,
+    cors: str,
+) -> http.Response {
+    let (status, body) = match revoked {
+        .Absent | .Revoked => (200u16, "{\"ok\":true}"),
+        .Failed => (503u16, "{\"error\":\"session_revoke_failed\",\"message\":\"Web session revocation was not confirmed\"}"),
+    }
+    json_response(status, body, cors)
+        .with_header("Set-Cookie", build_oidc_clear_cookie(secure))
+        .with_added_header("Set-Cookie", build_web_session_clear_cookie(secure))
+        .with_header("Cache-Control", "no-store")
+        .with_header("Pragma", "no-cache")
+}
+
+priv fn reject_cookie_csrf(
+    req: http.Request,
+    principal: Principal,
+    public_base_url: str,
+    cors: str,
+) -> Option<http.Response> {
+    if principal.auth_method != "oidc_session" {
+        return .None
+    }
+    let method = req.method()
+    if method == .Get || method == .Head || method == .Options {
+        return .None
+    }
+    if is_trusted_cookie_mutation(req, public_base_url, cors) {
+        return .None
+    }
+    .Some(
+        json_response(403u16, "{\"error\":\"forbidden_origin\",\"message\":\"Untrusted request origin for cookie session\"}", cors)
+            .with_header("Cache-Control", "no-store")
+    )
 }
 
 /// Defaults to `Secure` (fail-safe). Omits `Secure` ONLY for verified loopback HTTP destinations
@@ -392,6 +468,7 @@ priv fn oidc_cookie_or_json_response(
     fallback_refresh_token: str,
     secure_cookie: bool,
     cors: str,
+    web_session: bool,
 ) -> http.Response {
     if !use_cookie || status != 200u16 {
         return json_response(status, raw_resp_body, cors)
@@ -414,6 +491,19 @@ priv fn oidc_cookie_or_json_response(
             .with_header("Cache-Control", "no-store")
             .with_header("Pragma", "no-cache")
     }
+    if web_session {
+        let clean_body = std.json.encode(OidcCookieTokenResponse {
+            id_token: parsed.id_token,
+            expires_in: parsed.expires_in,
+            token_type: parsed.token_type,
+            refresh_cookie: false,
+            web_session: true,
+        })
+        return json_response(200u16, clean_body, cors)
+            .with_header("Set-Cookie", build_oidc_clear_cookie(secure_cookie))
+            .with_header("Cache-Control", "no-store")
+            .with_header("Pragma", "no-cache")
+    }
     let effective_rt = if !parsed.refresh_token.trim().is_empty() {
         parsed.refresh_token.trim()
     } else {
@@ -426,6 +516,7 @@ priv fn oidc_cookie_or_json_response(
                 expires_in: parsed.expires_in,
                 token_type: parsed.token_type,
                 refresh_cookie: true,
+                web_session,
             })
             json_response(200u16, clean_body, cors)
                 .with_header("Set-Cookie", cookie_hdr)
@@ -438,6 +529,7 @@ priv fn oidc_cookie_or_json_response(
                 expires_in: parsed.expires_in,
                 token_type: parsed.token_type,
                 refresh_cookie: false,
+                web_session,
             })
             json_response(200u16, clean_body, cors)
                 .with_header("Set-Cookie", build_oidc_clear_cookie(secure_cookie))
@@ -718,6 +810,8 @@ priv fn auth_request_from_values(
         .Some(authenticate(auth_cfg, bearer, proxy_user, proxy_email, proxy_groups)?)
     } catch {
         AuthError.Forbidden => fail .Forbidden,
+        AuthError.UntrustedOrigin => fail .UntrustedOrigin,
+        AuthError.Unavailable => fail .Unavailable,
         AuthError.Unauthenticated => .None,
     }
     if static_res is .Some(p) {
@@ -733,12 +827,7 @@ priv fn auth_request_from_values(
                         fail .Forbidden
                     }
                     let actor = if !vres.actor.trim().is_empty() { vres.actor } else { vres.subject }
-                    let sub_clean = vres.subject.trim()
-                    let stable_sub = if !sub_clean.is_empty() {
-                        "${auth_cfg.oidc.issuer_url}|${sub_clean}"
-                    } else {
-                        "oidc_jwt:${ascii_lower(actor.trim())}"
-                    }
+                    let stable_sub = oidc_stable_subject(auth_cfg.oidc.issuer_url, vres.subject, actor)
                     let role = derive_role(scopes)
                     return Principal {
                         actor,
@@ -775,17 +864,81 @@ priv fn auth_request_from_snapshot(
 }
 
 /// Authenticates a request via static Bearer token, hashed OAuth 2.1 access token in SQLite,
-/// native OIDC JWT (verified via audited Go sidecar `/v1/oidc/verify`), OIDC proxy headers, or anonymous dev mode.
+/// native OIDC JWT (verified via audited Go sidecar `/v1/oidc/verify`), a `triage_session` cookie,
+/// OIDC proxy headers, or anonymous dev mode. A presented Bearer token is never replaced by the cookie.
 priv fn auth_request_with_runtime(
     runtime: view std.sync.Mutex<Runtime>,
     req: http.Request,
     now_ms: i64,
 ) -> Principal needs { std.sys.Fs, http.Client } fails { AuthError } {
     let bearer = req.bearer()
+    let bearer_present = match bearer.clone() {
+        .Some(tok) => !tok.trim().is_empty(),
+        .None => false,
+    }
+    if !bearer_present {
+        if parse_cookie_value(req.header("Cookie"), WEB_SESSION_COOKIE_NAME) is .Some(raw) {
+            match lookup_web_session(runtime, raw, now_ms) {
+                .Ready(p) => {
+                    let (public_base, cors_origin) = runtime.with { mut rt =>
+                        (rt.config.public_base_url.clone(), rt.config.auth.cors_allowed_origin.clone())
+                    }
+                    if reject_cookie_csrf(req, p.clone(), public_base, cors_origin) is .Some(_) {
+                        fail .UntrustedOrigin
+                    }
+                    return p
+                },
+                .Forbidden => fail .Forbidden,
+                .Missing => {},
+                .Unavailable => fail .Unavailable,
+            }
+        }
+    }
     let proxy_user = first_header(req, ["X-Auth-Request-User", "X-Forwarded-User"])
     let proxy_email = first_header(req, ["X-Auth-Request-Email", "X-Forwarded-Email"])
     let proxy_groups = first_header(req, ["X-Auth-Request-Groups", "X-Forwarded-Groups"])
     auth_request_from_headers(runtime, bearer, proxy_user, proxy_email, proxy_groups, now_ms)?
+}
+
+/// Re-authenticates a follower forward in the same order as the edge: Bearer, then cookie, then proxy.
+/// A presented Bearer is never replaced by the cookie or by proxy headers. Browser CSRF was already
+/// decided on the node that saw Origin.
+priv fn auth_forwarded_client(
+    runtime: view std.sync.Mutex<Runtime>,
+    req: RaftForwardRequest,
+    now_ms: i64,
+) -> Principal needs { std.sys.Fs, http.Client } fails { AuthError } {
+    let bearer_present = match req.client_bearer.clone() {
+        .Some(tok) => !tok.trim().is_empty(),
+        .None => false,
+    }
+    if bearer_present {
+        return auth_request_from_headers(
+            runtime,
+            req.client_bearer.clone(),
+            req.proxy_user.clone(),
+            req.proxy_email.clone(),
+            req.proxy_groups.clone(),
+            now_ms,
+        )?
+    }
+    if req.client_session.clone() is .Some(raw) && !raw.trim().is_empty() {
+        let session_hash = sha256_base64url(raw.trim())
+        match lookup_web_session_hash(runtime, session_hash, now_ms) {
+            .Ready(p) => return p,
+            .Forbidden => fail .Forbidden,
+            .Unavailable => fail .Unavailable,
+            .Missing => {},
+        }
+    }
+    auth_request_from_headers(runtime, .None, req.proxy_user.clone(), req.proxy_email.clone(), req.proxy_groups.clone(), now_ms)?
+}
+
+priv fn forward_session_cookie(req: http.Request) -> Option<str> {
+    match req.bearer() {
+        .Some(tok) if !tok.trim().is_empty() => .None,
+        _ => parse_cookie_value(req.header("Cookie"), WEB_SESSION_COOKIE_NAME),
+    }
 }
 
 /// Registers all HTTP routes for `TriageExchange` using Blood's `{param}` path syntax.
@@ -845,10 +998,12 @@ pub fn register_triage_routes_with_cluster(
     b.add(.Get, "/api/operations", R_OPERATIONS)?
     b.add(.Get, "/api/audit", R_AUDIT)?
     b.add(.Get, "/api/auth/config", R_AUTH_CONFIG)?
-    b.add(.Get, "/api/auth/me", R_AUTH_ME)?
+    add_maybe_worker(mut b, .Get, "/api/auth/me", R_AUTH_ME, cluster_offload)?
     add_maybe_worker(mut b, .Post, "/api/auth/oidc/exchange", R_AUTH_OIDC_EXCHANGE, cluster_offload)?
     add_maybe_worker(mut b, .Post, "/api/auth/oidc/refresh", R_AUTH_OIDC_REFRESH, cluster_offload)?
     add_maybe_worker(mut b, .Post, "/api/auth/oidc/logout", R_AUTH_OIDC_LOGOUT, cluster_offload)?
+    add_maybe_worker(mut b, .Post, "/api/auth/session", R_AUTH_SESSION, cluster_offload)?
+    add_maybe_worker(mut b, .Post, "/api/auth/session/logout", R_AUTH_SESSION_LOGOUT, cluster_offload)?
     b.add_with_plan(
         .Post,
         "/api/ops/sources_frigate_discover",
@@ -1352,10 +1507,7 @@ priv fn execute_frigate_snapshot_worker(
         .with_content_type(content_type)
         .with_header("Cache-Control", "no-store")
         .with_header("X-Content-Type-Options", "nosniff")
-    if !cors.trim().is_empty() {
-        return .Reply(base_resp.with_header("Access-Control-Allow-Origin", cors.trim()))
-    }
-    .Reply(base_resp)
+    .Reply(with_media_cors(base_resp, cors))
 }
 
 pub fn execute_prometheus_test_body(
@@ -2520,17 +2672,12 @@ fn handle_internal_raft_forward(
     match req.kind {
         "operation" => {
             let principal = try {
-                auth_request_from_headers(
-                    runtime,
-                    req.client_bearer.clone(),
-                    req.proxy_user.clone(),
-                    req.proxy_email.clone(),
-                    req.proxy_groups.clone(),
-                    now_ms,
-                )?
+                auth_forwarded_client(runtime, req.clone(), now_ms)?
             } catch {
                 AuthError.Unauthenticated => return (401u16, "{\"error\":\"unauthenticated\",\"message\":\"Valid Bearer token or OIDC authentication required\"}", false, .None),
                 AuthError.Forbidden => return (403u16, "{\"error\":\"forbidden\",\"message\":\"Authenticated identity has no permitted Triage scopes\"}", false, .None),
+                AuthError.UntrustedOrigin => return (403u16, "{\"error\":\"forbidden_origin\",\"message\":\"Untrusted request origin for cookie session\"}", false, .None),
+                AuthError.Unavailable => return (503u16, "{\"error\":\"session_unavailable\",\"message\":\"Web session could not be confirmed\"}", false, .None),
             }
             if aio_operation_uses_worker_slot(req.op_id.clone()) {
                 let (outcome, events) = execute_ai_operation_off_mutex(
@@ -2597,17 +2744,12 @@ fn handle_internal_raft_forward(
         },
         "mcp" => {
             let principal = try {
-                auth_request_from_headers(
-                    runtime,
-                    req.client_bearer.clone(),
-                    req.proxy_user.clone(),
-                    req.proxy_email.clone(),
-                    req.proxy_groups.clone(),
-                    now_ms,
-                )?
+                auth_forwarded_client(runtime, req.clone(), now_ms)?
             } catch {
                 AuthError.Unauthenticated => return (401u16, "{\"error\":\"unauthenticated\",\"message\":\"Valid Bearer token or OIDC authentication required\"}", false, .None),
                 AuthError.Forbidden => return (403u16, "{\"error\":\"forbidden\",\"message\":\"Authenticated identity has no permitted Triage scopes\"}", false, .None),
+                AuthError.UntrustedOrigin => return (403u16, "{\"error\":\"forbidden_origin\",\"message\":\"Untrusted request origin for cookie session\"}", false, .None),
+                AuthError.Unavailable => return (503u16, "{\"error\":\"session_unavailable\",\"message\":\"Web session could not be confirmed\"}", false, .None),
             }
             if parse_mcp_request(principal.clone(), req.payload_json.clone(), req.idempotency_key.clone()) is .ToolCall { id_raw, name, args_json, idempotency_key } {
                 if aio_operation_uses_worker_slot(name.clone()) {
@@ -2685,7 +2827,7 @@ fn handle_internal_raft_forward(
                 verify_webhook_token(auth_cfg, req.webhook_bearer.clone())?
                 true
             } catch {
-                AuthError.Unauthenticated | AuthError.Forbidden => false,
+                AuthError.Unauthenticated | AuthError.Forbidden | AuthError.UntrustedOrigin | AuthError.Unavailable => false,
             }
             if !wh_ok {
                 return (401u16, "{\"error\":\"unauthenticated\",\"message\":\"Valid webhook Bearer token required\"}", false, .None)
@@ -2719,6 +2861,33 @@ fn handle_internal_raft_forward(
                 .Some(p) => (200u16, std.json.encode(p), false, .None),
                 .None => (401u16, "{\"error\":\"unauthenticated\",\"message\":\"Unknown or revoked bearer token\"}", false, .None),
             }
+        },
+        "auth_verify_web_session" => {
+            let raw = req.client_session.clone() ?? ""
+            if raw.trim().is_empty() {
+                (401u16, "{\"error\":\"unauthenticated\",\"message\":\"Web session token is required\"}", false, .None)
+            } else {
+                match lookup_web_session_hash(runtime, sha256_base64url(raw.trim()), now_ms) {
+                    .Ready(p) => (200u16, std.json.encode(p), false, .None),
+                    .Forbidden => (403u16, "{\"error\":\"forbidden\",\"message\":\"Authenticated identity has no permitted Triage scopes\"}", false, .None),
+                    .Missing | .Unavailable => (401u16, "{\"error\":\"unauthenticated\",\"message\":\"Unknown or expired web session\"}", false, .None),
+                }
+            }
+        },
+        "web_session_issue" => {
+            let id_token = req.client_bearer.clone() ?? ""
+            let (st, body) = accept_forwarded_web_session_issue(runtime, id_token, req.payload_json.clone(), now_ms)
+            (st, body, false, .None)
+        },
+        "web_session_revoke" => {
+            let raw = req.client_session.clone() ?? ""
+            let (st, body) = accept_forwarded_web_session_revoke(runtime, raw, now_ms)
+            (st, body, false, .None)
+        },
+        "web_session_touch" => {
+            let raw = req.client_session.clone() ?? ""
+            let (st, body) = accept_forwarded_web_session_touch(runtime, raw, now_ms)
+            (st, body, false, .None)
         },
         "oidc_refresh" => {
             let (enabled, mode, relay_url, relay_auth) = runtime.with { mut rt =>
@@ -2814,17 +2983,12 @@ fn handle_internal_raft_forward(
         },
         "oauth_authorize_prompt" => {
             let principal = try {
-                auth_request_from_headers(
-                    runtime,
-                    req.client_bearer.clone(),
-                    req.proxy_user.clone(),
-                    req.proxy_email.clone(),
-                    req.proxy_groups.clone(),
-                    now_ms,
-                )?
+                auth_forwarded_client(runtime, req.clone(), now_ms)?
             } catch {
                 AuthError.Unauthenticated => return (401u16, "{\"error\":\"unauthenticated\",\"message\":\"Valid Bearer token or OIDC authentication required\"}", false, .None),
                 AuthError.Forbidden => return (403u16, "{\"error\":\"forbidden\",\"message\":\"Authenticated identity has no permitted Triage scopes\"}", false, .None),
+                AuthError.UntrustedOrigin => return (403u16, "{\"error\":\"forbidden_origin\",\"message\":\"Untrusted request origin for cookie session\"}", false, .None),
+                AuthError.Unavailable => return (503u16, "{\"error\":\"session_unavailable\",\"message\":\"Web session could not be confirmed\"}", false, .None),
             }
             let (st, rb, prop_opt): (u16, str, Option<(u64, u64)>) = runtime.with { mut rt =>
                 let (s, b, plan_opt) = handle_oauth_authorize_prompt_staged(mut rt, principal, req.payload_json.clone(), now_ms)
@@ -2855,17 +3019,12 @@ fn handle_internal_raft_forward(
         },
         "oauth_authorize_decision" => {
             let principal = try {
-                auth_request_from_headers(
-                    runtime,
-                    req.client_bearer.clone(),
-                    req.proxy_user.clone(),
-                    req.proxy_email.clone(),
-                    req.proxy_groups.clone(),
-                    now_ms,
-                )?
+                auth_forwarded_client(runtime, req.clone(), now_ms)?
             } catch {
                 AuthError.Unauthenticated => return (401u16, "{\"error\":\"unauthenticated\",\"message\":\"Valid Bearer token or OIDC authentication required\"}", false, .None),
                 AuthError.Forbidden => return (403u16, "{\"error\":\"forbidden\",\"message\":\"Authenticated identity has no permitted Triage scopes\"}", false, .None),
+                AuthError.UntrustedOrigin => return (403u16, "{\"error\":\"forbidden_origin\",\"message\":\"Untrusted request origin for cookie session\"}", false, .None),
+                AuthError.Unavailable => return (503u16, "{\"error\":\"session_unavailable\",\"message\":\"Web session could not be confirmed\"}", false, .None),
             }
             let wants_json = req.op_id == "json"
             let (st, loc_opt, rb, prop_opt): (u16, Option<str>, str, Option<(u64, u64)>) = runtime.with { mut rt =>
@@ -3229,6 +3388,7 @@ priv fn handle_ai_route_with_runtime(
                 op_id: op_id.clone(),
                 payload_json: payload.clone(),
                 client_bearer: req.bearer(),
+                client_session: forward_session_cookie(req),
                 proxy_user: first_header(req, ["X-Auth-Request-User", "X-Forwarded-User"]),
                 proxy_email: first_header(req, ["X-Auth-Request-Email", "X-Forwarded-Email"]),
                 proxy_groups: first_header(req, ["X-Auth-Request-Groups", "X-Forwarded-Groups"]),
@@ -3843,6 +4003,20 @@ priv fn auth_worker_via_bridge(
             status: 403u16,
             error_code: "forbidden",
             message: "Authenticated identity has no permitted Triage scopes",
+            public_base_url,
+        },
+        .Err(AuthError.UntrustedOrigin) => AuthServiceResult {
+            principal: .None,
+            status: 403u16,
+            error_code: "forbidden_origin",
+            message: "Untrusted request origin for cookie session",
+            public_base_url,
+        },
+        .Err(AuthError.Unavailable) => AuthServiceResult {
+            principal: .None,
+            status: 503u16,
+            error_code: "session_unavailable",
+            message: "Web session could not be confirmed",
             public_base_url,
         },
     }
@@ -5129,17 +5303,12 @@ priv fn handle_cluster_worker_ai_request(
             return .Some(.Reply(apply_cluster_headers(json_response(200u16, std.json.encode(AiOAuthCallbackForwardReply { connected, reason }), cors), ctx)))
         }
         let principal = try {
-            auth_request_from_headers(
-                runtime,
-                fwd.client_bearer.clone(),
-                fwd.proxy_user.clone(),
-                fwd.proxy_email.clone(),
-                fwd.proxy_groups.clone(),
-                now_ms,
-            )?
+            auth_forwarded_client(runtime, fwd.clone(), now_ms)?
         } catch {
             AuthError.Unauthenticated => return .Some(.Reply(apply_cluster_headers(json_response(401u16, "{\"error\":\"unauthenticated\",\"message\":\"Valid Bearer token or OIDC authentication required\"}", cors), ctx))),
             AuthError.Forbidden => return .Some(.Reply(apply_cluster_headers(json_response(403u16, "{\"error\":\"forbidden\",\"message\":\"Authenticated identity has no permitted Triage scopes\"}", cors), ctx))),
+            AuthError.UntrustedOrigin => return .Some(.Reply(apply_cluster_headers(json_response(403u16, "{\"error\":\"forbidden_origin\",\"message\":\"Untrusted request origin for cookie session\"}", cors), ctx))),
+            AuthError.Unavailable => return .Some(.Reply(apply_cluster_headers(json_response(503u16, "{\"error\":\"session_unavailable\",\"message\":\"Web session could not be confirmed\"}", cors), ctx))),
         }
         if fwd.kind == "operation" {
             let (outcome, events) = execute_ai_op_live_with_runtime(runtime, principal, fwd.op_id, fwd.payload_json, fwd.idempotency_key, now_ms)
@@ -5173,6 +5342,8 @@ priv fn handle_cluster_worker_ai_request(
             return .Some(.Reply(resp))
         },
         AuthError.Forbidden => return .Some(.Reply(json_response(403u16, "{\"error\":\"forbidden\",\"message\":\"Authenticated identity has no permitted Triage scopes\"}", cors))),
+        AuthError.UntrustedOrigin => return .Some(.Reply(json_response(403u16, "{\"error\":\"forbidden_origin\",\"message\":\"Untrusted request origin for cookie session\"}", cors))),
+        AuthError.Unavailable => return .Some(.Reply(json_response(503u16, "{\"error\":\"session_unavailable\",\"message\":\"Web session could not be confirmed\"}", cors))),
     }
     let idem_key = req.header("Idempotency-Key")
     let (ctx, can_write) = runtime.with { mut rt => (rt.cluster_context(), rt.can_accept_mutations()) }
@@ -5187,6 +5358,7 @@ priv fn handle_cluster_worker_ai_request(
                     kind: "mcp",
                     payload_json: body_text.clone(),
                     client_bearer: req.bearer(),
+                    client_session: forward_session_cookie(req),
                     proxy_user: first_header(req, ["X-Auth-Request-User", "X-Forwarded-User"]),
                     proxy_email: first_header(req, ["X-Auth-Request-Email", "X-Forwarded-Email"]),
                     proxy_groups: first_header(req, ["X-Auth-Request-Groups", "X-Forwarded-Groups"]),
@@ -5230,6 +5402,7 @@ priv fn handle_cluster_worker_ai_request(
                 op_id: op_id.clone(),
                 payload_json: payload.clone(),
                 client_bearer: req.bearer(),
+                client_session: forward_session_cookie(req),
                 proxy_user: first_header(req, ["X-Auth-Request-User", "X-Forwarded-User"]),
                 proxy_email: first_header(req, ["X-Auth-Request-Email", "X-Forwarded-Email"]),
                 proxy_groups: first_header(req, ["X-Auth-Request-Groups", "X-Forwarded-Groups"]),
@@ -5333,11 +5506,21 @@ pub layer TriageClusterWorker(
                 handle_raft_internal_http_routes(mtx, meta, mut req, cors, now_ms, mut pending_commit)
             })
         }
+        // Session renewal may verify an ID token and propose its own Raft entry. Keep that off
+        // ProposalGate so a slow identity provider cannot stall incident writes.
+        if meta.route_id == R_AUTH_ME {
+            let pending_commit: Option<PendingRaftCommit> = .None
+            return std.sync.Shared.with(runtime, |mtx| {
+                handle_triage_http_request(mtx, meta, mut req, body, mut pending_commit)
+            })
+        }
         // OIDC exchange/refresh/logout and read-only/grace-cache Raft forwards never propose to Raft;
         // run them off ProposalGate so slow identity-provider I/O never stalls incident writes or paging.
         if meta.route_id == R_AUTH_OIDC_EXCHANGE
             || meta.route_id == R_AUTH_OIDC_REFRESH
             || meta.route_id == R_AUTH_OIDC_LOGOUT
+            || meta.route_id == R_AUTH_SESSION
+            || meta.route_id == R_AUTH_SESSION_LOGOUT
         {
             let now_ms = current_wall_ms()
             let pending_commit: Option<PendingRaftCommit> = .None
@@ -5352,7 +5535,7 @@ pub layer TriageClusterWorker(
                 .Some(f) => f.kind,
                 .None => "",
             }
-            if fwd_kind == "auth_verify_bearer" || fwd_kind == "oidc_refresh" || fwd_kind == "oidc_logout" {
+            if fwd_kind == "auth_verify_bearer" || fwd_kind == "auth_verify_web_session" || fwd_kind == "oidc_refresh" || fwd_kind == "oidc_logout" || fwd_kind == "web_session_issue" || fwd_kind == "web_session_revoke" || fwd_kind == "web_session_touch" {
                 let now_ms = current_wall_ms()
                 let pending_commit: Option<PendingRaftCommit> = .None
                 return std.sync.Shared.with(runtime, |mtx| {
@@ -5440,7 +5623,7 @@ pub layer TriageClusterWorker(
                     verify_webhook_token(auth_cfg, req.bearer())?
                     true
                 } catch {
-                    AuthError.Unauthenticated | AuthError.Forbidden => false,
+                    AuthError.Unauthenticated | AuthError.Forbidden | AuthError.UntrustedOrigin | AuthError.Unavailable => false,
                 }
                 if wh_ok {
                     if process_alertmanager_cluster_sequential(mtx, req_body_str(req), cors, current_wall_ms()) is .Some(resp) {
@@ -5466,7 +5649,7 @@ pub layer TriageClusterWorker(
                             verify_webhook_token(rt.config.auth.clone(), fwd.webhook_bearer.clone())?
                             true
                         } catch {
-                            AuthError.Unauthenticated | AuthError.Forbidden => false,
+                            AuthError.Unauthenticated | AuthError.Forbidden | AuthError.UntrustedOrigin | AuthError.Unavailable => false,
                         }
                         (p_ok, w_ok)
                     }
@@ -5709,6 +5892,14 @@ priv fn triage_check_head(
                 json_response(403u16, "{\"error\":\"forbidden\",\"message\":\"Authenticated identity has no permitted Triage scopes\"}", cors)
                     .with_header("Cache-Control", "no-store")
             ),
+            AuthError.UntrustedOrigin => return .Reply(
+                json_response(403u16, "{\"error\":\"forbidden_origin\",\"message\":\"Untrusted request origin for cookie session\"}", cors)
+                    .with_header("Cache-Control", "no-store")
+            ),
+            AuthError.Unavailable => return .Reply(
+                json_response(503u16, "{\"error\":\"session_unavailable\",\"message\":\"Web session could not be confirmed\"}", cors)
+                    .with_header("Cache-Control", "no-store")
+            ),
         }
         if is_worker_config && !principal.has_scope(.ConfigWrite) {
             return .Reply(
@@ -5786,6 +5977,10 @@ priv fn triage_on_send(
         let _ = try { clean.set("X-Content-Type-Options", "nosniff")?; true } catch { http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => false }
         if !cors.trim().is_empty() {
             let _ = try { clean.set("Access-Control-Allow-Origin", cors.trim())?; true } catch { http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => false }
+            if cors.trim() != "*" {
+                let _ = try { clean.set("Access-Control-Allow-Credentials", "true")?; true } catch { http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => false }
+                let _ = try { clean.set("Vary", "Origin")?; true } catch { http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => false }
+            }
         }
         head.headers = clean
     }
@@ -6404,7 +6599,7 @@ priv fn handle_unauth_auth_oauth_http_routes(
     cors: str,
     now_ms: i64,
     mut pending_commit: Option<PendingRaftCommit>,
-) -> http.Outcome needs { http.SseHub, http.Client, RaftOutboundQueue, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+) -> http.Outcome needs { http.SseHub, http.Client, RaftOutboundQueue, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
         if meta.route_id == R_AUTH_CONFIG {
             let oidc_pub = runtime.with { mut rt => rt.config.auth.public_oidc() }
             return .Reply(json_response(200u16, std.json.encode(oidc_pub), cors))
@@ -6445,7 +6640,7 @@ priv fn handle_unauth_auth_oauth_http_routes(
                             .with_header("Pragma", "no-cache")
                     )
                 }
-                if !is_trusted_cookie_origin(req, public_base.clone(), cors.clone()) {
+                if !is_trusted_cookie_mutation(req, public_base.clone(), cors.clone()) {
                     return .Reply(
                         json_response(403u16, "{\"error\":\"forbidden_origin\",\"message\":\"Untrusted request origin for cookie session\"}", cors)
                             .with_header("Cache-Control", "no-store")
@@ -6466,7 +6661,17 @@ priv fn handle_unauth_auth_oauth_http_routes(
             }
             let secure_cookie = should_use_secure_cookie(req, public_base, trust_proxy)
             let (st, resp_body) = exchange_oidc_via_relay(relay_url, relay_auth, ex_req)
-            return .Reply(oidc_cookie_or_json_response(st, resp_body, use_cookie, "", secure_cookie, cors))
+            let issued: Option<str> = if use_cookie && st == 200u16 {
+                issue_web_session_from_relay(runtime, resp_body.clone(), secure_cookie, now_ms)
+            } else {
+                .None
+            }
+            let web_session = issued is .Some(_)
+            let mut_resp = oidc_cookie_or_json_response(st, resp_body, use_cookie, "", secure_cookie, cors, web_session)
+            if issued is .Some(cookie_hdr) {
+                mut_resp = mut_resp.with_added_header("Set-Cookie", cookie_hdr)
+            }
+            return .Reply(mut_resp)
         }
 
         if meta.route_id == R_AUTH_OIDC_REFRESH {
@@ -6509,7 +6714,7 @@ priv fn handle_unauth_auth_oauth_http_routes(
                             .with_header("Pragma", "no-cache")
                     )
                 }
-                if !is_trusted_cookie_origin(req, public_base.clone(), cors.clone()) {
+                if !is_trusted_cookie_mutation(req, public_base.clone(), cors.clone()) {
                     return .Reply(
                         json_response(403u16, "{\"error\":\"forbidden_origin\",\"message\":\"Untrusted request origin for cookie session\"}", cors)
                             .with_header("Cache-Control", "no-store")
@@ -6574,7 +6779,7 @@ priv fn handle_unauth_auth_oauth_http_routes(
                                 .Some(p) if !p.refresh_token.trim().is_empty() => p.refresh_token.trim(),
                                 _ => effective_rt.clone(),
                             }
-                            return .Reply(oidc_cookie_or_json_response(200u16, fresp.body_json, use_cookie, parsed_rt, secure_cookie, cors))
+                            return .Reply(oidc_cookie_or_json_response(200u16, fresp.body_json, use_cookie, parsed_rt, secure_cookie, cors, false))
                         }
                         if (fresp.status == 400u16 || fresp.status == 401u16) && use_cookie {
                             return .Reply(
@@ -6612,6 +6817,7 @@ priv fn handle_unauth_auth_oauth_http_routes(
                     entry.new_refresh_token,
                     secure_cookie,
                     cors,
+                    false,
                 ))
             }
             let relay_req = OidcRefreshRequest {
@@ -6647,7 +6853,7 @@ priv fn handle_unauth_auth_oauth_http_routes(
                     rt.store_oidc_refresh_grace(key_hash.clone(), next_key_hash, resp_body.clone(), parsed_rt.clone(), now_ms)
                     true
                 }
-                return .Reply(oidc_cookie_or_json_response(st, resp_body, use_cookie, parsed_rt, secure_cookie, cors))
+                return .Reply(oidc_cookie_or_json_response(st, resp_body, use_cookie, parsed_rt, secure_cookie, cors, false))
             }
             if st == 400u16 || st == 401u16 {
                 // Another concurrent tab/request may have just rotated this exact refresh_token.
@@ -6660,6 +6866,7 @@ priv fn handle_unauth_auth_oauth_http_routes(
                         entry.new_refresh_token,
                         secure_cookie,
                         cors,
+                        false,
                     ))
                 }
                 if use_cookie {
@@ -6689,7 +6896,7 @@ priv fn handle_unauth_auth_oauth_http_routes(
                         .with_header("Pragma", "no-cache")
                 )
             }
-            if !is_trusted_cookie_origin(req, public_base.clone(), cors.clone()) {
+            if !is_trusted_cookie_mutation(req, public_base.clone(), cors.clone()) {
                 return .Reply(
                     json_response(403u16, "{\"error\":\"forbidden_origin\",\"message\":\"Untrusted request origin for logout\"}", cors)
                         .with_header("Cache-Control", "no-store")
@@ -6712,12 +6919,90 @@ priv fn handle_unauth_auth_oauth_http_routes(
                     let _ = send_raft_forward_with_timeout(cluster_ctx.leader_url.clone(), cluster_ctx.auth_token.clone(), cluster_ctx.node_id, fwd, 2_000u64)
                 }
             }
-            return .Reply(
-                json_response(200u16, "{\"ok\":true}", cors)
-                    .with_header("Set-Cookie", build_oidc_clear_cookie(secure_cookie))
-                    .with_header("Cache-Control", "no-store")
-                    .with_header("Pragma", "no-cache")
-            )
+            let revoked = if parse_cookie_value(req.header("Cookie"), WEB_SESSION_COOKIE_NAME) is .Some(raw_session) {
+                revoke_web_session_cookie(runtime, raw_session, now_ms)
+            } else {
+                WebSessionRevokeResult.Absent
+            }
+            return .Reply(web_session_logout_response(revoked, secure_cookie, cors))
+        }
+
+        if meta.route_id == R_AUTH_SESSION || meta.route_id == R_AUTH_SESSION_LOGOUT {
+            let (public_base, trust_proxy, relay_url, enabled) = runtime.with { mut rt =>
+                (
+                    rt.config.public_base_url.clone(),
+                    rt.config.auth.trust_proxy_headers,
+                    rt.config.auth.oidc.verify_relay_url.clone(),
+                    rt.config.auth.oidc.enabled,
+                )
+            }
+            if !is_json_content_type(req) {
+                return .Reply(
+                    json_response(415u16, "{\"error\":\"unsupported_media_type\",\"message\":\"application/json Content-Type required\"}", cors)
+                        .with_header("Cache-Control", "no-store")
+                )
+            }
+            if !is_trusted_cookie_mutation(req, public_base.clone(), cors.clone()) {
+                return .Reply(
+                    json_response(403u16, "{\"error\":\"forbidden_origin\",\"message\":\"Untrusted request origin for cookie session\"}", cors)
+                        .with_header("Cache-Control", "no-store")
+                )
+            }
+            let secure_cookie = should_use_secure_cookie(req, public_base, trust_proxy)
+            if meta.route_id == R_AUTH_SESSION_LOGOUT {
+                if parse_cookie_value(req.header("Cookie"), OIDC_REFRESH_COOKIE_NAME) is .Some(rt_val) {
+                    let key_hash = sha256_base64url(rt_val)
+                    let cluster_ctx = runtime.with { mut rt =>
+                        rt.evict_oidc_refresh_grace(key_hash.clone())
+                        rt.cluster_context()
+                    }
+                    if cluster_ctx.enabled && !cluster_ctx.is_leader && !cluster_ctx.degraded_minority && cluster_ctx.leader_id is .Some(_) && !cluster_ctx.leader_url.is_empty() {
+                        let fwd = RaftForwardRequest {
+                            kind: "oidc_logout",
+                            payload_json: key_hash,
+                            ..RaftForwardRequest {}
+                        }
+                        let _ = send_raft_forward_with_timeout(cluster_ctx.leader_url.clone(), cluster_ctx.auth_token.clone(), cluster_ctx.node_id, fwd, 2_000u64)
+                    }
+                }
+                let revoked = if parse_cookie_value(req.header("Cookie"), WEB_SESSION_COOKIE_NAME) is .Some(raw_session) {
+                    revoke_web_session_cookie(runtime, raw_session, now_ms)
+                } else {
+                    WebSessionRevokeResult.Absent
+                }
+                return .Reply(web_session_logout_response(revoked, secure_cookie, cors))
+            }
+            if !enabled || relay_url.trim().is_empty() {
+                return .Reply(
+                    json_response(503u16, "{\"error\":\"oidc_exchange_disabled\",\"message\":\"OIDC verification is not configured\"}", cors)
+                        .with_header("Cache-Control", "no-store")
+                )
+            }
+            let id_token = match req.bearer() {
+                .Some(tok) => tok.trim(),
+                .None => "",
+            }
+            if id_token.is_empty() {
+                return .Reply(
+                    json_response(401u16, "{\"error\":\"unauthenticated\",\"message\":\"OIDC ID token is required\"}", cors)
+                        .with_header("Cache-Control", "no-store")
+                )
+            }
+            match issue_web_session_from_id_token(runtime, id_token, secure_cookie, now_ms) {
+                .Issued(cookie_hdr) => return .Reply(
+                    json_response(200u16, std.json.encode(WebSessionCreateResponse { ok: true, web_session: true }), cors)
+                        .with_header("Set-Cookie", cookie_hdr)
+                        .with_header("Cache-Control", "no-store")
+                ),
+                .Forbidden => return .Reply(
+                    json_response(403u16, "{\"error\":\"forbidden\",\"message\":\"Authenticated identity has no permitted Triage scopes\"}", cors)
+                        .with_header("Cache-Control", "no-store")
+                ),
+                .Failed => return .Reply(
+                    json_response(503u16, "{\"error\":\"session_unavailable\",\"message\":\"Web session was not issued\"}", cors)
+                        .with_header("Cache-Control", "no-store")
+                ),
+            }
         }
 
         // Unauthenticated OAuth 2.1 discovery, dynamic client registration, and PKCE token exchange
@@ -6854,7 +7139,7 @@ priv fn handle_webhook_http_routes(
                 verify_webhook_token(auth_cfg, req.bearer())?
                 true
             } catch {
-                AuthError.Unauthenticated | AuthError.Forbidden => false,
+                AuthError.Unauthenticated | AuthError.Forbidden | AuthError.UntrustedOrigin | AuthError.Unavailable => false,
             }
             if !wh_ok {
                 return .Reply(json_response(401u16, "{\"error\":\"unauthenticated\",\"message\":\"Valid webhook Bearer token required\"}", cors))
@@ -7028,7 +7313,7 @@ priv fn handle_protected_special_http_routes(
     cors: str,
     now_ms: i64,
     mut pending_commit: Option<PendingRaftCommit>,
-) -> http.Outcome needs { http.SseHub, http.Client, RaftOutboundQueue, PrometheusQueryState, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll } {
+) -> http.Outcome needs { http.SseHub, http.Client, RaftOutboundQueue, PrometheusQueryState, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.tasks.Tasks } {
         if meta.route_id == R_OAUTH_AUTHORIZE {
             let q = std.text.from_utf8_lossy(req.query())
             let (ctx, can_write) = runtime.with { mut rt => (rt.cluster_context(), rt.can_accept_mutations()) }
@@ -7038,6 +7323,7 @@ priv fn handle_protected_special_http_routes(
                         kind: "oauth_authorize_prompt",
                         payload_json: q.clone(),
                         client_bearer: req.bearer(),
+                        client_session: forward_session_cookie(req),
                         proxy_user: first_header(req, ["X-Auth-Request-User", "X-Forwarded-User"]),
                         proxy_email: first_header(req, ["X-Auth-Request-Email", "X-Forwarded-Email"]),
                         proxy_groups: first_header(req, ["X-Auth-Request-Groups", "X-Forwarded-Groups"]),
@@ -7097,6 +7383,7 @@ priv fn handle_protected_special_http_routes(
                         payload_json: body.clone(),
                         content_type: ct.clone(),
                         client_bearer: req.bearer(),
+                        client_session: forward_session_cookie(req),
                         proxy_user: first_header(req, ["X-Auth-Request-User", "X-Forwarded-User"]),
                         proxy_email: first_header(req, ["X-Auth-Request-Email", "X-Forwarded-Email"]),
                         proxy_groups: first_header(req, ["X-Auth-Request-Groups", "X-Forwarded-Groups"]),
@@ -7342,10 +7629,7 @@ priv fn handle_protected_special_http_routes(
                 .with_content_type(content_type)
                 .with_header("Cache-Control", "no-store")
                 .with_header("X-Content-Type-Options", "nosniff")
-            if !cors.trim().is_empty() {
-                return .Reply(base_resp.with_header("Access-Control-Allow-Origin", cors.trim()))
-            }
-            return .Reply(base_resp)
+            return .Reply(with_media_cors(base_resp, cors))
         }
 
         if meta.route_id == R_FRIGATE_CAM_SNAPSHOT || meta.route_id == R_FRIGATE_CAM_STREAM {
@@ -7391,10 +7675,7 @@ priv fn handle_protected_special_http_routes(
                     .with_content_type(content_type)
                     .with_header("Cache-Control", "no-store")
                     .with_header("X-Content-Type-Options", "nosniff")
-                if !cors.trim().is_empty() {
-                    return .Reply(base_resp.with_header("Access-Control-Allow-Origin", cors.trim()))
-                }
-                return .Reply(base_resp)
+                return .Reply(with_media_cors(base_resp, cors))
             }
             let .Some(upstream_url) = build_frigate_snapshot_upstream_url(fcfg, cam, allowed) else {
                 return .Reply(json_response(503u16, "{\"error\":\"media_unconfigured\",\"message\":\"Camera upstream URL not configured\"}", cors))
@@ -7409,10 +7690,7 @@ priv fn handle_protected_special_http_routes(
                 .with_content_type(content_type)
                 .with_header("Cache-Control", "no-store")
                 .with_header("X-Content-Type-Options", "nosniff")
-            if !cors.trim().is_empty() {
-                return .Reply(base_resp.with_header("Access-Control-Allow-Origin", cors.trim()))
-            }
-            return .Reply(base_resp)
+            return .Reply(with_media_cors(base_resp, cors))
         }
         .Reply(json_response(404u16, "{\"error\":\"not_found\",\"message\":\"Unknown route\"}", cors))
 }
@@ -7461,11 +7739,21 @@ priv fn handle_protected_mcp_and_ops_http_routes(
                 profile: profile_opt,
                 ..principal.clone()
             }
-            return .Reply(
-                json_response(200u16, std.json.encode(enriched), cors)
-                    .with_header("Cache-Control", "no-store")
-                    .with_header("Pragma", "no-cache")
-            )
+            let mut_resp = json_response(200u16, std.json.encode(enriched), cors)
+                .with_header("Cache-Control", "no-store")
+                .with_header("Pragma", "no-cache")
+            if principal.auth_method == "oidc_session" {
+                if parse_cookie_value(req.header("Cookie"), WEB_SESSION_COOKIE_NAME) is .Some(raw_session) {
+                    let (public_base, trust_proxy) = runtime.with { mut rt =>
+                        (rt.config.public_base_url.clone(), rt.config.auth.trust_proxy_headers)
+                    }
+                    let secure_cookie = should_use_secure_cookie(req, public_base, trust_proxy)
+                    if renewal_cookie_for_session(runtime, raw_session, secure_cookie, now_ms) is .Some(cookie_hdr) {
+                        mut_resp = mut_resp.with_added_header("Set-Cookie", cookie_hdr)
+                    }
+                }
+            }
+            return .Reply(mut_resp)
         }
 
         if meta.route_id == R_EVENTS {
@@ -7473,7 +7761,15 @@ priv fn handle_protected_mcp_and_ops_http_routes(
                 return .Reply(json_response(403u16, "{\"error\":\"forbidden\",\"message\":\"Global SSE stream is not permitted for this credential\"}", cors))
             }
             let _ = http.SseHub.subscribe(meta.conn_id, "events")
-            let head = if !cors.trim().is_empty() {
+            let head = if !cors.trim().is_empty() && cors.trim() != "*" {
+                try {
+                    http.ResponseHead.sse()
+                        .with_header("Access-Control-Allow-Origin", cors.trim())?
+                        .with_header("Access-Control-Allow-Credentials", "true")?
+                } catch {
+                    http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => http.ResponseHead.sse(),
+                }
+            } else if !cors.trim().is_empty() {
                 try { http.ResponseHead.sse().with_header("Access-Control-Allow-Origin", cors.trim())? } catch {
                     http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => http.ResponseHead.sse(),
                 }
@@ -7528,6 +7824,7 @@ priv fn handle_protected_mcp_and_ops_http_routes(
                                 kind: "mcp",
                                 payload_json: body_text.clone(),
                                 client_bearer: req.bearer(),
+                                client_session: forward_session_cookie(req),
                                 proxy_user: first_header(req, ["X-Auth-Request-User", "X-Forwarded-User"]),
                                 proxy_email: first_header(req, ["X-Auth-Request-Email", "X-Forwarded-Email"]),
                                 proxy_groups: first_header(req, ["X-Auth-Request-Groups", "X-Forwarded-Groups"]),
@@ -7786,6 +8083,7 @@ priv fn handle_protected_mcp_and_ops_http_routes(
                     op_id: op_id.clone(),
                     payload_json: payload.clone(),
                     client_bearer: req.bearer(),
+                    client_session: forward_session_cookie(req),
                     proxy_user: first_header(req, ["X-Auth-Request-User", "X-Forwarded-User"]),
                     proxy_email: first_header(req, ["X-Auth-Request-Email", "X-Forwarded-Email"]),
                     proxy_groups: first_header(req, ["X-Auth-Request-Groups", "X-Forwarded-Groups"]),
@@ -7949,6 +8247,8 @@ priv fn handle_triage_http_request(
             || meta.route_id == R_AUTH_OIDC_EXCHANGE
             || meta.route_id == R_AUTH_OIDC_REFRESH
             || meta.route_id == R_AUTH_OIDC_LOGOUT
+            || meta.route_id == R_AUTH_SESSION
+            || meta.route_id == R_AUTH_SESSION_LOGOUT
             || meta.route_id == R_OAUTH_PR_META
             || meta.route_id == R_OAUTH_AS_META
             || meta.route_id == R_OAUTH_REGISTER
@@ -7986,6 +8286,8 @@ priv fn handle_triage_http_request(
                 return .Reply(resp)
             },
             AuthError.Forbidden => return .Reply(json_response(403u16, "{\"error\":\"forbidden\",\"message\":\"Authenticated identity has no permitted Triage scopes\"}", cors)),
+            AuthError.UntrustedOrigin => return .Reply(json_response(403u16, "{\"error\":\"forbidden_origin\",\"message\":\"Untrusted request origin for cookie session\"}", cors)),
+            AuthError.Unavailable => return .Reply(json_response(503u16, "{\"error\":\"session_unavailable\",\"message\":\"Web session could not be confirmed\"}", cors)),
         }
         if ai_worker_route_operation_id(meta.route_id) is .Some(_) {
             return handle_ai_route_with_runtime(runtime, meta.route_id, req, principal.clone(), cors, now_ms)

@@ -67,6 +67,21 @@ function readServerClock(res: Response) {
   clockOffsetMs = Math.abs(offset) > 2000 ? offset : 0;
 }
 
+/**
+ * Send cookies on same-origin calls and for a known browser session.
+ * Cross-origin bearer deployments may use `Access-Control-Allow-Origin: *`, which forbids credentials.
+ */
+export function requestCredentials(baseUrl: string): RequestCredentials {
+  if (typeof window === "undefined") return "same-origin";
+  try {
+    const api = new URL(baseUrl || "/", window.location.origin);
+    if (api.origin === window.location.origin) return "include";
+  } catch {
+    return "same-origin";
+  }
+  return localStorage.getItem("triage.webSession") ? "include" : "same-origin";
+}
+
 export class HttpTransport implements Transport {
   readonly mode = "live" as const;
 
@@ -91,6 +106,7 @@ export class HttpTransport implements Transport {
       res = await fetch(this.baseUrl + req.path, {
         method: req.method,
         headers,
+        credentials: requestCredentials(this.baseUrl),
         body: req.body === undefined ? undefined : JSON.stringify(req.body),
         signal: AbortSignal.timeout(req.timeoutMs ?? 15_000),
       });
@@ -132,6 +148,7 @@ export class HttpTransport implements Transport {
     if (init?.accept) headers.Accept = init.accept;
     const res = await fetch(this.baseUrl + path, {
       headers,
+      credentials: requestCredentials(this.baseUrl),
       cache: "no-store",
       redirect: "error",
       signal: init?.signal,
@@ -141,6 +158,7 @@ export class HttpTransport implements Transport {
       if (nextToken && nextToken !== token) {
         return fetch(this.baseUrl + path, {
           headers: { ...headers, Authorization: `Bearer ${nextToken}` },
+          credentials: requestCredentials(this.baseUrl),
           cache: "no-store",
           redirect: "error",
           signal: init?.signal,
@@ -161,6 +179,7 @@ export class HttpTransport implements Transport {
           const { headers, token } = await this.authContext();
           const res = await fetch(`${this.baseUrl}/events`, {
             headers: { ...headers, Accept: "text/event-stream" },
+            credentials: requestCredentials(this.baseUrl),
             cache: "no-store",
             signal: abort.signal,
           });

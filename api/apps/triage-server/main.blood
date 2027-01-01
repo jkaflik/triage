@@ -207,7 +207,26 @@ pub fn load_config_from_env() -> (u16, RuntimeConfig) needs { std.sys.Env } {
         retention_enabled,
         retention_interval_ms,
     }
+    let ttl_days = parse_bounded_days(env_or("TRIAGE_WEB_SESSION_TTL_DAYS", "30"), 30u64)
+    let max_days = parse_bounded_days(env_or("TRIAGE_WEB_SESSION_MAX_DAYS", "90"), 90u64)
+    let ttl_ms = (ttl_days.to_i64()).saturating_mul(86_400_000)
+    let mut_max_days = if max_days < ttl_days { ttl_days } else { max_days }
+    cfg.web_session_ttl_ms = ttl_ms
+    cfg.web_session_max_ms = mut_max_days.to_i64().saturating_mul(86_400_000)
     (port, cfg)
+}
+
+priv fn parse_bounded_days(raw: str, fallback: u64) -> u64 {
+    let parsed = try { std.num.parse_u64(raw.trim())? } catch {
+        std.Malformed { .. } | std.Overflow => return fallback,
+    }
+    if parsed < 1u64 {
+        return 1u64
+    }
+    if parsed > 365u64 {
+        return 365u64
+    }
+    parsed
 }
 
 /// Strict startup configuration loader (H10): when `TRIAGE_CLUSTER_ENABLED=true`,
@@ -581,7 +600,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net,
 }
 
 test "banner formats core and schema versions" {
-    assert banner() == "triage-server v0.1.0 (schema v15)\n"
+    assert banner() == "triage-server v0.1.0 (schema v16)\n"
 }
 
 priv layer TestClusterMqttEnv(node_id: str): std.sys.Env {

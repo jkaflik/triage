@@ -1,0 +1,163 @@
+namespace triage.store
+
+/// Durable browser session. The cookie carries a random token; only its SHA-256 digest is stored.
+@derive(Eq, Show, std.Json)
+pub struct WebSessionRecord {
+    pub session_hash: str,
+    pub actor: str,
+    pub subject: str = "",
+    pub email: str = "",
+    pub groups: Vec<str> = [],
+    pub scopes: Vec<str> = [],
+    pub auth_method: str = "oidc_session",
+    pub oidc_issuer: str = "",
+    pub oidc_client_id: str = "",
+    pub created_at_ms: i64 = 0,
+    pub last_seen_at_ms: i64 = 0,
+    pub expires_at_ms: i64 = 0,
+    pub absolute_expires_at_ms: i64 = 0,
+    pub revoked: bool = false,
+}
+
+priv fn decode_web_session_row(rows: bsqlite.RowSet, i: u64) -> WebSessionRecord fails { Error } {
+    let groups_raw = col_str(rows, i, 4u64)?
+    let groups: Vec<str> = try { std.json.decode<Vec<str>>(groups_raw)? } catch {
+        std.json.Bad { .. } => fail Error.Decode("invalid web_sessions groups_json"),
+    }
+    let scopes_raw = col_str(rows, i, 5u64)?
+    let scopes: Vec<str> = try { std.json.decode<Vec<str>>(scopes_raw)? } catch {
+        std.json.Bad { .. } => fail Error.Decode("invalid web_sessions scopes_json"),
+    }
+    WebSessionRecord {
+        session_hash: col_str(rows, i, 0u64)?,
+        actor: col_str(rows, i, 1u64)?,
+        subject: col_str(rows, i, 2u64)?,
+        email: col_str(rows, i, 3u64)?,
+        groups,
+        scopes,
+        auth_method: col_str(rows, i, 6u64)?,
+        oidc_issuer: col_str(rows, i, 7u64)?,
+        oidc_client_id: col_str(rows, i, 8u64)?,
+        created_at_ms: col_i64_req(rows, i, 9u64)?,
+        last_seen_at_ms: col_i64_req(rows, i, 10u64)?,
+        expires_at_ms: col_i64_req(rows, i, 11u64)?,
+        absolute_expires_at_ms: col_i64_req(rows, i, 12u64)?,
+        revoked: col_bool(rows, i, 13u64),
+    }
+}
+
+priv fn upsert_web_session_tx(mut tx: bsqlite.Database, rec: WebSessionRecord) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = tx.exec_params(
+        "INSERT OR REPLACE INTO web_sessions (session_hash, actor, subject, email, groups_json, scopes_json, auth_method, oidc_issuer, oidc_client_id, created_at_ms, last_seen_at_ms, expires_at_ms, absolute_expires_at_ms, revoked) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            val_text(rec.session_hash),
+            val_text(rec.actor),
+            val_text(rec.subject),
+            val_text(rec.email),
+            val_text(std.json.encode(rec.groups)),
+            val_text(std.json.encode(rec.scopes)),
+            val_text(rec.auth_method),
+            val_text(rec.oidc_issuer),
+            val_text(rec.oidc_client_id),
+            val_i64(rec.created_at_ms),
+            val_i64(rec.last_seen_at_ms),
+            val_i64(rec.expires_at_ms),
+            val_i64(rec.absolute_expires_at_ms),
+            val_bool(rec.revoked),
+        ],
+    )?
+    if rec.expires_at_ms > 0 {
+        let _ = tx.exec_params(
+            "DELETE FROM web_sessions WHERE expires_at_ms < ? AND session_hash != ?",
+            [val_i64(rec.last_seen_at_ms), val_text(rec.session_hash)],
+        )?
+    }
+}
+
+priv fn revoke_web_session_tx(mut tx: bsqlite.Database, session_hash: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = tx.exec_params(
+        "UPDATE web_sessions SET revoked = 1 WHERE session_hash = ?",
+        [val_text(session_hash)],
+    )?
+}
+
+/// Slides expiry only while the session is still active and inside its absolute cap.
+priv fn touch_web_session_tx(
+    mut tx: bsqlite.Database,
+    session_hash: str,
+    last_seen_at_ms: i64,
+    expires_at_ms: i64,
+) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let changed = tx.exec_params(
+        "UPDATE web_sessions SET last_seen_at_ms = ?, expires_at_ms = ? WHERE session_hash = ? AND revoked = 0 AND absolute_expires_at_ms >= ? AND last_seen_at_ms <= ? AND expires_at_ms <= ?",
+        [
+            val_i64(last_seen_at_ms),
+            val_i64(expires_at_ms),
+            val_text(session_hash),
+            val_i64(expires_at_ms),
+            val_i64(last_seen_at_ms),
+            val_i64(expires_at_ms),
+        ],
+    )?
+    changed > 0
+}
+
+pub fn Store.upsert_web_session(mut store: Store, rec: WebSessionRecord) needs { std.sys.Fs } fails { Error } {
+    try {
+        store.db.transaction_immediate { mut tx =>
+            upsert_web_session_tx(mut tx, rec)?
+        }?
+    } catch {
+        e => fail Error.Db(bsqlite.error_text(e)),
+    }
+}
+
+pub fn Store.get_web_session(mut store: Store, session_hash: str) -> Option<WebSessionRecord> needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(
+        mut store.db,
+        "SELECT session_hash, actor, subject, email, groups_json, scopes_json, auth_method, oidc_issuer, oidc_client_id, created_at_ms, last_seen_at_ms, expires_at_ms, absolute_expires_at_ms, revoked FROM web_sessions WHERE session_hash = ?",
+        [val_text(session_hash)],
+    )?
+    if rows.is_empty() {
+        return .None
+    }
+    .Some(decode_web_session_row(rows, 0u64)?)
+}
+
+pub fn Store.revoke_web_session(mut store: Store, session_hash: str) needs { std.sys.Fs } fails { Error } {
+    try {
+        store.db.transaction_immediate { mut tx =>
+            revoke_web_session_tx(mut tx, session_hash)?
+        }?
+    } catch {
+        e => fail Error.Db(bsqlite.error_text(e)),
+    }
+}
+
+pub fn Store.touch_web_session(
+    mut store: Store,
+    session_hash: str,
+    last_seen_at_ms: i64,
+    expires_at_ms: i64,
+) -> bool needs { std.sys.Fs } fails { Error } {
+    try {
+        store.db.transaction_immediate { mut tx =>
+            touch_web_session_tx(mut tx, session_hash, last_seen_at_ms, expires_at_ms)?
+        }?
+    } catch {
+        e => fail Error.Db(bsqlite.error_text(e)),
+    }
+}
+
+priv fn load_web_sessions_for_snapshot(mut db: bsqlite.Database) -> Vec<WebSessionRecord> needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(
+        mut db,
+        "SELECT session_hash, actor, subject, email, groups_json, scopes_json, auth_method, oidc_issuer, oidc_client_id, created_at_ms, last_seen_at_ms, expires_at_ms, absolute_expires_at_ms, revoked FROM web_sessions ORDER BY session_hash ASC",
+        [],
+    )?
+    let out: Vec<WebSessionRecord> = []
+    for i in 0..rows.len() {
+        out.push(decode_web_session_row(rows, i)?)
+    }
+    out
+}

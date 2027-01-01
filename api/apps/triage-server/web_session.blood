@@ -1,0 +1,602 @@
+namespace triage.server
+
+/// Browser session cookie. The value is a random token; SQLite stores only its SHA-256 digest.
+pub const WEB_SESSION_COOKIE_NAME: str = "triage_session"
+priv const WEB_SESSION_TOUCH_MS: i64 = 3_600_000
+
+@derive(Eq, Show)
+pub enum WebSessionLookup {
+    Ready(Principal),
+    Forbidden,
+    Missing,
+    /// Local Raft state is not fresh enough to trust. Callers must not treat this as a sign-out.
+    Unavailable,
+}
+
+@derive(Eq, Show)
+pub enum WebSessionIssue {
+    Issued(str),
+    Forbidden,
+    Failed,
+}
+
+@derive(Eq, Show)
+pub enum WebSessionRevokeResult {
+    Absent,
+    Revoked,
+    Failed,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct WebSessionIssueReply {
+    pub set_cookie: str = "",
+}
+
+@derive(Eq, Show, std.Json)
+pub struct WebSessionTouchReply {
+    pub expires_at_ms: i64 = 0,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct WebSessionCreateResponse {
+    pub ok: bool = true,
+    pub web_session: bool = true,
+}
+
+priv fn normalize_oidc_issuer(raw: str) -> str {
+    let s = raw.trim()
+    let end = s.len()
+    loop {
+        if end == 0u64 {
+            break ()
+        }
+        if s.byte(end - 1u64) != 47u8 {
+            break ()
+        }
+        end = end - 1u64
+    }
+    s[0u64..end].clone()
+}
+
+priv fn scope_strings(scopes: Vec<Scope>) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in scopes {
+        out.push(s.as_str())
+    }
+    out
+}
+
+priv fn session_bounds(rt: Runtime, now_ms: i64) -> (i64, i64) {
+    let ttl = if rt.config.web_session_ttl_ms > 0 { rt.config.web_session_ttl_ms } else { 2_592_000_000 }
+    let cap = if rt.config.web_session_max_ms > ttl { rt.config.web_session_max_ms } else { ttl }
+    let absolute = now_ms + cap
+    let mut_expires = now_ms + ttl
+    if mut_expires > absolute {
+        mut_expires = absolute
+    }
+    (mut_expires, absolute)
+}
+
+pub fn build_web_session_cookie(token: str, max_age_sec: i64, secure: bool) -> Option<str> {
+    if !is_safe_cookie_value(token) || max_age_sec <= 0 {
+        return .None
+    }
+    let suffix = if secure { "; Secure" } else { "" }
+    .Some("${WEB_SESSION_COOKIE_NAME}=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${max_age_sec}${suffix}")
+}
+
+pub fn build_web_session_clear_cookie(secure: bool) -> str {
+    let suffix = if secure { "; Secure" } else { "" }
+    "${WEB_SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0${suffix}"
+}
+
+priv fn cookie_max_age_sec(expires_at_ms: i64, now_ms: i64) -> i64 {
+    if expires_at_ms <= now_ms {
+        return 0
+    }
+    let sec = (expires_at_ms - now_ms) / 1_000
+    if sec < 1 { 1 } else { sec }
+}
+
+priv fn session_is_live(rec: triage.store.WebSessionRecord, now_ms: i64) -> bool {
+    !rec.revoked && now_ms < rec.expires_at_ms && now_ms < rec.absolute_expires_at_ms
+}
+
+priv fn principal_from_record(rt: Runtime, rec: triage.store.WebSessionRecord) -> WebSessionLookup {
+    if !rt.config.auth.oidc.enabled {
+        return .Missing
+    }
+    if normalize_oidc_issuer(rec.oidc_issuer) != normalize_oidc_issuer(rt.config.auth.oidc.issuer_url) {
+        return .Missing
+    }
+    if rec.oidc_client_id.trim() != rt.config.auth.oidc.client_id.trim() {
+        return .Missing
+    }
+    let scopes = scopes_from_oidc_groups(rt.config.auth.oidc, rec.groups)
+    if scopes.is_empty() {
+        return .Forbidden
+    }
+    let role = derive_role(scopes)
+    .Ready(Principal {
+        actor: rec.actor.clone(),
+        subject: rec.subject.clone(),
+        email: rec.email.clone(),
+        groups: rec.groups.clone(),
+        scopes,
+        role,
+        auth_method: "oidc_session",
+        session_ref: session_public_ref(rec.session_hash),
+    })
+}
+
+/// Public handle for cross-tab identity switches. Not a credential: the raw token never leaves the cookie.
+pub fn session_public_ref(session_hash: str) -> str {
+    let h = session_hash.trim()
+    if h.len() < 12u64 {
+        return ""
+    }
+    h[0u64..12u64].clone()
+}
+
+/// A local session row is authoritative only on a standalone node, or when this node's Raft lease
+/// and applied log are fresh. A lagging or partitioned follower must not keep a revoked session alive.
+priv fn session_read_fresh(rt: Runtime) -> bool {
+    if !rt.config.cluster.enabled {
+        return true
+    }
+    match rt.raft_status() {
+        .Some(st) => {
+            if st.role == .Leader {
+                st.cluster_mode == .Normal
+                    && st.leader_committed_current_term
+                    && st.fresh_quorum_ack
+                    && st.last_applied >= st.commit_index
+            } else {
+                st.read_lease_fresh
+                    && st.cluster_mode != .DegradedMinority
+                    && st.last_applied >= st.leader_commit_seen
+            }
+        },
+        .None => false,
+    }
+}
+
+priv fn slide_expiry(rt: Runtime, row: triage.store.WebSessionRecord, now_ms: i64) -> i64 {
+    let (ttl_expires, _) = session_bounds(rt, now_ms)
+    let cap = row.absolute_expires_at_ms
+    let mut_next = if ttl_expires < cap { ttl_expires } else { cap }
+    if mut_next < row.expires_at_ms && row.expires_at_ms <= cap {
+        mut_next = row.expires_at_ms
+    }
+    if mut_next > cap {
+        mut_next = cap
+    }
+    mut_next
+}
+
+priv fn propose_web_session(mut rt: Runtime, rec: triage.store.WebSessionRecord, now_ms: i64, touch: bool) -> Option<(u64, u64)> needs { std.sys.Fs } {
+    let plan = triage.store.TxnPlan {
+        id: if touch {
+            "web_session_touch:${rec.session_hash}:${now_ms}"
+        } else {
+            "web_session:${rec.session_hash}"
+        },
+        kind: if touch { "web_session_touch" } else { "web_session_create" },
+        web_session: .Some(rec.clone()),
+        web_session_touch: touch,
+        replicated_now_ms: now_ms,
+        ..triage.store.TxnPlan {}
+    }
+    rt.propose_raft_plan_tracked(plan, now_ms)
+}
+
+priv fn propose_web_session_revoke(mut rt: Runtime, session_hash: str, now_ms: i64) -> Option<(u64, u64)> needs { std.sys.Fs } {
+    let plan = triage.store.TxnPlan {
+        id: "web_session_revoke:${session_hash}",
+        kind: "web_session_revoke",
+        delete_entity: .Some("web_session"),
+        delete_id: .Some(session_hash.clone()),
+        replicated_now_ms: now_ms,
+        ..triage.store.TxnPlan {}
+    }
+    rt.propose_raft_plan_tracked(plan, now_ms)
+}
+
+priv fn commit_proposed(
+    runtime: view std.sync.Mutex<Runtime>,
+    proposed: Option<(u64, u64)>,
+) -> bool needs { std.tasks.Tasks, std.sys.Clock, RaftOutboundQueue } {
+    match proposed {
+        .None => false,
+        .Some((idx, term)) => {
+            enqueue_raft_outbound_from_runtime(runtime)
+            match wait_for_raft_applied_outcome(runtime, idx, term, 5_000u64) {
+                .Applied(.Applied) => true,
+                .Applied(.Skipped) | .Applied(.DuplicateIdempotency) | .Applied(.OAuthCodeConsumed) | .Applied(.OAuthRefreshConsumed) | .Applied(.PreconditionFailed) | .LostLeadership | .Timeout | .StorageFault => false,
+            }
+        },
+    }
+}
+
+/// Persists a session this node minted. A follower must not store a peer-asserted identity.
+priv fn persist_new_session(
+    runtime: view std.sync.Mutex<Runtime>,
+    rec: triage.store.WebSessionRecord,
+    now_ms: i64,
+) -> bool needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock, RaftOutboundQueue } {
+    let (enabled, leader, can_write) = runtime.with { mut rt =>
+        (rt.config.cluster.enabled, rt.raft_is_leader(), rt.can_accept_mutations())
+    }
+    if !enabled {
+        return runtime.with { mut rt =>
+            match (try { rt.store.upsert_web_session(rec.clone())?; true } catch {
+                triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => false,
+            }) {
+                true => true,
+                false => false,
+            }
+        }
+    }
+    if !(leader && can_write) {
+        return false
+    }
+    let proposed = runtime.with { mut rt => propose_web_session(mut rt, rec, now_ms, false) }
+    commit_proposed(runtime, proposed)
+}
+
+/// Verifies an ID token on the leader (or a standalone node) and mints the session there.
+/// A follower forwards only the ID token. The leader derives identity, expiry, and the digest.
+pub fn issue_web_session_from_id_token(
+    runtime: view std.sync.Mutex<Runtime>,
+    id_token: str,
+    secure: bool,
+    now_ms: i64,
+) -> WebSessionIssue needs { http.Client, std.sys.Fs, std.sys.Random, std.tasks.Tasks, std.sys.Clock, RaftOutboundQueue } {
+    let token = id_token.trim()
+    if token.is_empty() {
+        return .Failed
+    }
+    let (enabled, leader, can_write, ctx) = runtime.with { mut rt =>
+        (rt.config.cluster.enabled, rt.raft_is_leader(), rt.can_accept_mutations(), rt.cluster_context())
+    }
+    if enabled && !(leader && can_write) {
+        if ctx.degraded_minority || ctx.leader_id is .None || ctx.leader_url.is_empty() {
+            return .Failed
+        }
+        let fwd = RaftForwardRequest {
+            kind: "web_session_issue",
+            client_bearer: .Some(token),
+            payload_json: if secure { "{\"secure\":true}" } else { "{\"secure\":false}" },
+            ..RaftForwardRequest {}
+        }
+        if send_raft_forward_with_timeout(ctx.leader_url, ctx.auth_token, ctx.node_id, fwd, 8_000u64) is .Some(resp) {
+            if resp.status == 200u16 {
+                let parsed = try { std.json.decode<WebSessionIssueReply>(resp.body_json)? } catch {
+                    std.json.Bad { .. } => return .Failed,
+                }
+                if parsed.set_cookie.trim().is_empty() {
+                    return .Failed
+                }
+                return .Issued(parsed.set_cookie)
+            }
+            if resp.status == 403u16 {
+                return .Forbidden
+            }
+        }
+        return .Failed
+    }
+    let (relay_url, relay_auth, oidc_on) = runtime.with { mut rt =>
+        (
+            rt.config.auth.oidc.verify_relay_url.clone(),
+            rt.config.apns_relay_auth_token.clone(),
+            rt.config.auth.oidc.enabled,
+        )
+    }
+    if !oidc_on || relay_url.trim().is_empty() {
+        return .Failed
+    }
+    let verified = verify_oidc_via_relay(relay_url, relay_auth, token)
+    let .Some(vres) = verified else { return .Failed }
+    if !vres.valid {
+        return .Failed
+    }
+    let actor = if !vres.actor.trim().is_empty() { vres.actor } else { vres.subject.clone() }
+    issue_web_session(runtime, actor, vres.subject, vres.email, vres.groups, secure, now_ms)
+}
+
+/// Verifies the ID token from a relay exchange and, when the identity has a Triage role, issues a session cookie.
+pub fn issue_web_session_from_relay(
+    runtime: view std.sync.Mutex<Runtime>,
+    relay_body: str,
+    secure: bool,
+    now_ms: i64,
+) -> Option<str> needs { http.Client, std.sys.Fs, std.sys.Random, std.tasks.Tasks, std.sys.Clock, RaftOutboundQueue } {
+    let parsed = try { std.json.decode<OidcRelayTokenPayload>(relay_body)? } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    let id_token = parsed.id_token.trim()
+    if id_token.is_empty() {
+        return .None
+    }
+    match issue_web_session_from_id_token(runtime, id_token, secure, now_ms) {
+        .Issued(cookie) => .Some(cookie),
+        .Forbidden | .Failed => .None,
+    }
+}
+
+/// Creates a durable browser session for an already-verified OIDC identity on this node.
+priv fn issue_web_session(
+    runtime: view std.sync.Mutex<Runtime>,
+    actor: str,
+    subject: str,
+    email: str,
+    groups: Vec<str>,
+    secure: bool,
+    now_ms: i64,
+) -> WebSessionIssue needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks, std.sys.Clock, RaftOutboundQueue } {
+    let (scopes, issuer, client_id, expires, absolute) = runtime.with { mut rt =>
+        let scopes = scopes_from_oidc_groups(rt.config.auth.oidc, groups.clone())
+        let (expires, absolute) = session_bounds(rt, now_ms)
+        (scopes, rt.config.auth.oidc.issuer_url.clone(), rt.config.auth.oidc.client_id.clone(), expires, absolute)
+    }
+    if scopes.is_empty() || actor.trim().is_empty() {
+        return .Forbidden
+    }
+    let token = try { random_token_hex("ts_", 32u64)? } catch {
+        std.os.Errno { .. } => return .Failed,
+    }
+    let session_hash = sha256_base64url(token)
+    let rec = triage.store.WebSessionRecord {
+        session_hash,
+        actor: actor.trim(),
+        subject: oidc_stable_subject(issuer, subject, actor),
+        email: email.trim(),
+        groups: groups.clone(),
+        scopes: scope_strings(scopes),
+        auth_method: "oidc_session",
+        oidc_issuer: issuer.trim(),
+        oidc_client_id: client_id.trim(),
+        created_at_ms: now_ms,
+        last_seen_at_ms: now_ms,
+        expires_at_ms: expires,
+        absolute_expires_at_ms: absolute,
+        revoked: false,
+    }
+    if !persist_new_session(runtime, rec, now_ms) {
+        return .Failed
+    }
+    match build_web_session_cookie(token, cookie_max_age_sec(expires, now_ms), secure) {
+        .Some(cookie) => .Issued(cookie),
+        .None => .Failed,
+    }
+}
+
+pub fn lookup_web_session(
+    runtime: view std.sync.Mutex<Runtime>,
+    raw_cookie: str,
+    now_ms: i64,
+) -> WebSessionLookup needs { std.sys.Fs } {
+    let token = raw_cookie.trim()
+    if token.is_empty() {
+        return .Missing
+    }
+    let session_hash = sha256_base64url(token)
+    runtime.with { mut rt =>
+        if !session_read_fresh(rt) {
+            return WebSessionLookup.Unavailable
+        }
+        let rec = try { rt.store.get_web_session(session_hash)? } catch {
+            triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => .None,
+        }
+        match rec {
+            .Some(row) if session_is_live(row, now_ms) => principal_from_record(rt, row),
+            _ => WebSessionLookup.Missing,
+        }
+    }
+}
+
+/// Leader-side lookup by digest. Never accepts the raw cookie, and never trusts a peer-supplied principal.
+pub fn lookup_web_session_hash(
+    runtime: view std.sync.Mutex<Runtime>,
+    session_hash: str,
+    now_ms: i64,
+) -> WebSessionLookup needs { std.sys.Fs } {
+    runtime.with { mut rt =>
+        if !session_read_fresh(rt) {
+            return WebSessionLookup.Unavailable
+        }
+        let rec = try { rt.store.get_web_session(session_hash)? } catch {
+            triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => .None,
+        }
+        match rec {
+            .Some(row) if session_is_live(row, now_ms) => principal_from_record(rt, row),
+            _ => .Missing,
+        }
+    }
+}
+
+pub fn revoke_web_session_cookie(
+    runtime: view std.sync.Mutex<Runtime>,
+    raw_cookie: str,
+    now_ms: i64,
+) -> WebSessionRevokeResult needs { std.sys.Fs, http.Client, std.tasks.Tasks, std.sys.Clock, RaftOutboundQueue } {
+    let token = raw_cookie.trim()
+    if token.is_empty() {
+        return .Absent
+    }
+    let session_hash = sha256_base64url(token)
+    let (enabled, leader, can_write, ctx) = runtime.with { mut rt =>
+        (rt.config.cluster.enabled, rt.raft_is_leader(), rt.can_accept_mutations(), rt.cluster_context())
+    }
+    if !enabled {
+        let ok = runtime.with { mut rt =>
+            try { rt.store.revoke_web_session(session_hash.clone())?; true } catch {
+                triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => false,
+            }
+        }
+        if ok { .Revoked } else { .Failed }
+    } else if leader && can_write {
+        let proposed = runtime.with { mut rt => propose_web_session_revoke(mut rt, session_hash, now_ms) }
+        if commit_proposed(runtime, proposed) { .Revoked } else { .Failed }
+    } else if !ctx.degraded_minority && ctx.leader_id is .Some(_) && !ctx.leader_url.is_empty() {
+        let fwd = RaftForwardRequest {
+            kind: "web_session_revoke",
+            client_session: .Some(token),
+            ..RaftForwardRequest {}
+        }
+        if send_raft_forward_with_timeout(ctx.leader_url, ctx.auth_token, ctx.node_id, fwd, 5_000u64) is .Some(resp) {
+            if resp.status == 200u16 { .Revoked } else { .Failed }
+        } else {
+            .Failed
+        }
+    } else {
+        .Failed
+    }
+}
+
+/// Refreshes browser Max-Age from the expiry that is already durable. Extends it only after the slide commits.
+pub fn renewal_cookie_for_session(
+    runtime: view std.sync.Mutex<Runtime>,
+    raw_cookie: str,
+    secure: bool,
+    now_ms: i64,
+) -> Option<str> needs { std.sys.Fs, http.Client, std.tasks.Tasks, std.sys.Clock, RaftOutboundQueue } {
+    let token = raw_cookie.trim()
+    if token.is_empty() {
+        return .None
+    }
+    let session_hash = sha256_base64url(token)
+    let rec = runtime.with { mut rt =>
+        try { rt.store.get_web_session(session_hash.clone())? } catch {
+            triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => .None,
+        }
+    }
+    let .Some(row) = rec else { return .None }
+    if !session_is_live(row.clone(), now_ms) {
+        return .None
+    }
+    let stale = now_ms - row.last_seen_at_ms >= WEB_SESSION_TOUCH_MS
+    if !stale {
+        return build_web_session_cookie(token, cookie_max_age_sec(row.expires_at_ms, now_ms), secure)
+    }
+    let next_expires = runtime.with { mut rt => slide_expiry(rt, row.clone(), now_ms) }
+    if next_expires == row.expires_at_ms {
+        return build_web_session_cookie(token, cookie_max_age_sec(row.expires_at_ms, now_ms), secure)
+    }
+    let confirmed = confirm_session_touch(runtime, token, session_hash, row, next_expires, now_ms)
+    let expires = if confirmed { next_expires } else { row.expires_at_ms }
+    build_web_session_cookie(token, cookie_max_age_sec(expires, now_ms), secure)
+}
+
+priv fn confirm_session_touch(
+    runtime: view std.sync.Mutex<Runtime>,
+    raw_token: str,
+    session_hash: str,
+    row: triage.store.WebSessionRecord,
+    expires: i64,
+    now_ms: i64,
+) -> bool needs { std.sys.Fs, http.Client, std.tasks.Tasks, std.sys.Clock, RaftOutboundQueue } {
+    let (enabled, leader, can_write, ctx) = runtime.with { mut rt =>
+        (rt.config.cluster.enabled, rt.raft_is_leader(), rt.can_accept_mutations(), rt.cluster_context())
+    }
+    if !enabled {
+        return runtime.with { mut rt =>
+            try { rt.store.touch_web_session(session_hash.clone(), now_ms, expires)? } catch {
+                triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => false,
+            }
+        }
+    }
+    if leader && can_write {
+        let touched = triage.store.WebSessionRecord {
+            last_seen_at_ms: now_ms,
+            expires_at_ms: expires,
+            ..row.clone()
+        }
+        let proposed = runtime.with { mut rt => propose_web_session(mut rt, touched, now_ms, true) }
+        return commit_proposed(runtime, proposed)
+    }
+    if ctx.degraded_minority || ctx.leader_id is .None || ctx.leader_url.is_empty() {
+        return false
+    }
+    let fwd = RaftForwardRequest {
+        kind: "web_session_touch",
+        client_session: .Some(raw_token.clone()),
+        ..RaftForwardRequest {}
+    }
+    if send_raft_forward_with_timeout(ctx.leader_url, ctx.auth_token, ctx.node_id, fwd, 5_000u64) is .Some(resp) {
+        if resp.status != 200u16 {
+            return false
+        }
+        let parsed = try { std.json.decode<WebSessionTouchReply>(resp.body_json)? } catch {
+            std.json.Bad { .. } => return false,
+        }
+        return parsed.expires_at_ms >= expires
+    }
+    false
+}
+
+/// Leader verifies the forwarded ID token and mints the session. Peer-supplied actor or groups are ignored.
+pub fn accept_forwarded_web_session_issue(
+    runtime: view std.sync.Mutex<Runtime>,
+    id_token: str,
+    payload_json: str,
+    now_ms: i64,
+) -> (u16, str) needs { http.Client, std.sys.Fs, std.sys.Random, std.tasks.Tasks, std.sys.Clock, RaftOutboundQueue } {
+    let secure = payload_json.contains("\"secure\":true")
+    match issue_web_session_from_id_token(runtime, id_token, secure, now_ms) {
+        .Issued(cookie) => (200u16, std.json.encode(WebSessionIssueReply { set_cookie: cookie })),
+        .Forbidden => (403u16, "{\"error\":\"forbidden\",\"message\":\"Authenticated identity has no permitted Triage scopes\"}"),
+        .Failed => (503u16, "{\"error\":\"session_unavailable\",\"message\":\"Web session was not issued\"}"),
+    }
+}
+
+pub fn accept_forwarded_web_session_revoke(
+    runtime: view std.sync.Mutex<Runtime>,
+    raw_token: str,
+    now_ms: i64,
+) -> (u16, str) needs { std.sys.Fs, http.Client, std.tasks.Tasks, std.sys.Clock, RaftOutboundQueue } {
+    match revoke_web_session_cookie(runtime, raw_token, now_ms) {
+        .Absent => (400u16, "{\"error\":\"invalid_request\",\"message\":\"session token is required\"}"),
+        .Revoked => (200u16, "{\"ok\":true}"),
+        .Failed => (503u16, "{\"error\":\"session_revoke_failed\",\"message\":\"Web session revocation was not confirmed\"}"),
+    }
+}
+
+/// Slides an existing session. Identity fields always come from the leader's own record.
+pub fn accept_forwarded_web_session_touch(
+    runtime: view std.sync.Mutex<Runtime>,
+    raw_token: str,
+    now_ms: i64,
+) -> (u16, str) needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock, RaftOutboundQueue } {
+    let token = raw_token.trim()
+    if token.is_empty() {
+        return (400u16, "{\"error\":\"invalid_request\",\"message\":\"session token is required\"}")
+    }
+    let session_hash = sha256_base64url(token)
+    let rec = runtime.with { mut rt =>
+        try { rt.store.get_web_session(session_hash.clone())? } catch {
+            triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => .None,
+        }
+    }
+    let .Some(row) = rec else {
+        return (401u16, "{\"error\":\"unauthenticated\",\"message\":\"Unknown or expired web session\"}")
+    }
+    if !session_is_live(row.clone(), now_ms) {
+        return (401u16, "{\"error\":\"unauthenticated\",\"message\":\"Unknown or expired web session\"}")
+    }
+    let next_expires = runtime.with { mut rt => slide_expiry(rt, row.clone(), now_ms) }
+    if next_expires == row.expires_at_ms {
+        return (200u16, std.json.encode(WebSessionTouchReply { expires_at_ms: row.expires_at_ms }))
+    }
+    let touched = triage.store.WebSessionRecord {
+        last_seen_at_ms: now_ms,
+        expires_at_ms: next_expires,
+        ..row.clone()
+    }
+    let proposed = runtime.with { mut rt => propose_web_session(mut rt, touched, now_ms, true) }
+    if !commit_proposed(runtime, proposed) {
+        return (503u16, "{\"error\":\"raft_commit_failed\",\"message\":\"Failed to refresh web session\"}")
+    }
+    (200u16, std.json.encode(WebSessionTouchReply { expires_at_ms: next_expires }))
+}
+

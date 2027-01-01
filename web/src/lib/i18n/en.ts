@@ -259,6 +259,8 @@ export const en = {
   "signIn.problemRejectedText": "Check the token, or ask whoever runs this server for access.",
   "signIn.problemSsoTitle": "Single sign-on did not finish",
   "signIn.problemSsoText": "Try again, or use an API token.",
+  "signIn.problemLogoutTitle": "Signed out on this browser",
+  "signIn.problemLogoutText": "The server could not confirm the session was revoked. Try again before treating it as finished.",
   "signIn.languageAria": "Language",
 
   // Live toast

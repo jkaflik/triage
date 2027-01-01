@@ -219,6 +219,8 @@ pub struct Principal {
     pub watchdog: Option<WatchdogPublicConfig> = .None,
     pub profile: Option<UserProfile> = .None,
     pub auth_method: str,
+    /// Non-secret handle for a browser session. Empty for every other credential.
+    pub session_ref: str = "",
 }
 
 pub fn user_profile_from_record(rec: triage.store.UserProfileRecord) -> UserProfile {
@@ -802,6 +804,16 @@ pub fn is_valid_avatar_data_url(raw: str) -> bool {
     webp_dimensions_valid(decoded)
 }
 
+/// Stable account key shared by cookie sessions and OIDC JWTs. Preserves the configured issuer,
+/// including a trailing slash, so web and iOS keep the same owner key.
+pub fn oidc_stable_subject(issuer: str, subject: str, actor: str) -> str {
+    let sub = subject.trim()
+    if !sub.is_empty() {
+        return "${issuer.trim()}|${sub}"
+    }
+    "oidc_jwt:${ascii_lower(actor.trim())}"
+}
+
 pub fn Principal.owner_key(p: Principal) -> str {
     let s = p.subject.trim()
     if !s.is_empty() {
@@ -893,6 +905,9 @@ pub fn Principal.has_scope(p: Principal, required: Scope) -> bool {
 pub enum AuthError {
     Unauthenticated,
     Forbidden,
+    UntrustedOrigin,
+    /// Cookie session could not be confirmed against a fresh Raft read. Not a sign-out.
+    Unavailable,
 }
 
 pub fn parse_csv_list(raw: str) -> Vec<str> {
