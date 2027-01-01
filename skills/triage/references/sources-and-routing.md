@@ -48,6 +48,7 @@ Pass `config_json` as a **JSON-encoded string** (max 32 KiB). Always call `sourc
   "disarmed_profiles": ["disarmed"],
   "require_alarm_armed": true,
   "require_position_change": true,
+  "suppress_after_grace": false,
   "alarm_cache_max_stale_ms": 300000,
   "title_template": "",
   "summary_template": ""
@@ -55,6 +56,7 @@ Pass `config_json` as a **JSON-encoded string** (max 32 KiB). Always call `sourc
 ```
 
 - `known_sub_labels` and `disarmed_profiles` drive grace-window suppression (`Suppress` signals). Use `["*"]` in `known_sub_labels` to suppress any recognized Frigate sub-label (excluding empty values and `"unknown"`).
+- `suppress_after_grace` (default `false`): when `true`, a late `Suppress` signal (known face recognized or Frigate switched to a disarmed profile) arriving **after** the grace window cancels an unacknowledged (`New`) incident as `FalseAlarm` (`closed_by: "source:suppress"`), halting further escalation and triggering cancellation notices if SMS was already sent. Acknowledged (`Acked`) incidents are never overridden.
 - Camera media is served strictly locally via `/sources/frigate/cameras/:camera/snapshot.jpg` and `/stream`; never embed media URLs in push/SMS templates.
 
 ### ClickHouse (`source_type: "clickhouse"`, `source_id: "default"`)

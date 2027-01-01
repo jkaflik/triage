@@ -133,6 +133,56 @@ pub struct DeviceTestPushInput {
 }
 
 @derive(Eq, Show, std.Json)
+pub struct ContactUpsertInput {
+    pub id: str,
+    pub name: str,
+    pub role: str = "responder",
+    pub phone: str = "",
+    pub push_enabled: bool = true,
+    pub sms_enabled: bool = true,
+    pub is_external: bool = false,
+    pub owner_key: Option<str> = .None,
+}
+
+priv fn resolve_contact_upsert(
+    mut store: triage.store.Store,
+    raw: ContactUpsertInput,
+) -> Result<triage.core.Contact, str> needs { std.sys.Fs } fails { triage.store.Error } {
+    if raw.id.trim().is_empty() || raw.name.trim().is_empty() {
+        return .Err("Contact id and name are required")
+    }
+    let owner_key = match raw.owner_key {
+        .Some(v) => {
+            let trimmed = v.trim()
+            if trimmed.len() > 512u64 || has_control_chars(trimmed) {
+                return .Err("Contact owner_key is invalid")
+            }
+            trimmed
+        },
+        .None => {
+            let contacts = store.list_contacts()?
+            for c in contacts {
+                if c.id == raw.id {
+                    break c.owner_key.clone()
+                }
+            } else {
+                ""
+            }
+        },
+    }
+    .Ok(triage.core.Contact {
+        id: raw.id.clone(),
+        name: raw.name.clone(),
+        role: raw.role.clone(),
+        phone: raw.phone.clone(),
+        push_enabled: raw.push_enabled,
+        sms_enabled: raw.sms_enabled,
+        is_external: raw.is_external,
+        owner_key,
+    })
+}
+
+@derive(Eq, Show, std.Json)
 pub struct DeleteByIdInput {
     pub id: str,
 }
@@ -501,7 +551,7 @@ pub fn list_operations() -> Vec<OperationSpec> {
             http_path: "/api/contacts",
             required_scope: .ConfigWrite,
             is_command: true,
-            input_schema_json: "{\"type\":\"object\",\"required\":[\"id\",\"name\"],\"properties\":{\"id\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"},\"role\":{\"type\":\"string\"},\"phone\":{\"type\":\"string\"},\"push_enabled\":{\"type\":\"boolean\"},\"sms_enabled\":{\"type\":\"boolean\"},\"is_external\":{\"type\":\"boolean\"}}}",
+            input_schema_json: "{\"type\":\"object\",\"required\":[\"id\",\"name\"],\"properties\":{\"id\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"},\"role\":{\"type\":\"string\"},\"phone\":{\"type\":\"string\"},\"push_enabled\":{\"type\":\"boolean\"},\"sms_enabled\":{\"type\":\"boolean\"},\"is_external\":{\"type\":\"boolean\"},\"owner_key\":{\"type\":\"string\"}}}",
         },
         OperationSpec {
             operation_id: "contacts_update",
@@ -510,7 +560,7 @@ pub fn list_operations() -> Vec<OperationSpec> {
             http_path: "/api/contacts/:id",
             required_scope: .ConfigWrite,
             is_command: true,
-            input_schema_json: "{\"type\":\"object\",\"required\":[\"id\",\"name\"],\"properties\":{\"id\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"},\"role\":{\"type\":\"string\"},\"phone\":{\"type\":\"string\"},\"push_enabled\":{\"type\":\"boolean\"},\"sms_enabled\":{\"type\":\"boolean\"},\"is_external\":{\"type\":\"boolean\"}}}",
+            input_schema_json: "{\"type\":\"object\",\"required\":[\"id\",\"name\"],\"properties\":{\"id\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"},\"role\":{\"type\":\"string\"},\"phone\":{\"type\":\"string\"},\"push_enabled\":{\"type\":\"boolean\"},\"sms_enabled\":{\"type\":\"boolean\"},\"is_external\":{\"type\":\"boolean\"},\"owner_key\":{\"type\":\"string\"}}}",
         },
         OperationSpec {
             operation_id: "contacts_delete",
@@ -2702,9 +2752,6 @@ priv fn stage_device_profile_op_for_raft(
             if canon_token.len() > 512u64 {
                 return (err_result(400u16, "invalid_input", "apns_token exceeds maximum length of 512 bytes"), input.id, no_plan, no_sse, false, false, false)
             }
-            if !principal.has_scope(.Admin) && !contact_matches_principal(input.contact_id, principal) {
-                return (err_result(403u16, "forbidden", "Responders may only register devices for their own contact_id"), input.id, no_plan, no_sse, false, false, false)
-            }
             let contacts = rt.store.list_contacts()?
             let matched_contact: Option<triage.core.Contact> = for c in contacts {
                 if c.id == input.contact_id {
@@ -2714,7 +2761,13 @@ priv fn stage_device_profile_op_for_raft(
                 .None
             }
             let .Some(contact) = matched_contact else {
+                if !principal.has_scope(.Admin) && !contact_matches_principal(input.contact_id, principal) {
+                    return (err_result(403u16, "forbidden", "Responders may only register devices for their own contact_id"), input.id, no_plan, no_sse, false, false, false)
+                }
                 return (err_result(400u16, "unknown_contact", "Contact not found: ${input.contact_id}"), input.id, no_plan, no_sse, false, false, false)
+            }
+            if !principal.has_scope(.Admin) && !contact_record_matches_principal(contact, principal) {
+                return (err_result(403u16, "forbidden", "Responders may only register devices for their own contact_id"), input.id, no_plan, no_sse, false, false, false)
             }
             if !contact.push_enabled {
                 return (err_result(400u16, "push_disabled", "Contact has push notifications disabled"), input.id, no_plan, no_sse, false, false, false)
@@ -2722,7 +2775,7 @@ priv fn stage_device_profile_op_for_raft(
             let existing = rt.store.get_device(input.id)?
             if existing is .Some(prev) {
                 if !principal.has_scope(.Admin)
-                    && !device_owned_by_principal(prev, principal)
+                    && !device_owned_by_principal_for_contacts(prev, contacts, principal)
                     && canonicalize_apns_token(prev.apns_token) != canon_token
                 {
                     return (err_result(403u16, "forbidden", "Cannot overwrite a device owned by another user"), input.id, no_plan, no_sse, false, false, false)
@@ -2731,8 +2784,12 @@ priv fn stage_device_profile_op_for_raft(
             let resolved_pts = match input.push_to_start_token {
                 .Some(tok) => tok,
                 .None => match existing {
-                    .Some(prev) if prev.contact_id == input.contact_id && device_owned_by_principal(prev, principal) => prev.push_to_start_token.clone(),
-                    _ => "",
+                    .Some(prev) => if prev.contact_id == input.contact_id && device_owned_by_principal_for_contacts(prev, contacts, principal) {
+                        prev.push_to_start_token.clone()
+                    } else {
+                        ""
+                    },
+                    .None => "",
                 },
             }
             let registered_at_ms = match existing {
@@ -2768,7 +2825,8 @@ priv fn stage_device_profile_op_for_raft(
             let existing = rt.store.get_device(input.device_id)?
             if !principal.has_scope(.Admin) {
                 if existing is .Some(dev) {
-                    if !device_owned_by_principal(dev, principal) {
+                    let contacts = rt.store.list_contacts()?
+                    if !device_owned_by_principal_for_contacts(dev, contacts, principal) {
                         return (err_result(403u16, "forbidden", "Cannot unregister a device owned by another user"), input.device_id, no_plan, no_sse, false, false, false)
                     }
                 }
@@ -2856,11 +2914,12 @@ priv fn stage_config_crud_op_for_raft(
     let no_sse: Vec<LiveEvent> = []
     match operation_id {
         "contacts_create" | "contacts_update" => {
-            let input = try { std.json.decode<triage.core.Contact>(params_json)? } catch {
+            let raw = try { std.json.decode<ContactUpsertInput>(params_json)? } catch {
                 std.json.Bad { .. } => return (err_result(400u16, "invalid_input", "Invalid JSON for contact"), "", no_plan, no_sse, false, false, false),
             }
-            if input.id.trim().is_empty() || input.name.trim().is_empty() {
-                return (err_result(400u16, "invalid_input", "Contact id and name are required"), input.id, no_plan, no_sse, false, false, false)
+            let input = match resolve_contact_upsert(mut rt.store, raw.clone())? {
+                .Ok(c) => c,
+                .Err(msg) => return (err_result(400u16, "invalid_input", msg), raw.id, no_plan, no_sse, false, false, false),
             }
             let plan = triage.store.TxnPlan {
                 kind: operation_id.clone(),
@@ -3790,7 +3849,7 @@ priv fn incident_participant(
 ) -> triage.store.Participant needs { std.sys.Fs } fails { triage.store.Error } {
     let contact_ids: Vec<str> = []
     for c in store.list_contacts()? {
-        if contact_matches_principal(c.id, principal) || extra_contact_id == .Some(c.id.clone()) {
+        if contact_record_matches_principal(c, principal) || extra_contact_id == .Some(c.id.clone()) {
             contact_ids.push(c.id.clone())
         }
     }
@@ -3867,8 +3926,20 @@ priv fn dispatch_op_inner(
                 std.json.Bad { .. } => return (err_result(400u16, "invalid_input", "Invalid JSON for incidents_list"), ""),
             }
             if input.contact_id is .Some(cid) {
-                if !principal.has_scope(.Admin) && !contact_matches_principal(cid, principal) {
-                    return (err_result(403u16, "forbidden", "Responders may only list incidents of their own contact_id"), "")
+                if !principal.has_scope(.Admin) {
+                    let contacts = rt.store.list_contacts()?
+                    let matched: Option<triage.core.Contact> = for c in contacts {
+                        if c.id == cid { break .Some(c.clone()) }
+                    } else {
+                        .None
+                    }
+                    let allowed = match matched {
+                        .Some(c) => contact_record_matches_principal(c, principal),
+                        .None => contact_matches_principal(cid, principal),
+                    }
+                    if !allowed {
+                        return (err_result(403u16, "forbidden", "Responders may only list incidents of their own contact_id"), "")
+                    }
                 }
             }
             let who: Option<triage.store.Participant> = if input.mine {
@@ -4110,9 +4181,6 @@ priv fn dispatch_op_inner(
             if canon_token.len() > 512u64 {
                 return (err_result(400u16, "invalid_input", "apns_token exceeds maximum length of 512 bytes"), input.id)
             }
-            if !principal.has_scope(.Admin) && !contact_matches_principal(input.contact_id, principal) {
-                return (err_result(403u16, "forbidden", "Responders may only register devices for their own contact_id"), input.id)
-            }
             let contacts = rt.store.list_contacts()?
             let matched_contact: Option<triage.core.Contact> = for c in contacts {
                 if c.id == input.contact_id {
@@ -4122,7 +4190,13 @@ priv fn dispatch_op_inner(
                 .None
             }
             let .Some(contact) = matched_contact else {
+                if !principal.has_scope(.Admin) && !contact_matches_principal(input.contact_id, principal) {
+                    return (err_result(403u16, "forbidden", "Responders may only register devices for their own contact_id"), input.id)
+                }
                 return (err_result(400u16, "unknown_contact", "Contact not found: ${input.contact_id}"), input.id)
+            }
+            if !principal.has_scope(.Admin) && !contact_record_matches_principal(contact, principal) {
+                return (err_result(403u16, "forbidden", "Responders may only register devices for their own contact_id"), input.id)
             }
             if !contact.push_enabled {
                 return (err_result(400u16, "push_disabled", "Contact has push notifications disabled"), input.id)
@@ -4130,7 +4204,7 @@ priv fn dispatch_op_inner(
             let existing = rt.store.get_device(input.id)?
             if existing is .Some(prev) {
                 if !principal.has_scope(.Admin)
-                    && !device_owned_by_principal(prev, principal)
+                    && !device_owned_by_principal_for_contacts(prev, contacts, principal)
                     && canonicalize_apns_token(prev.apns_token) != canon_token
                 {
                     return (err_result(403u16, "forbidden", "Cannot overwrite a device owned by another user"), input.id)
@@ -4139,8 +4213,12 @@ priv fn dispatch_op_inner(
             let resolved_pts = match input.push_to_start_token {
                 .Some(tok) => tok,
                 .None => match existing {
-                    .Some(prev) if prev.contact_id == input.contact_id && device_owned_by_principal(prev, principal) => prev.push_to_start_token.clone(),
-                    _ => "",
+                    .Some(prev) => if prev.contact_id == input.contact_id && device_owned_by_principal_for_contacts(prev, contacts, principal) {
+                        prev.push_to_start_token.clone()
+                    } else {
+                        ""
+                    },
+                    .None => "",
                 },
             }
             let registered_at_ms = match existing {
@@ -4171,7 +4249,8 @@ priv fn dispatch_op_inner(
             if !principal.has_scope(.Admin) {
                 let existing = rt.store.get_device(input.device_id)?
                 if existing is .Some(dev) {
-                    if !device_owned_by_principal(dev, principal) {
+                    let contacts = rt.store.list_contacts()?
+                    if !device_owned_by_principal_for_contacts(dev, contacts, principal) {
                         return (err_result(403u16, "forbidden", "Cannot unregister a device owned by another user"), input.device_id)
                     }
                 }
@@ -4185,9 +4264,10 @@ priv fn dispatch_op_inner(
             }
             let items = rt.store.list_devices(input.contact_id)?
             let is_admin = principal.has_scope(.Admin)
+            let contacts = if is_admin { [] } else { rt.store.list_contacts()? }
             let redacted: Vec<triage.store.DeviceRecord> = []
             for d in items {
-                if is_admin || device_owned_by_principal(d, principal) {
+                if is_admin || device_owned_by_principal_for_contacts(d, contacts, principal) {
                     redacted.push(redact_device(d))
                 }
             }
@@ -4200,8 +4280,11 @@ priv fn dispatch_op_inner(
             let .Some(dev) = rt.store.get_device(input.device_id)? else {
                 return (err_result(404u16, "not_found", "Device not found"), input.device_id)
             }
-            if !principal.has_scope(.Admin) && !device_owned_by_principal(dev, principal) {
-                return (err_result(403u16, "forbidden", "Cannot send test push to a device owned by another user"), input.device_id)
+            if !principal.has_scope(.Admin) {
+                let contacts = rt.store.list_contacts()?
+                if !device_owned_by_principal_for_contacts(dev, contacts, principal) {
+                    return (err_result(403u16, "forbidden", "Cannot send test push to a device owned by another user"), input.device_id)
+                }
             }
             let ch: triage.core.ChannelKind = if input.critical { .IosCritical } else { .IosPush }
             let clean_msg = triage.core.sanitize_plain_text("[TEST] ${input.message}", 256u64)
@@ -4340,11 +4423,12 @@ priv fn dispatch_op_inner(
             (ok_json(200u16, items), "")
         },
         "contacts_create" | "contacts_update" => {
-            let input = try { std.json.decode<triage.core.Contact>(params_json)? } catch {
+            let raw = try { std.json.decode<ContactUpsertInput>(params_json)? } catch {
                 std.json.Bad { .. } => return (err_result(400u16, "invalid_input", "Invalid JSON for contact"), ""),
             }
-            if input.id.trim().is_empty() || input.name.trim().is_empty() {
-                return (err_result(400u16, "invalid_input", "Contact id and name are required"), input.id)
+            let input = match resolve_contact_upsert(mut rt.store, raw.clone())? {
+                .Ok(c) => c,
+                .Err(msg) => return (err_result(400u16, "invalid_input", msg), raw.id),
             }
             rt.store.upsert_contact(input, now_ms)?
             (ok_json(200u16, input), input.id)

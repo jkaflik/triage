@@ -60,7 +60,7 @@ All business operations are registered once in `OperationRegistry` (`api/apps/tr
 | `operation_id` | HTTP | Scope | Cmd | MCP | Key Parameters |
 | --- | --- | --- | --- | --- | --- |
 | `contacts_list` | `GET /api/contacts` | `config:read` | No | Yes | — |
-| `contacts_create` / `contacts_update` | `POST /api/contacts` / `PUT /api/contacts/:id` | `config:write` | Yes | Yes | `id`, `name`, `role?`, `phone?`, `push_enabled?`, `sms_enabled?`, `is_external?` |
+| `contacts_create` / `contacts_update` | `POST /api/contacts` / `PUT /api/contacts/:id` | `config:write` | Yes | Yes | `id`, `name`, `role?`, `phone?`, `push_enabled?`, `sms_enabled?`, `is_external?`, `owner_key?` |
 | `contacts_delete` | `DELETE /api/contacts/:id` | `config:write` | Yes | Yes | `id` |
 | `contact_groups_list` | `GET /api/contact-groups` | `config:read` | No | Yes | — |
 | `contact_groups_create` | `POST /api/contact-groups` | `config:write` | Yes | Yes | `id`, `name`, `member_contact_ids?` |

@@ -551,7 +551,7 @@ priv fn upsert_delivery_attempt_tx(mut tx: bsqlite.Database, attempt: triage.cor
 
 priv fn upsert_contact_tx(mut tx: bsqlite.Database, c: triage.core.Contact, now_ms: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
     let _ = tx.exec_params(
-        "INSERT OR REPLACE INTO contacts (id, name, role, phone, push_enabled, sms_enabled, is_external, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT OR REPLACE INTO contacts (id, name, role, phone, push_enabled, sms_enabled, is_external, owner_key, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
         [
             val_text(c.id),
             val_text(c.name),
@@ -560,6 +560,7 @@ priv fn upsert_contact_tx(mut tx: bsqlite.Database, c: triage.core.Contact, now_
             val_bool(c.push_enabled),
             val_bool(c.sms_enabled),
             val_bool(c.is_external),
+            val_text(c.owner_key),
             val_i64(now_ms),
         ],
     )?
@@ -1466,6 +1467,13 @@ priv fn apply_plan_in_tx(mut tx: bsqlite.Database, idx: u64, plan: TxnPlan) -> A
     }
     if plan.contact.clone() is .Some(c) {
         upsert_contact_tx(mut tx, c, now_ms)?
+        let linked = c.owner_key.trim()
+        if !linked.is_empty() {
+            let _ = tx.exec_params(
+                "DELETE FROM devices WHERE contact_id = ? AND owner_actor != ?",
+                [val_text(c.id), val_text(linked)],
+            )?
+        }
     }
     if plan.contact_group.clone() is .Some(g) {
         upsert_contact_group_tx(mut tx, g, now_ms)?
@@ -2052,7 +2060,7 @@ priv fn load_attempts_for_snapshot(mut db: bsqlite.Database) -> Vec<triage.core.
 priv fn load_contacts_for_snapshot(mut db: bsqlite.Database) -> Vec<triage.core.Contact> needs { std.sys.Fs } fails { Error } {
     let rows = query_sql(
         mut db,
-        "SELECT id, name, role, phone, push_enabled, sms_enabled, is_external FROM contacts ORDER BY id ASC",
+        "SELECT id, name, role, phone, push_enabled, sms_enabled, is_external, owner_key FROM contacts ORDER BY id ASC",
         [],
     )?
     let out: Vec<triage.core.Contact> = []
@@ -2065,6 +2073,7 @@ priv fn load_contacts_for_snapshot(mut db: bsqlite.Database) -> Vec<triage.core.
             push_enabled: col_bool(rows, i, 4u64),
             sms_enabled: col_bool(rows, i, 5u64),
             is_external: col_bool(rows, i, 6u64),
+            owner_key: col_str(rows, i, 7u64)?,
         })
     }
     out

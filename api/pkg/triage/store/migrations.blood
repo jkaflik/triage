@@ -54,6 +54,7 @@ priv fn run_migrations(mut store: Store) needs { std.sys.Fs } fails { Error } {
             apply_v14(mut store.db)?
             apply_v15(mut store.db)?
             apply_v16(mut store.db)?
+            apply_v17(mut store.db)?
             return
         }
     }
@@ -104,6 +105,26 @@ priv fn run_migrations(mut store: Store) needs { std.sys.Fs } fails { Error } {
     }
     if current < 16 {
         apply_v16(mut store.db)?
+    }
+    if current < 17 {
+        apply_v17(mut store.db)?
+    }
+}
+
+priv fn apply_v17(mut db: bsqlite.Database) needs { std.sys.Fs } fails { Error } {
+    let has_owner_key = table_has_column(mut db, "contacts", "owner_key")?
+    try {
+        db.transaction_immediate { mut tx =>
+            if !has_owner_key {
+                let _ = tx.exec("ALTER TABLE contacts ADD COLUMN owner_key TEXT NOT NULL DEFAULT ''")?
+            }
+            let _ = tx.exec_params(
+                "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at_ms) VALUES (?, ?, ?)",
+                [val_i64(17), val_text("v17_contact_owner_key"), val_i64(0)],
+            )?
+        }?
+    } catch {
+        e => fail Error.Db(bsqlite.error_text(e)),
     }
 }
 

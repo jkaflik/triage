@@ -1,15 +1,15 @@
-import { BellIcon, BellOffIcon, MessageSquareOffIcon, MessageSquareTextIcon, PlusIcon, Trash2Icon, UsersIcon } from "lucide-react";
+import { BellIcon, BellOffIcon, Link2Icon, MessageSquareOffIcon, MessageSquareTextIcon, PlusIcon, Trash2Icon, UsersIcon } from "lucide-react";
 import { useState } from "react";
 import { EditSheet, PeoplePicker, saveRecord, SwitchField, TextField } from "@/components/forms";
-import { CommandButton, ConfirmButton, EmptyState, Loaded, Page, PageHeader, Panel, Section } from "@/components/kit";
+import { CommandButton, ConfirmButton, EmptyState, Loaded, Page, PageHeader, Panel, Picker, Section } from "@/components/kit";
 import { UserAvatar } from "@/components/user-avatar";
 import { Button } from "@/components/ui/button";
 import { Field, FieldDescription, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { listOf, sentence, slugify } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
-import { resolveContactProfile, useCommand, useContacts, useDevices, useDirectory, useGroups, useProfiles } from "@/lib/queries";
+import { resolveContactProfile, useCommand, useContacts, useDevices, useDirectory, useGroups, useProfile, useProfiles } from "@/lib/queries";
 import { useApi } from "@/lib/session";
-import type { Contact, ContactGroup } from "@/lib/types";
+import type { Contact, ContactGroup, UserProfile } from "@/lib/types";
 
 const newContact = (external: boolean): Contact => ({
   id: "",
@@ -19,17 +19,51 @@ const newContact = (external: boolean): Contact => ({
   push_enabled: !external,
   sms_enabled: true,
   is_external: external,
+  owner_key: "",
 });
+
+export function buildAccountOptions(
+  profiles: readonly UserProfile[],
+  currentMe: { profile?: UserProfile | null } | null | undefined,
+  currentOwnerKey?: string,
+): { value: string; label: string }[] {
+  const byKey = new Map<string, UserProfile>();
+  for (const p of profiles) {
+    if (p.owner_key.trim()) byKey.set(p.owner_key, p);
+  }
+  if (currentMe?.profile?.owner_key?.trim()) {
+    byKey.set(currentMe.profile.owner_key, currentMe.profile);
+  }
+  const items = [...byKey.values()]
+    .map((p) => {
+      const display = p.display_name.trim();
+      const actor = p.actor.trim();
+      const label = display && actor && display.toLowerCase() !== actor.toLowerCase()
+        ? `${display} (${actor})`
+        : display || actor || p.owner_key;
+      return { value: p.owner_key, label };
+    })
+    .sort((a, b) => a.label.localeCompare(b.label));
+  const current = currentOwnerKey?.trim();
+  if (current && !byKey.has(current)) {
+    items.push({ value: current, label: current });
+  }
+  return items;
+}
 
 function ContactSheet({ initial, onClose }: { initial: Contact; onClose: () => void }) {
   const isNew = !initial.id;
   const [draft, setDraft] = useState(initial);
   const [submitted, setSubmitted] = useState(false);
   const { contacts, groups, paths } = useDirectory();
+  const profiles = useProfiles().data ?? [];
+  const myProfile = useProfile().data;
+  const { me } = useApi();
   const { locale, t } = useI18n();
   const patch = (p: Partial<Contact>) => setDraft({ ...draft, ...p });
   const id = isNew ? slugify(draft.name) : draft.id;
   const phone = draft.phone.replace(/[\s().-]/g, "");
+  const accountOptions = buildAccountOptions(profiles, { profile: myProfile ?? me.profile }, draft.owner_key);
 
   const errors = {
     name: !draft.name.trim()
@@ -48,7 +82,7 @@ function ContactSheet({ initial, onClose }: { initial: Contact; onClose: () => v
   };
   const save = useCommand((c, contact: Contact) => saveRecord(c, "/api/contacts", contact, isNew), {
     success: () => t("contacts.savedToast"),
-    refresh: ["contacts"],
+    refresh: ["contacts", "devices"],
     onDone: onClose,
   });
   const remove = useCommand((c) => c.command("DELETE", `/api/contacts/${encodeURIComponent(draft.id)}`), {
@@ -69,7 +103,9 @@ function ContactSheet({ initial, onClose }: { initial: Contact; onClose: () => v
       title={isNew ? (draft.is_external ? t("contacts.addExternalTitle") : t("contacts.addResponderTitle")) : draft.name}
       onSubmit={() => {
         setSubmitted(true);
-        if (!errors.name && !errors.phone) save.mutate({ ...draft, id, name: draft.name.trim(), phone });
+        if (!errors.name && !errors.phone) {
+          save.mutate({ ...draft, id, name: draft.name.trim(), phone, owner_key: (draft.owner_key ?? "").trim() });
+        }
       }}
       footer={
         <>
@@ -114,6 +150,17 @@ function ContactSheet({ initial, onClose }: { initial: Contact; onClose: () => v
           description={id ? <>{t("contacts.idPrefix")} <code className="font-mono text-xs">{id}</code></> : undefined}
         />
         <TextField id="contact-role" label={t("contacts.roleLabel")} value={draft.role} onChange={(role) => patch({ role })} />
+        <Field>
+          <FieldLabel htmlFor="contact-account">{t("contacts.accountLabel")}</FieldLabel>
+          <Picker
+            id="contact-account"
+            value={draft.owner_key ?? ""}
+            onChange={(owner_key) => patch({ owner_key })}
+            none={t("contacts.accountAuto")}
+            options={accountOptions}
+          />
+          <FieldDescription>{t("contacts.accountDesc")}</FieldDescription>
+        </Field>
         <TextField id="contact-phone" label={t("contacts.phoneLabel")} type="tel" inputMode="tel" placeholder="+15550100" value={draft.phone} onChange={(p) => patch({ phone: p })} error={submitted ? errors.phone : undefined} />
         <SwitchField id="contact-external" label={t("contacts.externalLabel")} description={t("contacts.externalDesc")} checked={draft.is_external} onChange={(is_external) => patch({ is_external })} />
         <SwitchField id="contact-push" label={t("contacts.pushLabel")} description={t("contacts.pushDesc")} checked={draft.push_enabled} onChange={(push_enabled) => patch({ push_enabled })} />
@@ -197,13 +244,26 @@ function ContactList({ contacts, onEdit }: { contacts: Contact[]; onEdit: (c: Co
           const profileName = profile?.display_name?.trim();
           const displayName = profileName || c.name;
           const contactNamePrefix = profileName && profileName.toLowerCase() !== c.name.trim().toLowerCase() ? `${c.name} · ` : "";
+          const linkedKey = c.owner_key?.trim();
+          const linkedAccount = linkedKey ? (profile?.actor?.trim() || linkedKey) : undefined;
           return (
             <li key={c.id}>
               <button type="button" onClick={() => onEdit(c)} className="grid w-full grid-cols-1 items-center gap-x-6 gap-y-1.5 px-5 py-3.5 text-left outline-none transition-colors hover:bg-muted/50 focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset sm:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)_minmax(0,1fr)_minmax(0,1fr)]">
                 <span className="flex min-w-0 items-center gap-3">
                   <UserAvatar name={displayName} avatarUrl={profile?.avatar_data_url} size="sm" />
                   <span className="flex min-w-0 flex-col">
-                    <span className="truncate font-medium">{displayName}</span>
+                    <span className="flex min-w-0 items-center gap-1.5">
+                      <span className="truncate font-medium">{displayName}</span>
+                      {linkedAccount && (
+                        <span
+                          className="inline-flex max-w-[160px] shrink-0 items-center gap-1 rounded bg-muted px-1.5 py-0.5 text-[11px] font-normal text-muted-foreground"
+                          title={t("contacts.linkedAccountTitle", { account: linkedAccount })}
+                        >
+                          <Link2Icon className="size-3 shrink-0" aria-hidden="true" />
+                          <span className="truncate">{linkedAccount}</span>
+                        </span>
+                      )}
+                    </span>
                     <span className="truncate text-sm text-muted-foreground">
                       {contactNamePrefix}
                       {sentence(c.role)}

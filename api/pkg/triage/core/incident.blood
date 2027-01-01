@@ -508,7 +508,8 @@ priv fn merge_evidence(base: Vec<EvidenceRef>, incoming: Vec<EvidenceRef>) -> Ve
 /// Key invariants:
 /// - `CLEAR` sets `activity_state = Quiet`, and NEVER closes a `New` incident when `requires_ack == true`.
 /// - `SUPPRESS` transitions `New -> AutoSuppressed` when within the grace window (or before any ACK/escalation),
-///   otherwise records the suppression signal without erasing an acknowledged incident.
+///   transitions `New -> FalseAlarm` when `allow_late_suppress` is enabled after the grace window,
+///   otherwise records the suppression signal without erasing an open or acknowledged incident.
 /// - `TRIGGER` / `UPDATE` sets `activity_state = Live`, elevates severity monotonically, and merges attributes/evidence.
 pub fn apply_signal(inc: Incident, sig: Signal, now_ms: i64) -> TransitionOutcome {
     if inc.status.is_terminal() {
@@ -860,6 +861,32 @@ pub fn apply_signal(inc: Incident, sig: Signal, now_ms: i64) -> TransitionOutcom
                     changed: true,
                     event_type: "auto_suppressed",
                     event_message: "Suppressed within grace window",
+                }
+            } else if inc.status == .New && sig.allow_late_suppress {
+                let t = sig.title.trim()
+                let msg = if !t.is_empty() {
+                    "Auto-cancelled after grace window: ${t}"
+                } else {
+                    "Auto-cancelled after grace window"
+                }
+                let next = Incident {
+                    status: .FalseAlarm,
+                    activity_state: .Quiet,
+                    attributes: merged_attrs,
+                    evidence_refs: merged_ev,
+                    signal_count: inc.signal_count + 1u64,
+                    updated_at_ms: now_ms,
+                    last_signal_at_ms: now_ms,
+                    closed_at_ms: .Some(now_ms),
+                    closed_by: .Some("source:suppress"),
+                    ..inc.clone()
+                }
+                TransitionOutcome {
+                    incident: next,
+                    changed: true,
+                    event_type: "incident_false_alarm",
+                    event_message: msg,
+                    cancel_notifications: true,
                 }
             } else {
                 let sup_key = match sig.attributes.lookup("sub_label") {

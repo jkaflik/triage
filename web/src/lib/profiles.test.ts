@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { buildAccountOptions } from "@/pages/contacts";
 import { resolveActorProfile, resolveContactProfile } from "./queries";
 import type { Contact, Principal, UserProfile } from "./types";
 
@@ -85,11 +86,33 @@ describe("profile resolution", () => {
     expect(resolveActorProfile("unknown", list)).toBeUndefined();
   });
 
-  it("matches contacts by id, email local-part, or display name", () => {
-    const contact = (id: string, name: string): Pick<Contact, "id" | "name"> => ({ id, name });
+  it("matches contacts by explicit owner_key before falling back to id, email local-part, or display name", () => {
+    const contact = (id: string, name: string, owner_key?: string): Pick<Contact, "id" | "name" | "owner_key"> => ({ id, name, owner_key });
     expect(resolveContactProfile(contact("alice", "Primary on-call"), profiles)).toMatchObject({ display_name: "Alice Example" });
     expect(resolveContactProfile(contact("primary-on-call", "Bob Builder"), profiles)).toMatchObject({ display_name: "Bob Builder" });
     expect(resolveContactProfile(contact("unknown", "carol smith"), profiles)).toMatchObject({ display_name: "Carol Smith" });
     expect(resolveContactProfile(contact("unknown", "Nobody"), profiles)).toBeUndefined();
+
+    // Explicit owner_key links even when contact id/name do not match
+    expect(resolveContactProfile(contact("oncall-backup", "Backup Desk", "sub|123"), profiles)).toMatchObject({ display_name: "Alice Example" });
+    // Explicit owner_key overrides heuristic id/name match
+    expect(resolveContactProfile(contact("alice", "Alice Example", "bob"), profiles)).toMatchObject({ display_name: "Bob Builder" });
+    // Unknown explicit owner_key does NOT fall back to heuristic id/name match
+    expect(resolveContactProfile(contact("alice", "Alice Example", "sub|other"), profiles)).toBeUndefined();
+    // Explicit owner_key requires exact match (no case-insensitive actor fallback)
+    expect(resolveContactProfile(contact("oncall-backup", "Backup Desk", "BOB"), profiles)).toBeUndefined();
+  });
+
+  it("builds deduplicated, sorted account options and preserves unknown current owner_key", () => {
+    const currentMe = {
+      profile: profile({ owner_key: "sub|123", actor: "alice@example.com", display_name: "Alice Updated" }),
+    };
+    const options = buildAccountOptions(profiles, currentMe, "sub|legacy");
+    expect(options).toEqual([
+      { value: "sub|123", label: "Alice Updated (alice@example.com)" },
+      { value: "bob", label: "Bob Builder (Bob)" },
+      { value: "carol", label: "Carol Smith (carol.smith@example.com)" },
+      { value: "sub|legacy", label: "sub|legacy" },
+    ]);
   });
 });

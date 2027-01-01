@@ -638,13 +638,19 @@ export function resolveActorProfile(
   return uniqueLocalPartMatch(raw, candidates);
 }
 
-/** Profiles are keyed by actor, while contacts are keyed by id/name; match those too. */
+/** Profiles are keyed by owner_key/actor, while contacts can link via owner_key or fall back to id/name. */
 export function resolveContactProfile(
-  contact: Pick<Contact, "id" | "name">,
+  contact: Pick<Contact, "id" | "name" | "owner_key">,
   profiles: readonly UserProfile[] | null | undefined,
   currentMe?: Pick<Principal, "actor" | "email" | "profile"> | null,
 ): UserProfile | undefined {
   const list = profiles ?? [];
+  const linked = contact.owner_key?.trim();
+  if (linked) {
+    const freshMe = currentMe?.profile;
+    if (freshMe?.owner_key === linked) return freshMe;
+    return list.find((profile) => profile.owner_key === linked);
+  }
   const byActor = resolveActorProfile(contact.id, list, currentMe);
   if (byActor) return byActor;
   const name = contact.name.trim().toLowerCase();

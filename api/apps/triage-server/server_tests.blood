@@ -1341,6 +1341,126 @@ test "RBAC admin vs responder, eligible_contacts, device contact validation, tok
             }
             assert device_owned_by_principal(own_dev, p_sub1)
             assert !device_owned_by_principal(own_dev, p_sub2)
+
+            // 12. Explicit contact.owner_key links an account to any contact ID and overrides heuristic matching
+            let r_create_linked = srv.call(
+                http.TestReq.post("/api/contacts")
+                    .header("Authorization", "Bearer tok-admin")
+                    .header("Idempotency-Key", "idem-contact-linked-1")
+                    .body_json("{\"id\":\"oncall-backup\",\"name\":\"Backup On-Call\",\"role\":\"responder\",\"push_enabled\":true,\"sms_enabled\":false,\"is_external\":false,\"owner_key\":\"  oidc_proxy:alice@example.com  \"}")
+            )
+            assert r_create_linked.status == 200u16
+            let created_linked = std.json.decode<triage.core.Contact>(body_str(r_create_linked))?
+            assert created_linked.owner_key == "oidc_proxy:alice@example.com"
+
+            let r_me_alice_linked = srv.call(
+                http.TestReq.get("/api/auth/me")
+                    .header("X-Auth-Request-User", "alice@example.com")
+                    .header("X-Auth-Request-Email", "alice@example.com")
+                    .header("X-Auth-Request-Groups", "triage-responders")
+            )
+            assert r_me_alice_linked.status == 200u16
+            let p_alice_linked = std.json.decode<Principal>(body_str(r_me_alice_linked))?
+            assert p_alice_linked.eligible_contacts.len() == 2u64
+
+            // Alice can register a device and list incidents for her explicitly linked contact
+            let r_reg_linked = srv.call(
+                http.TestReq.post("/api/devices")
+                    .header("X-Auth-Request-User", "alice@example.com")
+                    .header("X-Auth-Request-Email", "alice@example.com")
+                    .header("X-Auth-Request-Groups", "triage-responders")
+                    .header("Idempotency-Key", "idem-dev-linked-1")
+                    .body_json("{\"id\":\"dev-alice-backup\",\"contact_id\":\"oncall-backup\",\"name\":\"Alice Backup\",\"apns_token\":\"apns-alice-backup-001\"}")
+            )
+            assert r_reg_linked.status == 200u16
+
+            let r_inc_linked = srv.call(
+                http.TestReq.get("/api/incidents?mine=true&contact_id=oncall-backup")
+                    .header("X-Auth-Request-User", "alice@example.com")
+                    .header("X-Auth-Request-Email", "alice@example.com")
+                    .header("X-Auth-Request-Groups", "triage-responders")
+            )
+            assert r_inc_linked.status == 200u16
+
+            // Bob cannot register a device or list incidents for Alice's linked contact
+            let r_bob_linked_dev = srv.call(
+                http.TestReq.post("/api/devices")
+                    .header("X-Auth-Request-User", "bob@example.com")
+                    .header("X-Auth-Request-Email", "bob@example.com")
+                    .header("X-Auth-Request-Groups", "triage-responders")
+                    .header("Idempotency-Key", "idem-dev-bob-linked")
+                    .body_json("{\"id\":\"dev-bob-denied\",\"contact_id\":\"oncall-backup\",\"name\":\"Bob Denied\",\"apns_token\":\"apns-bob-denied-001\"}")
+            )
+            assert r_bob_linked_dev.status == 403u16
+
+            let r_bob_linked_inc = srv.call(
+                http.TestReq.get("/api/incidents?mine=true&contact_id=oncall-backup")
+                    .header("X-Auth-Request-User", "bob@example.com")
+                    .header("X-Auth-Request-Email", "bob@example.com")
+                    .header("X-Auth-Request-Groups", "triage-responders")
+            )
+            assert r_bob_linked_inc.status == 403u16
+
+            // Reassigning contact "alice" explicitly to Bob revokes Alice's heuristic match on "alice"
+            // AND atomically prunes Alice's previously registered device ("dev-bob") on contact "alice"
+            let r_reassign = srv.call(
+                http.TestReq.put("/api/contacts/alice")
+                    .header("Authorization", "Bearer tok-admin")
+                    .header("Idempotency-Key", "idem-contact-reassign-alice")
+                    .body_json("{\"id\":\"alice\",\"name\":\"Alice\",\"role\":\"responder\",\"push_enabled\":true,\"sms_enabled\":false,\"is_external\":false,\"owner_key\":\"oidc_proxy:bob@example.com\"}")
+            )
+            assert r_reassign.status == 200u16
+
+            let alice_dev_pruned = shared.with { mut rt =>
+                let d = try { rt.store.get_device("dev-bob")? } catch {
+                    triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => .None,
+                }
+                d is .None
+            }
+            assert alice_dev_pruned
+
+            // Updating contact "alice" without owner_key preserves the existing link
+            let r_omit_owner = srv.call(
+                http.TestReq.put("/api/contacts/alice")
+                    .header("Authorization", "Bearer tok-admin")
+                    .header("Idempotency-Key", "idem-contact-omit-owner")
+                    .body_json("{\"id\":\"alice\",\"name\":\"Alice Updated\",\"role\":\"responder\",\"push_enabled\":true,\"sms_enabled\":false,\"is_external\":false}")
+            )
+            assert r_omit_owner.status == 200u16
+            let preserved = std.json.decode<triage.core.Contact>(body_str(r_omit_owner))?
+            assert preserved.owner_key == "oidc_proxy:bob@example.com"
+
+            let r_me_alice_after = srv.call(
+                http.TestReq.get("/api/auth/me")
+                    .header("X-Auth-Request-User", "alice@example.com")
+                    .header("X-Auth-Request-Email", "alice@example.com")
+                    .header("X-Auth-Request-Groups", "triage-responders")
+            )
+            assert r_me_alice_after.status == 200u16
+            let p_alice_after = std.json.decode<Principal>(body_str(r_me_alice_after))?
+            assert p_alice_after.eligible_contacts.len() == 1u64
+            assert p_alice_after.eligible_contacts[0].id == "oncall-backup"
+
+            let r_alice_old_dev = srv.call(
+                http.TestReq.post("/api/devices")
+                    .header("X-Auth-Request-User", "alice@example.com")
+                    .header("X-Auth-Request-Email", "alice@example.com")
+                    .header("X-Auth-Request-Groups", "triage-responders")
+                    .header("Idempotency-Key", "idem-dev-alice-revoked")
+                    .body_json("{\"id\":\"dev-alice-revoked\",\"contact_id\":\"alice\",\"name\":\"Alice Revoked\",\"apns_token\":\"apns-alice-revoked-001\"}")
+            )
+            assert r_alice_old_dev.status == 403u16
+
+            // Explicit empty owner_key clears the link back to automatic heuristic matching
+            let r_clear_owner = srv.call(
+                http.TestReq.put("/api/contacts/alice")
+                    .header("Authorization", "Bearer tok-admin")
+                    .header("Idempotency-Key", "idem-contact-clear-owner")
+                    .body_json("{\"id\":\"alice\",\"name\":\"Alice\",\"role\":\"responder\",\"push_enabled\":true,\"sms_enabled\":false,\"is_external\":false,\"owner_key\":\"\"}")
+            )
+            assert r_clear_owner.status == 200u16
+            let cleared_contact = std.json.decode<triage.core.Contact>(body_str(r_clear_owner))?
+            assert cleared_contact.owner_key == ""
         }
     }
 }
@@ -4013,6 +4133,173 @@ test "Frigate known_sub_labels wildcard '*' suppresses any recognized face excep
     }
     let .Some(sig_end) = normalize_frigate_event(ev_end, fcfg, .None, "default", t0 + 5_000) else { assert false; return }
     assert sig_end.kind == .Clear
+}
+
+test "Frigate suppress_after_grace cancels unacked incidents after grace via known face and MQTT disarm" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-late-sup-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+        let rt = Runtime.open(test_config(db_path))?
+        defer { Runtime.close(move rt) }
+
+        let t0: i64 = 1_767_310_000_000
+        let fcfg = FrigateAdapterConfig {
+            base_url: "http://frigate.example.local:5000",
+            go2rtc_url: "",
+            mqtt_broker: "mqtt://mosquitto.example.local:1883",
+            mqtt_topic_prefix: "frigate",
+            correlation_scope: "perimeter",
+            min_score: 0.75,
+            tracked_labels: ["person"],
+            required_zones: ["alert"],
+            known_sub_labels: ["*"],
+            disarmed_profiles: ["disarmed"],
+            require_alarm_armed: true,
+            suppress_after_grace: true,
+            alarm_cache_max_stale_ms: 300_000,
+        }
+        rt.store.upsert_source_config(triage.store.SourceConfigRecord {
+            source_type: "frigate",
+            source_id: "default",
+            enabled: true,
+            config_json: std.json.encode(fcfg.clone()),
+            updated_at_ms: t0,
+        })?
+        rt.store.upsert_escalation_path(triage.core.EscalationPath {
+            id: "path-late-sup",
+            name: "Late Suppress Path",
+            steps: [
+                triage.core.EscalationStep {
+                    step_index: 0u32,
+                    delay_sec: 0u64,
+                    channel: .IosPush,
+                    target_contact_ids: ["owner"],
+                    template_id: "tpl-push",
+                },
+                triage.core.EscalationStep {
+                    step_index: 1u32,
+                    delay_sec: 60u64,
+                    channel: .IosCritical,
+                    target_contact_ids: ["owner"],
+                    template_id: "tpl-crit",
+                },
+            ],
+        }, t0)?
+        rt.store.upsert_routing_rule(triage.core.RoutingRule {
+            id: "rule-late-sup",
+            name: "Frigate Perimeter",
+            priority: 5,
+            enabled: true,
+            source_type: "frigate",
+            min_severity: .Some(.High),
+            escalation_path_id: "path-late-sup",
+            grace_window_sec: 15u64,
+            requires_ack: true,
+        }, t0)?
+
+        provide { http.Client.Stub(http.ClientStubConfig {}) } {
+            rt.mqtt_connected = true
+            rt.mqtt_session_id = 1u64
+            let prof_armed = encode_mqtt_publish("frigate/profile/state", std.bytes.of_str("away"), 1u8, true, .Some(1u16))
+            let (ok_armed, _) = handle_mqtt_wire_frame(mut rt, prof_armed, t0)
+            assert ok_armed
+
+            // 1. Person detected on ogrod_warzywa -> New incident + active escalation run
+            let ev_new = FrigateMqttEvent {
+                r#type: "new",
+                after: FrigateDetection { id: "evt-ls-1", camera: "ogrod_warzywa", label: "person", top_score: 0.91, entered_zones: ["alert"], has_snapshot: true },
+            }
+            let .Some(sig_new) = normalize_frigate_event(ev_new, fcfg, .None, "default", t0) else { assert false; return }
+            let out_new = rt.ingest_signal(sig_new, t0, false, 1u32)?
+            let .Created(inc1) = out_new else { assert false; return }
+            assert inc1.status == .New
+            assert inc1.grace_until_ms == .Some(t0 + 15_000)
+            assert rt.metrics.active_incidents.get() == 1
+            let .Some(run1) = rt.store.get_escalation_run_for_incident(inc1.id.clone())? else { assert false; return }
+            assert run1.status == .PendingGrace
+
+            // 2. Grace window expires (+16s) -> step 0 is due
+            assert triage.core.is_step_due(run1, inc1, t0 + 16_000)
+
+            // 3. At +45s, wejscie sends update with recognized face "Paulina" -> auto-cancelled as FalseAlarm
+            let ev_known = FrigateMqttEvent {
+                r#type: "update",
+                after: FrigateDetection { id: "evt-ls-2", camera: "wejscie", label: "person", sub_label: .Some("Paulina"), top_score: 0.94, entered_zones: ["alert"], has_snapshot: true },
+            }
+            let .Some(sig_known) = normalize_frigate_event(ev_known, fcfg, .None, "default", t0 + 45_000) else { assert false; return }
+            assert sig_known.kind == .Suppress
+            assert sig_known.allow_late_suppress
+            let _ = rt.ingest_signal(sig_known.clone(), t0 + 45_000, false, 1u32)?
+            let .Some(inc1_after) = rt.store.get_incident(inc1.id.clone())? else { assert false; return }
+            assert inc1_after.status == .FalseAlarm
+            assert inc1_after.closed_by == .Some("source:suppress")
+            assert rt.metrics.active_incidents.get() == 0
+            let .Some(run1_after) = rt.store.get_escalation_run_for_incident(inc1.id.clone())? else { assert false; return }
+            assert run1_after.status == .Cancelled
+            assert run1_after.next_step_due_at_ms is .None
+            let evs1 = rt.store.list_incident_events(inc1.id.clone())?
+            let has_fa1 = for ev in evs1 { if ev.event_type == "incident_false_alarm" { break true } } else { false }
+            assert has_fa1
+
+            // 4. Acked incident MUST stay Acked when late suppress arrives, recording signal_suppress_late
+            let t1 = t0 + 100_000
+            let .Some(sig_new2) = normalize_frigate_event(
+                FrigateMqttEvent {
+                    r#type: "new",
+                    after: FrigateDetection { id: "evt-ls-3", camera: "ogrod_warzywa", label: "person", top_score: 0.90, entered_zones: ["alert"], has_snapshot: true },
+                },
+                fcfg,
+                .None,
+                "default",
+                t1,
+            ) else { assert false; return }
+            let .Created(inc2) = rt.ingest_signal(sig_new2, t1, false, 1u32)? else { assert false; return }
+            let acked2 = triage.core.ack_incident(inc2, "owner", t1 + 5_000)?.incident
+            rt.store.save_incident(acked2)?
+            let _ = rt.ingest_signal(sig_known, t1 + 45_000, false, 1u32)?
+            let .Some(inc2_after) = rt.store.get_incident(inc2.id.clone())? else { assert false; return }
+            assert inc2_after.status == .Acked
+            assert rt.metrics.active_incidents.get() == 1
+            let evs2 = rt.store.list_incident_events(inc2.id.clone())?
+            let has_late2 = for ev in evs2 { if ev.event_type == "signal_suppress_late" { break true } } else { false }
+            assert has_late2
+            // Clean up inc2 so active_incidents starts at 0 for disarm test
+            let res2 = triage.core.resolve_incident(inc2_after, "owner", "cleanup", t1 + 50_000)?.incident
+            rt.store.save_incident(res2)?
+            rt.metrics.active_incidents.dec()
+
+            // 5. MQTT profile switch to disarmed AFTER grace cancels unacked New incident as FalseAlarm
+            let t2 = t0 + 200_000
+            let (ok_armed2, _) = handle_mqtt_wire_frame(mut rt, prof_armed, t2)
+            assert ok_armed2
+            let .Some(sig_new3) = normalize_frigate_event(
+                FrigateMqttEvent {
+                    r#type: "new",
+                    after: FrigateDetection { id: "evt-ls-4", camera: "ogrod_warzywa", label: "person", top_score: 0.92, entered_zones: ["alert"], has_snapshot: true },
+                },
+                fcfg,
+                .None,
+                "default",
+                t2 + 1_000,
+            ) else { assert false; return }
+            let .Created(inc3) = rt.ingest_signal(sig_new3, t2 + 1_000, false, 1u32)? else { assert false; return }
+            assert rt.metrics.active_incidents.get() == 1
+            let prof_disarmed = encode_mqtt_publish("frigate/profile/state", std.bytes.of_str("disarmed"), 1u8, true, .Some(2u16))
+            let (ok_dis, _) = handle_mqtt_wire_frame(mut rt, prof_disarmed, t2 + 46_000)
+            assert ok_dis
+            let .Some(inc3_after) = rt.store.get_incident(inc3.id.clone())? else { assert false; return }
+            assert inc3_after.status == .FalseAlarm
+            assert inc3_after.closed_by == .Some("source:suppress")
+            assert rt.metrics.active_incidents.get() == 0
+            let .Some(run3_after) = rt.store.get_escalation_run_for_incident(inc3.id.clone())? else { assert false; return }
+            assert run3_after.status == .Cancelled
+            assert run3_after.next_step_due_at_ms is .None
+            let evs3 = rt.store.list_incident_events(inc3.id.clone())?
+            let has_fa3 = for ev in evs3 { if ev.event_type == "incident_false_alarm" { break true } } else { false }
+            assert has_fa3
+        }
+    }
 }
 
 test "MCP tools/list declares idempotency_key in inputSchema for command operations only" {

@@ -237,6 +237,7 @@ describe("structured source config", () => {
       disarmed_profiles: ["disarmed"],
       require_alarm_armed: true,
       require_position_change: true,
+      suppress_after_grace: false,
       alarm_cache_max_stale_ms: 300_000,
       title_template: "",
       summary_template: "",
@@ -271,7 +272,7 @@ describe("structured source config", () => {
       correlation_scope: "perimeter",
     });
     const serialized = JSON.parse(serializeSourceConfig(draft)) as Record<string, unknown>;
-    expect(serialized).toMatchObject({ extra_setting: "kept", base_url: "https://nvr.example.com", min_score: 1, require_alarm_armed: true, require_position_change: true });
+    expect(serialized).toMatchObject({ extra_setting: "kept", base_url: "https://nvr.example.com", min_score: 1, require_alarm_armed: true, require_position_change: true, suppress_after_grace: false });
     expect(serialized.tracked_labels).toEqual(["person"]);
     expect(serialized.known_sub_labels).toEqual([]);
     expect(serialized.mqtt_broker).toBe("");
@@ -310,7 +311,11 @@ describe("structured source config", () => {
     expect(parseSourceConfig("frigate", JSON.stringify({ disarmed_profiles: [] }))).toMatchObject({
       disarmed_profiles: [],
       required_zones: [],
+      suppress_after_grace: false,
     });
+    const lateSup = parseSourceConfig("frigate", JSON.stringify({ suppress_after_grace: true }));
+    expect(lateSup).toMatchObject({ suppress_after_grace: true });
+    expect(JSON.parse(serializeSourceConfig(lateSup))).toMatchObject({ suppress_after_grace: true });
   });
 
   it("parses and serializes Frigate incident message templates", () => {

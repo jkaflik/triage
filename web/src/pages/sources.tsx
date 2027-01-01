@@ -1261,6 +1261,13 @@ export function FrigateConfigFields({
         checked={draft.require_position_change}
         onChange={(require_position_change) => onChange({ ...draft, require_position_change })}
       />
+      <SwitchField
+        id="frigate-suppress-after-grace"
+        label={t("sources.suppressAfterGrace")}
+        description={t("sources.suppressAfterGraceDesc")}
+        checked={draft.suppress_after_grace}
+        onChange={(suppress_after_grace) => onChange({ ...draft, suppress_after_grace })}
+      />
       <Field data-invalid={Boolean(errors.alarm_cache_max_stale_ms)}>
         <FieldLabel htmlFor="frigate-alarm-cache-stale">{t("sources.alarmCacheStale")}</FieldLabel>
         <DurationInput

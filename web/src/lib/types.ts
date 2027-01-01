@@ -134,6 +134,7 @@ export interface Contact {
   push_enabled: boolean;
   sms_enabled: boolean;
   is_external: boolean;
+  owner_key?: string;
 }
 
 export interface ContactGroup {

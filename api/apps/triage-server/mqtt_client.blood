@@ -438,6 +438,7 @@ priv fn persist_frigate_profile_state(
 priv fn suppress_active_frigate_incidents(
     mut rt: Runtime,
     profile_state: str,
+    allow_late_suppress: bool,
     now_ms: i64,
 ) -> bool needs { std.sys.Fs } {
     let active_incs = try { rt.store.list_new_incidents_by_source("frigate", "default")? } catch {
@@ -457,6 +458,7 @@ priv fn suppress_active_frigate_incidents(
             evidence_refs: [],
             occurred_at_ms: now_ms,
             is_test: false,
+            allow_late_suppress,
         }
         if rt.config.cluster.enabled {
             let staged: Option<(IngestOutcome, Option<triage.store.TxnPlan>, Vec<LiveEvent>)> = try {
@@ -546,7 +548,7 @@ pub fn handle_mqtt_wire_frame(
                 let sup_ok = true
                 if saved && enabled && fcfg.require_alarm_armed && rt.frigate_available != "offline" {
                     if !is_frigate_armed_fail_safe(.Some(cache), fcfg.disarmed_profiles, now_ms, fcfg.alarm_cache_max_stale_ms) {
-                        sup_ok = suppress_active_frigate_incidents(mut rt, profile_state, now_ms)
+                        sup_ok = suppress_active_frigate_incidents(mut rt, profile_state, fcfg.suppress_after_grace, now_ms)
                     }
                 }
                 let ok = saved && sup_ok
@@ -568,7 +570,7 @@ pub fn handle_mqtt_wire_frame(
                         let sup_ok = true
                         if saved && enabled && fcfg.require_alarm_armed {
                             if !is_frigate_armed_fail_safe(.Some(cache), fcfg.disarmed_profiles, now_ms, fcfg.alarm_cache_max_stale_ms) {
-                                sup_ok = suppress_active_frigate_incidents(mut rt, prof, now_ms)
+                                sup_ok = suppress_active_frigate_incidents(mut rt, prof, fcfg.suppress_after_grace, now_ms)
                             }
                         }
                         let ok = saved && sup_ok

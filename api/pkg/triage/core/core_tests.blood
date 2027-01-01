@@ -1243,3 +1243,77 @@ test "plan_false_alarm_cancels does not resend after permanent GSM DLR failure b
     assert after_transient[0].contact_id == "external-1"
     assert after_transient[0].cancel_template_id == "tpl-cancel"
 }
+
+test "apply_signal allow_late_suppress cancels New after grace as FalseAlarm without overriding Acked" {
+    let base_sig = Signal {
+        source_type: "frigate",
+        correlation_key: "frigate:perimeter",
+        kind: .Trigger,
+        severity: .Critical,
+        title: "Person detected",
+    }
+    let cfg = CorrelatorConfig {
+        correlation_window_ms: 900_000,
+        grace_window_ms: 15_000,
+        requires_ack: true,
+        auto_resolve_on_clear: false,
+    }
+    let inc = create_incident_from_signal("inc-late-sup", base_sig, 1_000, cfg, false, 1u32)
+    assert inc.grace_until_ms == .Some(16_000)
+
+    let late_sig = Signal {
+        source_type: "frigate",
+        correlation_key: "frigate:perimeter",
+        kind: .Suppress,
+        severity: .Info,
+        title: "Known person recognized (Paulina)",
+        allow_late_suppress: true,
+    }
+
+    // 1. Within grace window, allow_late_suppress still uses AutoSuppressed (no cancel_notifications).
+    let in_grace = apply_signal(inc, late_sig, 10_000)
+    assert in_grace.changed
+    assert in_grace.incident.status == .AutoSuppressed
+    assert in_grace.event_type == "auto_suppressed"
+    assert !in_grace.cancel_notifications
+
+    // 2. After grace window on New with allow_late_suppress: true -> FalseAlarm with cancel_notifications.
+    let late_new = apply_signal(inc, late_sig, 46_000)
+    assert late_new.changed
+    assert late_new.incident.status == .FalseAlarm
+    assert late_new.incident.activity_state == .Quiet
+    assert late_new.incident.closed_by == .Some("source:suppress")
+    assert late_new.incident.closed_at_ms == .Some(46_000)
+    assert late_new.event_type == "incident_false_alarm"
+    assert late_new.event_message == "Auto-cancelled after grace window: Known person recognized (Paulina)"
+    assert late_new.cancel_notifications
+
+    // 3. After grace window on New with empty title falls back to generic message.
+    let blank_title_sig = Signal {
+        title: "   ",
+        ..late_sig.clone()
+    }
+    let late_blank = apply_signal(inc, blank_title_sig, 46_000)
+    assert late_blank.incident.status == .FalseAlarm
+    assert late_blank.event_message == "Auto-cancelled after grace window"
+    assert late_blank.cancel_notifications
+
+    // 4. After grace window on New with allow_late_suppress: false -> stays New with signal_suppress_late.
+    let opt_out_sig = Signal {
+        allow_late_suppress: false,
+        ..late_sig.clone()
+    }
+    let late_disabled = apply_signal(inc, opt_out_sig, 46_000)
+    assert !late_disabled.changed
+    assert late_disabled.incident.status == .New
+    assert late_disabled.event_type == "signal_suppress_late"
+    assert !late_disabled.cancel_notifications
+
+    // 5. After grace window on Acked with allow_late_suppress: true -> NEVER overrides human ack.
+    let acked = ack_incident(inc, "owner", 20_000)?.incident
+    let late_acked = apply_signal(acked, late_sig, 46_000)
+    assert !late_acked.changed
+    assert late_acked.incident.status == .Acked
+    assert late_acked.event_type == "signal_suppress_late"
+    assert !late_acked.cancel_notifications
+}

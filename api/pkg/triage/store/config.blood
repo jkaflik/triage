@@ -5,20 +5,33 @@ namespace triage.store
 // ---------------------------------------------------------------------------
 
 pub fn Store.upsert_contact(mut store: Store, c: triage.core.Contact, now_ms: i64) needs { std.sys.Fs } fails { Error } {
-    let _ = exec_params(
-        mut store.db,
-        "INSERT OR REPLACE INTO contacts (id, name, role, phone, push_enabled, sms_enabled, is_external, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-        [
-            val_text(c.id),
-            val_text(c.name),
-            val_text(c.role),
-            val_text(c.phone),
-            val_bool(c.push_enabled),
-            val_bool(c.sms_enabled),
-            val_bool(c.is_external),
-            val_i64(now_ms),
-        ],
-    )?
+    try {
+        store.db.transaction_immediate { mut tx =>
+            let _ = tx.exec_params(
+                "INSERT OR REPLACE INTO contacts (id, name, role, phone, push_enabled, sms_enabled, is_external, owner_key, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    val_text(c.id),
+                    val_text(c.name),
+                    val_text(c.role),
+                    val_text(c.phone),
+                    val_bool(c.push_enabled),
+                    val_bool(c.sms_enabled),
+                    val_bool(c.is_external),
+                    val_text(c.owner_key),
+                    val_i64(now_ms),
+                ],
+            )?
+            let linked = c.owner_key.trim()
+            if !linked.is_empty() {
+                let _ = tx.exec_params(
+                    "DELETE FROM devices WHERE contact_id = ? AND owner_actor != ?",
+                    [val_text(c.id), val_text(linked)],
+                )?
+            }
+        }?
+    } catch {
+        e => fail Error.Db(bsqlite.error_text(e)),
+    }
 }
 
 pub fn Store.delete_contact(mut store: Store, id: str) -> bool needs { std.sys.Fs } fails { Error } {
@@ -29,7 +42,7 @@ pub fn Store.delete_contact(mut store: Store, id: str) -> bool needs { std.sys.F
 pub fn Store.list_contacts(mut store: Store) -> Vec<triage.core.Contact> needs { std.sys.Fs } fails { Error } {
     let rows = query_sql(
         mut store.db,
-        "SELECT id, name, role, phone, push_enabled, sms_enabled, is_external FROM contacts ORDER BY name ASC, id ASC",
+        "SELECT id, name, role, phone, push_enabled, sms_enabled, is_external, owner_key FROM contacts ORDER BY name ASC, id ASC",
         [],
     )?
     let out: Vec<triage.core.Contact> = []
@@ -42,6 +55,7 @@ pub fn Store.list_contacts(mut store: Store) -> Vec<triage.core.Contact> needs {
             push_enabled: col_bool(rows, i, 4u64),
             sms_enabled: col_bool(rows, i, 5u64),
             is_external: col_bool(rows, i, 6u64),
+            owner_key: col_str(rows, i, 7u64)?,
         })
     }
     out
