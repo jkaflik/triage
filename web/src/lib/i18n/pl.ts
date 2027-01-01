@@ -1391,7 +1391,7 @@ export const pl: TranslationDict = {
   "sources.requirePositionChange": "Ignoruj nieruchome widmowe detekcje",
   "sources.requirePositionChangeDesc": "Odrzucaj zdarzenia Frigate MQTT z position_changes == 0 (wykrycia, które sam Frigate odrzuca bez zapisu snapshotu i klipu).",
   "sources.suppressAfterGrace": "Automatycznie anuluj po oknie karencji",
-  "sources.suppressAfterGraceDesc": "Automatycznie zamykaj niepotwierdzone incydenty (Nowe) jako fałszywy alarm, gdy po upływie okna karencji zostanie rozpoznana znana twarz lub Frigate przejdzie w stan rozbrojenia. Zatrzymuje dalszą eskalację i wysyła powiadomienia o anulowaniu, jeśli SMS został już wysłany. Potwierdzone incydenty nie są nadpisywane.",
+  "sources.suppressAfterGraceDesc": "Automatycznie zamykaj niepotwierdzone incydenty (Nowe) jako fałszywy alarm, gdy po upływie okna karencji zostanie rozpoznana znana twarz lub Frigate przejdzie w stan rozbrojenia. Zatrzymuje dalszą eskalację i wysyła powiadomienia o anulowaniu, jeśli SMS został już wysłany i skonfigurowano szablon anulowania. Potwierdzone incydenty nie są nadpisywane.",
   "sources.alarmCacheStale": "Aktualność pamięci alarmu",
   "sources.alarmCacheStaleDesc": "Jak stary może być stan alarmu z pamięci podręcznej, zanim przestanie być ufny.",
   "sources.frigateWebhookTitle": "Webhook Frigate",

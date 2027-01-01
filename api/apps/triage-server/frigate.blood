@@ -374,10 +374,13 @@ priv fn is_known_sub_label(sub_label: str, known: Vec<str>) -> bool {
     if trimmed.is_empty() {
         return false
     }
+    if std.text.ascii_lower_str(trimmed) == "unknown" {
+        return false
+    }
     if known.contains(trimmed) {
         return true
     }
-    if known.contains("*") && std.text.ascii_lower_str(trimmed) != "unknown" {
+    if known.contains("*") {
         return true
     }
     false
@@ -466,9 +469,12 @@ pub fn normalize_frigate_event(
     // Tracked `end` events MUST always normalize to CLEAR (never SUPPRESS), even if a known person
     // sub_label or disarmed profile is present, so active multi-camera detections always terminate cleanly.
     if event.r#type != "end" {
-        // Check known-person sub_label -> emit SUPPRESS so grace window suppresses false positive
+        // Check known-person sub_label -> emit SUPPRESS so grace window suppresses false positive.
+        // When suppress_after_grace is enabled, require best_score >= min_score so low-confidence
+        // false detections carrying a sub_label cannot cancel an active incident.
         if det.sub_label is .Some(sl) {
-            if is_known_sub_label(sl, config.known_sub_labels) {
+            let score_ok = !config.suppress_after_grace || best_score >= config.min_score
+            if score_ok && is_known_sub_label(sl, config.known_sub_labels) {
                 return .Some(triage.core.Signal {
                     source_type: "frigate",
                     source_id: source_id.clone(),

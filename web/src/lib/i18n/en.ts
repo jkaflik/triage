@@ -1389,7 +1389,7 @@ export const en = {
   "sources.requirePositionChange": "Ignore stationary phantom detections",
   "sources.requirePositionChangeDesc": "Drop Frigate MQTT events with position_changes == 0 (detections Frigate itself discards without saving a snapshot or clip).",
   "sources.suppressAfterGrace": "Auto-cancel after grace window",
-  "sources.suppressAfterGraceDesc": "Automatically cancel unacknowledged (New) incidents as false alarm when a known face is recognised or Frigate disarms after the grace window expires. Stops further escalation and triggers cancellation notices if SMS was already sent. Acknowledged incidents are never overridden.",
+  "sources.suppressAfterGraceDesc": "Automatically cancel unacknowledged (New) incidents as false alarm when a known face is recognised or Frigate disarms after the grace window expires. Stops further escalation and sends cancellation notices if SMS was already sent and a cancel template is configured. Acknowledged incidents are never overridden.",
   "sources.alarmCacheStale": "Alarm cache staleness",
   "sources.alarmCacheStaleDesc": "How old a cached alarm state may be before it is not trusted.",
   "sources.frigateWebhookTitle": "Frigate webhook",

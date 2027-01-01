@@ -1317,3 +1317,83 @@ test "apply_signal allow_late_suppress cancels New after grace as FalseAlarm wit
     assert late_acked.event_type == "signal_suppress_late"
     assert !late_acked.cancel_notifications
 }
+
+test "apply_signal treats now_ms == grace_until_ms as past grace window" {
+    let base_sig = Signal {
+        source_type: "frigate",
+        correlation_key: "frigate:perimeter",
+        kind: .Trigger,
+        severity: .Critical,
+        title: "Person detected",
+    }
+    let cfg = CorrelatorConfig {
+        correlation_window_ms: 900_000,
+        grace_window_ms: 15_000,
+        requires_ack: true,
+        auto_resolve_on_clear: false,
+    }
+    let inc = create_incident_from_signal("inc-grace-eq", base_sig, 1_000, cfg, false, 1u32)
+    assert inc.grace_until_ms == .Some(16_000)
+    assert !is_grace_window_active(inc, 16_000)
+
+    let opt_out = Signal {
+        source_type: "frigate",
+        correlation_key: "frigate:perimeter",
+        kind: .Suppress,
+        severity: .Info,
+        title: "Known person recognized (Kuba)",
+        allow_late_suppress: false,
+    }
+    let eq_opt_out = apply_signal(inc, opt_out, 16_000)
+    assert !eq_opt_out.changed
+    assert eq_opt_out.incident.status == .New
+    assert eq_opt_out.event_type == "signal_suppress_late"
+    assert !eq_opt_out.cancel_notifications
+
+    let opt_in = Signal {
+        allow_late_suppress: true,
+        ..opt_out.clone()
+    }
+    let eq_opt_in = apply_signal(inc, opt_in, 16_000)
+    assert eq_opt_in.changed
+    assert eq_opt_in.incident.status == .FalseAlarm
+    assert eq_opt_in.event_type == "incident_false_alarm"
+    assert eq_opt_in.cancel_notifications
+}
+
+test "should_correlate allows opted-in late suppress on New past correlation window only" {
+    let base_sig = Signal {
+        source_type: "frigate",
+        correlation_key: "frigate:perimeter",
+        kind: .Trigger,
+        severity: .Critical,
+        title: "Person detected",
+    }
+    let cfg = CorrelatorConfig {
+        correlation_window_ms: 900_000,
+        grace_window_ms: 15_000,
+        requires_ack: true,
+        auto_resolve_on_clear: false,
+    }
+    let inc = create_incident_from_signal("inc-corr-late", base_sig, 1_000, cfg, false, 1u32)
+    let twenty_min_later = 1_000 + 1_200_000
+
+    let late_opt_in = Signal {
+        source_type: "frigate",
+        correlation_key: "frigate:perimeter",
+        kind: .Suppress,
+        severity: .Info,
+        title: "Frigate disarmed",
+        allow_late_suppress: true,
+    }
+    assert should_correlate(inc, late_opt_in, twenty_min_later, cfg)
+
+    let late_opt_out = Signal {
+        allow_late_suppress: false,
+        ..late_opt_in.clone()
+    }
+    assert !should_correlate(inc, late_opt_out, twenty_min_later, cfg)
+
+    let acked = ack_incident(inc, "owner", 20_000)?.incident
+    assert !should_correlate(acked, late_opt_in, twenty_min_later, cfg)
+}

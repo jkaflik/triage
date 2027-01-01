@@ -197,6 +197,7 @@ pub fn compare_rfc3339(a: str, b: str) -> Option<i32> {
 ///
 /// `CLEAR` signals always correlate to a matching open (non-terminal) incident regardless
 /// of how long the alert was firing, so long-lived alerts can always be resolved/quieted.
+/// Opted-in late `SUPPRESS` signals also correlate to open `New` incidents past the window.
 pub fn should_correlate(existing: Incident, sig: Signal, now_ms: i64, config: CorrelatorConfig) -> bool {
     if existing.status.is_terminal() {
         return false
@@ -240,7 +241,7 @@ pub fn should_correlate(existing: Incident, sig: Signal, now_ms: i64, config: Co
             }
         }
     }
-    if sig.kind == .Clear {
+    if sig.kind == .Clear || (sig.kind == .Suppress && sig.allow_late_suppress && existing.status == .New) {
         return true
     }
     if config.correlation_window_ms <= 0 {
@@ -840,7 +841,7 @@ pub fn apply_signal(inc: Incident, sig: Signal, now_ms: i64) -> TransitionOutcom
         },
         .Suppress => {
             let in_grace = match inc.grace_until_ms {
-                .Some(until) => now_ms <= until,
+                .Some(until) => now_ms < until,
                 .None => false,
             }
             if inc.status == .New && in_grace {

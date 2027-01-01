@@ -4201,6 +4201,9 @@ test "Frigate suppress_after_grace cancels unacked incidents after grace via kno
         provide { http.Client.Stub(http.ClientStubConfig {}) } {
             rt.mqtt_connected = true
             rt.mqtt_session_id = 1u64
+            let avail_on = encode_mqtt_publish("frigate/available", std.bytes.of_str("online"), 0u8, true, .None)
+            let (ok_avail_on, _) = handle_mqtt_wire_frame(mut rt, avail_on, t0)
+            assert ok_avail_on
             let prof_armed = encode_mqtt_publish("frigate/profile/state", std.bytes.of_str("away"), 1u8, true, .Some(1u16))
             let (ok_armed, _) = handle_mqtt_wire_frame(mut rt, prof_armed, t0)
             assert ok_armed
@@ -4298,6 +4301,292 @@ test "Frigate suppress_after_grace cancels unacked incidents after grace via kno
             let evs3 = rt.store.list_incident_events(inc3.id.clone())?
             let has_fa3 = for ev in evs3 { if ev.event_type == "incident_false_alarm" { break true } } else { false }
             assert has_fa3
+        }
+    }
+}
+
+test "Frigate explicit 'unknown' in known_sub_labels never suppresses" {
+    let t0 = 1_710_140_000_000i64
+    let fcfg = FrigateAdapterConfig {
+        base_url: "http://frigate.example.local:5000",
+        go2rtc_url: "",
+        correlation_scope: "perimeter",
+        min_score: 0.75,
+        tracked_labels: ["person"],
+        required_zones: ["alert"],
+        known_sub_labels: ["unknown", "Kuba"],
+        require_alarm_armed: false,
+    }
+
+    let ev_lower = FrigateMqttEvent {
+        r#type: "update",
+        after: FrigateDetection { id: "evt-u-1", camera: "brama", label: "person", sub_label: .Some("unknown"), top_score: 0.92, entered_zones: ["alert"], has_snapshot: true },
+    }
+    let .Some(sig_lower) = normalize_frigate_event(ev_lower, fcfg, .None, "default", t0) else { assert false; return }
+    assert sig_lower.kind == .Update
+
+    let ev_upper = FrigateMqttEvent {
+        r#type: "update",
+        after: FrigateDetection { id: "evt-u-2", camera: "brama", label: "person", sub_label: .Some("Unknown"), top_score: 0.92, entered_zones: ["alert"], has_snapshot: true },
+    }
+    let .Some(sig_upper) = normalize_frigate_event(ev_upper, fcfg, .None, "default", t0 + 1_000) else { assert false; return }
+    assert sig_upper.kind == .Update
+
+    let ev_known = FrigateMqttEvent {
+        r#type: "update",
+        after: FrigateDetection { id: "evt-u-3", camera: "brama", label: "person", sub_label: .Some("Kuba"), top_score: 0.92, entered_zones: ["alert"], has_snapshot: true },
+    }
+    let .Some(sig_known) = normalize_frigate_event(ev_known, fcfg, .None, "default", t0 + 2_000) else { assert false; return }
+    assert sig_known.kind == .Suppress
+}
+
+test "Frigate suppress_after_grace requires min_score for known-face suppression" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-late-score-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+        let rt = Runtime.open(test_config(db_path))?
+        defer { Runtime.close(move rt) }
+
+        let t0: i64 = 1_767_320_000_000
+        let fcfg = FrigateAdapterConfig {
+            base_url: "http://frigate.example.local:5000",
+            go2rtc_url: "",
+            correlation_scope: "perimeter",
+            min_score: 0.8,
+            tracked_labels: ["person"],
+            required_zones: ["alert"],
+            known_sub_labels: ["Kuba"],
+            require_alarm_armed: false,
+            suppress_after_grace: true,
+        }
+        rt.store.upsert_routing_rule(triage.core.RoutingRule {
+            id: "rule-late-score",
+            name: "Frigate Score Rule",
+            priority: 5,
+            enabled: true,
+            source_type: "frigate",
+            min_severity: .Some(.High),
+            escalation_path_id: "path-none",
+            grace_window_sec: 15u64,
+            requires_ack: true,
+        }, t0)?
+
+        let ev_new = FrigateMqttEvent {
+            r#type: "new",
+            after: FrigateDetection { id: "evt-ls-sc-1", camera: "brama", label: "person", top_score: 0.91, entered_zones: ["alert"], has_snapshot: true },
+        }
+        let .Some(sig_new) = normalize_frigate_event(ev_new, fcfg, .None, "default", t0) else { assert false; return }
+        let .Created(inc) = rt.ingest_signal(sig_new, t0, false, 1u32)? else { assert false; return }
+        assert inc.status == .New
+
+        // Low-score known-face detection must NOT emit Suppress or cancel the open incident
+        let ev_low = FrigateMqttEvent {
+            r#type: "update",
+            after: FrigateDetection { id: "evt-ls-sc-2", camera: "wejscie", label: "person", sub_label: .Some("Kuba"), top_score: 0.45, entered_zones: ["alert"], has_snapshot: true },
+        }
+        assert normalize_frigate_event(ev_low, fcfg, .None, "default", t0 + 30_000) is .None
+        let .Some(inc_still) = rt.store.get_incident(inc.id.clone())? else { assert false; return }
+        assert inc_still.status == .New
+
+        // Disarm suppression remains independent of best_score
+        let disarm_cfg = FrigateAdapterConfig {
+            require_alarm_armed: true,
+            disarmed_profiles: ["disarmed"],
+            ..fcfg.clone()
+        }
+        let disarmed_cache = AlarmPanelCache { state: "disarmed", updated_at_ms: t0 + 31_000, fail_safe_armed: true }
+        let .Some(sig_dis) = normalize_frigate_event(ev_low, disarm_cfg, .Some(disarmed_cache), "default", t0 + 32_000) else { assert false; return }
+        assert sig_dis.kind == .Suppress
+        assert sig_dis.allow_late_suppress
+
+        // High-score known-face detection emits late Suppress and cancels the incident
+        let ev_high = FrigateMqttEvent {
+            r#type: "update",
+            after: FrigateDetection { id: "evt-ls-sc-3", camera: "wejscie", label: "person", sub_label: .Some("Kuba"), top_score: 0.85, entered_zones: ["alert"], has_snapshot: true },
+        }
+        let .Some(sig_high) = normalize_frigate_event(ev_high, fcfg, .None, "default", t0 + 45_000) else { assert false; return }
+        assert sig_high.kind == .Suppress
+        assert sig_high.allow_late_suppress
+        let _ = rt.ingest_signal(sig_high, t0 + 45_000, false, 1u32)?
+        let .Some(inc_after) = rt.store.get_incident(inc.id.clone())? else { assert false; return }
+        assert inc_after.status == .FalseAlarm
+        assert inc_after.closed_by == .Some("source:suppress")
+    }
+}
+
+test "Frigate MQTT late disarm cancels past 15m correlation window when online" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-late-win-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+        let rt = Runtime.open(test_config(db_path))?
+        defer { Runtime.close(move rt) }
+
+        let t0: i64 = 1_767_330_000_000
+        let fcfg = FrigateAdapterConfig {
+            base_url: "http://frigate.example.local:5000",
+            go2rtc_url: "",
+            mqtt_broker: "mqtt://mosquitto.example.local:1883",
+            mqtt_topic_prefix: "frigate",
+            correlation_scope: "perimeter",
+            min_score: 0.75,
+            tracked_labels: ["person"],
+            required_zones: ["alert"],
+            disarmed_profiles: ["disarmed"],
+            require_alarm_armed: true,
+            suppress_after_grace: true,
+            alarm_cache_max_stale_ms: 300_000,
+        }
+        rt.store.upsert_source_config(triage.store.SourceConfigRecord {
+            source_type: "frigate",
+            source_id: "default",
+            enabled: true,
+            config_json: std.json.encode(fcfg.clone()),
+            updated_at_ms: t0,
+        })?
+        rt.store.upsert_routing_rule(triage.core.RoutingRule {
+            id: "rule-late-win",
+            name: "Frigate Late Win",
+            priority: 5,
+            enabled: true,
+            source_type: "frigate",
+            min_severity: .Some(.High),
+            escalation_path_id: "path-none",
+            grace_window_sec: 15u64,
+            requires_ack: true,
+        }, t0)?
+
+        provide { http.Client.Stub(http.ClientStubConfig {}) } {
+            rt.mqtt_connected = true
+            rt.mqtt_session_id = 1u64
+            let avail_on = encode_mqtt_publish("frigate/available", std.bytes.of_str("online"), 0u8, true, .None)
+            let (ok_on, _) = handle_mqtt_wire_frame(mut rt, avail_on, t0)
+            assert ok_on
+            let prof_armed = encode_mqtt_publish("frigate/profile/state", std.bytes.of_str("away"), 1u8, true, .Some(1u16))
+            let (ok_a, _) = handle_mqtt_wire_frame(mut rt, prof_armed, t0)
+            assert ok_a
+
+            let .Some(sig_new) = normalize_frigate_event(
+                FrigateMqttEvent {
+                    r#type: "new",
+                    after: FrigateDetection { id: "evt-lw-1", camera: "brama", label: "person", top_score: 0.91, entered_zones: ["alert"], has_snapshot: true },
+                },
+                fcfg,
+                .None,
+                "default",
+                t0 + 1_000,
+            ) else { assert false; return }
+            let .Created(inc) = rt.ingest_signal(sig_new, t0 + 1_000, false, 1u32)? else { assert false; return }
+            assert rt.metrics.active_incidents.get() == 1
+
+            // 20 minutes later (> 15 min default_correlation_window_ms) -> still cancels New incident
+            let prof_disarmed = encode_mqtt_publish("frigate/profile/state", std.bytes.of_str("disarmed"), 1u8, true, .Some(2u16))
+            let (ok_dis, _) = handle_mqtt_wire_frame(mut rt, prof_disarmed, t0 + 1_201_000)
+            assert ok_dis
+            let .Some(inc_after) = rt.store.get_incident(inc.id.clone())? else { assert false; return }
+            assert inc_after.status == .FalseAlarm
+            assert inc_after.closed_by == .Some("source:suppress")
+            assert rt.metrics.active_incidents.get() == 0
+        }
+    }
+}
+
+test "Frigate MQTT defers retained disarmed late cancel until availability is online" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-late-avail-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+        let rt = Runtime.open(test_config(db_path))?
+        defer { Runtime.close(move rt) }
+
+        let t0: i64 = 1_767_340_000_000
+        let fcfg = FrigateAdapterConfig {
+            base_url: "http://frigate.example.local:5000",
+            go2rtc_url: "",
+            mqtt_broker: "mqtt://mosquitto.example.local:1883",
+            mqtt_topic_prefix: "frigate",
+            correlation_scope: "perimeter",
+            min_score: 0.75,
+            tracked_labels: ["person"],
+            required_zones: ["alert"],
+            disarmed_profiles: ["disarmed"],
+            require_alarm_armed: true,
+            suppress_after_grace: true,
+            alarm_cache_max_stale_ms: 300_000,
+        }
+        rt.store.upsert_source_config(triage.store.SourceConfigRecord {
+            source_type: "frigate",
+            source_id: "default",
+            enabled: true,
+            config_json: std.json.encode(fcfg.clone()),
+            updated_at_ms: t0,
+        })?
+        rt.store.upsert_routing_rule(triage.core.RoutingRule {
+            id: "rule-late-avail",
+            name: "Frigate Late Avail",
+            priority: 5,
+            enabled: true,
+            source_type: "frigate",
+            min_severity: .Some(.High),
+            escalation_path_id: "path-none",
+            grace_window_sec: 15u64,
+            requires_ack: true,
+        }, t0)?
+
+        let prof_disarmed = encode_mqtt_publish("frigate/profile/state", std.bytes.of_str("disarmed"), 1u8, true, .Some(1u16))
+        let avail_off = encode_mqtt_publish("frigate/available", std.bytes.of_str("offline"), 0u8, true, .None)
+        let avail_on = encode_mqtt_publish("frigate/available", std.bytes.of_str("online"), 0u8, true, .None)
+
+        provide { http.Client.Stub(http.ClientStubConfig {}) } {
+            // Case A: retained disarmed while availability is "unknown", followed by "offline" -> stays New
+            let .Some(sig1) = normalize_frigate_event(
+                FrigateMqttEvent {
+                    r#type: "new",
+                    after: FrigateDetection { id: "evt-la-1", camera: "brama", label: "person", top_score: 0.91, entered_zones: ["alert"], has_snapshot: true },
+                },
+                fcfg,
+                .None,
+                "default",
+                t0,
+            ) else { assert false; return }
+            let .Created(inc1) = rt.ingest_signal(sig1, t0, false, 1u32)? else { assert false; return }
+            assert rt.metrics.active_incidents.get() == 1
+
+            rt.mqtt_connected = true
+            rt.mqtt_session_id = 1u64
+            rt.frigate_available = "unknown"
+            rt.frigate_session_profile = .None
+
+            let (ok_d1, _) = handle_mqtt_wire_frame(mut rt, prof_disarmed, t0 + 45_000)
+            assert ok_d1
+            let .Some(inc1_mid) = rt.store.get_incident(inc1.id.clone())? else { assert false; return }
+            assert inc1_mid.status == .New
+            assert rt.metrics.active_incidents.get() == 1
+
+            let (ok_off, _) = handle_mqtt_wire_frame(mut rt, avail_off, t0 + 46_000)
+            assert ok_off
+            let .Some(inc1_off) = rt.store.get_incident(inc1.id.clone())? else { assert false; return }
+            assert inc1_off.status == .New
+            assert rt.metrics.active_incidents.get() == 1
+
+            // Case B: reconnect, retained disarmed while "unknown", followed by "online" -> cancels as FalseAlarm
+            rt.mqtt_session_id = 2u64
+            rt.frigate_available = "unknown"
+            rt.frigate_session_profile = .None
+
+            let (ok_d2, _) = handle_mqtt_wire_frame(mut rt, prof_disarmed, t0 + 50_000)
+            assert ok_d2
+            let .Some(inc1_still) = rt.store.get_incident(inc1.id.clone())? else { assert false; return }
+            assert inc1_still.status == .New
+            assert rt.metrics.active_incidents.get() == 1
+
+            let (ok_on, _) = handle_mqtt_wire_frame(mut rt, avail_on, t0 + 51_000)
+            assert ok_on
+            let .Some(inc1_final) = rt.store.get_incident(inc1.id.clone())? else { assert false; return }
+            assert inc1_final.status == .FalseAlarm
+            assert inc1_final.closed_by == .Some("source:suppress")
+            assert rt.metrics.active_incidents.get() == 0
         }
     }
 }
