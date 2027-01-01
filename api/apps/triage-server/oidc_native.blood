@@ -280,6 +280,19 @@ priv fn oidc_invalid_verify(msg: str) -> OidcVerifyResponse {
     }
 }
 
+priv fn oidc_retryable_verify(msg: str) -> OidcVerifyResponse {
+    OidcVerifyResponse {
+        valid: false,
+        subject: "",
+        actor: "",
+        email: "",
+        groups: [],
+        error: msg.clone(),
+        issued_at_ms: 0,
+        retryable: true,
+    }
+}
+
 priv fn oidc_exchange_err(status: u16, code: str, reason: str) -> (u16, str) {
     let body = std.json.encode(OidcExchangeErrorBody {
         error: code.clone(),
@@ -993,6 +1006,22 @@ pub fn verify_oidc_jwt_native(
         }
     }
 
+    let issued_at_ms: i64 = 0
+    if oidc_json_find_index(c_keys, "iat") is .Some(iat_idx) {
+        let iat_sec: f64 = if c_values[iat_idx] is .Number { value } {
+            let .Some(parsed_iat) = oidc_json_parse_number_f64(value) else {
+                return oidc_invalid_verify("invalid iat claim")
+            }
+            parsed_iat
+        } else {
+            return oidc_invalid_verify("invalid iat claim")
+        }
+        if !(iat_sec >= 0.0 && iat_sec * 1000.0 <= OIDC_MAX_INT64_F64) {
+            return oidc_invalid_verify("invalid iat claim")
+        }
+        issued_at_ms = (iat_sec * 1000.0).to_i64()
+    }
+
     let .Some(aud_idx) = oidc_json_find_index(c_keys, "aud") else {
         return oidc_invalid_verify("audience mismatch")
     }
@@ -1060,17 +1089,24 @@ pub fn verify_oidc_jwt_native(
     let (keys, from_cache) = try {
         oidc_get_keys(cfg, issuer_expected, false, now_ms)?
     } catch {
-        err => return oidc_invalid_verify("failed to load OIDC signing keys: ${err.message}"),
+        err => return oidc_retryable_verify("failed to load OIDC signing keys: ${err.message}"),
     }
     let matched = oidc_select_keys(keys.view_of(), alg, kid)
     let refreshed = false
     if matched.is_empty() && from_cache && OidcCache.try_begin_forced_refresh(issuer_expected, now_ms) {
         refreshed = true
+        let refresh_err: Option<str> = .None
         let fresh_res: Option<Vec<OidcVerificationKey>> = try {
             let (fresh_keys, _) = oidc_get_keys(cfg, issuer_expected, true, now_ms)?
             .Some(fresh_keys)
         } catch {
-            OidcFetchError { .. } => .None,
+            OidcFetchError { message } => {
+                refresh_err = .Some(message)
+                .None
+            },
+        }
+        if refresh_err is .Some(msg) {
+            return oidc_retryable_verify("failed to refresh OIDC signing keys: ${msg}")
         }
         if fresh_res is .Some(fresh_keys) {
             matched = oidc_select_keys(fresh_keys.view_of(), alg, kid)
@@ -1082,11 +1118,18 @@ pub fn verify_oidc_jwt_native(
 
     let verified = oidc_verify_any_key(matched.view_of(), alg, digest, sig_bytes.view_of())
     if !verified && !refreshed && from_cache && OidcCache.try_begin_forced_refresh(issuer_expected, now_ms) {
+        let refresh_err: Option<str> = .None
         let fresh_res: Option<Vec<OidcVerificationKey>> = try {
             let (fresh_keys, _) = oidc_get_keys(cfg, issuer_expected, true, now_ms)?
             .Some(fresh_keys)
         } catch {
-            OidcFetchError { .. } => .None,
+            OidcFetchError { message } => {
+                refresh_err = .Some(message)
+                .None
+            },
+        }
+        if refresh_err is .Some(msg) {
+            return oidc_retryable_verify("failed to refresh OIDC signing keys: ${msg}")
         }
         if fresh_res is .Some(fresh_keys) {
             let fresh_matched = oidc_select_keys(fresh_keys.view_of(), alg, kid)
@@ -1125,6 +1168,8 @@ pub fn verify_oidc_jwt_native(
         email,
         groups,
         error: "",
+        issued_at_ms,
+        retryable: false,
     }
 }
 
@@ -1300,8 +1345,8 @@ priv fn oidc_post_token_form(
     }
     let verified = verify_oidc_jwt_native(id_token_cfg, token_resp.id_token, expected_nonce, now_ms)
     if !verified.valid {
-        if verified.error.contains("failed to load OIDC signing keys") {
-            return oidc_exchange_err(502u16, "invalid_id_token", "failed to load OIDC signing keys")
+        if verified.retryable {
+            return oidc_exchange_err(503u16, "upstream_unavailable", "failed to load OIDC signing keys")
         }
         return oidc_exchange_err(401u16, "invalid_id_token", oidc_sanitize_error(verified.error, secret, OIDC_MAX_ERROR_LEN))
     }

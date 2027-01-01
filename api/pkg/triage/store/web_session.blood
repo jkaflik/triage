@@ -149,6 +149,52 @@ pub fn Store.touch_web_session(
     }
 }
 
+priv fn is_safe_session_hash_prefix(prefix: str) -> bool {
+    if prefix.is_empty() {
+        return false
+    }
+    for i in 0..prefix.len() {
+        let b = prefix.byte(i)
+        let is_digit = b >= 48u8 && b <= 57u8
+        let is_upper = b >= 65u8 && b <= 90u8
+        let is_lower = b >= 97u8 && b <= 122u8
+        let is_b64url_sym = b == 45u8 || b == 95u8
+        if !(is_digit || is_upper || is_lower || is_b64url_sym) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn Store.list_web_sessions(mut store: Store) -> Vec<WebSessionRecord> needs { std.sys.Fs } fails { Error } {
+    let rows = query_sql(
+        mut store.db,
+        "SELECT session_hash, actor, subject, email, groups_json, scopes_json, auth_method, oidc_issuer, oidc_client_id, created_at_ms, last_seen_at_ms, expires_at_ms, absolute_expires_at_ms, revoked FROM web_sessions ORDER BY created_at_ms DESC, session_hash ASC",
+        [],
+    )?
+    let out: Vec<WebSessionRecord> = []
+    for i in 0..rows.len() {
+        out.push(decode_web_session_row(rows, i)?)
+    }
+    out
+}
+
+pub fn Store.find_web_sessions_by_hash_prefix(mut store: Store, prefix: str) -> Vec<WebSessionRecord> needs { std.sys.Fs } fails { Error } {
+    if !is_safe_session_hash_prefix(prefix) {
+        return []
+    }
+    let rows = query_sql(
+        mut store.db,
+        "SELECT session_hash, actor, subject, email, groups_json, scopes_json, auth_method, oidc_issuer, oidc_client_id, created_at_ms, last_seen_at_ms, expires_at_ms, absolute_expires_at_ms, revoked FROM web_sessions WHERE substr(session_hash, 1, ?) = ? ORDER BY created_at_ms DESC, session_hash ASC",
+        [val_i64(prefix.len().to_i64()), val_text(prefix)],
+    )?
+    let out: Vec<WebSessionRecord> = []
+    for i in 0..rows.len() {
+        out.push(decode_web_session_row(rows, i)?)
+    }
+    out
+}
+
 priv fn load_web_sessions_for_snapshot(mut db: bsqlite.Database) -> Vec<WebSessionRecord> needs { std.sys.Fs } fails { Error } {
     let rows = query_sql(
         mut db,

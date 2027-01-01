@@ -21,18 +21,43 @@ public actor CredentialVault {
     }
 
     public func replace(with session: StoredSession) throws {
+        _ = try replaceReturningDisplaced(with: session)
+    }
+
+    /// Replaces the stored session and atomically returns the displaced session, if any.
+    @discardableResult
+    public func replaceReturningDisplaced(with session: StoredSession) throws -> StoredSession? {
         cancelRefresh()
+        let displaced = try? store.load()
         try store.save(session)
+        return displaced
     }
 
     public func clear() throws {
+        _ = try clearReturningDisplaced()
+    }
+
+    /// Clears the store and atomically returns the displaced session, if any.
+    @discardableResult
+    public func clearReturningDisplaced() throws -> StoredSession? {
         cancelRefresh()
+        let displaced = try? store.load()
         try store.clear()
+        return displaced
     }
 
     /// Clears the store unless another session has taken it over.
     public func clear(ifHolding identity: SessionIdentity) throws {
-        if try store.load()?.identity == identity { try clear() }
+        _ = try clearReturningDisplaced(ifHolding: identity)
+    }
+
+    /// Clears the store unless another session has taken it over, atomically returning the displaced session if cleared.
+    @discardableResult
+    public func clearReturningDisplaced(ifHolding identity: SessionIdentity) throws -> StoredSession? {
+        guard let current = try store.load(), current.identity == identity else { return nil }
+        cancelRefresh()
+        try store.clear()
+        return current
     }
 
     /// Remembers the Watchdog of a session, or forgets it. Does nothing once another session has taken over.
@@ -68,6 +93,7 @@ public actor CredentialVault {
         let session = try session(for: identity, issuer: issuer)
         switch session.credential {
         case .apiToken(let token): return token
+        case .session(let tokens): return tokens.token
         case .oidc(let tokens):
             guard let expiresAt = tokens.expiresAt, expiresAt.timeIntervalSince(now()) < 60,
                   tokens.refreshToken != nil
@@ -85,10 +111,44 @@ public actor CredentialVault {
         forRejected rejected: String, identity: SessionIdentity, issuer: String?, oidc: OIDCClient
     ) async throws -> String? {
         let session = try session(for: identity, issuer: issuer)
-        guard case .oidc(let tokens) = session.credential else { return nil }
-        // Someone else already refreshed while this request was in flight.
-        if tokens.bearerToken != rejected { return tokens.bearerToken }
-        do { return try await refresh(session, oidc: oidc) } catch TriageAPIError.unauthenticated { return nil }
+        switch session.credential {
+        case .apiToken:
+            return nil
+        case .session(let current):
+            return current.token != rejected ? current.token : nil
+        case .oidc(let tokens):
+            // Someone else already refreshed while this request was in flight.
+            if tokens.bearerToken != rejected { return tokens.bearerToken }
+            do { return try await refresh(session, oidc: oidc) } catch TriageAPIError.unauthenticated { return nil }
+        }
+    }
+
+    /// Updates the cached expiry dates when the vault still holds `identity` with a durable session credential.
+    public func updateSessionExpiry(
+        expiresAt: Date, absoluteExpiresAt: Date, ifHolding identity: SessionIdentity
+    ) async {
+        guard var session = try? store.load(),
+              session.identity == identity,
+              case .session(var tokens) = session.credential,
+              tokens.expiresAt != expiresAt || tokens.absoluteExpiresAt != absoluteExpiresAt
+        else { return }
+        tokens.expiresAt = expiresAt
+        tokens.absoluteExpiresAt = absoluteExpiresAt
+        session.credential = .session(tokens)
+        try? store.save(session)
+    }
+
+    /// Atomically upgrades an `.oidc` credential to a durable `.session` if the vault still holds `identity`.
+    public func upgradeToSession(_ sessionTokens: SessionTokens, ifHolding identity: SessionIdentity) async throws -> Bool {
+        guard var session = try store.load(),
+              session.identity == identity,
+              case .oidc(let current) = session.credential,
+              current.issuer == sessionTokens.issuer
+        else { return false }
+        cancelRefresh()
+        session.credential = .session(sessionTokens)
+        try store.save(session)
+        return true
     }
 
     /// Concurrent callers share a single refresh, because refresh tokens are often single-use.

@@ -169,6 +169,9 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
         }
         let work = Task { [session] in
             await session.reconcile(after: outcome)
+            if case .completed = outcome {
+                _ = try? await session.api?.fetchMe()
+            }
             finish()
         }
         background = application.beginBackgroundTask(withName: "triage.reconcile") {

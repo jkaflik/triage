@@ -2,7 +2,20 @@ namespace triage.server
 
 /// Browser session cookie. The value is a random token; SQLite stores only its SHA-256 digest.
 pub const WEB_SESSION_COOKIE_NAME: str = "triage_session"
+pub const AUTH_METHOD_COOKIE_SESSION: str = "oidc_session"
+pub const AUTH_METHOD_BEARER_SESSION: str = "oidc_session_bearer"
+pub const COOKIE_SESSION_PREFIX: str = "ts_"
+pub const BEARER_SESSION_PREFIX: str = "tsb_"
 priv const WEB_SESSION_TOUCH_MS: i64 = 3_600_000
+priv const BEARER_IAT_MAX_AGE_MS: i64 = 600_000
+priv const BEARER_IAT_FUTURE_SKEW_MS: i64 = 60_000
+priv const FOLLOWER_READ_AFTER_WRITE_GRACE_MS: i64 = 30_000
+
+@derive(Copy, Eq, Show)
+pub enum SessionTransport {
+    Cookie,
+    Bearer,
+}
 
 @derive(Eq, Show)
 pub enum WebSessionLookup {
@@ -18,6 +31,21 @@ pub enum WebSessionIssue {
     Issued(str),
     Forbidden,
     Failed,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct BearerSessionIssued {
+    pub session_token: str,
+    pub expires_at_ms: i64,
+    pub absolute_expires_at_ms: i64,
+}
+
+@derive(Eq, Show)
+pub enum BearerSessionIssue {
+    Issued(BearerSessionIssued),
+    Forbidden,
+    InvalidToken,
+    Unavailable,
 }
 
 @derive(Eq, Show)
@@ -38,9 +66,93 @@ pub struct WebSessionTouchReply {
 }
 
 @derive(Eq, Show, std.Json)
+pub struct WebSessionCreateRequest {
+    pub session_mode: str = "",
+}
+
+@derive(Eq, Show, std.Json)
 pub struct WebSessionCreateResponse {
     pub ok: bool = true,
     pub web_session: bool = true,
+}
+
+priv enum SessionRowRead {
+    Found(triage.store.WebSessionRecord),
+    Missing,
+    StoreError,
+}
+
+pub fn is_bearer_session_token(raw: str) -> bool {
+    raw.trim().starts_with(BEARER_SESSION_PREFIX)
+}
+
+pub fn is_cookie_session_token(raw: str) -> bool {
+    raw.trim().starts_with(COOKIE_SESSION_PREFIX)
+}
+
+pub fn parse_bearer_session_issued_ms(raw: str) -> Option<i64> {
+    let trimmed = raw.trim()
+    if !trimmed.starts_with(BEARER_SESSION_PREFIX) {
+        return .None
+    }
+    let rest = trimmed[BEARER_SESSION_PREFIX.len()..trimmed.len()]
+    let sep = rest.len()
+    for i in 0u64..rest.len() {
+        if rest.byte(i) == 95u8 {
+            sep = i
+            break
+        }
+    }
+    if sep == 0u64 || sep >= rest.len() || sep + 1u64 >= rest.len() {
+        return .None
+    }
+    let digits = rest[0u64..sep]
+    for i in 0u64..digits.len() {
+        let b = digits.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+    }
+    let parsed: u64 = try {
+        std.num.parse_u64(digits)?
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None,
+    }
+    if parsed > 9_223_372_036_854_775_807u64 {
+        return .None
+    }
+    .Some(parsed.to_i64())
+}
+
+priv fn read_web_session_row(mut rt: Runtime, session_hash: str) -> SessionRowRead needs { std.sys.Fs } {
+    try {
+        match rt.store.get_web_session(session_hash)? {
+            .Some(row) => .Found(row),
+            .None => .Missing,
+        }
+    } catch {
+        triage.store.Error.NotFound(_) => .Missing,
+        triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.Conflict(_) => .StoreError,
+    }
+}
+
+priv fn has_scope_in_list(scopes: Vec<Scope>, target: Scope) -> bool {
+    for s in scopes {
+        if s == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn token_matches_auth_method(raw_token: str, expected_auth_method: str) -> bool {
+    if expected_auth_method == AUTH_METHOD_BEARER_SESSION {
+        is_bearer_session_token(raw_token)
+    } else if expected_auth_method == AUTH_METHOD_COOKIE_SESSION {
+        is_cookie_session_token(raw_token)
+    } else {
+        false
+    }
 }
 
 priv fn normalize_oidc_issuer(raw: str) -> str {
@@ -66,9 +178,15 @@ priv fn scope_strings(scopes: Vec<Scope>) -> Vec<str> {
     out
 }
 
-priv fn session_bounds(rt: Runtime, now_ms: i64) -> (i64, i64) {
-    let ttl = if rt.config.web_session_ttl_ms > 0 { rt.config.web_session_ttl_ms } else { 2_592_000_000 }
-    let cap = if rt.config.web_session_max_ms > ttl { rt.config.web_session_max_ms } else { ttl }
+priv fn session_bounds_for(rt: Runtime, auth_method: str, now_ms: i64) -> (i64, i64) {
+    let (cfg_ttl, cfg_max, default_ttl, default_max): (i64, i64, i64, i64) = if auth_method == AUTH_METHOD_BEARER_SESSION {
+        (rt.config.mobile_session_ttl_ms, rt.config.mobile_session_max_ms, 7_776_000_000, 31_536_000_000)
+    } else {
+        (rt.config.web_session_ttl_ms, rt.config.web_session_max_ms, 2_592_000_000, 7_776_000_000)
+    }
+    let ttl = if cfg_ttl > 0 { cfg_ttl } else { default_ttl }
+    let raw_cap = if cfg_max > 0 { cfg_max } else { default_max }
+    let cap = if raw_cap > ttl { raw_cap } else { ttl }
     let absolute = now_ms + cap
     let mut_expires = now_ms + ttl
     if mut_expires > absolute {
@@ -102,7 +220,10 @@ priv fn session_is_live(rec: triage.store.WebSessionRecord, now_ms: i64) -> bool
     !rec.revoked && now_ms < rec.expires_at_ms && now_ms < rec.absolute_expires_at_ms
 }
 
-priv fn principal_from_record(rt: Runtime, rec: triage.store.WebSessionRecord) -> WebSessionLookup {
+priv fn principal_from_record(rt: Runtime, rec: triage.store.WebSessionRecord, expected_auth_method: str) -> WebSessionLookup {
+    if rec.auth_method != expected_auth_method {
+        return .Missing
+    }
     if !rt.config.auth.oidc.enabled {
         return .Missing
     }
@@ -124,8 +245,10 @@ priv fn principal_from_record(rt: Runtime, rec: triage.store.WebSessionRecord) -
         groups: rec.groups.clone(),
         scopes,
         role,
-        auth_method: "oidc_session",
+        auth_method: rec.auth_method.clone(),
         session_ref: session_public_ref(rec.session_hash),
+        session_expires_at_ms: .Some(rec.expires_at_ms),
+        session_absolute_expires_at_ms: .Some(rec.absolute_expires_at_ms),
     })
 }
 
@@ -162,7 +285,7 @@ priv fn session_read_fresh(rt: Runtime) -> bool {
 }
 
 priv fn slide_expiry(rt: Runtime, row: triage.store.WebSessionRecord, now_ms: i64) -> i64 {
-    let (ttl_expires, _) = session_bounds(rt, now_ms)
+    let (ttl_expires, _) = session_bounds_for(rt, row.auth_method.clone(), now_ms)
     let cap = row.absolute_expires_at_ms
     let mut_next = if ttl_expires < cap { ttl_expires } else { cap }
     if mut_next < row.expires_at_ms && row.expires_at_ms <= cap {
@@ -328,6 +451,114 @@ pub fn issue_web_session_from_relay(
     }
 }
 
+/// Verifies an ID token on the leader (or a standalone node) and mints a durable Bearer session (`tsb_...`).
+/// A follower forwards only the ID token and mode. Never falls back to cookies.
+pub fn issue_bearer_session_from_id_token(
+    runtime: view std.sync.Mutex<Runtime>,
+    id_token: str,
+    now_ms: i64,
+) -> BearerSessionIssue needs { http.Client, OidcCache, std.sys.Fs, std.sys.Random, std.tasks.Tasks, std.sys.Clock, RaftOutboundQueue } {
+    let token = id_token.trim()
+    if token.is_empty() {
+        return .InvalidToken
+    }
+    let (enabled, leader, can_write, ctx) = runtime.with { mut rt =>
+        (rt.config.cluster.enabled, rt.raft_is_leader(), rt.can_accept_mutations(), rt.cluster_context())
+    }
+    if enabled && !(leader && can_write) {
+        if ctx.degraded_minority || ctx.leader_id is .None || ctx.leader_url.is_empty() {
+            return .Unavailable
+        }
+        let fwd = RaftForwardRequest {
+            kind: "web_session_issue",
+            client_bearer: .Some(token),
+            payload_json: "{\"mode\":\"token\"}",
+            ..RaftForwardRequest {}
+        }
+        if send_raft_forward_with_timeout(ctx.leader_url, ctx.auth_token, ctx.node_id, fwd, 8_000u64) is .Some(resp) {
+            if resp.status == 200u16 {
+                let parsed = try { std.json.decode<BearerSessionIssued>(resp.body_json)? } catch {
+                    std.json.Bad { .. } => return .Unavailable,
+                }
+                if parsed.session_token.trim().is_empty() || !is_bearer_session_token(parsed.session_token) {
+                    return .Unavailable
+                }
+                return .Issued(parsed)
+            }
+            if resp.status == 403u16 {
+                return .Forbidden
+            }
+            if resp.status == 401u16 {
+                return .InvalidToken
+            }
+        }
+        return .Unavailable
+    }
+    let (oidc_cfg, oidc_on) = runtime.with { mut rt =>
+        (
+            rt.config.auth.oidc.to_native(),
+            rt.config.auth.oidc.enabled,
+        )
+    }
+    if !oidc_on || !oidc_cfg.can_verify() {
+        return .Unavailable
+    }
+    // OIDC Core 1.0 §3.1.3.7: ID tokens are issued for `client_id`.
+    let id_token_cfg = if !oidc_cfg.client_id.trim().is_empty() {
+        OidcNativeConfig { audience: oidc_cfg.client_id.trim(), ..oidc_cfg }
+    } else {
+        oidc_cfg
+    }
+    let vres = verify_oidc_jwt_native(id_token_cfg, token, "", now_ms)
+    if !vres.valid {
+        return if vres.retryable { .Unavailable } else { .InvalidToken }
+    }
+    // H5: Require a fresh `iat` claim when minting a long-lived Bearer session.
+    if vres.issued_at_ms <= 0
+        || now_ms - vres.issued_at_ms > BEARER_IAT_MAX_AGE_MS
+        || vres.issued_at_ms > now_ms + BEARER_IAT_FUTURE_SKEW_MS
+    {
+        return .InvalidToken
+    }
+    let actor = if !vres.actor.trim().is_empty() { vres.actor } else { vres.subject.clone() }
+    let (scopes, issuer, client_id, expires, absolute) = runtime.with { mut rt =>
+        let scopes = scopes_from_oidc_groups(rt.config.auth.oidc, vres.groups.clone())
+        let (expires, absolute) = session_bounds_for(rt, AUTH_METHOD_BEARER_SESSION, now_ms)
+        (scopes, rt.config.auth.oidc.issuer_url.clone(), rt.config.auth.oidc.client_id.clone(), expires, absolute)
+    }
+    if scopes.is_empty() || actor.trim().is_empty() {
+        return .Forbidden
+    }
+    let session_token = try { random_token_hex("${BEARER_SESSION_PREFIX}${now_ms}_", 32u64)? } catch {
+        std.os.Errno { .. } => return .Unavailable,
+    }
+    let session_hash = sha256_base64url(session_token)
+    let rec = triage.store.WebSessionRecord {
+        session_hash,
+        actor: actor.trim(),
+        subject: oidc_stable_subject(issuer, vres.subject, actor),
+        email: vres.email.trim(),
+        groups: vres.groups.clone(),
+        scopes: scope_strings(scopes),
+        auth_method: AUTH_METHOD_BEARER_SESSION,
+        oidc_issuer: issuer.trim(),
+        oidc_client_id: client_id.trim(),
+        created_at_ms: now_ms,
+        last_seen_at_ms: now_ms,
+        expires_at_ms: expires,
+        absolute_expires_at_ms: absolute,
+        revoked: false,
+    }
+    if !persist_new_session(runtime, rec, now_ms) {
+        return .Unavailable
+    }
+    .Issued(BearerSessionIssued {
+        session_token,
+        expires_at_ms: expires,
+        absolute_expires_at_ms: absolute,
+    })
+}
+
 /// Creates a durable browser session for an already-verified OIDC identity on this node.
 priv fn issue_web_session(
     runtime: view std.sync.Mutex<Runtime>,
@@ -340,13 +571,13 @@ priv fn issue_web_session(
 ) -> WebSessionIssue needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks, std.sys.Clock, RaftOutboundQueue } {
     let (scopes, issuer, client_id, expires, absolute) = runtime.with { mut rt =>
         let scopes = scopes_from_oidc_groups(rt.config.auth.oidc, groups.clone())
-        let (expires, absolute) = session_bounds(rt, now_ms)
+        let (expires, absolute) = session_bounds_for(rt, AUTH_METHOD_COOKIE_SESSION, now_ms)
         (scopes, rt.config.auth.oidc.issuer_url.clone(), rt.config.auth.oidc.client_id.clone(), expires, absolute)
     }
     if scopes.is_empty() || actor.trim().is_empty() {
         return .Forbidden
     }
-    let token = try { random_token_hex("ts_", 32u64)? } catch {
+    let token = try { random_token_hex(COOKIE_SESSION_PREFIX, 32u64)? } catch {
         std.os.Errno { .. } => return .Failed,
     }
     let session_hash = sha256_base64url(token)
@@ -357,7 +588,7 @@ priv fn issue_web_session(
         email: email.trim(),
         groups: groups.clone(),
         scopes: scope_strings(scopes),
-        auth_method: "oidc_session",
+        auth_method: AUTH_METHOD_COOKIE_SESSION,
         oidc_issuer: issuer.trim(),
         oidc_client_id: client_id.trim(),
         created_at_ms: now_ms,
@@ -381,7 +612,7 @@ pub fn lookup_web_session(
     now_ms: i64,
 ) -> WebSessionLookup needs { std.sys.Fs } {
     let token = raw_cookie.trim()
-    if token.is_empty() {
+    if token.is_empty() || !is_cookie_session_token(token) {
         return .Missing
     }
     let session_hash = sha256_base64url(token)
@@ -389,12 +620,16 @@ pub fn lookup_web_session(
         if !session_read_fresh(rt) {
             return WebSessionLookup.Unavailable
         }
-        let rec = try { rt.store.get_web_session(session_hash)? } catch {
-            triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => .None,
-        }
-        match rec {
-            .Some(row) if session_is_live(row, now_ms) => principal_from_record(rt, row),
-            _ => WebSessionLookup.Missing,
+        match read_web_session_row(mut rt, session_hash) {
+            .StoreError => WebSessionLookup.Unavailable,
+            .Missing => WebSessionLookup.Missing,
+            .Found(row) => {
+                if session_is_live(row, now_ms) {
+                    principal_from_record(rt, row, AUTH_METHOD_COOKIE_SESSION)
+                } else {
+                    WebSessionLookup.Missing
+                }
+            },
         }
     }
 }
@@ -404,28 +639,105 @@ pub fn lookup_web_session_hash(
     runtime: view std.sync.Mutex<Runtime>,
     session_hash: str,
     now_ms: i64,
+    expected_auth_method: str,
 ) -> WebSessionLookup needs { std.sys.Fs } {
     runtime.with { mut rt =>
         if !session_read_fresh(rt) {
             return WebSessionLookup.Unavailable
         }
-        let rec = try { rt.store.get_web_session(session_hash)? } catch {
-            triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => .None,
-        }
-        match rec {
-            .Some(row) if session_is_live(row, now_ms) => principal_from_record(rt, row),
-            _ => .Missing,
+        match read_web_session_row(mut rt, session_hash) {
+            .StoreError => WebSessionLookup.Unavailable,
+            .Missing => WebSessionLookup.Missing,
+            .Found(row) => {
+                if session_is_live(row, now_ms) {
+                    principal_from_record(rt, row, expected_auth_method)
+                } else {
+                    WebSessionLookup.Missing
+                }
+            },
         }
     }
 }
 
-pub fn revoke_web_session_cookie(
+/// Local-only durable Bearer session lookup (`tsb_...`). NEVER makes any network call.
+/// Returns `.Unavailable` (503) on store errors, follower read-after-write grace windows,
+/// or stale Raft state without `DEGRADED-MINORITY` read-only fallback eligibility.
+pub fn lookup_bearer_session(
     runtime: view std.sync.Mutex<Runtime>,
-    raw_cookie: str,
+    raw_bearer: str,
+    now_ms: i64,
+) -> WebSessionLookup needs { std.sys.Fs } {
+    let token = raw_bearer.trim()
+    if token.is_empty() || !is_bearer_session_token(token) {
+        return .Missing
+    }
+    let session_hash = sha256_base64url(token)
+    runtime.with { mut rt =>
+        let row_read = read_web_session_row(mut rt, session_hash)
+        if row_read is .StoreError {
+            return WebSessionLookup.Unavailable
+        }
+        if session_read_fresh(rt) {
+            return match row_read {
+                .Found(row) => {
+                    if session_is_live(row, now_ms) {
+                        principal_from_record(rt, row, AUTH_METHOD_BEARER_SESSION)
+                    } else {
+                        WebSessionLookup.Missing
+                    }
+                },
+                .Missing => {
+                    if rt.config.cluster.enabled && !rt.raft_is_leader() {
+                        if parse_bearer_session_issued_ms(token) is .Some(issued_ms) {
+                            if now_ms >= issued_ms - 5_000 && now_ms - issued_ms <= FOLLOWER_READ_AFTER_WRITE_GRACE_MS {
+                                return WebSessionLookup.Unavailable
+                            }
+                        }
+                    }
+                    WebSessionLookup.Missing
+                },
+                .StoreError => WebSessionLookup.Unavailable,
+            }
+        }
+        // H6 Option A: In DEGRADED-MINORITY, allow a locally cached live Bearer session strictly read-only (`incidents:read`).
+        if rt.raft_status() is .Some(st) && st.cluster_mode == .DegradedMinority {
+            if row_read is .Found(row) {
+                if session_is_live(row, now_ms)
+                    && row.auth_method == AUTH_METHOD_BEARER_SESSION
+                    && rt.config.auth.oidc.enabled
+                    && normalize_oidc_issuer(row.oidc_issuer) == normalize_oidc_issuer(rt.config.auth.oidc.issuer_url)
+                    && row.oidc_client_id.trim() == rt.config.auth.oidc.client_id.trim()
+                {
+                    let scopes = scopes_from_oidc_groups(rt.config.auth.oidc, row.groups)
+                    if has_scope_in_list(scopes, Scope.IncidentsRead) || has_scope_in_list(scopes, Scope.Admin) {
+                        return WebSessionLookup.Ready(Principal {
+                            actor: row.actor.clone(),
+                            subject: row.subject.clone(),
+                            email: row.email.clone(),
+                            groups: row.groups.clone(),
+                            scopes: [Scope.IncidentsRead],
+                            role: "responder",
+                            auth_method: AUTH_METHOD_BEARER_SESSION,
+                            session_ref: session_public_ref(row.session_hash),
+                            session_expires_at_ms: .Some(row.expires_at_ms),
+                            session_absolute_expires_at_ms: .Some(row.absolute_expires_at_ms),
+                        })
+                    }
+                }
+            }
+        }
+        WebSessionLookup.Unavailable
+    }
+}
+
+pub fn revoke_session_token(
+    runtime: view std.sync.Mutex<Runtime>,
+    raw_token: str,
+    expected_auth_method: str,
     now_ms: i64,
 ) -> WebSessionRevokeResult needs { std.sys.Fs, http.Client, std.tasks.Tasks, std.sys.Clock, RaftOutboundQueue } {
-    let token = raw_cookie.trim()
-    if token.is_empty() {
+    let token = raw_token.trim()
+    if token.is_empty() || !token_matches_auth_method(token, expected_auth_method) {
         return .Absent
     }
     let session_hash = sha256_base64url(token)
@@ -433,6 +745,13 @@ pub fn revoke_web_session_cookie(
         (rt.config.cluster.enabled, rt.raft_is_leader(), rt.can_accept_mutations(), rt.cluster_context())
     }
     if !enabled {
+        let precheck = runtime.with { mut rt => read_web_session_row(mut rt, session_hash.clone()) }
+        match precheck {
+            .StoreError => return .Failed,
+            .Missing => return .Absent,
+            .Found(row) if !session_is_live(row.clone(), now_ms) || row.auth_method != expected_auth_method => return .Absent,
+            .Found(_) => {},
+        }
         let ok = runtime.with { mut rt =>
             try { rt.store.revoke_web_session(session_hash.clone())?; true } catch {
                 triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => false,
@@ -440,12 +759,21 @@ pub fn revoke_web_session_cookie(
         }
         if ok { .Revoked } else { .Failed }
     } else if leader && can_write {
+        // H7: Avoid proposing Raft log entries for unknown, already-revoked, expired, or wrong-transport tokens.
+        let precheck = runtime.with { mut rt => read_web_session_row(mut rt, session_hash.clone()) }
+        match precheck {
+            .StoreError => return .Failed,
+            .Missing => return .Absent,
+            .Found(row) if !session_is_live(row.clone(), now_ms) || row.auth_method != expected_auth_method => return .Absent,
+            .Found(_) => {},
+        }
         let proposed = runtime.with { mut rt => propose_web_session_revoke(mut rt, session_hash, now_ms) }
         if commit_proposed(runtime, proposed) { .Revoked } else { .Failed }
     } else if !ctx.degraded_minority && ctx.leader_id is .Some(_) && !ctx.leader_url.is_empty() {
         let fwd = RaftForwardRequest {
             kind: "web_session_revoke",
             client_session: .Some(token),
+            payload_json: expected_auth_method.clone(),
             ..RaftForwardRequest {}
         }
         if send_raft_forward_with_timeout(ctx.leader_url, ctx.auth_token, ctx.node_id, fwd, 5_000u64) is .Some(resp) {
@@ -458,6 +786,14 @@ pub fn revoke_web_session_cookie(
     }
 }
 
+pub fn revoke_web_session_cookie(
+    runtime: view std.sync.Mutex<Runtime>,
+    raw_cookie: str,
+    now_ms: i64,
+) -> WebSessionRevokeResult needs { std.sys.Fs, http.Client, std.tasks.Tasks, std.sys.Clock, RaftOutboundQueue } {
+    revoke_session_token(runtime, raw_cookie, AUTH_METHOD_COOKIE_SESSION, now_ms)
+}
+
 /// Refreshes browser Max-Age from the expiry that is already durable. Extends it only after the slide commits.
 pub fn renewal_cookie_for_session(
     runtime: view std.sync.Mutex<Runtime>,
@@ -466,7 +802,7 @@ pub fn renewal_cookie_for_session(
     now_ms: i64,
 ) -> Option<str> needs { std.sys.Fs, http.Client, std.tasks.Tasks, std.sys.Clock, RaftOutboundQueue } {
     let token = raw_cookie.trim()
-    if token.is_empty() {
+    if token.is_empty() || !is_cookie_session_token(token) {
         return .None
     }
     let session_hash = sha256_base64url(token)
@@ -476,7 +812,7 @@ pub fn renewal_cookie_for_session(
         }
     }
     let .Some(row) = rec else { return .None }
-    if !session_is_live(row.clone(), now_ms) {
+    if !session_is_live(row.clone(), now_ms) || row.auth_method != AUTH_METHOD_COOKIE_SESSION {
         return .None
     }
     let stale = now_ms - row.last_seen_at_ms >= WEB_SESSION_TOUCH_MS
@@ -490,6 +826,36 @@ pub fn renewal_cookie_for_session(
     let confirmed = confirm_session_touch(runtime, token, session_hash, row, next_expires, now_ms)
     let expires = if confirmed { next_expires } else { row.expires_at_ms }
     build_web_session_cookie(token, cookie_max_age_sec(expires, now_ms), secure)
+}
+
+/// Slides a durable Bearer session (`tsb_...`) when stale and returns `(expires_at_ms, absolute_expires_at_ms)`.
+pub fn touch_bearer_session(
+    runtime: view std.sync.Mutex<Runtime>,
+    raw_token: str,
+    now_ms: i64,
+) -> Option<(i64, i64)> needs { std.sys.Fs, http.Client, std.tasks.Tasks, std.sys.Clock, RaftOutboundQueue } {
+    let token = raw_token.trim()
+    if token.is_empty() || !is_bearer_session_token(token) {
+        return .None
+    }
+    let session_hash = sha256_base64url(token)
+    let row_read = runtime.with { mut rt => read_web_session_row(mut rt, session_hash.clone()) }
+    let .Found(row) = row_read else {
+        return .None
+    }
+    if !session_is_live(row.clone(), now_ms) || row.auth_method != AUTH_METHOD_BEARER_SESSION {
+        return .None
+    }
+    if now_ms - row.last_seen_at_ms < WEB_SESSION_TOUCH_MS {
+        return .Some((row.expires_at_ms, row.absolute_expires_at_ms))
+    }
+    let next_expires = runtime.with { mut rt => slide_expiry(rt, row.clone(), now_ms) }
+    if next_expires == row.expires_at_ms {
+        return .Some((row.expires_at_ms, row.absolute_expires_at_ms))
+    }
+    let confirmed = confirm_session_touch(runtime, token, session_hash, row.clone(), next_expires, now_ms)
+    let expires = if confirmed { next_expires } else { row.expires_at_ms }
+    .Some((expires, row.absolute_expires_at_ms))
 }
 
 priv fn confirm_session_touch(
@@ -546,6 +912,14 @@ pub fn accept_forwarded_web_session_issue(
     payload_json: str,
     now_ms: i64,
 ) -> (u16, str) needs { http.Client, OidcCache, std.sys.Fs, std.sys.Random, std.tasks.Tasks, std.sys.Clock, RaftOutboundQueue } {
+    if payload_json.contains("\"mode\":\"token\"") {
+        return match issue_bearer_session_from_id_token(runtime, id_token, now_ms) {
+            .Issued(issued) => (200u16, std.json.encode(issued)),
+            .Forbidden => (403u16, "{\"error\":\"forbidden\",\"message\":\"Authenticated identity has no permitted Triage scopes\"}"),
+            .InvalidToken => (401u16, "{\"error\":\"unauthenticated\",\"message\":\"Invalid or stale OIDC ID token\"}"),
+            .Unavailable => (503u16, "{\"error\":\"session_unavailable\",\"message\":\"Bearer session was not issued\"}"),
+        }
+    }
     let secure = payload_json.contains("\"secure\":true")
     match issue_web_session_from_id_token(runtime, id_token, secure, now_ms) {
         .Issued(cookie) => (200u16, std.json.encode(WebSessionIssueReply { set_cookie: cookie })),
@@ -557,11 +931,19 @@ pub fn accept_forwarded_web_session_issue(
 pub fn accept_forwarded_web_session_revoke(
     runtime: view std.sync.Mutex<Runtime>,
     raw_token: str,
+    payload_json: str,
     now_ms: i64,
 ) -> (u16, str) needs { std.sys.Fs, http.Client, std.tasks.Tasks, std.sys.Clock, RaftOutboundQueue } {
-    match revoke_web_session_cookie(runtime, raw_token, now_ms) {
-        .Absent => (400u16, "{\"error\":\"invalid_request\",\"message\":\"session token is required\"}"),
-        .Revoked => (200u16, "{\"ok\":true}"),
+    let trimmed_mode = payload_json.trim()
+    let expected = if trimmed_mode.is_empty() || trimmed_mode == "{}" {
+        AUTH_METHOD_COOKIE_SESSION
+    } else if trimmed_mode == AUTH_METHOD_COOKIE_SESSION || trimmed_mode == AUTH_METHOD_BEARER_SESSION {
+        trimmed_mode
+    } else {
+        return (400u16, "{\"error\":\"invalid_request\",\"message\":\"Unsupported session auth_method\"}")
+    }
+    match revoke_session_token(runtime, raw_token, expected, now_ms) {
+        .Absent | .Revoked => (200u16, "{\"ok\":true}"),
         .Failed => (503u16, "{\"error\":\"session_revoke_failed\",\"message\":\"Web session revocation was not confirmed\"}"),
     }
 }
@@ -577,13 +959,11 @@ pub fn accept_forwarded_web_session_touch(
         return (400u16, "{\"error\":\"invalid_request\",\"message\":\"session token is required\"}")
     }
     let session_hash = sha256_base64url(token)
-    let rec = runtime.with { mut rt =>
-        try { rt.store.get_web_session(session_hash.clone())? } catch {
-            triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => .None,
-        }
-    }
-    let .Some(row) = rec else {
-        return (401u16, "{\"error\":\"unauthenticated\",\"message\":\"Unknown or expired web session\"}")
+    let row_read = runtime.with { mut rt => read_web_session_row(mut rt, session_hash.clone()) }
+    let row = match row_read {
+        .StoreError => return (503u16, "{\"error\":\"session_unavailable\",\"message\":\"Web session store is unavailable\"}"),
+        .Missing => return (401u16, "{\"error\":\"unauthenticated\",\"message\":\"Unknown or expired web session\"}"),
+        .Found(r) => r,
     }
     if !session_is_live(row.clone(), now_ms) {
         return (401u16, "{\"error\":\"unauthenticated\",\"message\":\"Unknown or expired web session\"}")

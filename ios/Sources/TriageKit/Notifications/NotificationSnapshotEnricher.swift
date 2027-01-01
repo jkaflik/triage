@@ -256,6 +256,10 @@ public struct NotificationSnapshotEnricher: Sendable {
                 return nil
             }
             return trimmed
+        case .session(let tokens):
+            let trimmed = tokens.token.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, tokens.absoluteExpiresAt > now else { return nil }
+            return trimmed
         }
     }
 

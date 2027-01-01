@@ -36,6 +36,20 @@ public struct OIDCTokens: Codable, Hashable, Sendable {
     }
 }
 
+public struct SessionTokens: Codable, Hashable, Sendable {
+    public var token: String
+    public var issuer: String
+    public var expiresAt: Date
+    public var absoluteExpiresAt: Date
+
+    public init(token: String, issuer: String, expiresAt: Date, absoluteExpiresAt: Date) {
+        self.token = token
+        self.issuer = issuer
+        self.expiresAt = expiresAt
+        self.absoluteExpiresAt = absoluteExpiresAt
+    }
+}
+
 /// Names one sign-in on one server. Credentials are only ever handed out to the identity they belong to.
 public struct SessionIdentity: Codable, Hashable, Sendable {
     public let serverURL: URL
@@ -52,6 +66,7 @@ public struct StoredSession: Codable, Hashable, Sendable {
     public enum Credential: Codable, Hashable, Sendable {
         case apiToken(String)
         case oidc(OIDCTokens)
+        case session(SessionTokens)
     }
 
     public let server: ServerConfiguration
@@ -77,7 +92,11 @@ public struct StoredSession: Codable, Hashable, Sendable {
 
     /// The verified OIDC issuer, or `nil` for an API token.
     public var issuer: String? {
-        if case .oidc(let tokens) = credential { tokens.issuer } else { nil }
+        switch credential {
+        case .oidc(let tokens): tokens.issuer
+        case .session(let tokens): tokens.issuer
+        case .apiToken: nil
+        }
     }
 }
 

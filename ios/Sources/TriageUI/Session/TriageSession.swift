@@ -44,6 +44,19 @@ public final class TriageSession {
     public private(set) var server: ServerConfiguration?
     /// The server rejected our token. Incidents stay visible while the user signs in again.
     public private(set) var needsSignIn = false
+    /// Absolute expiration date for the active durable session, when known.
+    public private(set) var sessionAbsoluteExpiresAt: Date?
+    /// Days remaining until the active durable session expires, when within 14 days.
+    public var sessionExpiryWarningDays: Int? {
+        sessionExpiryWarningDays(asOf: Date())
+    }
+    func sessionExpiryWarningDays(asOf now: Date) -> Int? {
+        guard let expiresAt = sessionAbsoluteExpiresAt else { return nil }
+        let remaining = expiresAt.timeIntervalSince(now)
+        let fourteenDays: TimeInterval = 14 * 24 * 60 * 60
+        guard remaining <= fourteenDays else { return nil }
+        return max(0, Int(remaining / (24 * 60 * 60)))
+    }
     public private(set) var isSetUp: Bool
     /// Waits for the user to choose ``confirm(_:)`` or ``cancelSwitch()``.
     public private(set) var pendingSwitch: PendingSwitch?
@@ -123,10 +136,20 @@ public final class TriageSession {
 
     /// Orders the attempts to store the Watchdog. Only the latest one says whether the stored one is current.
     @ObservationIgnored private var watchdogWrites = 0
+    /// Deduplicates delayed 401 confirmations for durable sessions.
+    @ObservationIgnored private var unauthenticatedCheck: Task<Void, Never>?
+    /// Avoids repeatedly calling `/api/auth/session` for the same `.oidc` bearer token in memory.
+    @ObservationIgnored private var lastUpgradeAttemptedToken: String?
+    /// Retry delays when verifying a newly minted `.session` via `/api/auth/me` encounters HTTP 503.
+    @ObservationIgnored var establishRetryDelays: [Duration] = [.seconds(1), .seconds(2), .seconds(2)]
+    @ObservationIgnored var establishSleep: @Sendable (Duration) async throws -> Void = {
+        try await Task.sleep(for: $0)
+    }
 
     private static let setUpKey = "triage.setup-complete"
     private static let staleWatchdogKey = "triage.stale-watchdog-session"
     private static let pagingRetryInterval: Duration = .seconds(30)
+    private static let unauthenticatedConfirmDelay: Duration = .milliseconds(1500)
 
     /// - Parameter allowInsecureLoopbackHTTP: For local development and tests. Lets servers and identity
     ///   providers on this very machine use plain HTTP. The shipped app never sets it.
@@ -290,7 +313,7 @@ public final class TriageSession {
         // This stored profile belongs to the session just connected, never to a previous one.
         storedProfile = session.profile
         if let profile = session.profile { store.upsertProfile(profile) }
-        store.onUnauthenticated = { [weak self] in self?.needsSignIn = true }
+        store.onUnauthenticated = { [weak self] in self?.markUnauthenticated() }
         let health = APIHealthMonitor(
             api: api, transport: transport, network: network, watchdog: session.watchdog,
             allowInsecureLoopbackHTTP: allowInsecureLoopbackHTTP
@@ -306,7 +329,138 @@ public final class TriageSession {
             health: health, identity: session.identity, transport: transport
         )
         principalRefresh = 0
+        cancelUnauthenticatedConfirmation()
+        lastUpgradeAttemptedToken = nil
         needsSignIn = false
+        if case .session(let tokens) = session.credential {
+            sessionAbsoluteExpiresAt = tokens.absoluteExpiresAt
+        } else {
+            sessionAbsoluteExpiresAt = nil
+        }
+    }
+
+    private func markUnauthenticated() {
+        guard let connected else { return }
+        let isDurableSession: Bool
+        if case .session = (try? credentials.load())?.credential {
+            isDurableSession = true
+        } else {
+            isDurableSession = false
+        }
+        guard isDurableSession else {
+            needsSignIn = true
+            return
+        }
+        // Durable sessions confirm a single transient 401 once after a short delay, deduplicated across callers.
+        guard unauthenticatedCheck == nil else { return }
+        let expectedPush = connected.push
+        let expectedIdentity = connected.identity
+        let api = connected.api
+        unauthenticatedCheck = Task { [weak self] in
+            defer { self?.unauthenticatedCheck = nil }
+            do {
+                try await Task.sleep(for: Self.unauthenticatedConfirmDelay)
+            } catch {
+                return
+            }
+            guard let self, self.connected?.push === expectedPush, !Task.isCancelled else { return }
+            do {
+                let me = try await api.fetchMe()
+                guard self.connected?.push === expectedPush, !Task.isCancelled else { return }
+                let shouldResume = self.needsSignIn || self.connected?.store.accessProblem == .unauthenticated
+                self.needsSignIn = false
+                self.connected?.health.recordContact()
+                if shouldResume {
+                    self.connected?.store.resumeFromUnauthenticated()
+                }
+                await self.applySessionExpiry(from: me, for: expectedIdentity)
+            } catch TriageAPIError.unauthenticated {
+                guard self.connected?.push === expectedPush, !Task.isCancelled else { return }
+                self.needsSignIn = true
+            } catch {
+                // Transient transport failure does not confirm that the session was revoked.
+            }
+        }
+    }
+
+    private func cancelUnauthenticatedConfirmation() {
+        unauthenticatedCheck?.cancel()
+        unauthenticatedCheck = nil
+    }
+
+    private func applySessionExpiry(from me: Principal, for identity: SessionIdentity) async {
+        guard connected?.identity == identity else { return }
+        if let expiresMs = me.sessionExpiresAtMs, expiresMs > 0,
+           let absoluteMs = me.sessionAbsoluteExpiresAtMs, absoluteMs > 0
+        {
+            let expiresAt = Date(timeIntervalSince1970: Double(expiresMs) / 1000)
+            let absoluteExpiresAt = Date(timeIntervalSince1970: Double(absoluteMs) / 1000)
+            await vault.updateSessionExpiry(
+                expiresAt: expiresAt, absoluteExpiresAt: absoluteExpiresAt, ifHolding: identity
+            )
+            guard connected?.identity == identity, !Task.isCancelled else { return }
+            sessionAbsoluteExpiresAt = absoluteExpiresAt
+        } else if let absoluteMs = me.sessionAbsoluteExpiresAtMs, absoluteMs > 0 {
+            sessionAbsoluteExpiresAt = Date(timeIntervalSince1970: Double(absoluteMs) / 1000)
+        }
+    }
+
+    /// Best-effort revocation using the base transport so invalidated session transports cannot drop it.
+    private func revokeSession(of session: StoredSession) {
+        guard case .session(let tokens) = session.credential else { return }
+        let client = OIDCClient(
+            identity: session.identity, transport: transport, allowInsecureLoopbackHTTP: allowInsecureLoopbackHTTP
+        )
+        Task { await client.revokeSession(token: tokens.token) }
+    }
+
+    private static func sharesSessionToken(_ lhs: StoredSession, _ rhs: StoredSession) -> Bool {
+        if case .session(let left) = lhs.credential,
+           case .session(let right) = rhs.credential
+        {
+            return left.token == right.token
+        }
+        return false
+    }
+
+    /// Upgrades an existing `.oidc` credential to a durable `.session` at most once per bearer token in memory.
+    public func maybeUpgradeOIDCSession() async {
+        guard let connected,
+              let stored = try? credentials.load(),
+              stored.identity == connected.identity,
+              case .oidc(let tokens) = stored.credential,
+              !tokens.bearerToken.isEmpty,
+              tokens.bearerToken != lastUpgradeAttemptedToken
+        else { return }
+        if let expiresAt = tokens.expiresAt, expiresAt.timeIntervalSinceNow <= 30 {
+            return
+        }
+        let attemptedToken = tokens.bearerToken
+        lastUpgradeAttemptedToken = attemptedToken
+        let expectedIdentity = connected.identity
+        // Use the base transport so invalidating connected.transport during sign-out cannot drop a minted token before cleanup.
+        let client = OIDCClient(
+            identity: expectedIdentity, transport: transport,
+            allowInsecureLoopbackHTTP: allowInsecureLoopbackHTTP
+        )
+        do {
+            guard let sessionTokens = try await client.createSession(
+                idToken: attemptedToken, issuer: tokens.issuer
+            ) else { return }
+            guard self.connected?.identity == expectedIdentity, !Task.isCancelled else {
+                await client.revokeSession(token: sessionTokens.token)
+                return
+            }
+            if (try? await vault.upgradeToSession(sessionTokens, ifHolding: expectedIdentity)) == true {
+                if self.connected?.identity == expectedIdentity {
+                    sessionAbsoluteExpiresAt = sessionTokens.absoluteExpiresAt
+                }
+            } else {
+                await client.revokeSession(token: sessionTokens.token)
+            }
+        } catch {
+            // Non-fatal: keep using the existing OIDC session until a later token rotation.
+        }
     }
 
     // MARK: Paging
@@ -319,10 +473,19 @@ public final class TriageSession {
         async let listedProfiles: Void = connected.store.loadProfiles()
         let me = try? await connected.api.fetchMe()
         guard connected.push === self.connected?.push, !Task.isCancelled else { return }
-        if me != nil { connected.health.recordContact() }
+        if me != nil {
+            cancelUnauthenticatedConfirmation()
+            let shouldResume = needsSignIn || connected.store.accessProblem == .unauthenticated
+            needsSignIn = false
+            connected.health.recordContact()
+            if shouldResume {
+                connected.store.resumeFromUnauthenticated()
+            }
+        }
         if let me, number > principalRefresh {
             principalRefresh = number
             principal = me
+            await applySessionExpiry(from: me, for: connected.identity)
             // Normally known since sign-in. Without it a registration left behind could not be told apart, so
             // it must be there before a contact is chosen.
             if device.owner == nil, let server { device.owner = DeviceOwner(server: server, account: me.actor) }
@@ -338,6 +501,9 @@ public final class TriageSession {
             await storeWatchdog(of: connected)
         }
         await connected.push.refresh(principal: me, number: number)
+        if me != nil, connected.push === self.connected?.push, !Task.isCancelled {
+            await maybeUpgradeOIDCSession()
+        }
         await listedProfiles
         // A refresh may have brought a newer own profile through the list after the answer above.
         if let profile = principal?.profile, connected.push === self.connected?.push {
@@ -474,24 +640,62 @@ public final class TriageSession {
         )
         let callback = try await authenticate(request.url, OIDCPKCEHelper.callbackScheme)
         let code = try OIDCPKCEHelper.code(from: callback, for: request)
-        let tokens = try await client.exchange(
+        let outcome = try await client.exchangeForSession(
             code: code, request: request, metadata: metadata, clientID: config.clientID, mode: config.tokenExchangeMode
         )
+        let credential: StoredSession.Credential
+        let bearerToken: String
+        switch outcome {
+        case .session(let sessionTokens):
+            credential = .session(sessionTokens)
+            bearerToken = sessionTokens.token
+        case .oidc(let tokens):
+            credential = .oidc(tokens)
+            bearerToken = tokens.bearerToken
+        }
         try await establish(
-            StoredSession(server: server, sessionID: identity.sessionID, credential: .oidc(tokens)),
-            bearerToken: tokens.bearerToken, attempt: attempt
+            StoredSession(server: server, sessionID: identity.sessionID, credential: credential),
+            bearerToken: bearerToken, attempt: attempt
         )
     }
 
-    private func beginSignIn() async -> Int {
+    private func beginSignIn(preserving pendingID: UUID? = nil) async -> Int {
         // A sign-out still under way would take the new session down with it.
         _ = try? await signingOut?.value
         signInAttempt += 1
+        if let discarded = pendingSwitch, discarded.id != pendingID {
+            revokeSession(of: discarded.session)
+        }
         pendingSwitch = nil
         return signInAttempt
     }
 
     private func checkCurrent(_ attempt: Int) throws { if attempt != signInAttempt { throw CancellationError() } }
+
+    /// Verifies a newly minted credential via `/api/auth/me`. Durable sessions retry bounded HTTP 503 responses
+    /// to tolerate brief follower replication lag before abandoning and revoking the session.
+    private func fetchMeForEstablish(
+        using candidate: TriageAPIClient, session: StoredSession, attempt: Int
+    ) async throws -> Principal {
+        guard case .session = session.credential else {
+            return try await candidate.fetchMe()
+        }
+        let noRetryClient = candidate.with(retry: .none, timeout: 8)
+        var retryIndex = 0
+        while true {
+            try checkCurrent(attempt)
+            do {
+                return try await noRetryClient.fetchMe()
+            } catch let error as TriageAPIError {
+                guard case .server(status: 503, _, _) = error,
+                      retryIndex < establishRetryDelays.count
+                else { throw error }
+                let delay = establishRetryDelays[retryIndex]
+                retryIndex += 1
+                try await establishSleep(delay)
+            }
+        }
+    }
 
     /// Takes the session on only after the server has accepted it, and once this phone no longer rings for
     /// anyone else.
@@ -499,8 +703,14 @@ public final class TriageSession {
         let candidate = TriageAPIClient(
             server: session.server, tokens: StaticTokenProvider(bearerToken), transport: transport
         )
-        let me = try await candidate.fetchMe()
-        try checkCurrent(attempt)
+        let me: Principal
+        do {
+            me = try await fetchMeForEstablish(using: candidate, session: session, attempt: attempt)
+            try checkCurrent(attempt)
+        } catch {
+            revokeSession(of: session)
+            throw error
+        }
 
         // Signing in again keeps the paging setup. Anyone else, or another server, starts from scratch.
         let next = DeviceOwner(server: session.server, account: me.actor)
@@ -509,7 +719,12 @@ public final class TriageSession {
             do {
                 try await leavePreviousAccount(force: false, successor: previous.server == next.server ? candidate : nil)
             } catch {
-                try checkCurrent(attempt)
+                do {
+                    try checkCurrent(attempt)
+                } catch {
+                    revokeSession(of: session)
+                    throw error
+                }
                 pendingSwitch = PendingSwitch(previous: previous, next: next, session: session, principal: me)
                 throw AccountSwitchError.needsConfirmation
             }
@@ -525,14 +740,24 @@ public final class TriageSession {
     @discardableResult
     public func confirm(_ pending: PendingSwitch) async throws -> Bool {
         guard pendingSwitch?.id == pending.id else { return false }
-        let attempt = await beginSignIn()
-        try await leavePreviousAccount(force: true, successor: nil)
+        let attempt = await beginSignIn(preserving: pending.id)
+        do {
+            try await leavePreviousAccount(force: true, successor: nil)
+        } catch {
+            revokeSession(of: pending.session)
+            throw error
+        }
         try await adopt(pending.session, principal: pending.principal, owner: pending.next, startsOver: true, attempt: attempt)
         return true
     }
 
     /// Stays with the previous account.
-    public func cancelSwitch() { pendingSwitch = nil }
+    public func cancelSwitch() {
+        if let discarded = pendingSwitch {
+            revokeSession(of: discarded.session)
+        }
+        pendingSwitch = nil
+    }
 
     /// Takes this phone off the server it is registered with. Throws if that is impossible, unless `force` is
     /// set; then the registration is remembered instead.
@@ -553,6 +778,7 @@ public final class TriageSession {
         var session = session
         session.watchdog = me.watchdog // from the new account's own reply, never what the last one left
         session.profile = me.profile
+        let previousSession: StoredSession?
         do {
             try checkCurrent(attempt)
             if startsOver {
@@ -560,16 +786,25 @@ public final class TriageSession {
                 await activitySink?.endAll(except: [])
                 try checkCurrent(attempt)
             }
-            try await vault.replace(with: session)
+            previousSession = try await vault.replaceReturningDisplaced(with: session)
         } catch {
+            revokeSession(of: session)
             // The previous session can no longer register this phone, so start over with whatever is stored.
             connected?.invalidate()
             connected = nil
             restore()
             throw error
         }
+        if let previousSession, !Self.sharesSessionToken(previousSession, session) {
+            revokeSession(of: previousSession)
+        }
         guard attempt == signInAttempt else {
-            try await vault.clear(ifHolding: session.identity)
+            if let displaced = try await vault.clearReturningDisplaced(ifHolding: session.identity),
+               !Self.sharesSessionToken(displaced, session)
+            {
+                revokeSession(of: displaced)
+            }
+            revokeSession(of: session)
             throw CancellationError()
         }
         device.owner = owner
@@ -603,6 +838,9 @@ public final class TriageSession {
             return try await signOut(force: force)
         }
         signInAttempt += 1
+        if let discarded = pendingSwitch {
+            revokeSession(of: discarded.session)
+        }
         pendingSwitch = nil
         let task = Task {
             defer { signingOut = nil }
@@ -614,13 +852,16 @@ public final class TriageSession {
 
     private func leave(force: Bool) async throws {
         try await leavePreviousAccount(force: force, successor: nil)
-        try await vault.clear()
+        let previousSession = try await vault.clearReturningDisplaced()
         connected?.invalidate()
         connected = nil
         principal = nil
         storedProfile = nil
         server = nil
         needsSignIn = false
+        sessionAbsoluteExpiresAt = nil
+        lastUpgradeAttemptedToken = nil
+        cancelUnauthenticatedConfirmation()
         isSetUp = false
         defaults.removeObject(forKey: Self.setUpKey)
         defaults.removeObject(forKey: Self.staleWatchdogKey)
@@ -628,6 +869,9 @@ public final class TriageSession {
         backgroundHealth.recovered()
         forgetDevice()
         await activitySink?.endAll(except: [])
+        if let previousSession {
+            revokeSession(of: previousSession)
+        }
     }
 
     // MARK: Lifecycle

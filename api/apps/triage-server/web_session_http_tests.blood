@@ -190,3 +190,540 @@ test "POST /api/auth/session verifies an ID token natively and sets a durable co
         }
     }
 }
+
+test "bearer sessions authenticate, slide expiry, isolate transports, validate session_mode and iat, logout, and support admin list/revoke" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-bearer-session-http-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let cfg = test_config(dir.join("triage.db")?)
+        let issuer = "https://idp.example.com"
+        cfg.auth.oidc.enabled = true
+        cfg.auth.oidc.issuer_url = issuer.clone()
+        cfg.auth.oidc.client_id = "triage-ios"
+        cfg.auth.oidc.audience = "https://api.example.com"
+        let rt = Runtime.open(cfg)?
+        let now_ms = current_wall_ms()
+        let cookie_tok = "ts_cookietokenvalue"
+        let bearer_tok = "tsb_${now_ms}_deadbeefcafebabe"
+        let viewer_tok = "tsb_${now_ms}_0102030405060708"
+        let cookie_hash = sha256_base64url(cookie_tok)
+        let bearer_hash = sha256_base64url(bearer_tok)
+        let viewer_hash = sha256_base64url(viewer_tok)
+        let old_exp = now_ms + 86_400_000
+        let abs_exp = now_ms + 30_000_000_000
+        let seeded = try {
+            rt.store.upsert_web_session(triage.store.WebSessionRecord {
+                session_hash: cookie_hash.clone(),
+                actor: "ada-cookie",
+                subject: "${issuer}|user-cookie",
+                email: "ada@example.com",
+                groups: ["triage-admins"],
+                scopes: ["admin"],
+                auth_method: AUTH_METHOD_COOKIE_SESSION,
+                oidc_issuer: issuer.clone(),
+                oidc_client_id: "triage-ios",
+                created_at_ms: now_ms,
+                last_seen_at_ms: now_ms,
+                expires_at_ms: old_exp,
+                absolute_expires_at_ms: abs_exp,
+                revoked: false,
+            })?
+            rt.store.upsert_web_session(triage.store.WebSessionRecord {
+                session_hash: bearer_hash.clone(),
+                actor: "ada-bearer",
+                subject: "${issuer}|user-bearer",
+                email: "ada@example.com",
+                groups: ["triage-admins"],
+                scopes: ["admin"],
+                auth_method: AUTH_METHOD_BEARER_SESSION,
+                oidc_issuer: issuer.clone(),
+                oidc_client_id: "triage-ios",
+                created_at_ms: now_ms - 7_200_000,
+                last_seen_at_ms: now_ms - 7_200_000,
+                expires_at_ms: old_exp,
+                absolute_expires_at_ms: abs_exp,
+                revoked: false,
+            })?
+            rt.store.upsert_web_session(triage.store.WebSessionRecord {
+                session_hash: viewer_hash.clone(),
+                actor: "bea-viewer",
+                subject: "${issuer}|user-viewer",
+                email: "bea@example.com",
+                groups: ["triage-viewers"],
+                scopes: ["incidents:read"],
+                auth_method: AUTH_METHOD_BEARER_SESSION,
+                oidc_issuer: issuer.clone(),
+                oidc_client_id: "triage-ios",
+                created_at_ms: now_ms,
+                last_seen_at_ms: now_ms,
+                expires_at_ms: old_exp,
+                absolute_expires_at_ms: abs_exp,
+                revoked: false,
+            })?
+            true
+        } catch {
+            triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => false,
+        }
+        assert seeded
+        let shared = std.sync.Mutex.new(move rt)
+        defer {
+            let inner = std.sync.Mutex.into_inner(move shared)
+            Runtime.close(move inner)
+        }
+
+        let key_d = oidc_test_p256_scalar(0x6bu8)
+        let jwks_json = "{\"keys\":[${oidc_test_p256_jwk_json(key_d, "bs-k1")}]}"
+        let discovery_json = "{\"issuer\":\"${issuer}\",\"jwks_uri\":\"${issuer}/jwks.json\",\"token_endpoint\":\"${issuer}/oauth/token\"}"
+        let now_sec = now_ms / 1_000
+        let fresh_id_tok = oidc_test_sign_es256(
+            key_d,
+            "{\"alg\":\"ES256\",\"kid\":\"bs-k1\"}",
+            "{\"iss\":\"${issuer}\",\"sub\":\"user-ios\",\"preferred_username\":\"clara\",\"email\":\"clara@example.com\",\"groups\":[\"triage-admins\"],\"aud\":\"triage-ios\",\"iat\":${now_sec},\"exp\":${now_sec + 3_600}}",
+        )
+        let stale_id_tok = oidc_test_sign_es256(
+            key_d,
+            "{\"alg\":\"ES256\",\"kid\":\"bs-k1\"}",
+            "{\"iss\":\"${issuer}\",\"sub\":\"user-ios\",\"preferred_username\":\"clara\",\"email\":\"clara@example.com\",\"groups\":[\"triage-admins\"],\"aud\":\"triage-ios\",\"iat\":${now_sec - 900},\"exp\":${now_sec + 3_600}}",
+        )
+        let stub = http.ClientStubConfig {
+            routes: [
+                http.StubRoute {
+                    method: .Some(.Get),
+                    matcher: .Exact { path: "/.well-known/openid-configuration" },
+                    reply: .Ok {
+                        status: 200u16,
+                        headers: http.ClientHeaders.new(),
+                        body: std.bytes.of_str(discovery_json),
+                    },
+                },
+                http.StubRoute {
+                    method: .Some(.Get),
+                    matcher: .Exact { path: "/jwks.json" },
+                    reply: .Ok {
+                        status: 200u16,
+                        headers: http.ClientHeaders.new(),
+                        body: std.bytes.of_str(jwks_json),
+                    },
+                },
+            ],
+            chunk_size: 0u64,
+            default_reply: .None,
+        }
+        provide {
+            http.Client.Stub(move stub),
+            http.SseHub.None,
+            std.tasks.PoolTasks,
+            PrometheusQueryState.Empty,
+            ApnsDirectTransport.Disabled,
+            OidcCache.Memory,
+            TriageExchange(shared),
+        } {
+            let srv = http.TestServer.new()?
+
+            // Bearer session authenticates /api/auth/me with oidc_session_bearer and slides expiry
+            let r_me = srv.call(
+                http.TestReq.get("/api/auth/me")
+                    .header("Authorization", "Bearer ${bearer_tok}")
+            )
+            assert r_me.status == 200u16
+            let me_body = body_str(r_me)
+            assert me_body.contains("\"auth_method\":\"oidc_session_bearer\"")
+            assert me_body.contains("\"session_expires_at_ms\":")
+            assert me_body.contains("\"session_absolute_expires_at_ms\":")
+            let me_parsed = std.json.decode<Principal>(me_body)?
+            let slid_exp = me_parsed.session_expires_at_ms ?? 0
+            assert slid_exp > old_exp
+            assert (me_parsed.session_absolute_expires_at_ms ?? 0) == abs_exp
+
+            // Transport isolation: Bearer ts_ rejected, Cookie tsb_ rejected, Bearer tsb_ needs no Origin on POST
+            let r_ts_bearer = srv.call(
+                http.TestReq.get("/api/auth/me")
+                    .header("Authorization", "Bearer ${cookie_tok}")
+            )
+            assert r_ts_bearer.status == 401u16
+
+            let r_tsb_cookie = srv.call(
+                http.TestReq.get("/api/auth/me")
+                    .header("Cookie", "triage_session=${bearer_tok}")
+            )
+            assert r_tsb_cookie.status == 401u16
+
+            let r_no_origin_mut = srv.call(
+                http.TestReq.post("/api/incidents/missing/ack")
+                    .header("Authorization", "Bearer ${bearer_tok}")
+                    .header("Content-Type", "application/json")
+                    .header("Idempotency-Key", "bearer-no-origin-1")
+                    .body_json("{}")
+            )
+            assert r_no_origin_mut.status != 403u16
+            assert r_no_origin_mut.status != 401u16
+
+            // POST /api/auth/session validation for token mode
+            let r_bad_mode = srv.call(
+                http.TestReq.post("/api/auth/session")
+                    .header("Authorization", "Bearer ${fresh_id_tok}")
+                    .header("Content-Type", "application/json")
+                    .body_json("{\"session_mode\":\"unknown\"}")
+            )
+            assert r_bad_mode.status == 400u16
+
+            let r_origin = srv.call(
+                http.TestReq.post("/api/auth/session")
+                    .header("Authorization", "Bearer ${fresh_id_tok}")
+                    .header("Origin", "https://triage.example.com")
+                    .header("Content-Type", "application/json")
+                    .body_json("{\"session_mode\":\"token\"}")
+            )
+            assert r_origin.status == 403u16
+            assert body_str(r_origin).contains("forbidden_origin")
+
+            let r_sfs = srv.call(
+                http.TestReq.post("/api/auth/session")
+                    .header("Authorization", "Bearer ${fresh_id_tok}")
+                    .header("Sec-Fetch-Site", "same-origin")
+                    .header("Content-Type", "application/json")
+                    .body_json("{\"session_mode\":\"token\"}")
+            )
+            assert r_sfs.status == 403u16
+            assert body_str(r_sfs).contains("forbidden_origin")
+
+            let r_cookie_hdr = srv.call(
+                http.TestReq.post("/api/auth/session")
+                    .header("Authorization", "Bearer ${fresh_id_tok}")
+                    .header("Cookie", "other=1")
+                    .header("Content-Type", "application/json")
+                    .body_json("{\"session_mode\":\"token\"}")
+            )
+            assert r_cookie_hdr.status == 403u16
+            assert body_str(r_cookie_hdr).contains("forbidden_origin")
+
+            let r_stale_iat = srv.call(
+                http.TestReq.post("/api/auth/session")
+                    .header("Authorization", "Bearer ${stale_id_tok}")
+                    .header("Content-Type", "application/json")
+                    .body_json("{\"session_mode\":\"token\"}")
+            )
+            assert r_stale_iat.status == 401u16
+
+            let r_issued = srv.call(
+                http.TestReq.post("/api/auth/session")
+                    .header("Authorization", "Bearer ${fresh_id_tok}")
+                    .header("Content-Type", "application/json")
+                    .body_json("{\"session_mode\":\"token\"}")
+            )
+            assert r_issued.status == 200u16
+            let issued_body = std.json.decode<BearerSessionCreateResponse>(body_str(r_issued))?
+            assert issued_body.ok
+            assert is_bearer_session_token(issued_body.session_token)
+            assert issued_body.expires_at_ms > now_ms
+            assert issued_body.absolute_expires_at_ms >= issued_body.expires_at_ms
+
+            let r_issued_me = srv.call(
+                http.TestReq.get("/api/auth/me")
+                    .header("Authorization", "Bearer ${issued_body.session_token}")
+            )
+            assert r_issued_me.status == 200u16
+            assert body_str(r_issued_me).contains("\"actor\":\"clara\"")
+            assert body_str(r_issued_me).contains("\"auth_method\":\"oidc_session_bearer\"")
+
+            // Bearer logout revokes issued token; unknown token returns 200
+            let r_logout = srv.call(
+                http.TestReq.post("/api/auth/session/logout")
+                    .header("Authorization", "Bearer ${issued_body.session_token}")
+                    .header("Content-Type", "application/json")
+                    .body_json("{}")
+            )
+            assert r_logout.status == 200u16
+            let r_after_logout = srv.call(
+                http.TestReq.get("/api/auth/me")
+                    .header("Authorization", "Bearer ${issued_body.session_token}")
+            )
+            assert r_after_logout.status == 401u16
+
+            let r_logout_unknown = srv.call(
+                http.TestReq.post("/api/auth/session/logout")
+                    .header("Authorization", "Bearer tsb_${now_ms}_ffffffffffffffff")
+                    .header("Content-Type", "application/json")
+                    .body_json("{}")
+            )
+            assert r_logout_unknown.status == 200u16
+
+            // Admin sessions_list & sessions_revoke; non-admin rejected (403)
+            let r_viewer_list = srv.call(
+                http.TestReq.get("/api/sessions")
+                    .header("Authorization", "Bearer ${viewer_tok}")
+            )
+            assert r_viewer_list.status == 403u16
+
+            let viewer_ref = session_public_ref(viewer_hash.clone())
+            let r_viewer_revoke = srv.call(
+                http.TestReq.post("/api/sessions/${viewer_ref}/revoke")
+                    .header("Authorization", "Bearer ${viewer_tok}")
+                    .header("Content-Type", "application/json")
+                    .header("Idempotency-Key", "sess-rev-denied")
+                    .body_json("{}")
+            )
+            assert r_viewer_revoke.status == 403u16
+
+            let r_list = srv.call(
+                http.TestReq.get("/api/sessions")
+                    .header("Authorization", "Bearer ${bearer_tok}")
+            )
+            assert r_list.status == 200u16
+            assert (header_val(r_list, "Cache-Control") ?? "") == "no-store"
+            let list_body = body_str(r_list)
+            assert list_body.contains(viewer_ref)
+            assert !list_body.contains(viewer_tok)
+            assert !list_body.contains(viewer_hash)
+
+            // Reject empty browser-session header presence on session_mode: "token"
+            let r_empty_origin = srv.call(
+                http.TestReq.post("/api/auth/session")
+                    .header("Authorization", "Bearer ${fresh_id_tok}")
+                    .header("Origin", "")
+                    .header("Content-Type", "application/json")
+                    .body_json("{\"session_mode\":\"token\"}")
+            )
+            assert r_empty_origin.status == 403u16
+
+            // M3: reject oversized session_ref (>12 chars) and avoid logging raw input or missing ref
+            let raw_oversized = "tsb_${now_ms}_0102030405060708"
+            let r_revoke_long = srv.call(
+                http.TestReq.post("/api/sessions/${raw_oversized}/revoke")
+                    .header("Authorization", "Bearer ${bearer_tok}")
+                    .header("Content-Type", "application/json")
+                    .header("Idempotency-Key", "sess-rev-too-long")
+                    .body_json("{}")
+            )
+            assert r_revoke_long.status == 400u16
+            assert (header_val(r_revoke_long, "Cache-Control") ?? "") == "no-store"
+
+            let r_revoke_missing = srv.call(
+                http.TestReq.post("/api/sessions/deadbeef00/revoke")
+                    .header("Authorization", "Bearer ${bearer_tok}")
+                    .header("Content-Type", "application/json")
+                    .header("Idempotency-Key", "sess-rev-missing")
+                    .body_json("{}")
+            )
+            assert r_revoke_missing.status == 404u16
+            assert (header_val(r_revoke_missing, "Cache-Control") ?? "") == "no-store"
+
+            let audit_bad = shared.with { mut rt =>
+                try { rt.store.list_audit(20u64)? } catch {
+                    triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => [],
+                }
+            }
+            for entry in audit_bad {
+                if entry.operation_id == "sessions_revoke" {
+                    assert entry.target_id != raw_oversized
+                    assert entry.target_id != "deadbeef00"
+                }
+            }
+
+            let r_revoke = srv.call(
+                http.TestReq.post("/api/sessions/${viewer_ref}/revoke")
+                    .header("Authorization", "Bearer ${bearer_tok}")
+                    .header("Content-Type", "application/json")
+                    .header("Idempotency-Key", "sess-rev-admin-1")
+                    .body_json("{}")
+            )
+            assert r_revoke.status == 200u16
+            assert (header_val(r_revoke, "Cache-Control") ?? "") == "no-store"
+            assert body_str(r_revoke).contains(viewer_ref)
+
+            let r_viewer_after = srv.call(
+                http.TestReq.get("/api/auth/me")
+                    .header("Authorization", "Bearer ${viewer_tok}")
+            )
+            assert r_viewer_after.status == 401u16
+        }
+    }
+}
+
+test "DEGRADED-MINORITY bearer lookup grants read-only access to admin and responder groups only" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}), ApnsDirectTransport.Disabled, OidcCache.Empty } {
+        let dir = std.r#test.TempDir.with_prefix("triage-bearer-minority-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let peers = raft_test_peers()
+        let base_cfg = raft_test_config(dir.join("triage.db")?, 1u64, peers, "cluster-secret", 500u64)
+        let issuer = "https://idp.example.com"
+        base_cfg.auth.oidc.enabled = true
+        base_cfg.auth.oidc.issuer_url = issuer.clone()
+        base_cfg.auth.oidc.client_id = "triage-ios"
+        base_cfg.auth.oidc.audience = "https://api.example.com"
+        base_cfg.auth.oidc.admin_groups = ["triage-admins"]
+        base_cfg.auth.oidc.responder_groups = ["triage-responders"]
+        base_cfg.auth.oidc.viewer_groups = ["triage-viewers"]
+        let rt = Runtime.open(base_cfg)?
+        let now_ms = current_wall_ms() + 3_000
+        let admin_tok = "tsb_${now_ms}_aaaa1111bbbb2222"
+        let resp_tok = "tsb_${now_ms}_cccc3333dddd4444"
+        let unmapped_tok = "tsb_${now_ms}_eeee5555ffff6666"
+        let exp = now_ms + 86_400_000
+        let abs_exp = now_ms + 172_800_000
+        let seeded = try {
+            rt.store.upsert_web_session(triage.store.WebSessionRecord {
+                session_hash: sha256_base64url(admin_tok),
+                actor: "admin-only",
+                subject: "${issuer}|admin-only",
+                email: "admin@example.com",
+                groups: ["triage-admins"],
+                scopes: ["admin"],
+                auth_method: AUTH_METHOD_BEARER_SESSION,
+                oidc_issuer: issuer.clone(),
+                oidc_client_id: "triage-ios",
+                created_at_ms: now_ms,
+                last_seen_at_ms: now_ms,
+                expires_at_ms: exp,
+                absolute_expires_at_ms: abs_exp,
+                revoked: false,
+            })?
+            rt.store.upsert_web_session(triage.store.WebSessionRecord {
+                session_hash: sha256_base64url(resp_tok),
+                actor: "responder-user",
+                subject: "${issuer}|responder-user",
+                email: "responder@example.com",
+                groups: ["triage-responders"],
+                scopes: ["incidents:read", "incidents:write"],
+                auth_method: AUTH_METHOD_BEARER_SESSION,
+                oidc_issuer: issuer.clone(),
+                oidc_client_id: "triage-ios",
+                created_at_ms: now_ms,
+                last_seen_at_ms: now_ms,
+                expires_at_ms: exp,
+                absolute_expires_at_ms: abs_exp,
+                revoked: false,
+            })?
+            rt.store.upsert_web_session(triage.store.WebSessionRecord {
+                session_hash: sha256_base64url(unmapped_tok),
+                actor: "unmapped-user",
+                subject: "${issuer}|unmapped-user",
+                email: "unmapped@example.com",
+                groups: ["some-other-group"],
+                scopes: [],
+                auth_method: AUTH_METHOD_BEARER_SESSION,
+                oidc_issuer: issuer.clone(),
+                oidc_client_id: "triage-ios",
+                created_at_ms: now_ms,
+                last_seen_at_ms: now_ms,
+                expires_at_ms: exp,
+                absolute_expires_at_ms: abs_exp,
+                revoked: false,
+            })?
+            true
+        } catch {
+            triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => false,
+        }
+        assert seeded
+        rt.raft_tick(now_ms)
+        assert rt.is_degraded_minority()
+
+        let shared = std.sync.Mutex.new(move rt)
+        defer {
+            let inner = std.sync.Mutex.into_inner(move shared)
+            Runtime.close(move inner)
+        }
+
+        match lookup_bearer_session(shared, admin_tok, now_ms) {
+            .Ready(p) => {
+                assert p.scopes == [Scope.IncidentsRead]
+                assert p.role == "responder"
+            },
+            _ => assert false,
+        }
+        match lookup_bearer_session(shared, resp_tok, now_ms) {
+            .Ready(p) => {
+                assert p.scopes == [Scope.IncidentsRead]
+                assert p.role == "responder"
+            },
+            _ => assert false,
+        }
+        match lookup_bearer_session(shared, unmapped_tok, now_ms) {
+            .Ready(_) => assert false,
+            .Unavailable => {},
+            .Missing | .Forbidden => {},
+        }
+    }
+}
+
+test "revoke_session_token skips expired rows and forwarded revoke treats {} as cookie session" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig {}), OidcCache.Empty, RaftOutboundQueue.Noop } {
+        let dir = std.r#test.TempDir.with_prefix("triage-session-revoke-edge-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let cfg = test_config(dir.join("triage.db")?)
+        let issuer = "https://idp.example.com"
+        cfg.auth.oidc.enabled = true
+        cfg.auth.oidc.issuer_url = issuer.clone()
+        cfg.auth.oidc.client_id = "triage-web"
+        let rt = Runtime.open(cfg)?
+        let now_ms = current_wall_ms()
+        let expired_tok = "ts_expiredtokenvalue"
+        let expired_hash = sha256_base64url(expired_tok)
+        let live_cookie_tok = "ts_livecookietoken"
+        let live_cookie_hash = sha256_base64url(live_cookie_tok)
+        let seeded = try {
+            rt.store.upsert_web_session(triage.store.WebSessionRecord {
+                session_hash: live_cookie_hash.clone(),
+                actor: "live",
+                subject: "${issuer}|live",
+                email: "live@example.com",
+                groups: ["triage-admins"],
+                scopes: ["admin"],
+                auth_method: AUTH_METHOD_COOKIE_SESSION,
+                oidc_issuer: issuer.clone(),
+                oidc_client_id: "triage-web",
+                created_at_ms: now_ms,
+                last_seen_at_ms: now_ms,
+                expires_at_ms: now_ms + 60_000,
+                absolute_expires_at_ms: now_ms + 120_000,
+                revoked: false,
+            })?
+            rt.store.upsert_web_session(triage.store.WebSessionRecord {
+                session_hash: expired_hash.clone(),
+                actor: "old",
+                subject: "${issuer}|old",
+                email: "old@example.com",
+                groups: ["triage-admins"],
+                scopes: ["admin"],
+                auth_method: AUTH_METHOD_COOKIE_SESSION,
+                oidc_issuer: issuer.clone(),
+                oidc_client_id: "triage-web",
+                created_at_ms: now_ms - 10_000,
+                last_seen_at_ms: now_ms - 10_000,
+                expires_at_ms: now_ms - 1_000,
+                absolute_expires_at_ms: now_ms + 10_000,
+                revoked: false,
+            })?
+            true
+        } catch {
+            triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => false,
+        }
+        assert seeded
+
+        let shared = std.sync.Mutex.new(move rt)
+        defer {
+            let inner = std.sync.Mutex.into_inner(move shared)
+            Runtime.close(move inner)
+        }
+
+        // M4: expired session returns .Absent without setting revoked=true in SQLite
+        let exp_res = revoke_session_token(shared, expired_tok, AUTH_METHOD_COOKIE_SESSION, now_ms)
+        assert exp_res is .Absent
+        let exp_row = shared.with { mut r =>
+            try { r.store.get_web_session(expired_hash)? } catch {
+                triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => .None,
+            }
+        }
+        assert exp_row is .Some(row) && !row.revoked
+
+        // H6: forwarded revoke with default "{}" payload treats it as AUTH_METHOD_COOKIE_SESSION
+        let (st, _) = accept_forwarded_web_session_revoke(shared, live_cookie_tok, "{}", now_ms)
+        assert st == 200u16
+        let live_row = shared.with { mut r =>
+            try { r.store.get_web_session(live_cookie_hash)? } catch {
+                triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => .None,
+            }
+        }
+        assert live_row is .Some(row) && row.revoked
+    }
+}

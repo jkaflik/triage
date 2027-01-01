@@ -752,3 +752,216 @@ test "oidc_native OidcCache.Memory coalesces concurrent single-flight refresh gu
         OidcCache.finish_refresh("https://other-idp.example.com")
     }
 }
+
+test "oidc_native populates issued_at_ms from iat, rejects invalid iat, and marks JWKS load failure retryable" {
+    let key_d = oidc_test_p256_scalar(0x83u8)
+    let jwks = "{\"keys\":[${oidc_test_p256_jwk_json(key_d, "k-iat")}]}"
+    let hdr = "{\"alg\":\"ES256\",\"kid\":\"k-iat\"}"
+    let iat_sec: i64 = 1_699_999_500
+    let tok_with_iat = oidc_test_sign_es256(
+        key_d,
+        hdr,
+        "{\"iss\":\"${OIDC_TEST_ISSUER}\",\"sub\":\"user-iat\",\"aud\":\"${OIDC_TEST_AUD}\",\"iat\":${iat_sec},\"exp\":${OIDC_TEST_EXP_SEC}}",
+    )
+    let tok_no_iat = oidc_test_sign_es256(
+        key_d,
+        hdr,
+        "{\"iss\":\"${OIDC_TEST_ISSUER}\",\"sub\":\"user-iat\",\"aud\":\"${OIDC_TEST_AUD}\",\"exp\":${OIDC_TEST_EXP_SEC}}",
+    )
+    let tok_str_iat = oidc_test_sign_es256(
+        key_d,
+        hdr,
+        "{\"iss\":\"${OIDC_TEST_ISSUER}\",\"sub\":\"user-iat\",\"aud\":\"${OIDC_TEST_AUD}\",\"iat\":\"bad\",\"exp\":${OIDC_TEST_EXP_SEC}}",
+    )
+    let tok_neg_iat = oidc_test_sign_es256(
+        key_d,
+        hdr,
+        "{\"iss\":\"${OIDC_TEST_ISSUER}\",\"sub\":\"user-iat\",\"aud\":\"${OIDC_TEST_AUD}\",\"iat\":-5,\"exp\":${OIDC_TEST_EXP_SEC}}",
+    )
+    let tok_huge_iat = oidc_test_sign_es256(
+        key_d,
+        hdr,
+        "{\"iss\":\"${OIDC_TEST_ISSUER}\",\"sub\":\"user-iat\",\"aud\":\"${OIDC_TEST_AUD}\",\"iat\":9223372036854774784,\"exp\":${OIDC_TEST_EXP_SEC}}",
+    )
+
+    provide { http.Client.Stub(oidc_test_base_stub(jwks)), OidcCache.Memory, std.sys.Clock.Fixed } {
+        let ok_iat = verify_oidc_jwt_native(oidc_test_cfg(), tok_with_iat.clone(), "", OIDC_TEST_NOW_MS)
+        assert ok_iat.valid
+        assert !ok_iat.retryable
+        assert ok_iat.issued_at_ms == iat_sec * 1000
+
+        let ok_absent = verify_oidc_jwt_native(oidc_test_cfg(), tok_no_iat, "", OIDC_TEST_NOW_MS)
+        assert ok_absent.valid
+        assert !ok_absent.retryable
+        assert ok_absent.issued_at_ms == 0
+
+        let bad_str = verify_oidc_jwt_native(oidc_test_cfg(), tok_str_iat, "", OIDC_TEST_NOW_MS)
+        assert !bad_str.valid && !bad_str.retryable && bad_str.error == "invalid iat claim"
+
+        let bad_neg = verify_oidc_jwt_native(oidc_test_cfg(), tok_neg_iat, "", OIDC_TEST_NOW_MS)
+        assert !bad_neg.valid && !bad_neg.retryable && bad_neg.error == "invalid iat claim"
+
+        let bad_huge = verify_oidc_jwt_native(oidc_test_cfg(), tok_huge_iat, "", OIDC_TEST_NOW_MS)
+        assert !bad_huge.valid && !bad_huge.retryable && bad_huge.error == "invalid iat claim"
+    }
+
+    let jwks_fail_stub = http.ClientStubConfig {
+        routes: [
+            http.StubRoute {
+                method: .Some(.Get),
+                matcher: .Exact { path: "/.well-known/openid-configuration" },
+                reply: oidc_test_json_reply(200u16, oidc_test_discovery_json()),
+            },
+            http.StubRoute {
+                method: .Some(.Get),
+                matcher: .Exact { path: "/jwks.json" },
+                reply: oidc_test_json_reply(503u16, "{\"error\":\"unavailable\"}"),
+            },
+        ],
+        chunk_size: 0u64,
+        default_reply: .None,
+    }
+    provide { http.Client.Stub(move jwks_fail_stub), OidcCache.Memory, std.sys.Clock.Fixed } {
+        let failed = verify_oidc_jwt_native(oidc_test_cfg(), tok_with_iat, "", OIDC_TEST_NOW_MS)
+        assert !failed.valid
+        assert failed.retryable
+        assert failed.issued_at_ms == 0
+        assert failed.error.contains("failed to load OIDC signing keys")
+    }
+}
+
+test "oidc_native forced JWKS refresh failures return retryable error and exchange returns 503" {
+    let key_old = oidc_test_p256_scalar(0x91u8)
+    let key_new = oidc_test_p256_scalar(0x92u8)
+    let old_jwks_json = "{\"keys\":[${oidc_test_p256_jwk_json(key_old, "k-old")}]}"
+    let old_keys = oidc_parse_jwks_json(old_jwks_json)?
+
+    let tok_unknown_kid = oidc_test_sign_es256(
+        key_new,
+        "{\"alg\":\"ES256\",\"kid\":\"k-new\"}",
+        "{\"iss\":\"${OIDC_TEST_ISSUER}\",\"sub\":\"user-ref\",\"aud\":\"${OIDC_TEST_AUD}\",\"exp\":${OIDC_TEST_EXP_SEC},\"nonce\":\"n-ref\"}",
+    )
+    let tok_rotated_same_kid = oidc_test_sign_es256(
+        key_new,
+        "{\"alg\":\"ES256\",\"kid\":\"k-old\"}",
+        "{\"iss\":\"${OIDC_TEST_ISSUER}\",\"sub\":\"user-ref\",\"aud\":\"${OIDC_TEST_AUD}\",\"exp\":${OIDC_TEST_EXP_SEC},\"nonce\":\"n-ref\"}",
+    )
+
+    // 1) Unknown kid triggers forced JWKS refresh; upstream 503 must return retryable: true
+    let fail_stub_1 = http.ClientStubConfig {
+        routes: [
+            http.StubRoute {
+                method: .Some(.Get),
+                matcher: .Exact { path: "/.well-known/openid-configuration" },
+                reply: oidc_test_json_reply(200u16, oidc_test_discovery_json()),
+            },
+            http.StubRoute {
+                method: .Some(.Get),
+                matcher: .Exact { path: "/jwks.json" },
+                reply: oidc_test_json_reply(503u16, "{\"error\":\"unavailable\"}"),
+            },
+        ],
+        chunk_size: 0u64,
+        default_reply: .None,
+    }
+    provide { http.Client.Stub(move fail_stub_1), OidcCache.Memory, std.sys.Clock.Fixed } {
+        OidcCache.put_discovery(OidcCachedDiscovery {
+            issuer: OIDC_TEST_ISSUER,
+            jwks_uri: "${OIDC_TEST_ISSUER}/jwks.json",
+            token_endpoint: "${OIDC_TEST_ISSUER}/oauth/token",
+            fetched_at_ms: OIDC_TEST_NOW_MS,
+        })
+        OidcCache.put_jwks(OidcCachedJwks {
+            issuer: OIDC_TEST_ISSUER,
+            keys: old_keys.clone(),
+            fetched_at_ms: OIDC_TEST_NOW_MS,
+        })
+        let res = verify_oidc_jwt_native(oidc_test_cfg(), tok_unknown_kid.clone(), "", OIDC_TEST_NOW_MS + 1_000)
+        assert !res.valid
+        assert res.retryable
+        assert res.error.contains("failed to refresh OIDC signing keys")
+    }
+
+    // 2) Same kid with rotated key (signature mismatch) triggers forced refresh; upstream 503 must return retryable: true
+    let fail_stub_2 = http.ClientStubConfig {
+        routes: [
+            http.StubRoute {
+                method: .Some(.Get),
+                matcher: .Exact { path: "/.well-known/openid-configuration" },
+                reply: oidc_test_json_reply(200u16, oidc_test_discovery_json()),
+            },
+            http.StubRoute {
+                method: .Some(.Get),
+                matcher: .Exact { path: "/jwks.json" },
+                reply: oidc_test_json_reply(503u16, "{\"error\":\"unavailable\"}"),
+            },
+        ],
+        chunk_size: 0u64,
+        default_reply: .None,
+    }
+    provide { http.Client.Stub(move fail_stub_2), OidcCache.Memory, std.sys.Clock.Fixed } {
+        OidcCache.put_discovery(OidcCachedDiscovery {
+            issuer: OIDC_TEST_ISSUER,
+            jwks_uri: "${OIDC_TEST_ISSUER}/jwks.json",
+            token_endpoint: "${OIDC_TEST_ISSUER}/oauth/token",
+            fetched_at_ms: OIDC_TEST_NOW_MS,
+        })
+        OidcCache.put_jwks(OidcCachedJwks {
+            issuer: OIDC_TEST_ISSUER,
+            keys: old_keys.clone(),
+            fetched_at_ms: OIDC_TEST_NOW_MS,
+        })
+        let res = verify_oidc_jwt_native(oidc_test_cfg(), tok_rotated_same_kid, "", OIDC_TEST_NOW_MS + 1_000)
+        assert !res.valid
+        assert res.retryable
+        assert res.error.contains("failed to refresh OIDC signing keys")
+    }
+
+    // 3) exchange_oidc_code_native returns 503 upstream_unavailable when forced JWKS refresh fails
+    let ex_fail_stub = http.ClientStubConfig {
+        routes: [
+            http.StubRoute {
+                method: .Some(.Get),
+                matcher: .Exact { path: "/.well-known/openid-configuration" },
+                reply: oidc_test_json_reply(200u16, oidc_test_discovery_json()),
+            },
+            http.StubRoute {
+                method: .Some(.Get),
+                matcher: .Exact { path: "/jwks.json" },
+                reply: oidc_test_json_reply(503u16, "{\"error\":\"unavailable\"}"),
+            },
+            http.StubRoute {
+                method: .Some(.Post),
+                matcher: .Exact { path: "/oauth/token" },
+                reply: oidc_test_json_reply(200u16, "{\"id_token\":\"${tok_unknown_kid}\",\"access_token\":\"at\",\"expires_in\":300,\"token_type\":\"Bearer\"}"),
+            },
+        ],
+        chunk_size: 0u64,
+        default_reply: .None,
+    }
+    provide { http.Client.Stub(move ex_fail_stub), OidcCache.Memory, std.sys.Clock.Fixed } {
+        OidcCache.put_discovery(OidcCachedDiscovery {
+            issuer: OIDC_TEST_ISSUER,
+            jwks_uri: "${OIDC_TEST_ISSUER}/jwks.json",
+            token_endpoint: "${OIDC_TEST_ISSUER}/oauth/token",
+            fetched_at_ms: OIDC_TEST_NOW_MS,
+        })
+        OidcCache.put_jwks(OidcCachedJwks {
+            issuer: OIDC_TEST_ISSUER,
+            keys: old_keys,
+            fetched_at_ms: OIDC_TEST_NOW_MS,
+        })
+        let (st, body) = exchange_oidc_code_native(
+            oidc_test_cfg(),
+            OidcExchangeRequest {
+                code: "code-ref",
+                code_verifier: "verifier-ref",
+                redirect_uri: "https://triage.example.com/callback",
+                nonce: "n-ref",
+            },
+            OIDC_TEST_NOW_MS + 1_000,
+        )
+        assert st == 503u16
+        assert body.contains("upstream_unavailable")
+    }
+}

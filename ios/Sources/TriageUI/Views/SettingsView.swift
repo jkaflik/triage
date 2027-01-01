@@ -10,6 +10,7 @@ public struct SettingsView: View {
     @ViewState private var isTesting = false
     @ViewState private var confirmsSignOut = false
     @ViewState private var showsEditProfile = false
+    @ViewState private var showsReauthentication = false
     @ViewState private var signOutError: String?
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
@@ -36,6 +37,7 @@ public struct SettingsView: View {
             .inlineNavigationTitle(L("Settings"))
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button(L("Done")) { dismiss() } } }
             .sheet(isPresented: $showsEditProfile) { EditProfileView(session: session) }
+            .sheet(isPresented: $showsReauthentication) { ReauthenticationView(session: session) }
             .task {
                 await session.refreshPaging()
                 await loadDevices()
@@ -149,8 +151,27 @@ public struct SettingsView: View {
                     if let me = session.principal, !me.has(.incidentsWrite) {
                         Notice(message: L("This account can view incidents but not respond to them."))
                     }
+                    if let days = session.sessionExpiryWarningDays {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Notice(
+                                message: sessionExpiryMessage(days: days),
+                                symbol: "clock.badge.exclamationmark"
+                            )
+                            Button(L("Sign In Again")) { showsReauthentication = true }
+                                .buttonStyle(.triageSecondary)
+                                .disabled(session.connected == nil)
+                        }
+                    }
                 }
             }
+        }
+    }
+
+    private func sessionExpiryMessage(days: Int) -> String {
+        switch days {
+        case ...0: L("Your session expires today. Sign in again to stay connected.")
+        case 1: L("Your session expires tomorrow. Sign in again to stay connected.")
+        default: L("Your session expires in \(days) days. Sign in again to stay connected.")
         }
     }
 

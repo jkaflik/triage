@@ -73,17 +73,24 @@ public struct Principal: Codable, Hashable, Sendable {
     public var watchdog: WatchdogConfig?
     /// This account's name and avatar, when the server supports profiles.
     public var profile: UserProfile?
+    /// Sliding session expiration timestamp (ms since epoch), when authenticated via a durable session.
+    public var sessionExpiresAtMs: Int64?
+    /// Absolute session expiration timestamp (ms since epoch), when authenticated via a durable session.
+    public var sessionAbsoluteExpiresAtMs: Int64?
 
     enum CodingKeys: String, CodingKey {
         case actor, email, groups, scopes, role, watchdog, profile
         case eligibleContacts = "eligible_contacts"
         case authMethod = "auth_method"
+        case sessionExpiresAtMs = "session_expires_at_ms"
+        case sessionAbsoluteExpiresAtMs = "session_absolute_expires_at_ms"
     }
 
     public init(
         actor: String, email: String = "", groups: [String] = [],
         scopes: [PrincipalScope], role: PrincipalRole? = nil, eligibleContacts: [Contact]? = nil, authMethod: String,
-        watchdog: WatchdogConfig? = nil, profile: UserProfile? = nil
+        watchdog: WatchdogConfig? = nil, profile: UserProfile? = nil,
+        sessionExpiresAtMs: Int64? = nil, sessionAbsoluteExpiresAtMs: Int64? = nil
     ) {
         self.actor = actor
         self.email = email
@@ -94,6 +101,8 @@ public struct Principal: Codable, Hashable, Sendable {
         self.authMethod = authMethod
         self.watchdog = watchdog
         self.profile = profile
+        self.sessionExpiresAtMs = sessionExpiresAtMs
+        self.sessionAbsoluteExpiresAtMs = sessionAbsoluteExpiresAtMs
     }
 
     public init(from decoder: any Decoder) throws {
@@ -108,7 +117,9 @@ public struct Principal: Codable, Hashable, Sendable {
             authMethod: try c.value(.authMethod, default: ""),
             // An extra. Nobody may be locked out of the app because of it.
             watchdog: try? c.decodeIfPresent(WatchdogConfig.self, forKey: .watchdog),
-            profile: try? c.decodeIfPresent(UserProfile.self, forKey: .profile)
+            profile: try? c.decodeIfPresent(UserProfile.self, forKey: .profile),
+            sessionExpiresAtMs: try c.decodeIfPresent(Int64.self, forKey: .sessionExpiresAtMs),
+            sessionAbsoluteExpiresAtMs: try c.decodeIfPresent(Int64.self, forKey: .sessionAbsoluteExpiresAtMs)
         )
     }
 

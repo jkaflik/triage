@@ -417,6 +417,15 @@ public final class IncidentStore {
         restarts += 1
     }
 
+    /// Resumes live sync after authentication has been confirmed again (for example via `/api/auth/me`).
+    /// Leaves `.forbidden` in place because passing `/api/auth/me` does not prove incident access.
+    func resumeFromUnauthenticated() {
+        guard !isInvalidated, accessProblem == .unauthenticated else { return }
+        accessProblem = nil
+        loadError = nil
+        restarts += 1
+    }
+
     /// Real open incidents are shown as soon as they arrive. History follows, and whatever happens to
     /// it changes nothing about the former.
     ///

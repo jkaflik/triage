@@ -323,6 +323,47 @@ pub struct OkDeletedOutput {
 }
 
 @derive(Eq, Show, std.Json)
+pub struct SessionSummaryOutput {
+    pub session_ref: str,
+    pub actor: str,
+    pub email: str,
+    pub auth_method: str,
+    pub created_at_ms: i64,
+    pub last_seen_at_ms: i64,
+    pub expires_at_ms: i64,
+    pub absolute_expires_at_ms: i64,
+    pub revoked: bool,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SessionRevokeInput {
+    pub session_ref: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SessionRevokeOutput {
+    pub ok: bool = true,
+    pub session_ref: str,
+}
+
+priv fn is_valid_session_ref(raw: str) -> bool {
+    if raw.len() < 8u64 || raw.len() > 12u64 {
+        return false
+    }
+    for i in 0u64..raw.len() {
+        let b = raw.byte(i)
+        let is_digit = b >= 48u8 && b <= 57u8
+        let is_upper = b >= 65u8 && b <= 90u8
+        let is_lower = b >= 97u8 && b <= 122u8
+        let is_sep = b == 45u8 || b == 95u8
+        if !(is_digit || is_upper || is_lower || is_sep) {
+            return false
+        }
+    }
+    true
+}
+
+@derive(Eq, Show, std.Json)
 pub struct FalseAlarmOutput {
     pub incident: triage.core.Incident,
     pub cancels_dispatched: u64,
@@ -1227,6 +1268,24 @@ pub fn list_operations() -> Vec<OperationSpec> {
             required_scope: .SimulatorWrite,
             is_command: true,
             input_schema_json: "{\"type\":\"object\",\"properties\":{\"intent\":{\"type\":\"string\"},\"prompt\":{\"type\":\"string\"},\"profile_id\":{\"type\":\"string\"}}}",
+        },
+        OperationSpec {
+            operation_id: "sessions_list",
+            description: "List active and revoked sessions (non-secret summaries only).",
+            http_method: "GET",
+            http_path: "/api/sessions",
+            required_scope: .Admin,
+            is_command: false,
+            input_schema_json: "{\"type\":\"object\",\"properties\":{}}",
+        },
+        OperationSpec {
+            operation_id: "sessions_revoke",
+            description: "Revoke a session by its public session_ref prefix.",
+            http_method: "POST",
+            http_path: "/api/sessions/:session_ref/revoke",
+            required_scope: .Admin,
+            is_command: true,
+            input_schema_json: "{\"type\":\"object\",\"required\":[\"session_ref\"],\"properties\":{\"session_ref\":{\"type\":\"string\"}}}",
         },
     ]
 }
@@ -3787,6 +3846,33 @@ priv fn stage_op_for_raft(
         "devices_register" | "devices_unregister" | "profile_update" => {
             stage_device_profile_op_for_raft(mut rt, principal, operation_id, params_json, now_ms)?
         },
+        "sessions_revoke" => {
+            let no_plan: Option<triage.store.TxnPlan> = .None
+            let input = try { std.json.decode<SessionRevokeInput>(params_json)? } catch {
+                std.json.Bad { .. } => return (err_result(400u16, "invalid_input", "Invalid JSON for sessions_revoke"), "", no_plan, no_sse, false, false, false),
+            }
+            let session_ref = input.session_ref.trim()
+            if !is_valid_session_ref(session_ref) {
+                return (err_result(400u16, "invalid_input", "session_ref must be 8 to 12 URL-safe characters"), "", no_plan, no_sse, false, false, false)
+            }
+            let matches = rt.store.find_web_sessions_by_hash_prefix(session_ref)?
+            if matches.is_empty() {
+                return (err_result(404u16, "not_found", "Session not found"), "", no_plan, no_sse, false, false, false)
+            }
+            if matches.len() > 1u64 {
+                return (err_result(409u16, "conflict", "Ambiguous session_ref prefix"), session_ref, no_plan, no_sse, false, false, false)
+            }
+            let target = matches[0u64].clone()
+            let pub_ref = session_public_ref(target.session_hash.clone())
+            let plan = triage.store.TxnPlan {
+                kind: "sessions_revoke",
+                delete_entity: .Some("web_session"),
+                delete_id: .Some(target.session_hash.clone()),
+                replicated_now_ms: now_ms,
+                ..triage.store.TxnPlan {}
+            }
+            (ok_json(200u16, SessionRevokeOutput { ok: true, session_ref: pub_ref.clone() }), pub_ref, .Some(plan), no_sse, false, false, false)
+        },
         "contacts_create" | "contacts_update" | "contacts_delete" | "contact_groups_create" | "message_templates_create" | "message_templates_update" | "message_templates_delete" | "escalation_paths_create" | "escalation_paths_update" | "escalation_paths_delete" | "routing_rules_create" | "routing_rules_update" | "routing_rules_delete" => {
             stage_config_crud_op_for_raft(mut rt, principal, operation_id, params_json, now_ms)?
         },
@@ -4272,6 +4358,44 @@ priv fn dispatch_op_inner(
                 }
             }
             (ok_json(200u16, redacted), "")
+        },
+        "sessions_list" => {
+            let rows = rt.store.list_web_sessions()?
+            let summaries: Vec<SessionSummaryOutput> = []
+            for row in rows {
+                summaries.push(SessionSummaryOutput {
+                    session_ref: session_public_ref(row.session_hash),
+                    actor: row.actor.clone(),
+                    email: row.email.clone(),
+                    auth_method: row.auth_method.clone(),
+                    created_at_ms: row.created_at_ms,
+                    last_seen_at_ms: row.last_seen_at_ms,
+                    expires_at_ms: row.expires_at_ms,
+                    absolute_expires_at_ms: row.absolute_expires_at_ms,
+                    revoked: row.revoked,
+                })
+            }
+            (ok_json(200u16, summaries), "")
+        },
+        "sessions_revoke" => {
+            let input = try { std.json.decode<SessionRevokeInput>(params_json)? } catch {
+                std.json.Bad { .. } => return (err_result(400u16, "invalid_input", "Invalid JSON for sessions_revoke"), ""),
+            }
+            let session_ref = input.session_ref.trim()
+            if !is_valid_session_ref(session_ref) {
+                return (err_result(400u16, "invalid_input", "session_ref must be 8 to 12 URL-safe characters"), "")
+            }
+            let matches = rt.store.find_web_sessions_by_hash_prefix(session_ref)?
+            if matches.is_empty() {
+                return (err_result(404u16, "not_found", "Session not found"), "")
+            }
+            if matches.len() > 1u64 {
+                return (err_result(409u16, "conflict", "Ambiguous session_ref prefix"), session_ref)
+            }
+            let target = matches[0u64].clone()
+            let pub_ref = session_public_ref(target.session_hash.clone())
+            rt.store.revoke_web_session(target.session_hash)?
+            (ok_json(200u16, SessionRevokeOutput { ok: true, session_ref: pub_ref.clone() }), pub_ref)
         },
         "devices_test_push" => {
             let input = try { std.json.decode<DeviceTestPushInput>(params_json)? } catch {

@@ -34,10 +34,12 @@ private final class Gate: Sendable {
 private final class FakeServer: HTTPTransport, @unchecked Sendable {
     private let lock = NSLock()
     private var routes: [String: (Int, String)] = [:]
+    private var queuedRoutes: [String: [(Int, String)]] = [:]
     private var gates: [String: Gate] = [:]
     private var streams: [[String]] = []
     private var log: [String] = []
     private var tokens: Set<String> = []
+    private var routeTokens: [String: [String]] = [:]
     private var bodies: [String: Data] = [:]
     private var refused: Set<String> = []
     private var queries: [String: (Int, String)] = [:]
@@ -45,6 +47,8 @@ private final class FakeServer: HTTPTransport, @unchecked Sendable {
     /// Answers every request with this token with 401 from now on.
     func refuse(bearer: String) { lock.withLock { _ = refused.insert("Bearer \(bearer)") } }
     func set(_ route: String, _ status: Int = 200, _ body: String) { lock.withLock { routes[route] = (status, body) } }
+    /// Queues sequential replies for `route`, drained before falling back to ``set(_:_:_:)``.
+    func enqueue(_ route: String, _ status: Int, _ body: String) { lock.withLock { queuedRoutes[route, default: []].append((status, body)) } }
     /// Answers only the requests to `route` whose query contains `query`, ahead of ``set(_:_:_:)``.
     /// The longest match wins.
     func set(_ route: String, query: String, _ status: Int, _ body: String) { lock.withLock { queries["\(route)?\(query)"] = (status, body) } }
@@ -56,6 +60,7 @@ private final class FakeServer: HTTPTransport, @unchecked Sendable {
     func stream(_ chunks: [String]) { lock.withLock { streams.append(chunks) } }
     var calls: [String] { lock.withLock { log } }
     var bearers: Set<String> { lock.withLock { tokens } }
+    func bearers(for route: String) -> [String] { lock.withLock { routeTokens[route] ?? [] } }
     func count(_ route: String) -> Int { calls.count { $0 == route } }
     func body(_ route: String) -> [String: Any]? {
         lock.withLock { bodies[route] }.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
@@ -67,9 +72,14 @@ private final class FakeServer: HTTPTransport, @unchecked Sendable {
             bodies[route] = request.httpBody
             if let bearer = request.value(forHTTPHeaderField: "Authorization") {
                 tokens.insert(bearer)
+                routeTokens[route, default: []].append(bearer)
                 if refused.contains(bearer) { return (401, "{}", nil) }
             }
             var (status, body) = routes[route] ?? (404, #"{"error":"not_found","message":"Route not found"}"#)
+            if var queue = queuedRoutes[route], !queue.isEmpty {
+                (status, body) = queue.removeFirst()
+                queuedRoutes[route] = queue
+            }
             let query = request.url?.query ?? ""
             let special = queries.keys.filter { $0.hasPrefix("\(route)?") && query.contains($0.dropFirst(route.count + 1)) }
             if let special = special.max(by: { $0.count < $1.count }), let reply = queries[special] { (status, body) = reply }
@@ -1702,6 +1712,391 @@ private func makeStore(_ server: FakeServer) throws -> IncidentStore {
         session.open(URL(string: "triage://auth/callback?code=x")!)
         session.open(URL(string: "https://incidents/inc_2")!)
         #expect(session.path == ["inc_1"])
+    }
+
+    // MARK: Durable sessions
+
+    private func configureOIDCProvider(key: P256.Signing.PrivateKey) {
+        let point = key.publicKey.rawRepresentation
+        server.set("GET /jwks", 200, #"{"keys":[{"kty":"EC","crv":"P-256","x":"\#(point.prefix(32).base64URLEncodedString())","y":"\#(point.suffix(32).base64URLEncodedString())"}]}"#)
+        server.set("GET /.well-known/openid-configuration", 200, #"{"issuer":"https://auth.example.com","authorization_endpoint":"https://auth.example.com/authorize","token_endpoint":"https://auth.example.com/token","jwks_uri":"https://auth.example.com/jwks"}"#)
+    }
+
+    private func oidcSignIn(
+        _ session: TriageSession,
+        key: P256.Signing.PrivateKey,
+        mode: TokenExchangeMode = .server,
+        replyJSON: @escaping (String) -> String
+    ) async throws {
+        let endpoint = mode == .server ? "POST /api/auth/oidc/exchange" : "POST /token"
+        let config = OidcPublicConfig(enabled: true, issuerURL: "https://auth.example.com", clientID: "triage-ios", tokenExchangeMode: mode)
+        try await session.signIn(server: home, oidc: config) { url, scheme in
+            let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+            func value(_ name: String) -> String { query.first { $0.name == name }?.value ?? "" }
+            let idToken = try Self.idToken(nonce: value("nonce"), key: key)
+            server.set(endpoint, 200, replyJSON(idToken))
+            return URL(string: "\(scheme)://auth/callback?code=c&state=\(value("state"))")!
+        }
+    }
+
+    @Test(arguments: [TokenExchangeMode.server, .direct])
+    func oidcSignInStoresSessionTokenWhenReturned(mode: TokenExchangeMode) async throws {
+        let key = P256.Signing.PrivateKey()
+        configureOIDCProvider(key: key)
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        let expiresMs = nowMs + 7 * 24 * 60 * 60 * 1000
+        let absoluteMs = nowMs + 30 * 24 * 60 * 60 * 1000
+        server.set("GET /api/auth/me", 200, #"{"actor":"owner","scopes":["IncidentsRead"],"auth_method":"session","session_expires_at_ms":\#(expiresMs),"session_absolute_expires_at_ms":\#(absoluteMs)}"#)
+        if mode == .direct {
+            server.set("POST /api/auth/session", 200, #"{"session_token":"tsb_minted_\#(mode.rawValue)","expires_at_ms":\#(expiresMs),"absolute_expires_at_ms":\#(absoluteMs)}"#)
+        }
+        let credentials = InMemoryCredentialStore()
+        let session = session(credentials)
+        try await oidcSignIn(session, key: key, mode: mode) { idToken in
+            if mode == .server {
+                return #"{"id_token":"\#(idToken)","session_token":"tsb_minted_\#(mode.rawValue)","session_expires_at_ms":\#(expiresMs),"session_absolute_expires_at_ms":\#(absoluteMs)}"#
+            }
+            return #"{"access_token":"at","refresh_token":"rt","expires_in":300,"id_token":"\#(idToken)"}"#
+        }
+        guard case .session(let tokens)? = credentials.load()?.credential else {
+            Issue.record("expected .session credential")
+            return
+        }
+        #expect(tokens.token == "tsb_minted_\(mode.rawValue)")
+        #expect(tokens.issuer == "https://auth.example.com")
+        #expect(tokens.absoluteExpiresAt == Date(timeIntervalSince1970: Double(absoluteMs) / 1000))
+        #expect(session.sessionAbsoluteExpiresAt == Date(timeIntervalSince1970: Double(absoluteMs) / 1000))
+        server.set("GET /api/incidents", 200, "[]")
+        _ = try await session.api?.fetchIncidents()
+        #expect(server.bearers(for: "GET /api/incidents") == ["Bearer tsb_minted_\(mode.rawValue)"])
+    }
+
+    @Test func cancelSwitchDiscardAndSignOutRevokeSessionTokens() async throws {
+        let key = P256.Signing.PrivateKey()
+        configureOIDCProvider(key: key)
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        let expiresMs = nowMs + 7 * 24 * 60 * 60 * 1000
+        let absoluteMs = nowMs + 30 * 24 * 60 * 60 * 1000
+        server.set("POST /api/auth/session/logout", 200, #"{"ok":true}"#)
+        server.set("POST /api/devices", 200, "{}")
+        server.set("GET /api/contacts", 200, #"[{"id":"owner","name":"Primary responder","push_enabled":true}]"#)
+        server.set("GET /api/auth/me", 200, #"{"actor":"owner","scopes":["Admin"],"auth_method":"session"}"#)
+
+        let credentials = InMemoryCredentialStore()
+        let session = session(credentials)
+        try await oidcSignIn(session, key: key) { idToken in
+            #"{"id_token":"\#(idToken)","session_token":"tsb_initial","session_expires_at_ms":\#(expiresMs),"session_absolute_expires_at_ms":\#(absoluteMs)}"#
+        }
+        await session.didReceive(deviceToken: Data([0xAB, 0xCD]))
+        await session.refreshPaging()
+        let oldDevice = try #require(session.connected?.push.deviceID)
+        let removal = "DELETE /api/devices/\(oldDevice)"
+        server.set(removal, 503, "")
+
+        // 1. Switch that needs confirmation -> cancelSwitch revokes tsb_cancelled.
+        become("second")
+        await #expect(throws: AccountSwitchError.needsConfirmation) {
+            try await oidcSignIn(session, key: key) { idToken in
+                #"{"id_token":"\#(idToken)","session_token":"tsb_cancelled","session_expires_at_ms":\#(expiresMs),"session_absolute_expires_at_ms":\#(absoluteMs)}"#
+            }
+        }
+        session.cancelSwitch()
+        await eventually("cancelled switch token is revoked") {
+            server.bearers(for: "POST /api/auth/session/logout").contains("Bearer tsb_cancelled")
+        }
+        #expect(!server.bearers(for: "POST /api/auth/session/logout").contains("Bearer tsb_initial"))
+
+        // 2. Starting a new sign-in discards an existing pendingSwitch and revokes its token.
+        await #expect(throws: AccountSwitchError.needsConfirmation) {
+            try await oidcSignIn(session, key: key) { idToken in
+                #"{"id_token":"\#(idToken)","session_token":"tsb_discarded","session_expires_at_ms":\#(expiresMs),"session_absolute_expires_at_ms":\#(absoluteMs)}"#
+            }
+        }
+        await #expect(throws: AccountSwitchError.needsConfirmation) {
+            try await oidcSignIn(session, key: key) { idToken in
+                #"{"id_token":"\#(idToken)","session_token":"tsb_confirmed","session_expires_at_ms":\#(expiresMs),"session_absolute_expires_at_ms":\#(absoluteMs)}"#
+            }
+        }
+        await eventually("discarded pending switch token is revoked") {
+            server.bearers(for: "POST /api/auth/session/logout").contains("Bearer tsb_discarded")
+        }
+
+        // 3. Confirming switch adopts tsb_confirmed and revokes previous tsb_initial.
+        let pending = try #require(session.pendingSwitch)
+        #expect(try await session.confirm(pending))
+        await eventually("previous session token is revoked after switch") {
+            server.bearers(for: "POST /api/auth/session/logout").contains("Bearer tsb_initial")
+        }
+        #expect(!server.bearers(for: "POST /api/auth/session/logout").contains("Bearer tsb_confirmed"))
+
+        // 4. Abandoned sign-in where fetchMe fails revokes the newly minted session token.
+        session.establishRetryDelays = [.milliseconds(1), .milliseconds(1), .milliseconds(1)]
+        server.set("GET /api/auth/me", 503, "")
+        await #expect(throws: (any Error).self) {
+            try await oidcSignIn(session, key: key) { idToken in
+                #"{"id_token":"\#(idToken)","session_token":"tsb_abandoned","session_expires_at_ms":\#(expiresMs),"session_absolute_expires_at_ms":\#(absoluteMs)}"#
+            }
+        }
+        await eventually("abandoned sign-in token is revoked") {
+            server.bearers(for: "POST /api/auth/session/logout").contains("Bearer tsb_abandoned")
+        }
+
+        // 5. signOut clears Keychain and revokes tsb_confirmed via base transport.
+        try await session.signOut(force: true)
+        #expect(credentials.load() == nil)
+        await eventually("signed-out session token is revoked") {
+            server.bearers(for: "POST /api/auth/session/logout").contains("Bearer tsb_confirmed")
+        }
+    }
+
+    @Test func durableSessionConfirmsTransient401AndClearsNeedsSignInOnRefresh() async throws {
+        let now = Date()
+        let initialExpires = now.addingTimeInterval(3600)
+        let initialAbsolute = now.addingTimeInterval(20 * 24 * 60 * 60)
+        let stored = StoredSession(
+            server: home,
+            credential: .session(SessionTokens(
+                token: "tsb_durable", issuer: "https://auth.example.com",
+                expiresAt: initialExpires, absoluteExpiresAt: initialAbsolute
+            ))
+        )
+        let credentials = InMemoryCredentialStore(stored)
+        let updatedExpiresMs = Int64(now.addingTimeInterval(7 * 24 * 60 * 60).timeIntervalSince1970 * 1000)
+        let updatedAbsoluteMs = Int64(now.addingTimeInterval(29 * 24 * 60 * 60).timeIntervalSince1970 * 1000)
+        server.set("GET /api/auth/me", 200, #"{"actor":"owner","scopes":["Admin"],"auth_method":"session","session_expires_at_ms":\#(updatedExpiresMs),"session_absolute_expires_at_ms":\#(updatedAbsoluteMs)}"#)
+        server.set("GET /api/contacts", 200, #"[{"id":"owner","name":"Primary responder","push_enabled":true}]"#)
+        let session = session(credentials)
+        let store = try #require(session.connected?.store)
+
+        // Single transient 401 does not immediately flip needsSignIn.
+        store.onUnauthenticated()
+        store.onUnauthenticated() // deduplicated
+        #expect(!session.needsSignIn)
+        await eventually("confirmation fetchMe updates expiry and keeps session signed in") {
+            session.sessionAbsoluteExpiresAt == Date(timeIntervalSince1970: Double(updatedAbsoluteMs) / 1000)
+        }
+        #expect(!session.needsSignIn)
+        if case .session(let updated)? = credentials.load()?.credential {
+            #expect(updated.expiresAt == Date(timeIntervalSince1970: Double(updatedExpiresMs) / 1000))
+            #expect(updated.absoluteExpiresAt == Date(timeIntervalSince1970: Double(updatedAbsoluteMs) / 1000))
+        } else {
+            Issue.record("expected .session credential in vault")
+        }
+
+        // Confirmed 401 sets needsSignIn = true, then a succeeding refreshPaging clears it.
+        server.set("GET /api/auth/me", 401, "{}")
+        store.onUnauthenticated()
+        await eventually("confirmed 401 sets needsSignIn") { session.needsSignIn }
+
+        server.set("GET /api/auth/me", 200, #"{"actor":"owner","scopes":["Admin"],"auth_method":"session","session_expires_at_ms":\#(updatedExpiresMs),"session_absolute_expires_at_ms":\#(updatedAbsoluteMs)}"#)
+        await session.refreshPaging()
+        #expect(!session.needsSignIn)
+    }
+
+    @Test func transientIncident401ResumesStoreAfterMeRecovery() async throws {
+        let now = Date()
+        let expiresMs = Int64(now.addingTimeInterval(7 * 24 * 60 * 60).timeIntervalSince1970 * 1000)
+        let absoluteMs = Int64(now.addingTimeInterval(29 * 24 * 60 * 60).timeIntervalSince1970 * 1000)
+        let stored = StoredSession(
+            server: home,
+            credential: .session(SessionTokens(
+                token: "tsb_resume", issuer: "https://auth.example.com",
+                expiresAt: now.addingTimeInterval(3600),
+                absoluteExpiresAt: now.addingTimeInterval(20 * 24 * 60 * 60)
+            ))
+        )
+        let credentials = InMemoryCredentialStore(stored)
+        server.set("GET /api/contacts", 200, #"[{"id":"owner","name":"Primary responder","push_enabled":true}]"#)
+        server.set("GET /api/auth/me", 200, #"{"actor":"owner","scopes":["Admin"],"auth_method":"session","session_expires_at_ms":\#(expiresMs),"session_absolute_expires_at_ms":\#(absoluteMs)}"#)
+        server.set("GET /api/incidents", 401, "{}")
+
+        let session = session(credentials)
+        let store = try #require(session.connected?.store)
+        await store.run() // returns once reload hits 401
+        #expect(store.accessProblem == .unauthenticated)
+
+        // Delayed confirmation succeeds via /me -> clears accessProblem & increments restarts.
+        server.set("GET /api/incidents", 200, "[]")
+        await eventually("delayed confirmation resumes store after 401") {
+            store.accessProblem == nil && store.restarts == 1
+        }
+        #expect(!session.needsSignIn)
+        #expect(store.loadError == nil)
+
+        // SSE 401 followed by confirmed /me 401, then refreshPaging recovery -> resumes same store.
+        server.set("STREAM /events", 401, "{}")
+        server.set("GET /api/auth/me", 401, "{}")
+        await store.run()
+        #expect(store.accessProblem == .unauthenticated)
+        await eventually("confirmed SSE 401 sets needsSignIn") { session.needsSignIn }
+
+        server.set("GET /api/auth/me", 200, #"{"actor":"owner","scopes":["Admin"],"auth_method":"session","session_expires_at_ms":\#(expiresMs),"session_absolute_expires_at_ms":\#(absoluteMs)}"#)
+        await session.refreshPaging()
+        #expect(!session.needsSignIn)
+        #expect(store.accessProblem == nil)
+        #expect(store.loadError == nil)
+        #expect(store.restarts == 2)
+
+        // A passing /me must NOT clear .forbidden on IncidentStore.
+        server.set("GET /api/incidents", 403, #"{"error":"forbidden"}"#)
+        await store.run()
+        #expect(store.accessProblem == .forbidden)
+        await session.refreshPaging()
+        #expect(store.accessProblem == .forbidden)
+        #expect(store.restarts == 2)
+    }
+
+    @Test func upgradeInFlightDuringSignOutStillRevokesMintedSession() async throws {
+        let now = Date()
+        let expiresMs = Int64(now.addingTimeInterval(7 * 24 * 60 * 60).timeIntervalSince1970 * 1000)
+        let absoluteMs = Int64(now.addingTimeInterval(20 * 24 * 60 * 60).timeIntervalSince1970 * 1000)
+        let oidcTokens = OIDCTokens(
+            bearerToken: "id-token-race",
+            refreshToken: "rt-race",
+            expiresAt: now.addingTimeInterval(300),
+            tokenEndpoint: URL(string: "https://auth.example.com/token")!,
+            clientID: "triage-ios",
+            issuer: "https://auth.example.com"
+        )
+        let credentials = InMemoryCredentialStore(StoredSession(server: home, credential: .oidc(oidcTokens)))
+        let session = session(credentials)
+        let gate = Gate()
+        server.set("POST /api/auth/session", 200, #"{"session_token":"tsb_raced_upgrade","expires_at_ms":\#(expiresMs),"absolute_expires_at_ms":\#(absoluteMs)}"#)
+        server.set("POST /api/auth/session/logout", 200, #"{"ok":true}"#)
+        server.hold("POST /api/auth/session", gate)
+
+        let upgradeTask = Task { await session.maybeUpgradeOIDCSession() }
+        await eventually("upgrade request reached server") { server.count("POST /api/auth/session") == 1 }
+
+        // Sign out invalidates connected.transport while createSession is still in flight.
+        try await session.signOut(force: true)
+        #expect(credentials.load() == nil)
+        gate.open()
+        await upgradeTask.value
+
+        #expect(credentials.load() == nil)
+        await eventually("raced upgrade session token is revoked via base transport") {
+            server.bearers(for: "POST /api/auth/session/logout").contains("Bearer tsb_raced_upgrade")
+        }
+    }
+
+    @Test func establishRetries503ForDurableSessionBeforeAdoptingOrRevoking() async throws {
+        let key = P256.Signing.PrivateKey()
+        configureOIDCProvider(key: key)
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        let expiresMs = nowMs + 7 * 24 * 60 * 60 * 1000
+        let absoluteMs = nowMs + 30 * 24 * 60 * 60 * 1000
+        server.set("POST /api/auth/session/logout", 200, #"{"ok":true}"#)
+        server.set("GET /api/contacts", 200, #"[{"id":"owner","name":"Primary responder","push_enabled":true}]"#)
+
+        let credentials = InMemoryCredentialStore()
+        let session = session(credentials)
+        #expect(session.establishRetryDelays == [.seconds(1), .seconds(2), .seconds(2)])
+
+        let recordedDelays = OSAllocatedUnfairLock(initialState: [Duration]())
+        session.establishSleep = { delay in
+            recordedDelays.withLock { $0.append(delay) }
+        }
+
+        // 1. Two transient 503s followed by 200 succeeds without revoking the minted session.
+        server.enqueue("GET /api/auth/me", 503, #"{"error":"unavailable","message":"lag"}"#)
+        server.enqueue("GET /api/auth/me", 503, #"{"error":"unavailable","message":"lag"}"#)
+        server.enqueue("GET /api/auth/me", 200, #"{"actor":"owner","scopes":["Admin"],"auth_method":"session"}"#)
+        try await oidcSignIn(session, key: key) { idToken in
+            #"{"id_token":"\#(idToken)","session_token":"tsb_retry_ok","session_expires_at_ms":\#(expiresMs),"session_absolute_expires_at_ms":\#(absoluteMs)}"#
+        }
+        #expect(server.count("GET /api/auth/me") == 3)
+        #expect(recordedDelays.withLock { $0 } == [.seconds(1), .seconds(2)])
+        #expect(!server.bearers(for: "POST /api/auth/session/logout").contains("Bearer tsb_retry_ok"))
+        if case .session(let active)? = credentials.load()?.credential {
+            #expect(active.token == "tsb_retry_ok")
+        } else {
+            Issue.record("expected .session credential after 503 retry success")
+        }
+
+        // 2. Four consecutive 503s exhaust retries (1 initial + 3 retries) and revoke the minted session.
+        recordedDelays.withLock { $0.removeAll() }
+        let beforeMeCount = server.count("GET /api/auth/me")
+        server.set("GET /api/auth/me", 503, #"{"error":"unavailable","message":"still down"}"#)
+        await #expect(throws: TriageAPIError.server(status: 503, code: "unavailable", message: "still down")) {
+            try await oidcSignIn(session, key: key) { idToken in
+                #"{"id_token":"\#(idToken)","session_token":"tsb_retry_fail","session_expires_at_ms":\#(expiresMs),"session_absolute_expires_at_ms":\#(absoluteMs)}"#
+            }
+        }
+        #expect(server.count("GET /api/auth/me") - beforeMeCount == 4)
+        #expect(recordedDelays.withLock { $0 } == [.seconds(1), .seconds(2), .seconds(2)])
+        await eventually("exhausted 503 session token is revoked") {
+            server.bearers(for: "POST /api/auth/session/logout").contains("Bearer tsb_retry_fail")
+        }
+    }
+
+    @Test func maybeUpgradeOIDCSessionUpgradesOncePerToken() async throws {
+        let now = Date()
+        let oidcTokens = OIDCTokens(
+            bearerToken: "id-token-fresh",
+            refreshToken: "rt-1",
+            expiresAt: now.addingTimeInterval(300),
+            tokenEndpoint: URL(string: "https://auth.example.com/token")!,
+            clientID: "triage-ios",
+            issuer: "https://auth.example.com"
+        )
+        let credentials = InMemoryCredentialStore(StoredSession(server: home, credential: .oidc(oidcTokens)))
+        let session = session(credentials)
+
+        // Forbidden does not loop on repeated calls with the same token.
+        server.set("POST /api/auth/session", 403, #"{"error":"forbidden","message":"nope"}"#)
+        await session.maybeUpgradeOIDCSession()
+        await session.maybeUpgradeOIDCSession()
+        #expect(server.count("POST /api/auth/session") == 1)
+        guard case .oidc? = credentials.load()?.credential else {
+            Issue.record("expected .oidc credential to remain")
+            return
+        }
+
+        // Fresh session with a new token upgrades cleanly.
+        let expiresMs = Int64(now.addingTimeInterval(7 * 24 * 60 * 60).timeIntervalSince1970 * 1000)
+        let absoluteMs = Int64(now.addingTimeInterval(10 * 24 * 60 * 60).timeIntervalSince1970 * 1000)
+        let otherTokens = OIDCTokens(
+            bearerToken: "id-token-upgraded",
+            refreshToken: "rt-2",
+            expiresAt: now.addingTimeInterval(300),
+            tokenEndpoint: URL(string: "https://auth.example.com/token")!,
+            clientID: "triage-ios",
+            issuer: "https://auth.example.com"
+        )
+        let upgradeCredentials = InMemoryCredentialStore(StoredSession(server: home, credential: .oidc(otherTokens)))
+        let upgradeSession = self.session(upgradeCredentials)
+        server.set("POST /api/auth/session", 200, #"{"session_token":"tsb_upgraded","expires_at_ms":\#(expiresMs),"absolute_expires_at_ms":\#(absoluteMs)}"#)
+        await upgradeSession.maybeUpgradeOIDCSession()
+        guard case .session(let upgraded)? = upgradeCredentials.load()?.credential else {
+            Issue.record("expected upgraded .session credential")
+            return
+        }
+        #expect(upgraded.token == "tsb_upgraded")
+        #expect(upgradeSession.sessionAbsoluteExpiresAt == Date(timeIntervalSince1970: Double(absoluteMs) / 1000))
+        #expect(upgradeSession.sessionExpiryWarningDays != nil)
+    }
+
+    @Test func sessionExpiryWarningDaysReportsWithinFourteenDays() {
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        func session(absoluteExpiresAt: Date) -> TriageSession {
+            let stored = StoredSession(
+                server: home,
+                credential: .session(SessionTokens(
+                    token: "tsb_test", issuer: "https://auth.example.com",
+                    expiresAt: now.addingTimeInterval(3600),
+                    absoluteExpiresAt: absoluteExpiresAt
+                ))
+            )
+            return self.session(InMemoryCredentialStore(stored))
+        }
+
+        #expect(self.session(InMemoryCredentialStore()).sessionExpiryWarningDays(asOf: now) == nil)
+        #expect(session(absoluteExpiresAt: now.addingTimeInterval(15 * 24 * 60 * 60)).sessionExpiryWarningDays(asOf: now) == nil)
+        #expect(session(absoluteExpiresAt: now.addingTimeInterval(14 * 24 * 60 * 60)).sessionExpiryWarningDays(asOf: now) == 14)
+        #expect(session(absoluteExpiresAt: now.addingTimeInterval(5.5 * 24 * 60 * 60)).sessionExpiryWarningDays(asOf: now) == 5)
+        #expect(session(absoluteExpiresAt: now.addingTimeInterval(3_600)).sessionExpiryWarningDays(asOf: now) == 0)
+        #expect(session(absoluteExpiresAt: now.addingTimeInterval(-3_600)).sessionExpiryWarningDays(asOf: now) == 0)
     }
 }
 

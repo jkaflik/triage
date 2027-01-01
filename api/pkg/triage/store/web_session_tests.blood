@@ -85,3 +85,63 @@ test "web sessions migrate, round-trip, revoke, slide, and restore from a logica
         assert restored_ada.expires_at_ms == 70_000
     }
 }
+
+test "web sessions list and find_web_sessions_by_hash_prefix reject wildcard characters" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-web-session-prefix-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let store = Store.open(dir.join("sessions.db")?)?
+        defer { Store.close(move store) }
+
+        store.upsert_web_session(WebSessionRecord {
+            session_hash: "AbCdEfGh1234_first",
+            actor: "ada",
+            auth_method: "oidc_session_bearer",
+            created_at_ms: 10_000,
+            last_seen_at_ms: 10_000,
+            expires_at_ms: 500_000,
+            absolute_expires_at_ms: 900_000,
+            revoked: false,
+        })?
+        store.upsert_web_session(WebSessionRecord {
+            session_hash: "AbCdEfGh1234_second",
+            actor: "bea",
+            auth_method: "oidc_session",
+            created_at_ms: 20_000,
+            last_seen_at_ms: 20_000,
+            expires_at_ms: 500_000,
+            absolute_expires_at_ms: 900_000,
+            revoked: false,
+        })?
+        store.upsert_web_session(WebSessionRecord {
+            session_hash: "ZzYyXxWw9876-other",
+            actor: "cora",
+            auth_method: "oidc_session_bearer",
+            created_at_ms: 30_000,
+            last_seen_at_ms: 30_000,
+            expires_at_ms: 500_000,
+            absolute_expires_at_ms: 900_000,
+            revoked: false,
+        })?
+
+        let all = store.list_web_sessions()?
+        assert all.len() == 3u64
+        assert all[0u64].actor == "cora"
+        assert all[1u64].actor == "bea"
+        assert all[2u64].actor == "ada"
+
+        let ambiguous = store.find_web_sessions_by_hash_prefix("AbCdEfGh1234")?
+        assert ambiguous.len() == 2u64
+
+        let unique = store.find_web_sessions_by_hash_prefix("ZzYyXxWw9876")?
+        assert unique.len() == 1u64
+        assert unique[0u64].actor == "cora"
+
+        assert store.find_web_sessions_by_hash_prefix("MissingPrefix")?.is_empty()
+        assert store.find_web_sessions_by_hash_prefix("")?.is_empty()
+        assert store.find_web_sessions_by_hash_prefix("%")?.is_empty()
+        assert store.find_web_sessions_by_hash_prefix("AbCd%EfGh")?.is_empty()
+        assert store.find_web_sessions_by_hash_prefix("AbCd*")?.is_empty()
+        assert store.find_web_sessions_by_hash_prefix("AbCd' OR 1=1--")?.is_empty()
+    }
+}
