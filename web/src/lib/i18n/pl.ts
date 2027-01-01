@@ -1353,7 +1353,7 @@ export const pl: TranslationDict = {
   "sources.trackedLabels": "Śledzone etykiety",
   "sources.trackedLabelsDesc": "Etykiety obiektów, które wywołują incydenty.",
   "sources.knownSubLabels": "Znane twarze / pod-etykiety",
-  "sources.knownSubLabelsDesc": "Pod-etykiety Frigate, które są rozpoznawane i dopasowywane.",
+  "sources.knownSubLabelsDesc": "Pod-etykiety Frigate, które wyciszają alarm w oknie karencji. Wpisz *, aby wyciszać każdą osobę rozpoznaną przez Frigate.",
   "sources.knownSubLabelsPlaceholder": "Dodaj pod-etykietę",
   "sources.mqttTitle": "MQTT",
   "sources.mqttDescription": "Subskrybuj brokera MQTT Frigate, aby odbierać wykrycia, stan profilu i dostępność. Zostaw brokera pustego, aby użyć ustawień serwera.",

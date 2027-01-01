@@ -1351,7 +1351,7 @@ export const en = {
   "sources.trackedLabels": "Tracked labels",
   "sources.trackedLabelsDesc": "Object labels that trigger incidents.",
   "sources.knownSubLabels": "Known faces / sub-labels",
-  "sources.knownSubLabelsDesc": "Frigate sub-labels that are recognised and matched.",
+  "sources.knownSubLabelsDesc": "Frigate sub-labels that suppress alerts during the grace window. Use * to suppress any face recognised by Frigate.",
   "sources.knownSubLabelsPlaceholder": "Add a sub-label",
   "sources.mqttTitle": "MQTT",
   "sources.mqttDescription": "Subscribe to Frigate's MQTT broker for detections, profile state, and availability. Leave the broker empty to use server settings.",

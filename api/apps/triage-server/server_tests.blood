@@ -3858,6 +3858,65 @@ test "Frigate adapter ignores stationary phantom detections with position_change
     assert sig_allowed.kind == .Trigger
 }
 
+test "Frigate known_sub_labels wildcard '*' suppresses any recognized face except unknown" {
+    let t0 = 1_710_130_000_000i64
+    let fcfg = FrigateAdapterConfig {
+        base_url: "http://frigate.example.local:5000",
+        go2rtc_url: "",
+        correlation_scope: "perimeter",
+        min_score: 0.75,
+        tracked_labels: ["person"],
+        required_zones: ["alert"],
+        known_sub_labels: ["*"],
+        require_alarm_armed: false,
+    }
+
+    // 1. Any recognized sub_label suppresses on new/update
+    let ev_kuba = FrigateMqttEvent {
+        r#type: "update",
+        after: FrigateDetection { id: "evt-w-1", camera: "wejscie", label: "person", sub_label: .Some("Kuba"), top_score: 0.94, entered_zones: ["alert"], has_snapshot: true },
+    }
+    let .Some(sig_kuba) = normalize_frigate_event(ev_kuba, fcfg, .None, "default", t0) else { assert false; return }
+    assert sig_kuba.kind == .Suppress
+
+    let ev_paulina = FrigateMqttEvent {
+        r#type: "new",
+        after: FrigateDetection { id: "evt-w-2", camera: "brama", label: "person", sub_label: .Some("Paulina"), top_score: 0.91, entered_zones: ["alert"], has_snapshot: true },
+    }
+    let .Some(sig_paulina) = normalize_frigate_event(ev_paulina, fcfg, .None, "default", t0 + 1_000) else { assert false; return }
+    assert sig_paulina.kind == .Suppress
+
+    // 2. Missing, empty, or literal "unknown" sub_label does NOT suppress
+    let ev_none = FrigateMqttEvent {
+        r#type: "new",
+        after: FrigateDetection { id: "evt-w-3", camera: "brama", label: "person", sub_label: .None, top_score: 0.91, entered_zones: ["alert"], has_snapshot: true },
+    }
+    let .Some(sig_none) = normalize_frigate_event(ev_none, fcfg, .None, "default", t0 + 2_000) else { assert false; return }
+    assert sig_none.kind == .Trigger
+
+    let ev_unknown = FrigateMqttEvent {
+        r#type: "update",
+        after: FrigateDetection { id: "evt-w-4", camera: "brama", label: "person", sub_label: .Some("Unknown"), top_score: 0.91, entered_zones: ["alert"], has_snapshot: true },
+    }
+    let .Some(sig_unknown) = normalize_frigate_event(ev_unknown, fcfg, .None, "default", t0 + 3_000) else { assert false; return }
+    assert sig_unknown.kind == .Update
+
+    let ev_blank = FrigateMqttEvent {
+        r#type: "update",
+        after: FrigateDetection { id: "evt-w-5", camera: "brama", label: "person", sub_label: .Some("   "), top_score: 0.91, entered_zones: ["alert"], has_snapshot: true },
+    }
+    let .Some(sig_blank) = normalize_frigate_event(ev_blank, fcfg, .None, "default", t0 + 4_000) else { assert false; return }
+    assert sig_blank.kind == .Update
+
+    // 3. End events still emit Clear even with wildcard
+    let ev_end = FrigateMqttEvent {
+        r#type: "end",
+        after: FrigateDetection { id: "evt-w-1", camera: "wejscie", label: "person", sub_label: .Some("Kuba"), top_score: 0.94, entered_zones: ["alert"], has_snapshot: true },
+    }
+    let .Some(sig_end) = normalize_frigate_event(ev_end, fcfg, .None, "default", t0 + 5_000) else { assert false; return }
+    assert sig_end.kind == .Clear
+}
+
 test "MCP tools/list declares idempotency_key in inputSchema for command operations only" {
     let admin = Principal { actor: "owner", scopes: [.Admin], auth_method: "bearer" }
     let json_text = build_tools_list_json(admin)

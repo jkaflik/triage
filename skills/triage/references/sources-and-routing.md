@@ -54,7 +54,7 @@ Pass `config_json` as a **JSON-encoded string** (max 32 KiB). Always call `sourc
 }
 ```
 
-- `known_sub_labels` and `disarmed_profiles` drive grace-window suppression (`Suppress` signals).
+- `known_sub_labels` and `disarmed_profiles` drive grace-window suppression (`Suppress` signals). Use `["*"]` in `known_sub_labels` to suppress any recognized Frigate sub-label (excluding empty values and `"unknown"`).
 - Camera media is served strictly locally via `/sources/frigate/cameras/:camera/snapshot.jpg` and `/stream`; never embed media URLs in push/SMS templates.
 
 ### ClickHouse (`source_type: "clickhouse"`, `source_id: "default"`)
