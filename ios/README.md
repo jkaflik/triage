@@ -43,13 +43,20 @@ offers single sign-on (OIDC) first when it is enabled. An API token always works
   configured on the server must match the provider's exactly, including any trailing slash. Register
   **`triage://auth/callback`** as a redirect URI with the provider.
 - **Code exchange** follows `token_exchange_mode`. With `direct` (the default) the app talks to the provider's
-  token endpoint. With `server` it uses `POST /api/auth/oidc/exchange` and `/refresh` on the Triage server, for
-  providers that need a client secret. The app verifies the ID token in both modes.
-- **Requests to Triage carry the ID token**, because the server accepts only tokens issued for its client ID.
-  The access token is sent only if there is no ID token.
+  token endpoint and then exchanges the verified ID token for a durable server-backed native Bearer session
+  (`tsb_...`) via `POST /api/auth/session`. With `server` it uses `POST /api/auth/oidc/exchange` with
+  `session_mode: "token"`, for providers that need a client secret. The app always verifies the ID token locally
+  (signature, issuer, audience, expiry, and nonce) in both modes before adopting a session.
+- **Durable native sessions (`tsb_...`)** keep responders signed in for up to 90 days of inactivity and 365 days
+  maximum (configurable on the server), with sliding expiry refreshed on `/api/auth/me` (including after lock-screen
+  actions). When connecting to an older server that does not issue Bearer sessions, the app falls back to OIDC
+  tokens (carrying the ID token, or access token if there is no ID token) and automatically upgrades existing OIDC
+  sign-ins to a durable session on foreground resume once the server supports it. Within 14 days of the absolute
+  limit, Settings displays a quiet reminder to sign in again.
 - **Credentials** are kept in the Keychain and bound to one sign-in on one server. A client created for another
-  server or an earlier sign-in gets no token. Cross-origin redirects are refused, and requests for cameras and
-  for the server's code exchange follow no redirects at all.
+  server or an earlier sign-in gets no token. Signing out, cancelling a pending switch, or switching accounts
+  revokes the previous durable session via `POST /api/auth/session/logout` on a best-effort basis. Cross-origin
+  redirects are refused, and requests for cameras and for the server's code exchange follow no redirects at all.
 
 Signing out removes this phone from the server first. If the server can't be reached, "Sign Out Anyway" goes
 ahead without it. Either way the app forgets the contact and device ID, removes delivered notifications, and
@@ -110,6 +117,13 @@ notification with fixed wording that says whether the incident is unchanged or t
 If any of them doesn't match the account that is signed in, the buttons send nothing and ask the user to open the
 app. Without `device_id` or `account_id`, they also send nothing while a registration of another account may still
 ring this phone. **Servers should send `device_id`**, so that the buttons keep working in that case.
+
+### Local notification snapshots (opt-in)
+
+An optional Notification Service Extension (`TriageNotificationService`) can attach a camera snapshot to Frigate
+notifications directly on the phone. It is **off by default** (opt in under Settings) and uses strictly read-only
+Keychain access to fetch the image over HTTPS from your Triage server using the active session's credentials.
+Camera media never passes through Apple APNs or any external relay.
 
 ### Critical Alerts
 
@@ -199,14 +213,16 @@ alerts behind it. Its screen lists them, those that page separately first. A cov
 incident and has no Acknowledge button, because acknowledging the main incident covers it. **Separate** takes it out
 of the group for good. Covered alerts and problems that are already over never start a Live Activity.
 
+## AI briefs & copilot
+
+When an AI profile (BYO OpenCode) is configured on the server, incident detail screens display the generated AI
+brief and allow refreshing it or inspecting incident analysis without sending credentials to the device.
+
 ## Triage replay
 
-The button next to Settings in the incident list opens a shadow mode. It shows how intelligent triage would have
-grouped the server's recent alerts, or those of a made-up outage, and when it would have paged someone. It calls
-only `POST /api/ops/intelligence_replay`, which reads and changes nothing. Simulated incidents never enter the
-incident list, notifications, or Live Activities. The overview draws every alert as a strand into the page it became;
-each incident shows the evidence that holds its alerts together, and what happened in order. From recent history you can open the actual incident, which closes
-the replay first.
+Interactive cascade replay (`POST /api/ops/intelligence_replay`) is available in the Web console; the standalone
+replay button is hidden in the iOS incident list so mobile responders stay focused on live incidents and grouped
+related alerts.
 
 ## Languages
 

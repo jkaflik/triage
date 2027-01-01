@@ -17,15 +17,17 @@
 
 ## Highlights
 
-- **[Intelligent triage](docs/intelligent-triage.md)** — Alerts caused by a lost Kubernetes node page once, while Critical alerts always page on their own. Replay past alert cascades in Web and iOS and see what would have paged.
+- **[Intelligent triage](docs/intelligent-triage.md)** — Alerts caused by a lost Kubernetes node page once, while Critical alerts always page on their own. Replay past alert cascades in the Web console and see what would have paged.
 - **Source-agnostic core (`SourceAdapter`)** — Normalizes incoming signals (`TRIGGER`, `UPDATE`, `CLEAR`, `SUPPRESS`) and drives two-way lifecycle callbacks (`on_ack`, `on_false_alarm`, `on_resolve`).
   - **Prometheus Alertmanager** — v4 webhook ingestion, fingerprint deduplication, Silence management, and integrated **PromQL chart & table context** queried directly against your local Prometheus.
-  - **Frigate NVR** — MQTT/HTTP event correlation, optional alarm panel fail-safe cache, and authenticated local camera snapshot/live MJPEG proxy.
+  - **Frigate NVR** — MQTT/HTTP event correlation, face/sub-label and late-event suppression, optional alarm panel fail-safe cache, visual snapshot strip, and authenticated local camera snapshot/live MJPEG proxy.
   - **ClickHouse & Scheduled Source Monitors** — Read-only SQL monitors (`rows` and `threshold` evaluation modes) with configurable hysteresis (`for_consecutive` / `clear_after_misses`), dry-run preview, schema autocomplete, and incident row snapshots.
+- **AI Incident Copilot (BYO OpenCode)** — Optional integration with your own OpenCode server for automated incident briefs, camera snapshot analysis, interactive investigation chat with tool approvals, postmortem generation, and routing/monitor config drafting.
 - **Configurable escalation engine** — Rule-based routing and multi-step escalation paths (`iOS Push` → `iOS Critical Alert` → `Hardware SMS`) with persistent schedules, crash-safe recovery, and automatic cancellation SMS on false alarms.
-- **Native iOS app (`ios/`)** — Direct APNs delivery (`time-sensitive` and Critical Alerts that bypass Silent/Focus modes), lock-screen actions, Live Activities, Swift Charts PromQL view, OIDC PKCE login, and local-only camera viewing.
-- **Offline Hardware SMS fallback** — Local LTE/2G gateway support (HTTP HiLink / AT modems) with two-way SMS ACK and hard `test_redirect_phone` drill isolation so critical alerts still reach responders when internet connectivity is down.
-- **Unified HTTP + MCP API with OIDC & OAuth 2.1 DCR** — Every business operation is registered once (`OperationRegistry`) and served identically over `/api/*` and `/mcp` with shared validation, scopes, actor-scoped idempotency, and audit logging (RFC 9728 / RFC 8414 / RFC 7591 + PKCE S256).
+- **Native iOS app (`ios/`)** — Direct APNs delivery (`time-sensitive` and Critical Alerts that bypass Silent/Focus modes), lock-screen actions, Live Activities, Swift Charts PromQL view, AI briefs, OIDC PKCE login with durable native Bearer sessions (`90d` sliding / `365d` max), opt-in local notification snapshots, and local-only camera viewing.
+- **Offline Hardware SMS fallback** — Local LTE/2G gateway support including **[MikroTik RouterOS v7 REST API](docs/mikrotik-routeros-sms.md)** (GSM 03.40 delivery reports, two-way SMS replies, least-privilege auto-provisioning) as well as HTTP HiLink / AT modems, with hard `test_redirect_phone` drill isolation so critical alerts still reach responders when internet connectivity is down.
+- **[High-Availability Raft mode](docs/ha-raft.md)** — Optional 3-replica native Blood Raft cluster with PreVote, leader forwarding, `(term, epoch)` fencing, and fail-operational `DEGRADED-MINORITY` emergency alert dispatch.
+- **Unified HTTP + MCP API with OIDC & OAuth 2.1 DCR** — Every business operation is registered once (`OperationRegistry`) and served identically over `/api/*` and `/mcp` with shared validation, scopes, actor-scoped idempotency, audit logging (RFC 9728 / RFC 8414 / RFC 7591 + PKCE S256), durable server-backed Web/iOS sessions, and admin session revocation (`sessions_list` / `sessions_revoke`).
 - **Bundled Agent Skill (`skills/triage/`)** — Teaches coding and operations agents to reach for Triage first when asked about alerts, incidents, silences, source health, ClickHouse monitors, or escalation configuration.
 - **Privacy by design** — Outbound APNs and SMS payloads contain text only; camera snapshots and live streams never leave your private network.
 
@@ -54,6 +56,8 @@ Connect your agent's MCP client to your Triage server's Streamable HTTP endpoint
 | ![Incident Console](docs/screenshots/web-incidents.png) | ![Alertmanager PromQL Chart](docs/screenshots/web-incident-promql.png) |
 | **Frigate Security Incident & Local Camera** | **Escalation Paths** |
 | ![Frigate Security Incident](docs/screenshots/web-incident-frigate.png) | ![Escalation Paths](docs/screenshots/web-escalations.png) |
+| **Intelligent Grouping** | **AI Incident Brief** |
+| ![Intelligent Grouping](docs/screenshots/web-incident-group.png) | ![AI Incident Brief](docs/screenshots/web-incident-ai-brief.png) |
 
 ### Native iOS App
 
@@ -65,15 +69,25 @@ Connect your agent's MCP client to your Triage server's Streamable HTTP endpoint
 
 ```text
 triage/
-├── api/           # Blood 0.0.28 workspace (core domain, bsqlite store, HTTP+MCP server)
-├── watchdog/      # External Dead Man's Switch monitor (Go)
-├── web/           # Web management console (React 19 + Vite + Tailwind v4 + shadcn/ui)
-├── ios/           # Native SwiftUI iOS application (SwiftPM packages + XcodeGen project)
-├── deploy/        # Generic Dockerfiles and Helm charts (triage + triage-watchdog)
-├── skills/        # Bundled Agent Skill (`skills/triage/SKILL.md`) for MCP & HTTP workflows
-├── scripts/       # Reproducible tooling (including README screenshot generator)
-└── docs/          # Brand assets and generated README screenshots
+├── api/                 # Blood 0.0.28 workspace (core, kube_prometheus, raft, bsqlite store, HTTP+MCP server)
+├── watchdog/            # External Dead Man's Switch monitor (Go)
+├── watchdog-worker/     # External Dead Man's Switch monitor (Cloudflare Workers + Durable Objects)
+├── push-relay-worker/   # Optional stateless APNs push relay (Cloudflare Workers + Durable Objects)
+├── web/                 # Web management console (React 19 + Vite + Tailwind v4 + shadcn/ui)
+├── ios/                 # Native SwiftUI iOS application (SwiftPM packages + XcodeGen project)
+├── deploy/              # Generic Dockerfiles, Helm charts (triage + triage-watchdog), and kind chaos manifests
+├── tests/               # End-to-end Raft chaos test suite
+├── skills/              # Bundled Agent Skill (`skills/triage/SKILL.md`) for MCP & HTTP workflows
+├── scripts/             # Reproducible tooling (including README screenshot generator)
+└── docs/                # Guides (HA Raft, Intelligent Triage, MikroTik SMS), brand assets, and screenshots
 ```
+
+## Documentation
+
+- [Intelligent Triage](docs/intelligent-triage.md) — live alert grouping, Prometheus topology polling, and cascade replay
+- [High-Availability Raft Mode](docs/ha-raft.md) — 3-replica Raft setup, fencing, `DEGRADED-MINORITY` mode, and migration
+- [MikroTik RouterOS v7 SMS Gateway](docs/mikrotik-routeros-sms.md) — least-privilege user setup, DLR, inbox polling, and auto-provisioning
+- [Web Console](web/README.md) · [iOS App](ios/README.md) · [Go Watchdog](watchdog/README.md) · [Cloudflare Watchdog Worker](watchdog-worker/README.md) · [APNs Push Relay Worker](push-relay-worker/README.md)
 
 ## Development
 

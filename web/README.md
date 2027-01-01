@@ -20,7 +20,7 @@ Open `/?demo`, or choose **Explore the demo** on the sign-in screen. A small ser
 
 Serve `dist/` from the same origin as the Triage server. To use another address, enter it on the sign-in screen. That server must allow cross-origin requests, including the event stream.
 
-When OIDC is enabled, register the console's own URL as a redirect URI for a public client that uses PKCE. The issuer and its endpoints must use HTTPS, except on `localhost` and `127.0.0.1`, and the provider must return an ID token that contains the nonce. Refresh tokens are kept for the browser session only, so after closing the browser people sign in again once their token expires.
+When OIDC is enabled, register the console's own URL as a redirect URI for a client that uses PKCE. The issuer and its endpoints must use HTTPS, except on `localhost` and `127.0.0.1`, and the provider must return an ID token that contains the nonce. After OIDC sign-in, the console exchanges the verified ID token for a durable server-backed `HttpOnly` session cookie (`ts_...`, default 30-day sliding / 90-day maximum lifetime, replicated in HA Raft), so users stay signed in across browser restarts until they sign out or the session is revoked.
 
 ## Layout
 

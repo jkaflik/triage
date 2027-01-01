@@ -74,7 +74,7 @@ try {
     {
       name: "web-incident-group.png",
       url: `${BASE_URL}/#/incidents/inc_node_lost`,
-      ready: `document.body.innerText.includes("Related alerts") && document.body.innerText.includes("orders-db") && document.body.innerText.includes("Pages separately") && ${noErrors}`,
+      ready: `document.body.innerText.includes("Related incidents") && document.body.innerText.includes("orders-db") && document.body.innerText.includes("Pages separately") && ${noErrors}`,
     },
     {
       name: "web-escalations.png",
