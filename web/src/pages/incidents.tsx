@@ -1,18 +1,18 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { cn } from "cn";
-import { CheckIcon, InfoIcon, LayersIcon, SearchIcon } from "lucide-react";
-import { useMemo, useState, type ReactNode } from "react";
+import { CheckIcon, InfoIcon, LayersIcon, SearchIcon, SlidersHorizontalIcon } from "lucide-react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { Link } from "wouter";
 import { Countdown, escalationState, useStepSummary } from "@/components/escalation";
 import { ActivityIndicator, SeverityMeter, StatusBadge, TimeAgo } from "@/components/incident-badges";
 import { CommandButton, EmptyState, Loaded, Page, PageHeader, Panel, Picker } from "@/components/kit";
+import { Button } from "@/components/ui/button";
 import { InputGroup, InputGroupAddon, InputGroupInput } from "@/components/ui/input-group";
-import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { isClosed, SEVERITIES, severityRank } from "@/lib/domain";
 import { duration, listOf, severityLabel, sourceLabel, statusLabel } from "@/lib/format";
 import { groupInfo } from "@/lib/groups";
 import { useI18n, type I18nContextValue } from "@/lib/i18n";
-import { INCIDENT_LIMIT, refreshIncident, storeIncident, useCappedIncidents, useCommand, type IncidentList, useDirectory, useIncidentDetails, useIncidents } from "@/lib/queries";
+import { INCIDENT_LIMIT, refreshIncident, storeIncident, sortOutIncidents, useCommand, type IncidentList, type IncidentScope, useDirectory, useIncidentDetails, useIncidentListOf } from "@/lib/queries";
 import { useCan, useIsAdmin } from "@/lib/session";
 import type { Incident, IncidentDetail, Severity } from "@/lib/types";
 
@@ -164,7 +164,6 @@ function headline(incidents: Incident[], nextPageMs: number | null, isCapped: bo
               <Countdown dueMs={nextPageMs} className="text-foreground" />.
             </>
           )}
-          {handling}
         </>
       ),
     };
@@ -173,6 +172,8 @@ function headline(incidents: Incident[], nextPageMs: number | null, isCapped: bo
   if (isCapped) return { title: t("incidents.someHiddenTitle"), description: t("incidents.someHiddenDesc") };
   return { title: t("incidents.allClearTitle"), description: handling.trim() || t("incidents.allClearDesc") };
 }
+
+const QUIET_PICKER = "w-auto gap-1 border-0 bg-transparent px-0 font-medium shadow-none dark:bg-transparent dark:hover:bg-transparent";
 
 type View = "open" | "closed" | "all";
 
@@ -199,14 +200,34 @@ function cappedNotice(capped: IncidentList["capped"] | undefined, view: View, i1
 }
 
 export function IncidentsPage() {
-  const query = useIncidents();
-  const capped = useCappedIncidents();
+  const [scope, setScope] = useState<IncidentScope>("mine");
+  const mine = useIncidentListOf("mine");
+  const everyone = useIncidentListOf("everyone");
+  const sorted = useMemo(() => sortOutIncidents(mine.data, everyone.data), [mine.data, everyone.data]);
+  const mineOnly = scope === "mine";
+  const scoped = mineOnly ? mine : everyone;
+  // Without any answer about whose they are, show them all.
+  const isGuess = mineOnly && !mine.data && mine.failureCount > 0 && everyone.data !== undefined;
+  const query = {
+    data: mineOnly ? (mine.data || isGuess ? sorted.own : undefined) : everyone.data?.incidents,
+    error: scoped.error,
+    isPending: scoped.isPending,
+    refetch: scoped.refetch,
+  };
+  const capped = (isGuess ? everyone : scoped).data?.capped;
+  // Ask right away about incidents that turned up since the last answer, once for each set of them.
+  const unasked = mine.data ? sorted.unasked.join() : "";
+  const askAgain = mine.refetch;
+  useEffect(() => {
+    if (unasked) void askAgain();
+  }, [unasked, askAgain]);
   const admin = useIsAdmin();
   const i18n = useI18n();
-  const { locale, t } = i18n;
+  const { locale, t, tp } = i18n;
   const [view, setView] = useState<View>("open");
   const [severity, setSeverity] = useState<Severity | "">("");
   const [search, setSearch] = useState("");
+  const [filtersOpen, setFiltersOpen] = useState(false);
 
   const shown = useMemo(() => {
     const words = search.toLowerCase().split(/\s+/).filter(Boolean);
@@ -228,25 +249,67 @@ export function IncidentsPage() {
   const { title, description } = query.data ? headline(query.data, due.length ? Math.min(...due) : null, capped?.new ?? false, i18n) : { title: t("incidents.title"), description: "" };
 
   const notice = cappedNotice(capped, view, i18n);
+  // Whatever the default view leaves out must stay visible while it is open.
+  const others = mineOnly ? sorted.others.filter((i) => !i.is_test && !isClosed(i.status)).length : 0;
+  const othersCut = Boolean(everyone.data?.capped.new || everyone.data?.capped.acked);
 
   return (
-    <Page>
+    <Page className="max-sm:gap-6 max-sm:py-6">
       <PageHeader title={title} description={description} />
-      <div className="flex flex-wrap items-center gap-3">
-        <ToggleGroup type="single" variant="outline" size="sm" value={view} onValueChange={(v) => v && setView(v as View)} aria-label={t("incidents.viewAria")} className="bg-card">
-          <ToggleGroupItem value="open">{t("incidents.viewOpen")}</ToggleGroupItem>
-          <ToggleGroupItem value="closed">{t("incidents.viewClosed")}</ToggleGroupItem>
-          <ToggleGroupItem value="all">{t("incidents.viewAll")}</ToggleGroupItem>
-        </ToggleGroup>
-        <InputGroup className="h-8 min-w-48 flex-1 bg-card sm:max-w-xs">
+      {/* One quiet row. On a phone, search and severity open on demand. */}
+      <div className="-my-2 flex flex-wrap items-center gap-x-4 gap-y-2 sm:my-0">
+        <Picker
+          size="sm"
+          className={QUIET_PICKER}
+          aria-label={t("incidents.scopeAria")}
+          value={scope}
+          onChange={setScope}
+          options={[
+            { value: "mine", label: t("incidents.scopeMine") },
+            { value: "everyone", label: t("incidents.scopeEveryone") },
+          ]}
+        />
+        <Picker
+          size="sm"
+          className={QUIET_PICKER}
+          aria-label={t("incidents.viewAria")}
+          value={view}
+          onChange={setView}
+          options={[
+            { value: "open", label: t("incidents.viewOpen") },
+            { value: "closed", label: t("incidents.viewClosed") },
+            { value: "all", label: t("incidents.viewAll") },
+          ]}
+        />
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon-sm"
+          className={cn("relative ml-auto sm:hidden", filtersOpen && "bg-muted")}
+          aria-label={filtered ? t("incidents.filterActiveAria") : t("incidents.filterAria")}
+          aria-expanded={filtersOpen}
+          onClick={() => setFiltersOpen(!filtersOpen)}
+        >
+          <SlidersHorizontalIcon />
+          {/* A filter that is still on must show while its controls are folded away. */}
+          {filtered && !filtersOpen && <span className="absolute top-1 right-1 size-1.5 rounded-full bg-critical" aria-hidden="true" />}
+        </Button>
+        {filtersOpen && <div className="basis-full sm:hidden" aria-hidden="true" />}
+        <InputGroup className={cn("h-8 min-w-0 flex-1 bg-card sm:ml-auto sm:flex sm:max-w-xs sm:min-w-48", !filtersOpen && "hidden")}>
           <InputGroupAddon>
             <SearchIcon />
           </InputGroupAddon>
-          <InputGroupInput type="search" aria-label={t("incidents.filterAria")} placeholder={t("incidents.filterPlaceholder")} value={search} onChange={(e) => setSearch(e.target.value)} />
+          <InputGroupInput
+            type="search"
+            aria-label={t("incidents.filterAria")}
+            placeholder={t("incidents.filterPlaceholder")}
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+          />
         </InputGroup>
         <Picker
           size="sm"
-          className="w-40"
+          className={cn("w-auto shrink-0 sm:flex", !filtersOpen && "hidden")}
           aria-label={t("incidents.lowestSeverityAria")}
           value={severity}
           onChange={setSeverity}
@@ -267,10 +330,12 @@ export function IncidentsPage() {
         {() =>
           shown.length === 0 ? (
             <Panel>
-              <EmptyState title={filtered ? t("incidents.emptyFiltered") : view === "closed" ? t("incidents.emptyClosed") : t("incidents.emptyOpen")}>
+              <EmptyState title={filtered ? t("incidents.emptyFiltered") : mineOnly ? t(view === "closed" ? "incidents.emptyMineClosed" : "incidents.emptyMine") : view === "closed" ? t("incidents.emptyClosed") : t("incidents.emptyOpen")}>
                 {filtered
                   ? t("incidents.emptyFilteredDesc")
-                  : view !== "closed" && (admin ? t("incidents.emptyOpenDescAdmin") : t("incidents.emptyOpenDescResponder"))}
+                  : mineOnly
+                    ? t("incidents.emptyMineDesc")
+                    : view !== "closed" && (admin ? t("incidents.emptyOpenDescAdmin") : t("incidents.emptyOpenDescResponder"))}
               </EmptyState>
             </Panel>
           ) : (
@@ -282,6 +347,14 @@ export function IncidentsPage() {
           )
         }
       </Loaded>
+      {others > 0 && (
+        <p className="flex flex-wrap items-center gap-x-2 text-sm text-muted-foreground">
+          {othersCut ? t("incidents.othersAtLeast", { count: others }) : tp(others, { one: "incidents.othersOne", few: "incidents.othersFew", many: "incidents.othersMany" })}
+          <Button type="button" variant="link" size="sm" className="h-auto p-0 text-foreground underline" onClick={() => setScope("everyone")}>
+            {t("incidents.showEveryones")}
+          </Button>
+        </p>
+      )}
     </Page>
   );
 }

@@ -68,6 +68,8 @@ try {
       name: "web-incident-frigate.png",
       url: `${BASE_URL}/#/incidents/inc_front_entrance`,
       ready: `document.body.innerText.includes("Person at front entrance") && document.body.innerText.includes("Site security") && Array.from(document.querySelectorAll("img")).some((img) => img.complete && img.naturalWidth > 100) && ${noErrors}`,
+      // Down to the strip of snapshots, which a 900px window would cut off.
+      scrollTo: `(() => { const el = document.querySelector("[data-camera-media]"); if (el) window.scrollTo(0, Math.max(0, window.scrollY + el.getBoundingClientRect().bottom - window.innerHeight + 24)); return true; })()`,
     },
     {
       name: "web-incident-group.png",

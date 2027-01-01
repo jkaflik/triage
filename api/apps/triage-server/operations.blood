@@ -61,6 +61,10 @@ pub struct IncidentsListInput {
     pub limit: u64 = 100u64,
     pub include_grouped: bool = false,
     pub group_id: Option<str> = .None,
+    /// Only incidents that page the caller, reached them, or that they acted on.
+    pub mine: bool = false,
+    /// With `mine`, one more contact to count as the caller, such as the one their phone rings for.
+    pub contact_id: Option<str> = .None,
 }
 
 @derive(Eq, Show, std.Json)
@@ -336,12 +340,12 @@ pub fn list_operations() -> Vec<OperationSpec> {
         },
         OperationSpec {
             operation_id: "incidents_list",
-            description: "List the latest incidents. Alerts covered by another incident are left out unless include_grouped is set. With group_id, list every alert of that incident instead.",
+            description: "List the latest incidents. Alerts covered by another incident are left out unless include_grouped is set. With group_id, list every alert of that incident instead. With mine, list only incidents whose escalation path pages the caller, that they were contacted about, or that they acted on.",
             http_method: "GET",
             http_path: "/api/incidents",
             required_scope: .IncidentsRead,
             is_command: false,
-            input_schema_json: "{\"type\":\"object\",\"properties\":{\"status\":{\"type\":\"string\"},\"include_test\":{\"type\":\"boolean\"},\"limit\":{\"type\":\"integer\"},\"include_grouped\":{\"type\":\"boolean\",\"default\":false},\"group_id\":{\"type\":\"string\"}}}",
+            input_schema_json: "{\"type\":\"object\",\"properties\":{\"status\":{\"type\":\"string\"},\"include_test\":{\"type\":\"boolean\"},\"limit\":{\"type\":\"integer\"},\"include_grouped\":{\"type\":\"boolean\",\"default\":false},\"group_id\":{\"type\":\"string\"},\"mine\":{\"type\":\"boolean\",\"default\":false},\"contact_id\":{\"type\":\"string\"}}}",
         },
         OperationSpec {
             operation_id: "incidents_get",
@@ -3782,6 +3786,43 @@ pub fn incident_allowed_for_ai_mcp_profile(
     }
 }
 
+/// The caller as a participant of incidents: their contacts and every path that pages one of them, now or later.
+priv fn incident_participant(
+    mut store: triage.store.Store,
+    principal: Principal,
+    extra_contact_id: Option<str>,
+) -> triage.store.Participant needs { std.sys.Fs } fails { triage.store.Error } {
+    let contact_ids: Vec<str> = []
+    for c in store.list_contacts()? {
+        if contact_matches_principal(c.id, principal) || extra_contact_id == .Some(c.id.clone()) {
+            contact_ids.push(c.id.clone())
+        }
+    }
+    let group_ids: Vec<str> = []
+    for g in store.list_contact_groups()? {
+        if shares_any(g.member_contact_ids, contact_ids) { group_ids.push(g.id.clone()) }
+    }
+    let path_ids: Vec<str> = []
+    for p in store.list_escalation_paths()? {
+        let pages_them = for s in p.steps {
+            if shares_any(s.target_contact_ids, contact_ids) || shares_any(s.target_group_ids, group_ids) { break true }
+        } else {
+            false
+        }
+        if pages_them { path_ids.push(p.id.clone()) }
+    }
+    triage.store.Participant { actor: principal.actor.clone(), contact_ids, path_ids }
+}
+
+priv fn shares_any(a: [str], b: [str]) -> bool {
+    for x in a {
+        for y in b {
+            if x == y { return true }
+        }
+    }
+    false
+}
+
 priv fn dispatch_op_inner(
     mut rt: Runtime,
     principal: Principal,
@@ -3829,9 +3870,19 @@ priv fn dispatch_op_inner(
             let input = try { std.json.decode<IncidentsListInput>(params_json)? } catch {
                 std.json.Bad { .. } => return (err_result(400u16, "invalid_input", "Invalid JSON for incidents_list"), ""),
             }
+            if input.contact_id is .Some(cid) {
+                if !principal.has_scope(.Admin) && !contact_matches_principal(cid, principal) {
+                    return (err_result(403u16, "forbidden", "Responders may only list incidents of their own contact_id"), "")
+                }
+            }
+            let who: Option<triage.store.Participant> = if input.mine {
+                .Some(incident_participant(mut rt.store, principal, input.contact_id)?)
+            } else {
+                .None
+            }
             let items = match input.group_id {
                 .Some(root_id) => rt.store.list_group_members(root_id)?,
-                .None => rt.store.list_incidents(input.status, input.include_test, input.limit, input.include_grouped)?,
+                .None => rt.store.list_incidents(input.status, input.include_test, input.limit, input.include_grouped, who)?,
             }
             if ai_mcp_key_profile_id(principal) is .Some(pid) {
                 let filtered: Vec<triage.core.Incident> = []

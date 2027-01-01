@@ -73,6 +73,8 @@ import catalog from "./operations.json";
 import * as seed from "./seed";
 
 const ACTOR = "demo-operator";
+/** The contact the demo operator is paged as. */
+const ACTOR_CONTACT = "primary-on-call";
 const REDIRECT_PHONE = "+15550199";
 const CORRELATION_WINDOW_MS = 900_000;
 const DEMO_FRIGATE_CAMERAS = ["front-entrance", "driveway", "backyard"] as const;
@@ -1362,8 +1364,12 @@ export class DemoServer {
       summary: "Someone has been at the door for over a minute.",
       attributes: { camera: "front-entrance", cameras: "front-entrance, driveway", label: "person", zones: "front-entrance", score: "0.94" },
       evidence_refs: [
-        { kind: "camera_snapshot", id: "evt-20417", label: "Front entrance", local_path: "/sources/frigate/events/evt-20417/snapshot.jpg" },
-        { kind: "camera_snapshot", id: "evt-20418", label: "Driveway", local_path: "/sources/frigate/events/evt-20418/snapshot.jpg" },
+        // Someone walking about sets off a new Frigate event, and so a new snapshot, every few seconds.
+        ...Array.from({ length: 20 }, (_, i) => {
+          const camera = ["driveway", "driveway", "front-entrance", "side-gate", "front-entrance"][i % 5]!;
+          const id = `${((now - 2.1 * min + i * 6_000) / 1000).toFixed(3)}-demo${i}`;
+          return { kind: "camera_snapshot", id, label: `Camera ${camera} snapshot`, local_path: `/sources/frigate/events/${id}/snapshot.jpg` };
+        }),
         { kind: "camera_live", id: "front-entrance", label: "Front entrance LIVE", local_path: "/sources/frigate/cameras/front-entrance/stream" },
         { kind: "clip", id: "clip-20417", label: "Front entrance, 38 s clip" },
         { kind: "snapshot", id: "best-frame-20417", label: "Best frame" },
@@ -2000,6 +2006,23 @@ export class DemoServer {
     return ok(response);
   }
 
+  /** Mirrors `mine` of `incidents_list`: on the escalation path, contacted, or active on the incident. */
+  private takesPart(inc: Incident): boolean {
+    const groups = [...this.groups.values()].filter((g) => g.member_contact_ids.includes(ACTOR_CONTACT)).map((g) => g.id);
+    const paths = new Set([inc.escalation_path_id, this.runs.get(inc.id)?.escalation_path_id]);
+    return (
+      [...this.paths.values()].some(
+        (p) =>
+          paths.has(p.id) &&
+          p.steps.some((s) => s.target_contact_ids.includes(ACTOR_CONTACT) || s.target_group_ids.some((g) => groups.includes(g))),
+      ) ||
+      this.attempts.some((a) => a.incident_id === inc.id && a.contact_id === ACTOR_CONTACT && ["Pending", "Sent", "Delivered"].includes(a.status)) ||
+      this.audit.some((a) => a.target_id === inc.id && a.actor === ACTOR && a.outcome === "ok" && a.operation_id.startsWith("incidents_")) ||
+      [inc.acked_by, inc.closed_by].includes(ACTOR) ||
+      this.events.some((e) => e.incident_id === inc.id && e.actor === ACTOR)
+    );
+  }
+
   private log(operation: string, actor: string, target: string, outcome: string, now: number, key?: string) {
     const spec = operations.find((o) => o.operation_id === operation);
     this.audit.unshift({
@@ -2496,7 +2519,11 @@ export class DemoServer {
           if (!run) return fail(409, "no_escalation_run", tStatic("demo.errNoEscalationRun"));
           this.runs.set(id, { ...run, status: "Active", next_step_due_at_ms: now });
           this.runDue(now);
-          return ok(this.incidents.get(id) ?? inc);
+          return ok({
+            incident: this.incidents.get(id) ?? inc,
+            escalation_run: this.runs.get(id) ?? null,
+            delivery_attempts: this.attempts.filter((a) => a.incident_id === id),
+          });
         }
         case "incidents_ungroup": {
           const { rootId, isSilent } = groupInfo(inc);
@@ -2531,6 +2558,7 @@ export class DemoServer {
           [...this.incidents.values()]
             .filter((i) => !groupInfo(i).isSilent || query.get("include_grouped") === "true")
             .filter((i) => (!status || snake(i.status) === status) && (query.get("include_test") !== "false" || !i.is_test))
+            .filter((i) => query.get("mine") !== "true" || this.takesPart(i))
             .sort((a, b) => b.updated_at_ms - a.updated_at_ms)
             .slice(0, 100),
         );

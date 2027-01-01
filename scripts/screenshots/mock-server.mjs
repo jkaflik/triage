@@ -295,8 +295,11 @@ function buildDataset(now) {
         alarm_state: "armed_away",
       },
       evidence_refs: [
-        { kind: "camera_snapshot", id: "evt-20417", label: "Front entrance", local_path: "/sources/frigate/events/evt-20417/snapshot.jpg" },
-        { kind: "camera_snapshot", id: "evt-20418", label: "Driveway", local_path: "/sources/frigate/events/evt-20418/snapshot.jpg" },
+        ...Array.from({ length: 22 }, (_, i) => {
+          const camera = ["driveway", "driveway", "front-entrance", "driveway", "front-entrance", "front-entrance"][i % 6];
+          const id = `${((now - 2 * min - 15_000 + i * 4_700) / 1000).toFixed(6)}-${camera}`;
+          return { kind: "camera_snapshot", id, label: `Camera ${camera} snapshot`, local_path: `/sources/frigate/events/${id}/snapshot.jpg` };
+        }),
         { kind: "camera_live", id: "front-entrance", label: "Front entrance LIVE", local_path: "/sources/frigate/cameras/front-entrance/stream" },
       ],
       signal_count: 3,
@@ -527,6 +530,12 @@ function buildDataset(now) {
     closed_by: null,
     ...extra,
   });
+  // Pages someone else, so it shows only among everyone's incidents.
+  incidents.push(
+    grouped("inc_courier_van", "Vehicle in the driveway", 6, { camera: "driveway", label: "car" }, {
+      source_type: "frigate", severity: "Info", summary: "A van has been parked for five minutes.", escalation_path_id: "daytime-notice", routing_rule_id: "camera-daytime",
+    }),
+  );
   const covered = { "triage.group_id": "inc_node_lost", "triage.group_silent": "1", "triage.group_role": "effect" };
   incidents.push(
     grouped(
@@ -1645,6 +1654,14 @@ const server = http.createServer((req, res) => {
     let list = data.incidents.filter((i) => includeTest || !i.is_test);
     if (groupId) list = list.filter((i) => i.attributes["triage.group_id"] === groupId);
     else if (url.searchParams.get("include_grouped") !== "true") list = list.filter((i) => i.attributes["triage.group_silent"] !== "1");
+    if (url.searchParams.get("mine") === "true") {
+      const me = url.searchParams.get("contact_id") || data.me.actor;
+      const groups = data.groups.filter((g) => g.member_contact_ids.includes(me)).map((g) => g.id);
+      const paths = data.escalationPaths
+        .filter((path) => path.steps.some((s) => s.target_contact_ids.includes(me) || s.target_group_ids.some((g) => groups.includes(g))))
+        .map((path) => path.id);
+      list = list.filter((i) => paths.includes(i.escalation_path_id) || i.acked_by === me);
+    }
     if (statusParam) {
       const map = { new: "New", acked: "Acked", resolved: "Resolved", false_alarm: "FalseAlarm", suppressed: "Suppressed" };
       const wanted = map[statusParam] || statusParam;
@@ -1741,7 +1758,7 @@ const server = http.createServer((req, res) => {
 
   const mEventSnap = /^\/sources\/frigate\/events\/([^/]+)\/snapshot\.jpg$/.exec(p);
   if (mEventSnap) {
-    const img = mEventSnap[1] === "evt-20418" ? drivewayJpg : frontEntranceJpg;
+    const img = /driveway$|^evt-20418$/.test(mEventSnap[1]) ? drivewayJpg : frontEntranceJpg;
     res.writeHead(200, { "Content-Type": "image/jpeg", "Cache-Control": "no-store", "Content-Length": img.length });
     return res.end(img);
   }

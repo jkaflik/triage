@@ -14,6 +14,8 @@ export interface EventSnapshotOption {
   id: string;
   label: string;
   camera?: string;
+  /** When the Frigate event began. */
+  at_ms?: number;
 }
 
 export interface CameraLivePlaybackState {
@@ -159,7 +161,26 @@ export function mergeFrigateCameras(incidentCameras: readonly string[], allCamer
   return out;
 }
 
-/** Event snapshots in incident order, newest/first default; falls back to camera snapshot refs. */
+/** Frigate event ids begin with the start time in seconds: `1767200001.123456-abc12`. */
+export function frigateEventTime(eventId: string): number | undefined {
+  const match = /^(\d{10}(?:\.\d{1,9})?)-/.exec(eventId);
+  return match ? Math.round(Number(match[1]) * 1000) : undefined;
+}
+
+/** The camera in the server's own label, `Camera driveway snapshot`. */
+function labelCamera(label: string): string | undefined {
+  const name = /^Camera (\S+) snapshot$/.exec(label)?.[1];
+  return name && isSafeFrigateCameraId(name) ? name : undefined;
+}
+
+/** Cameras with snapshots and how many each has, by first appearance. */
+export function snapshotCameras(snapshots: readonly EventSnapshotOption[]): { name: string; count: number }[] {
+  const counts = new Map<string, number>();
+  for (const { camera } of snapshots) if (camera) counts.set(camera, (counts.get(camera) ?? 0) + 1);
+  return [...counts].map(([name, count]) => ({ name, count }));
+}
+
+/** Event snapshots, oldest first when every one of them has a time, otherwise in incident order. */
 export function incidentEventSnapshots(incident: Pick<Incident, "evidence_refs">): EventSnapshotOption[] {
   const out: EventSnapshotOption[] = [];
   const seen = new Set<string>();
@@ -173,6 +194,8 @@ export function incidentEventSnapshots(incident: Pick<Incident, "evidence_refs">
         path: parsed.path,
         id: ref.id.trim() || parsed.eventId,
         label: ref.label.trim() || parsed.eventId,
+        camera: labelCamera(ref.label.trim()),
+        at_ms: frigateEventTime(parsed.eventId),
       });
     } else {
       out.push({
@@ -183,7 +206,8 @@ export function incidentEventSnapshots(incident: Pick<Incident, "evidence_refs">
       });
     }
   }
-  return out;
+  // Snapshots attach when Frigate has saved them, which is not the order things happened in.
+  return out.every((s) => s.at_ms !== undefined) ? out.sort((a, b) => a.at_ms! - b.at_ms!) : out;
 }
 
 export function hasCameraSurface(

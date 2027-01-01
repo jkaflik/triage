@@ -5,6 +5,7 @@ import {
   cameraLivePlaybackReducer,
   cameraMediaReducer,
   frigateCameraSnapshotPath,
+  frigateEventTime,
   frigateCameraStreamPath,
   frigateEventSnapshotPath,
   hasCameraSurface,
@@ -18,6 +19,7 @@ import {
   parseSafeFrigateMediaPath,
   resolveLiveCamera,
   resolveSnapshotPath,
+  snapshotCameras,
   type CameraMediaState,
 } from "@/lib/camera";
 import { ObjectUrlPool } from "@/lib/mjpeg";
@@ -129,8 +131,8 @@ describe("incident camera discovery and state", () => {
       { name: "side_gate", pinned: false },
     ]);
     expect(incidentEventSnapshots(inc)).toEqual([
-      { path: "/sources/frigate/events/evt-1/snapshot.jpg", id: "evt-1", label: "Camera front_gate snapshot" },
-      { path: "/sources/frigate/events/evt-2/snapshot.jpg", id: "evt-2", label: "Camera driveway snapshot" },
+      { path: "/sources/frigate/events/evt-1/snapshot.jpg", id: "evt-1", label: "Camera front_gate snapshot", camera: "front_gate" },
+      { path: "/sources/frigate/events/evt-2/snapshot.jpg", id: "evt-2", label: "Camera driveway snapshot", camera: "driveway" },
     ]);
     expect(hasCameraSurface(inc)).toBe(true);
     expect(hasCameraSurface(incident({ source_type: "alertmanager", attributes: { alertname: "Disk" }, evidence_refs: [] }))).toBe(false);
@@ -189,6 +191,36 @@ describe("incident camera discovery and state", () => {
     expect(revoked).toEqual([first]);
     pool.clear();
     expect(revoked).toEqual([first, second]);
+  });
+});
+
+describe("event snapshot times and cameras", () => {
+  const ref = (id: string, camera: string) => ({
+    kind: "camera_snapshot",
+    id,
+    label: `Camera ${camera} snapshot`,
+    local_path: `/sources/frigate/events/${id}/snapshot.jpg`,
+  });
+
+  it("reads the start time from Frigate ids only", () => {
+    expect(frigateEventTime("1767200001.123456-abc12")).toBe(1_767_200_001_123);
+    expect(frigateEventTime("1767200001-abc12")).toBe(1_767_200_001_000);
+    for (const id of ["evt-20417", "12345-a", "17672000011.5-a", "1767200001.5"]) expect(frigateEventTime(id), id).toBeUndefined();
+  });
+
+  it("sorts by time when every snapshot has one, and keeps incident order otherwise", () => {
+    const late = ref("1767200030.5-b", "driveway");
+    const early = ref("1767200001.5-a", "gate");
+    const ids = (refs: Incident["evidence_refs"]) => incidentEventSnapshots(incident({ evidence_refs: refs })).map((s) => s.id);
+    expect(ids([late, early])).toEqual([early.id, late.id]);
+    expect(ids([late, ref("evt-1", "gate"), early])).toEqual([late.id, "evt-1", early.id]);
+  });
+
+  it("counts snapshots by camera and leaves out labels without one", () => {
+    const snapshots = incidentEventSnapshots(
+      incident({ evidence_refs: [ref("a", "gate"), ref("b", "driveway"), ref("c", "gate"), { ...ref("d", ""), label: "Best frame" }] }),
+    );
+    expect(snapshotCameras(snapshots)).toEqual([{ name: "gate", count: 2 }, { name: "driveway", count: 1 }]);
   });
 });
 

@@ -344,13 +344,12 @@ describe("demo server", () => {
     const after = await Promise.all(real.map((i) => detail(i.id)));
     expect(after.map((d) => d.delivery_attempts.length)).toEqual(before.map((d) => d.delivery_attempts.length));
   });
-  it("returns an Incident (not IncidentDetail) from incidents_escalate_now and executes the next step", async () => {
+  it("returns an IncidentDetail from incidents_escalate_now, like the server, and executes the next step", async () => {
     const inc = await start();
     const beforeAttempts = (await detail(inc.id)).delivery_attempts.length;
-    const escalated = await api.command<Incident>("POST", `/api/incidents/${inc.id}/escalate`, { note: "Escalate now" });
-    expect(escalated.id).toBe(inc.id);
-    expect(escalated.status).toBe("New");
-    expect("incident" in escalated).toBe(false);
+    const escalated = await api.command<IncidentDetail>("POST", `/api/incidents/${inc.id}/escalate`, { note: "Escalate now" });
+    expect(escalated.incident.id).toBe(inc.id);
+    expect(escalated.incident.status).toBe("New");
     expect((await detail(inc.id)).delivery_attempts.length).toBeGreaterThan(beforeAttempts);
   });
 });

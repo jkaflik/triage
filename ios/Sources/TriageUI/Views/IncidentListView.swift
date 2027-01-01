@@ -7,6 +7,8 @@ public struct IncidentListView: View {
     private let push: PushRegistration
     private let health: APIHealthMonitor
     @ViewState private var filter: IncidentFilter = .active
+    /// Starts with one's own incidents. The rest are one tap away and counted right there.
+    @ViewState private var scope: IncidentScope = .mine
     @ViewState private var showsSettings = false
     @ViewState private var showsSignIn = false
     @ScaledMetric(relativeTo: .body) private var iconScale = 1.0
@@ -20,15 +22,11 @@ public struct IncidentListView: View {
     }
 
     public var body: some View {
-        let incidents = store.incidents(matching: filter)
+        let incidents = store.incidents(matching: filter, scope: scope)
         List {
             Section {
                 VStack(alignment: .leading, spacing: 12) {
                     headerBar
-                    Picker(L("Filter"), selection: $filter) {
-                        ForEach(IncidentFilter.allCases) { Text($0.label).tag($0) }
-                    }
-                    .pickerStyle(.segmented)
                     notices
                 }
                 .plainRow(top: 6, bottom: 10)
@@ -41,6 +39,7 @@ public struct IncidentListView: View {
                 section(L("Acknowledged [section]"), incidents.filter { $0.status == .acked })
                 section(L("Closed"), incidents.filter { $0.status.isTerminal })
             }
+            if scope == .mine, store.othersOpenCount > 0 { othersRow.plainRow(top: 14, bottom: 14) }
         }
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
@@ -52,7 +51,8 @@ public struct IncidentListView: View {
         .animation(.snappy, value: incidents)
         .animation(.snappy, value: HealthBanner.isNeeded(for: health.state))
         .sensoryFeedback(.success, trigger: store.completedActions)
-        .sensoryFeedback(.warning, trigger: store.openCount(.active)) { $1 > $0 }
+        .sensoryFeedback(.warning, trigger: store.openCount(.active, scope: scope)) { $1 > $0 }
+        .onChange(of: push.contactID) { Task { await store.refreshInvolvement() } }
         .sheet(isPresented: $showsSettings) { SettingsView(session: session, push: push) }
         .sheet(isPresented: $showsSignIn) { ReauthenticationView(session: session) }
         .falseAlarmConfirmation($confirmingFalseAlarm) { incident in
@@ -63,11 +63,7 @@ public struct IncidentListView: View {
     private var headerBar: some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(alignment: .center, spacing: 12) {
-                Text(L("Incidents"))
-                    .font(.largeTitle.weight(.bold))
-                    .foregroundStyle(TriageTheme.text)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.75)
+                titleMenu
                 Spacer(minLength: 8)
                 HStack(spacing: 4) {
                     headerButton(L("Settings"), symbol: "gearshape") { showsSettings = true }
@@ -75,9 +71,48 @@ public struct IncidentListView: View {
             }
             ConnectionStatus(
                 state: store.connection, isStopped: store.accessProblem != nil,
-                openCount: store.openCount(filter), hasLoaded: store.hasLoaded
+                showsClosed: filter == .all
             )
         }
+    }
+
+    /// The title says what is listed and is also where to change it, so the header needs no rows of controls.
+    private var titleMenu: some View {
+        Menu {
+            Picker(L("Whose incidents"), selection: $scope) {
+                ForEach(IncidentScope.allCases) { Label($0.label, systemImage: $0.symbol).tag($0) }
+            }
+            Divider()
+            Toggle(L("Show closed"), isOn: Binding(get: { filter == .all }, set: { filter = $0 ? .all : .active }))
+        } label: {
+            HStack(alignment: .center, spacing: 8) {
+                Text(scope.label).font(.title.weight(.bold)).lineLimit(1).minimumScaleFactor(0.75)
+                Image(systemName: "chevron.down").font(.subheadline.weight(.bold)).foregroundStyle(TriageTheme.textSecondary)
+            }
+            .foregroundStyle(TriageTheme.text)
+            .frame(minHeight: 44)
+            .contentShape(.rect)
+        }
+        .accessibilityLabel(scope.label)
+        .accessibilityHint(L("Changes which incidents are listed"))
+        .accessibilityAddTraits(.isHeader)
+    }
+
+    /// What the default list leaves out, counted, so that it never looks like the whole picture.
+    private var othersRow: some View {
+        Button { scope = .everyone } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "person.2.fill").imageScale(.small)
+                Text(L("Open in the team: \(store.othersOpenCount)"))
+                Image(systemName: "chevron.right").imageScale(.small)
+            }
+            .font(.subheadline)
+            .foregroundStyle(TriageTheme.textSecondary)
+            .frame(maxWidth: .infinity, minHeight: 44)
+            .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .accessibilityHint(L("Shows team incidents"))
     }
 
     private func headerButton(_ label: String, symbol: String, action: @escaping () -> Void) -> some View {
@@ -168,9 +203,9 @@ public struct IncidentListView: View {
                 Image(systemName: "checkmark.circle")
                     .font(.system(size: 40, weight: .light))
                     .foregroundStyle(TriageTheme.positive)
-                Text(filter == .active ? L("All quiet") : L("No incidents yet"))
+                Text(filter == .all ? L("No incidents yet") : scope == .mine && store.othersOpenCount > 0 ? L("Nothing for you") : L("All quiet"))
                     .font(.title3.weight(.semibold)).foregroundStyle(TriageTheme.text)
-                Text(L("Nothing needs a response right now."))
+                Text(scope == .mine && store.othersOpenCount > 0 ? L("Nothing needs a response from you. Others are still handling open incidents.") : L("Nothing needs a response right now."))
                     .font(.subheadline).foregroundStyle(TriageTheme.textSecondary)
             }
             .multilineTextAlignment(.center)
@@ -184,7 +219,7 @@ public struct IncidentListView: View {
             Section {
                 SectionTitle(title, detail: "\(incidents.count)").plainRow(top: 12, bottom: 6)
                 ForEach(incidents) { incident in
-                    IncidentRow(incident: incident, pending: store.pending[incident.id]) {
+                    IncidentRow(incident: incident, run: store.contexts[incident.id]?.run, pending: store.pending[incident.id]) {
                         Task { await store.perform(.acknowledge, on: incident.id) }
                     }
                     .background { NavigationLink(value: incident.id) { EmptyView() }.opacity(0) }
@@ -214,8 +249,7 @@ private struct ConnectionStatus: View {
     let state: ConnectionState
     /// Nothing is trying to reconnect until the user acts.
     let isStopped: Bool
-    let openCount: Int
-    let hasLoaded: Bool
+    let showsClosed: Bool
 
     var body: some View {
         HStack(spacing: 7) {
@@ -235,13 +269,14 @@ private struct ConnectionStatus: View {
         case .connecting: L("Connecting…")
         case .offline: isStopped ? L("Not connected") : L("Reconnecting…")
         }
-        guard hasLoaded else { return connection }
-        return openCount == 0 ? connection : L("\(connection) · \(openCount) open")
+        return showsClosed ? L("\(connection) · closed included") : connection
     }
 }
 
 struct IncidentRow: View {
     let incident: Incident
+    /// Known for the most urgent incidents only. Without it there is no countdown.
+    let run: EscalationRun?
     let pending: IncidentAction?
     let acknowledge: () -> Void
 
@@ -279,6 +314,9 @@ struct IncidentRow: View {
                 if incident.status == .new, incident.hasRecovered {
                     note(L("Recovered, paging stopped"), symbol: "bell.slash")
                 }
+                if incident.needsResponse, let run, let due = run.nextEscalationAt {
+                    countdown(to: due, isGrace: run.status == .pendingGrace)
+                }
                 if canAcknowledge {
                     Button(action: acknowledge) {
                         BusyLabel(title: L("Acknowledge"), symbol: "checkmark", isBusy: pending == .acknowledge, tint: TriageTheme.accentText)
@@ -290,6 +328,20 @@ struct IncidentRow: View {
             }
         }
         .contentShape(.rect)
+    }
+
+    private func countdown(to due: Date, isGrace: Bool) -> some View {
+        TimelineView(.periodic(from: .now, by: 1)) { timeline in
+            let remaining = due.timeIntervalSince(timeline.date)
+            HStack(spacing: 6) {
+                Image(systemName: "timer").accessibilityHidden(true)
+                Text(isGrace ? L("Escalation starts in") : L("Next escalation in"))
+                Text(remaining > 0 ? EscalationCard.clock(remaining) : L("Now"))
+                    .fontWeight(.semibold).monospacedDigit().foregroundStyle(TriageTheme.text)
+            }
+            .accessibilityElement(children: .combine)
+        }
+        .font(.footnote).foregroundStyle(TriageTheme.textSecondary)
     }
 
     private func note(_ text: String, symbol: String) -> some View {

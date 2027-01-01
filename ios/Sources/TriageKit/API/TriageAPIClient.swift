@@ -29,6 +29,20 @@ public struct OpenIncidents: Hashable, Sendable {
     }
 }
 
+/// Which incidents the caller takes part in: those that page them, reached them, or that they acted on.
+public struct Involvement: Hashable, Sendable {
+    public let incidents: [Incident]
+    public let incidentIDs: Set<String>
+    /// False when there may be more open ones than the server returned.
+    public var isComplete: Bool
+
+    public init(incidents: [Incident], isComplete: Bool) {
+        self.incidents = incidents
+        self.incidentIDs = Set(incidents.map(\.id))
+        self.isComplete = isComplete
+    }
+}
+
 /// Creates the value of the `Idempotency-Key` header.
 public struct IdempotencyKey: Hashable, Sendable, ExpressibleByStringLiteral {
     public let rawValue: String
@@ -156,10 +170,33 @@ public struct TriageAPIClient: Sendable {
     public func fetchIncidents(
         status: IncidentStatus? = nil, includeTest: Bool = true, limit: Int? = nil
     ) async throws -> [Incident] {
+        try await fetchIncidents(status: status, includeTest: includeTest, limit: limit, extra: [])
+    }
+
+    private func fetchIncidents(
+        status: IncidentStatus?, includeTest: Bool, limit: Int?, extra: [URLQueryItem]
+    ) async throws -> [Incident] {
         var query = [URLQueryItem(name: "include_test", value: includeTest ? "true" : "false")]
         if let status { query.append(URLQueryItem(name: "status", value: status.snakeCaseValue)) }
         if let limit { query.append(URLQueryItem(name: "limit", value: String(limit))) }
-        return try await get(["api", "incidents"], query: query)
+        return try await get(["api", "incidents"], query: query + extra)
+    }
+
+    /// Asks the server which real incidents involve the caller. A server that doesn't know the question answers
+    /// with everything, and then nothing counts as someone else's.
+    ///
+    /// - Parameter contactID: Who this phone rings for, which an API token alone does not say.
+    public func fetchInvolvement(contactID: String?) async throws -> Involvement {
+        var extra = [URLQueryItem(name: "mine", value: "true")]
+        if let contactID { extra.append(URLQueryItem(name: "contact_id", value: contactID)) }
+        // One after the other: an incident acknowledged in between shows up twice instead of not at all.
+        let new = try await fetchIncidents(status: .new, includeTest: false, limit: Self.maximumPageSize, extra: extra)
+        let acked = try await fetchIncidents(status: .acked, includeTest: false, limit: Self.maximumPageSize, extra: extra)
+        let recent = try await fetchIncidents(status: nil, includeTest: false, limit: Self.maximumPageSize, extra: extra)
+        return Involvement(
+            incidents: Array(Dictionary((new + acked + recent).map { ($0.id, $0) }) { $0.updatedAtMs > $1.updatedAtMs ? $0 : $1 }.values),
+            isComplete: max(new.count, acked.count) < Self.maximumPageSize
+        )
     }
 
     /// Real open incidents, asked for by status. Neither closed incidents nor drills have a part in this, so

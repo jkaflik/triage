@@ -288,39 +288,75 @@ pub fn Store.find_active_by_correlation(
     .Some(decode_incident_row(rows, 0u64)?)
 }
 
+/// Who an incident list is narrowed to: an account, its contacts, and the escalation paths that page them.
+@derive(Eq, Show)
+pub struct Participant {
+    pub actor: str,
+    pub contact_ids: Vec<str> = [],
+    pub path_ids: Vec<str> = [],
+}
+
+/// `column IN (?, …)` with its values appended to `params`, or a condition that never holds for an empty list.
+priv fn in_list(column: str, values: [str], mut params: Vec<bsqlite.OwnedVal>) -> str {
+    if values.is_empty() { return "0 = 1" }
+    let marks: Vec<str> = []
+    for v in values {
+        marks.push("?")
+        params.push(val_text(v))
+    }
+    "${column} IN (${std.text.join(marks, ", ")})"
+}
+
+/// Someone takes part when a path of the incident pages them, when a message reached them, or when they acted on it.
+priv fn participant_condition(who: Participant, mut params: Vec<bsqlite.OwnedVal>) -> str {
+    let any: Vec<str> = []
+    any.push(in_list("escalation_path_id", who.path_ids, mut params))
+    let run_path = in_list("r.escalation_path_id", who.path_ids, mut params)
+    any.push("EXISTS (SELECT 1 FROM escalation_runs r WHERE r.incident_id = incidents.id AND ${run_path})")
+    let contacted = in_list("d.contact_id", who.contact_ids, mut params)
+    any.push("EXISTS (SELECT 1 FROM delivery_attempts d WHERE d.incident_id = incidents.id AND d.status IN ('pending', 'sent', 'delivered') AND ${contacted})")
+    if !who.actor.trim().is_empty() {
+        for column in ["acked_by", "closed_by"] {
+            any.push("${column} = ?")
+            params.push(val_text(who.actor))
+        }
+        any.push("EXISTS (SELECT 1 FROM incident_events e WHERE e.incident_id = incidents.id AND e.actor = ?)")
+        params.push(val_text(who.actor))
+        // Escalating by hand leaves no event under the person's name, only an audit entry.
+        any.push("id IN (SELECT a.target_id FROM audit_log a WHERE a.actor = ? AND a.outcome = 'ok' AND a.operation_id LIKE 'incidents_%')")
+        params.push(val_text(who.actor))
+    }
+    "(${std.text.join(any, " OR ")})"
+}
+
 /// Latest incidents. Alerts that a group root speaks for are left out unless requested.
+/// The limit applies after `participant`, so other people's incidents never push out their own.
 pub fn Store.list_incidents(
     mut store: Store,
     status_filter: Option<str>,
     include_test: bool,
     limit: u64,
     include_silent: bool = false,
+    participant: Option<Participant> = .None,
 ) -> Vec<triage.core.Incident> needs { std.sys.Fs } fails { Error } {
     let lim = if limit == 0u64 { 100u64 } else { limit }
-    // Sources cannot set this key, and quotes inside a value are escaped.
-    let visible = if include_silent { "1 = 1" } else { "attributes_json NOT LIKE '%\"${triage.core.GROUP_SILENT}\":\"1\"%'" }
-    let rows = match (status_filter, include_test) {
-        (.Some(st), true) => query_sql(
-            mut store.db,
-            "SELECT ${INCIDENT_SELECT_COLS} FROM incidents WHERE status = ? AND ${visible} ORDER BY updated_at_ms DESC LIMIT ?",
-            [val_text(st), val_i64(lim.to_i64())],
-        )?,
-        (.Some(st), false) => query_sql(
-            mut store.db,
-            "SELECT ${INCIDENT_SELECT_COLS} FROM incidents WHERE status = ? AND is_test = 0 AND ${visible} ORDER BY updated_at_ms DESC LIMIT ?",
-            [val_text(st), val_i64(lim.to_i64())],
-        )?,
-        (.None, true) => query_sql(
-            mut store.db,
-            "SELECT ${INCIDENT_SELECT_COLS} FROM incidents WHERE ${visible} ORDER BY updated_at_ms DESC LIMIT ?",
-            [val_i64(lim.to_i64())],
-        )?,
-        (.None, false) => query_sql(
-            mut store.db,
-            "SELECT ${INCIDENT_SELECT_COLS} FROM incidents WHERE is_test = 0 AND ${visible} ORDER BY updated_at_ms DESC LIMIT ?",
-            [val_i64(lim.to_i64())],
-        )?,
+    let all: Vec<str> = []
+    let params: Vec<bsqlite.OwnedVal> = []
+    if status_filter is .Some(st) {
+        all.push("status = ?")
+        params.push(val_text(st))
     }
+    if !include_test { all.push("is_test = 0") }
+    // Sources cannot set this key, and quotes inside a value are escaped.
+    if !include_silent { all.push("attributes_json NOT LIKE '%\"${triage.core.GROUP_SILENT}\":\"1\"%'") }
+    if participant is .Some(who) { all.push(participant_condition(who, mut params)) }
+    let condition = if all.is_empty() { "1 = 1" } else { std.text.join(all, " AND ") }
+    params.push(val_i64(lim.to_i64()))
+    let rows = query_sql(
+        mut store.db,
+        "SELECT ${INCIDENT_SELECT_COLS} FROM incidents WHERE ${condition} ORDER BY updated_at_ms DESC LIMIT ?",
+        params,
+    )?
     let out: Vec<triage.core.Incident> = []
     for i in 0..rows.len() {
         out.push(decode_incident_row(rows, i)?)

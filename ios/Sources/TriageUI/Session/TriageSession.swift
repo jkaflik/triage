@@ -298,9 +298,11 @@ public final class TriageSession {
         health.onContact = { [backgroundHealth] in backgroundHealth.recovered() }
         store.onContact = { [weak health] in health?.recordContact() }
         store.onFailure = { [weak health] in health?.reportFailure() }
+        let push = PushRegistration(api: api, system: pushSystem, device: device, environment: environment)
+        store.contactID = { [weak push] in push?.contactID }
         connected = Connected(
             api: api, store: store,
-            push: PushRegistration(api: api, system: pushSystem, device: device, environment: environment),
+            push: push,
             health: health, identity: session.identity, transport: transport
         )
         principalRefresh = 0

@@ -117,6 +117,17 @@ import Testing
         ])
     }
 
+    @Test func asksWhichIncidentsInvolveThisContact() async throws {
+        let transport = MockTransport([.json(200, "[\(Fixtures.ackedIncident)]"), .json(200, "[]"), .json(200, "[]")])
+        let involvement = try await makeClient(transport).fetchInvolvement(contactID: "alice")
+        #expect(involvement.incidentIDs.count == 1 && involvement.isComplete)
+        #expect(transport.requests.compactMap { $0.url?.query } == [
+            "include_test=false&status=new&limit=500&mine=true&contact_id=alice",
+            "include_test=false&status=acked&limit=500&mine=true&contact_id=alice",
+            "include_test=false&limit=500&mine=true&contact_id=alice",
+        ])
+    }
+
     @Test func openDrillsAreASeparateRequestWithoutRealIncidents() async throws {
         let real = Fixtures.ackedIncident.replacingOccurrences(of: #""is_test":true"#, with: #""is_test":false"#)
         let transport = MockTransport([.json(200, "[\(real)]"), .json(200, "[\(real),\(Fixtures.ackedIncident)]")])

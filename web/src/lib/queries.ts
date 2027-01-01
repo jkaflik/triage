@@ -70,6 +70,8 @@ import type {
 
 export const keys = {
   incidents: ["incidents"] as const,
+  /** Starts with `incidents`, so refreshing those refreshes these too. */
+  myIncidents: ["incidents", "mine"] as const,
   incident: (id: string) => ["incident", id] as const,
   timeline: (id: string) => ["timeline", id] as const,
   promql: (id: string, range: PromqlRange) => ["incident-promql", id, range] as const,
@@ -105,11 +107,41 @@ export interface IncidentList {
   incidents: Incident[];
   /** Requests that came back full, so older incidents may be missing. `recent` covers every status. */
   capped: { new: boolean; acked: boolean; recent: boolean };
+  /** When this list was asked for, on this device's clock. */
+  asked_at_ms?: number;
+  /** When incidents that came after the first list were first seen here. Absent means from the start. */
+  seen_at_ms?: Record<string, number>;
 }
 
+/**
+ * Splits open and closed incidents by whether the person takes part. An incident that the server has not been asked
+ * about since it appeared counts as their own, because hiding it would be a guess.
+ */
+export function sortOutIncidents(mine: IncidentList | undefined, everyone: IncidentList | undefined): { own: Incident[]; others: Incident[]; unasked: string[] } {
+  const own = new Map((mine?.incidents ?? []).map((i) => [i.id, i]));
+  const others: Incident[] = [];
+  const unasked: string[] = [];
+  for (const incident of everyone?.incidents ?? []) {
+    const known = own.get(incident.id);
+    if (known) {
+      if (incident.updated_at_ms > known.updated_at_ms) own.set(incident.id, incident);
+    } else if (mine && (mine.asked_at_ms ?? 0) >= (everyone?.seen_at_ms?.[incident.id] ?? 0)) {
+      others.push(incident);
+    } else {
+      own.set(incident.id, incident);
+      unasked.push(incident.id);
+    }
+  }
+  return { own: [...own.values()].sort(byNewest), others, unasked };
+}
+
+/** `mine` leaves only incidents that page the signed-in person, reached them, or that they acted on. */
+export type IncidentScope = "mine" | "everyone";
+
 /** Open incidents are asked for by status, so a long history of closed ones cannot push them out. */
-export async function loadIncidents(client: ApiClient): Promise<IncidentList> {
-  const load = (q: string) => client.query<Incident[]>(`/api/incidents?${q}include_test=true`);
+export async function loadIncidents(client: ApiClient, scope: IncidentScope = "everyone"): Promise<IncidentList> {
+  const mine = scope === "mine" ? "&mine=true" : "";
+  const load = (q: string) => client.query<Incident[]>(`/api/incidents?${q}include_test=true${mine}`);
   const pages = await Promise.all([load("status=new&"), load("status=acked&"), load("")]);
   const [isNewFull, isAckedFull, isRecentFull] = pages.map((p) => p.length >= INCIDENT_LIMIT) as [boolean, boolean, boolean];
   const byId = new Map<string, Incident>();
@@ -123,20 +155,46 @@ export async function loadIncidents(client: ApiClient): Promise<IncidentList> {
   };
 }
 
-function useIncidentList<T>(select: (list: IncidentList) => T) {
+/** How new an incident in the very first list must be to have possibly come after the question whose it is. */
+const JUST_CREATED_MS = 60_000;
+
+/** Takes over a fresh list, noting what is new in it and keeping what arrived live while it was being fetched. */
+export function updateIncidentList(before: IncidentList | undefined, list: IncidentList, asked_at_ms: number, now: number): IncidentList {
+  const known = new Set(before?.incidents.map((i) => i.id));
+  const listed = new Set(list.incidents.map((i) => i.id));
+  const arrived = (before?.incidents ?? []).filter((i) => !listed.has(i.id) && (before?.seen_at_ms?.[i.id] ?? 0) >= asked_at_ms);
+  const incidents = [...arrived, ...list.incidents].sort(byNewest);
+  const seen_at_ms: Record<string, number> = {};
+  for (const { id, created_at_ms } of incidents) {
+    const isNew = before ? !known.has(id) : created_at_ms > asked_at_ms - JUST_CREATED_MS;
+    const at = isNew ? now : before?.seen_at_ms?.[id];
+    if (at !== undefined) seen_at_ms[id] = at;
+  }
+  return { ...list, incidents, asked_at_ms, seen_at_ms };
+}
+
+function useIncidentList<T>(select: (list: IncidentList) => T, scope: IncidentScope = "everyone") {
   const { client } = useApi();
+  const queryClient = useQueryClient();
+  const queryKey = scope === "mine" ? keys.myIncidents : keys.incidents;
   return useQuery({
     select,
-    queryKey: keys.incidents,
-    queryFn: () => loadIncidents(client),
+    queryKey,
+    queryFn: async (): Promise<IncidentList> => {
+      const asked_at_ms = Date.now();
+      const list = await loadIncidents(client, scope);
+      return updateIncidentList(queryClient.getQueryData<IncidentList>(queryKey), list, asked_at_ms, Date.now());
+    },
     refetchInterval: pollEvery(useConnection()),
   });
 }
 
 const selectIncidents = (list: IncidentList) => list.incidents;
+const selectList = (list: IncidentList) => list;
 const selectCapped = (list: IncidentList) => list.capped;
-export const useIncidents = () => useIncidentList(selectIncidents);
-export const useCappedIncidents = () => useIncidentList(selectCapped).data;
+export const useIncidents = (scope?: IncidentScope) => useIncidentList(selectIncidents, scope);
+export const useIncidentListOf = (scope: IncidentScope) => useIncidentList(selectList, scope);
+export const useCappedIncidents = (scope?: IncidentScope) => useIncidentList(selectCapped, scope).data;
 
 const detailQuery = (client: ApiClient, id: string, connection: ConnectionState) => ({
   queryKey: keys.incident(id),
@@ -654,8 +712,17 @@ export function storeIncident(queryClient: QueryClient, incident: Incident) {
   // The list shows what pages. An alert covered by another incident appears there instead.
   const own = groupInfo(incident).isSilent ? [] : [incident];
   queryClient.setQueryData<IncidentList>(keys.incidents, (list) =>
-    list && { ...list, incidents: [...own, ...list.incidents.filter((i) => i.id !== incident.id)].sort(byNewest) },
+    list && {
+      ...list,
+      incidents: [...own, ...list.incidents.filter((i) => i.id !== incident.id)].sort(byNewest),
+      seen_at_ms: list.incidents.some((i) => i.id === incident.id) ? list.seen_at_ms : { ...list.seen_at_ms, [incident.id]: Date.now() },
+    },
   );
+  // Only the server knows who takes part, so update what is listed and ask again about the rest.
+  queryClient.setQueryData<IncidentList>(keys.myIncidents, (list) =>
+    list && { ...list, incidents: list.incidents.flatMap((i) => (i.id === incident.id ? own : [i])) },
+  );
+  void queryClient.invalidateQueries({ queryKey: keys.myIncidents });
   void queryClient.invalidateQueries({ queryKey: ["incident-group"] });
   queryClient.setQueryData<IncidentDetail>(keys.incident(incident.id), (d) => d && { ...d, incident });
 }
