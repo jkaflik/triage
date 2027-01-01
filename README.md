@@ -56,14 +56,18 @@ Connect your agent's MCP client to your Triage server's Streamable HTTP endpoint
 | ![Incident Console](docs/screenshots/web-incidents.png) | ![Alertmanager PromQL Chart](docs/screenshots/web-incident-promql.png) |
 | **Frigate Security Incident & Local Camera** | **Escalation Paths** |
 | ![Frigate Security Incident](docs/screenshots/web-incident-frigate.png) | ![Escalation Paths](docs/screenshots/web-escalations.png) |
+| **ClickHouse SQL Monitor & Live Preview** | **ClickHouse Incident Rows** |
+| ![ClickHouse SQL Monitor](docs/screenshots/web-monitor-editor.png) | ![ClickHouse Incident Rows](docs/screenshots/web-incident-clickhouse.png) |
 | **Intelligent Grouping** | **AI Incident Brief** |
 | ![Intelligent Grouping](docs/screenshots/web-incident-group.png) | ![AI Incident Brief](docs/screenshots/web-incident-ai-brief.png) |
 
 ### Native iOS App
 
-| Incident List | Alertmanager PromQL (Swift Charts) | Frigate Security & Camera |
-| :---: | :---: | :---: |
-| <img src="docs/screenshots/ios-incidents.png" alt="iOS Incident List" width="260" /> | <img src="docs/screenshots/ios-incident-promql.png" alt="iOS Alertmanager PromQL" width="260" /> | <img src="docs/screenshots/ios-incident-frigate.png" alt="iOS Frigate Incident" width="260" /> |
+| Incident List | Alertmanager PromQL (Swift Charts) |
+| :---: | :---: |
+| <img src="docs/screenshots/ios-incidents.png" alt="iOS Incident List" width="260" /> | <img src="docs/screenshots/ios-incident-promql.png" alt="iOS Alertmanager PromQL" width="260" /> |
+| **Frigate Security & Camera** | **ClickHouse Incident Rows** |
+| <img src="docs/screenshots/ios-incident-frigate.png" alt="iOS Frigate Incident" width="260" /> | <img src="docs/screenshots/ios-incident-clickhouse.png" alt="iOS ClickHouse Incident" width="260" /> |
 
 ## Repository Structure
 
