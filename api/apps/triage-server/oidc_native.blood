@@ -1,0 +1,1368 @@
+namespace triage.server
+
+// Native Blood OIDC JWT verifier (Discovery + JWKS + RS256/ES256) and confidential
+// token exchanger (Authorization Code + PKCE S256 & Refresh Token).
+// Uses Blood's native TLS/crypto primitives (`std.crypto.sha256_into`,
+// `tls.rsa_pkcs1_verify`, `tls.ecdsa_verify`) and `http.Client`.
+
+priv const OIDC_CACHE_TTL_MS: i64 = 3_600_000
+priv const OIDC_FORCED_REFRESH_COOLDOWN_MS: i64 = 30_000
+priv const OIDC_CLOCK_SKEW_SEC: f64 = 30.0
+priv const OIDC_MAX_RESPONSE_BYTES: u64 = 1_048_576u64
+priv const OIDC_HTTP_TIMEOUT_MS: u64 = 10_000u64
+priv const OIDC_MAX_ERROR_LEN: u64 = 512u64
+priv const OIDC_MAX_INT64_F64: f64 = 9_223_372_036_854_774_784.0
+
+/// Configuration for native OIDC JWT verification and confidential token exchange.
+@derive(Eq, Show)
+pub struct OidcNativeConfig {
+    pub issuer_url: str = "",
+    pub audience: str = "",
+    pub client_id: str = "",
+    pub client_secret: str = "",
+    pub redirect_uris: Vec<str> = [],
+    pub groups_claim: str = "groups",
+    pub allow_insecure_http_for_testing: bool = false,
+}
+
+pub fn OidcNativeConfig.effective_audience(cfg: OidcNativeConfig) -> str {
+    let aud = cfg.audience.trim()
+    if !aud.is_empty() {
+        aud
+    } else {
+        cfg.client_id.trim()
+    }
+}
+
+pub fn OidcNativeConfig.can_verify(cfg: OidcNativeConfig) -> bool {
+    !cfg.issuer_url.trim().is_empty() && !cfg.effective_audience().is_empty()
+}
+
+pub fn OidcNativeConfig.can_exchange(cfg: OidcNativeConfig) -> bool {
+    cfg.can_verify() && !cfg.client_id.trim().is_empty() && !cfg.client_secret.trim().is_empty()
+}
+
+/// Validates OIDC configuration strictly at server startup when `TRIAGE_OIDC_ENABLED=true` (M3).
+pub fn validate_oidc_startup_config(cfg: OidcConfig) fails { triage.store.Error } {
+    if !cfg.enabled {
+        return
+    }
+    let issuer = cfg.issuer_url.trim()
+    if issuer.is_empty() {
+        fail triage.store.Error.Conflict("TRIAGE_OIDC_ENABLED=true requires TRIAGE_OIDC_ISSUER_URL")
+    }
+    let _ = try {
+        oidc_require_secure_url(issuer, cfg.allow_insecure_http_for_testing, "TRIAGE_OIDC_ISSUER_URL")?
+    } catch {
+        err => fail triage.store.Error.Conflict(err.message),
+    }
+    let native = cfg.to_native()
+    if native.effective_audience().is_empty() {
+        fail triage.store.Error.Conflict("TRIAGE_OIDC_ENABLED=true requires TRIAGE_OIDC_CLIENT_ID or TRIAGE_OIDC_AUDIENCE")
+    }
+    if cfg.token_exchange_mode == "server" {
+        if cfg.client_id.trim().is_empty() {
+            fail triage.store.Error.Conflict("TRIAGE_OIDC_TOKEN_EXCHANGE_MODE=server requires TRIAGE_OIDC_CLIENT_ID")
+        }
+        if cfg.client_secret.trim().is_empty() {
+            fail triage.store.Error.Conflict("TRIAGE_OIDC_TOKEN_EXCHANGE_MODE=server requires TRIAGE_OIDC_CLIENT_SECRET")
+        }
+        if cfg.redirect_uris.is_empty() {
+            fail triage.store.Error.Conflict("TRIAGE_OIDC_TOKEN_EXCHANGE_MODE=server requires TRIAGE_OIDC_REDIRECT_URIS")
+        }
+        for uri in cfg.redirect_uris {
+            let trimmed = uri.trim()
+            if trimmed.is_empty() || has_control_chars(uri.clone()) {
+                fail triage.store.Error.Conflict("TRIAGE_OIDC_REDIRECT_URIS contains an invalid redirect URI")
+            }
+        }
+    }
+}
+
+@derive(Eq, Show)
+pub struct OidcCachedDiscovery {
+    pub issuer: str = "",
+    pub jwks_uri: str = "",
+    pub token_endpoint: str = "",
+    pub fetched_at_ms: i64 = 0,
+}
+
+@derive(Eq, Show)
+pub struct OidcVerificationKey {
+    pub kid: str = "",
+    pub alg: str = "",
+    pub kty: str = "",
+    pub rsa_n: Vec<u8> = [],
+    pub rsa_e: Vec<u8> = [],
+    pub ec_point: Vec<u8> = [],
+}
+
+@derive(Eq, Show)
+pub struct OidcCachedJwks {
+    pub issuer: str = "",
+    pub keys: Vec<OidcVerificationKey> = [],
+    pub fetched_at_ms: i64 = 0,
+}
+
+pub shareable service OidcCache default OidcCache.Empty {
+    fn get_discovery(issuer: str, now_ms: i64) -> Option<OidcCachedDiscovery>;
+    fn put_discovery(doc: OidcCachedDiscovery);
+    fn get_jwks(issuer: str, now_ms: i64) -> Option<OidcCachedJwks>;
+    fn put_jwks(jwks: OidcCachedJwks);
+    fn try_begin_forced_refresh(issuer: str, now_ms: i64) -> bool;
+    fn try_begin_refresh(issuer: str, now_ms: i64) -> bool;
+    fn finish_refresh(issuer: str);
+    fn wait_refresh_slice();
+}
+
+pub layer OidcCache.Empty: OidcCache {
+    fn get_discovery(_issuer: str, _now_ms: i64) -> Option<OidcCachedDiscovery> { .None }
+    fn put_discovery(_doc: OidcCachedDiscovery) {}
+    fn get_jwks(_issuer: str, _now_ms: i64) -> Option<OidcCachedJwks> { .None }
+    fn put_jwks(_jwks: OidcCachedJwks) {}
+    fn try_begin_forced_refresh(_issuer: str, _now_ms: i64) -> bool { true }
+    fn try_begin_refresh(_issuer: str, _now_ms: i64) -> bool { true }
+    fn finish_refresh(_issuer: str) {}
+    fn wait_refresh_slice() {}
+}
+
+priv const OIDC_SINGLEFLIGHT_STALE_MS: i64 = 15_000
+priv const OIDC_SINGLEFLIGHT_SLICE_NS: i64 = 25_000_000
+priv const OIDC_SINGLEFLIGHT_MAX_WAITS: u64 = 80u64
+
+priv struct OidcCacheBox {
+    pub discoveries: Map<str, OidcCachedDiscovery> = Map.new(),
+    pub jwks: Map<str, OidcCachedJwks> = Map.new(),
+    pub last_forced_refresh: Map<str, i64> = Map.new(),
+    pub in_flight_refreshes: Map<str, i64> = Map.new(),
+}
+
+priv fn oidc_cache_box_new() -> std.sync.Mutex<OidcCacheBox> {
+    std.sync.Mutex.new(OidcCacheBox {})
+}
+
+priv fn oidc_cache_box_drop(move box_state: std.sync.Mutex<OidcCacheBox>) {
+    let _ = std.sync.Mutex.into_inner(move box_state)
+}
+
+priv fn oidc_cache_entry_fresh(fetched_at_ms: i64, now_ms: i64) -> bool {
+    if now_ms < fetched_at_ms {
+        return false
+    }
+    let age = now_ms - fetched_at_ms
+    age >= 0 && age < OIDC_CACHE_TTL_MS
+}
+
+pub layer OidcCache.Memory: OidcCache needs { std.sys.Clock } {
+    let box_state: std.sync.Mutex<OidcCacheBox> = oidc_cache_box_new()
+    defer oidc_cache_box_drop(move box_state)
+
+    fn get_discovery(issuer: str, now_ms: i64) -> Option<OidcCachedDiscovery> {
+        box_state.with { mut b =>
+            match b.discoveries.get_cloned(issuer) {
+                .Some(doc) => {
+                    if oidc_cache_entry_fresh(doc.fetched_at_ms, now_ms) {
+                        .Some(doc)
+                    } else {
+                        .None
+                    }
+                },
+                .None => .None,
+            }
+        }
+    }
+
+    fn put_discovery(doc: OidcCachedDiscovery) {
+        let _ = box_state.with { mut b =>
+            b.discoveries.insert(doc.issuer.clone(), doc.clone())
+            true
+        }
+    }
+
+    fn get_jwks(issuer: str, now_ms: i64) -> Option<OidcCachedJwks> {
+        box_state.with { mut b =>
+            match b.jwks.get_cloned(issuer) {
+                .Some(entry) => {
+                    if oidc_cache_entry_fresh(entry.fetched_at_ms, now_ms) {
+                        .Some(entry)
+                    } else {
+                        .None
+                    }
+                },
+                .None => .None,
+            }
+        }
+    }
+
+    fn put_jwks(jwks: OidcCachedJwks) {
+        let _ = box_state.with { mut b =>
+            b.jwks.insert(jwks.issuer.clone(), jwks.clone())
+            true
+        }
+    }
+
+    fn try_begin_forced_refresh(issuer: str, now_ms: i64) -> bool {
+        box_state.with { mut b =>
+            if b.last_forced_refresh.get_cloned(issuer) is .Some(last_ms) {
+                if now_ms >= last_ms && (now_ms - last_ms) < OIDC_FORCED_REFRESH_COOLDOWN_MS {
+                    return false
+                }
+            }
+            b.last_forced_refresh.insert(issuer.clone(), now_ms)
+            true
+        }
+    }
+
+    fn try_begin_refresh(issuer: str, now_ms: i64) -> bool {
+        box_state.with { mut b =>
+            if b.in_flight_refreshes.get_cloned(issuer) is .Some(started_ms) {
+                if now_ms >= started_ms && (now_ms - started_ms) < OIDC_SINGLEFLIGHT_STALE_MS {
+                    return false
+                }
+            }
+            b.in_flight_refreshes.insert(issuer.clone(), now_ms)
+            true
+        }
+    }
+
+    fn finish_refresh(issuer: str) {
+        let _ = box_state.with { mut b =>
+            let _ = b.in_flight_refreshes.remove(issuer)
+            true
+        }
+    }
+
+    fn wait_refresh_slice() {
+        std.sys.Clock.sleep(std.time.Duration { ns: OIDC_SINGLEFLIGHT_SLICE_NS })
+    }
+}
+
+/// Reports whether both OIDC discovery and JWKS are currently warm in cache for `issuer`,
+/// allowing reactor pre-checks to avoid blocking network I/O when cold (M2).
+pub fn oidc_cache_has_fresh_keys(issuer: str, now_ms: i64) -> bool needs { OidcCache } {
+    let trimmed = issuer.trim()
+    if trimmed.is_empty() {
+        return false
+    }
+    OidcCache.get_discovery(trimmed, now_ms).is_some() && OidcCache.get_jwks(trimmed, now_ms).is_some()
+}
+
+priv struct OidcFetchError {
+    pub message: str,
+}
+
+@derive(Eq, Show, std.Json)
+priv struct OidcExchangeErrorBody {
+    pub error: str,
+    pub error_description: str = "",
+}
+
+@derive(Eq, Show, std.Json)
+priv struct OidcUpstreamErrorBody {
+    pub error: str = "",
+}
+
+@derive(Eq, Show, std.Json)
+priv struct OidcNativeDiscoveryDoc {
+    pub issuer: str = "",
+    pub jwks_uri: str = "",
+    pub token_endpoint: str = "",
+}
+
+priv fn oidc_invalid_verify(msg: str) -> OidcVerifyResponse {
+    OidcVerifyResponse {
+        valid: false,
+        subject: "",
+        actor: "",
+        email: "",
+        groups: [],
+        error: msg.clone(),
+    }
+}
+
+priv fn oidc_exchange_err(status: u16, code: str, reason: str) -> (u16, str) {
+    let body = std.json.encode(OidcExchangeErrorBody {
+        error: code.clone(),
+        error_description: reason.clone(),
+    })
+    (status, body)
+}
+
+priv fn oidc_trim_trailing_slashes(s: str) -> str {
+    let t = s.trim()
+    let end = t.len()
+    while end > 0u64 && t.byte(end - 1u64) == 47u8 {
+        end -= 1u64
+    }
+    t[0u64..end].clone()
+}
+
+priv fn oidc_require_secure_url(raw: str, allow_insecure_http: bool, label: str) -> str fails { OidcFetchError } {
+    let trimmed = raw.trim()
+    if !is_valid_http_url(trimmed, true) {
+        fail OidcFetchError { message: "${label} must be an absolute URL" }
+    }
+    if trimmed.starts_with("https://") {
+        return trimmed.clone()
+    }
+    if allow_insecure_http && trimmed.starts_with("http://") {
+        return trimmed.clone()
+    }
+    fail OidcFetchError { message: "${label} must use https" }
+}
+
+priv fn oidc_http_timeout() -> http.ClientTimeout {
+    http.ClientTimeout {
+        connect_ms: 5_000u64,
+        headers_ms: OIDC_HTTP_TIMEOUT_MS,
+        total_ms: OIDC_HTTP_TIMEOUT_MS,
+        idle_ms: OIDC_HTTP_TIMEOUT_MS,
+    }
+}
+
+priv fn oidc_base64url_value(b: u8) -> Option<u8> {
+    if b >= 65u8 && b <= 90u8 {
+        return .Some(b - 65u8)
+    }
+    if b >= 97u8 && b <= 122u8 {
+        return .Some(b - 97u8 + 26u8)
+    }
+    if b >= 48u8 && b <= 57u8 {
+        return .Some(b - 48u8 + 52u8)
+    }
+    if b == 45u8 {
+        return .Some(62u8)
+    }
+    if b == 95u8 {
+        return .Some(63u8)
+    }
+    .None
+}
+
+/// Strictly decodes unpadded RFC 4648 base64url (rejects `=`, whitespace, and invalid chars).
+priv fn oidc_base64url_decode_raw(raw: str) -> Option<Vec<u8>> {
+    let n = raw.len()
+    let rem = n % 4u64
+    if rem == 1u64 {
+        return .None
+    }
+    let out: Vec<u8> = Vec.with_capacity((n / 4u64) * 3u64 + 3u64)
+    let i: u64 = 0u64
+    loop {
+        if i + 4u64 > n {
+            break ()
+        }
+        let .Some(c0) = oidc_base64url_value(raw.byte(i)) else { return .None }
+        let .Some(c1) = oidc_base64url_value(raw.byte(i + 1u64)) else { return .None }
+        let .Some(c2) = oidc_base64url_value(raw.byte(i + 2u64)) else { return .None }
+        let .Some(c3) = oidc_base64url_value(raw.byte(i + 3u64)) else { return .None }
+        let triple = (c0.to_u32() << 18u32) | (c1.to_u32() << 12u32) | (c2.to_u32() << 6u32) | c3.to_u32()
+        out.push(((triple >> 16u32) & 0xffu32).to_u8())
+        out.push(((triple >> 8u32) & 0xffu32).to_u8())
+        out.push((triple & 0xffu32).to_u8())
+        i += 4u64
+    }
+    if rem == 2u64 {
+        let .Some(c0) = oidc_base64url_value(raw.byte(i)) else { return .None }
+        let .Some(c1) = oidc_base64url_value(raw.byte(i + 1u64)) else { return .None }
+        if (c1 & 0x0fu8) != 0u8 {
+            return .None
+        }
+        let triple = (c0.to_u32() << 18u32) | (c1.to_u32() << 12u32)
+        out.push(((triple >> 16u32) & 0xffu32).to_u8())
+    } else if rem == 3u64 {
+        let .Some(c0) = oidc_base64url_value(raw.byte(i)) else { return .None }
+        let .Some(c1) = oidc_base64url_value(raw.byte(i + 1u64)) else { return .None }
+        let .Some(c2) = oidc_base64url_value(raw.byte(i + 2u64)) else { return .None }
+        if (c2 & 0x03u8) != 0u8 {
+            return .None
+        }
+        let triple = (c0.to_u32() << 18u32) | (c1.to_u32() << 12u32) | (c2.to_u32() << 6u32)
+        out.push(((triple >> 16u32) & 0xffu32).to_u8())
+        out.push(((triple >> 8u32) & 0xffu32).to_u8())
+    }
+    .Some(out)
+}
+
+/// Decodes JWK base64url fields, stripping any trailing `=` padding before strict decoding.
+priv fn oidc_base64url_decode_jwk(raw: str) -> Option<Vec<u8>> {
+    let end = raw.len()
+    while end > 0u64 && raw.byte(end - 1u64) == 61u8 {
+        end -= 1u64
+    }
+    if end == 0u64 {
+        return .None
+    }
+    oidc_base64url_decode_raw(raw[0u64..end].clone())
+}
+
+priv fn oidc_strip_leading_zeros(bytes: [u8]) -> Vec<u8> {
+    let start: u64 = 0u64
+    while start < bytes.len() && bytes[start] == 0u8 {
+        start += 1u64
+    }
+    let out: Vec<u8> = Vec.with_capacity(bytes.len() - start)
+    for i in start..bytes.len() {
+        out.push(bytes[i])
+    }
+    out
+}
+
+priv fn oidc_pad_left_32(bytes: [u8]) -> Option<Vec<u8>> {
+    if bytes.is_empty() || bytes.len() > 32u64 {
+        return .None
+    }
+    let out: Vec<u8> = Vec.with_capacity(32u64)
+    let pad = 32u64 - bytes.len()
+    for _ in 0u64..pad {
+        out.push(0u8)
+    }
+    for i in 0u64..bytes.len() {
+        out.push(bytes[i])
+    }
+    .Some(out)
+}
+
+priv fn oidc_der_append_uint(mut out: Vec<u8>, raw: [u8]) {
+    let start: u64 = 0u64
+    while start < raw.len() && raw[start] == 0u8 {
+        start += 1u64
+    }
+    out.push(0x02u8)
+    if start == raw.len() {
+        out.push(0x01u8)
+        out.push(0x00u8)
+        return
+    }
+    let need_sign_byte = raw[start] >= 0x80u8
+    let int_len = (raw.len() - start) + if need_sign_byte { 1u64 } else { 0u64 }
+    out.push(int_len.to_u8())
+    if need_sign_byte {
+        out.push(0x00u8)
+    }
+    for i in start..raw.len() {
+        out.push(raw[i])
+    }
+}
+
+/// Converts a 64-byte raw IEEE P1363 ES256 signature (`r || s`) into strict ASN.1 DER.
+priv fn oidc_raw_p256_sig_to_der(raw: [u8]) -> Option<Vec<u8>> {
+    if raw.len() != 64u64 {
+        return .None
+    }
+    let inner: Vec<u8> = Vec.with_capacity(70u64)
+    oidc_der_append_uint(mut inner, raw[0u64..32u64])
+    oidc_der_append_uint(mut inner, raw[32u64..64u64])
+    let out: Vec<u8> = Vec.with_capacity(2u64 + inner.len())
+    out.push(0x30u8)
+    out.push(inner.len().to_u8())
+    for i in 0u64..inner.len() {
+        out.push(inner[i])
+    }
+    .Some(out)
+}
+
+priv fn oidc_json_has_duplicate_keys(keys: buf<str>) -> bool {
+    for i in 0u64..keys.len() {
+        for j in (i + 1u64)..keys.len() {
+            if keys[i] == keys[j] {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn oidc_json_find_index(keys: buf<str>, name: str) -> Option<u64> {
+    for i in 0u64..keys.len() {
+        if keys[i] == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn oidc_json_opt_str(keys: buf<str>, values: buf<std.json.Value>, name: str) -> str {
+    let .Some(idx) = oidc_json_find_index(keys, name) else {
+        return ""
+    }
+    if values[idx] is .Str { value } {
+        return value.clone()
+    }
+    ""
+}
+
+priv fn oidc_json_parse_number_f64(num: std.json.Number) -> Option<f64> {
+    let cur = std.json.Cursor.new(std.bytes.of_str(num.text))
+    let val = try { cur.as_f64()? } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    if !std.f64.is_finite(val) {
+        return .None
+    }
+    .Some(val)
+}
+
+priv fn oidc_parse_audience_value(v: std.json.Value) -> Option<Vec<str>> {
+    match v {
+        .Str { value } => {
+            if value.is_empty() {
+                .None
+            } else {
+                .Some([value.clone()])
+            }
+        },
+        .List { items } => {
+            let out: Vec<str> = Vec.with_capacity(items.len())
+            for i in 0u64..items.len() {
+                if items[i] is .Str { value } {
+                    out.push(value.clone())
+                } else {
+                    return .None
+                }
+            }
+            .Some(out)
+        },
+        _ => .None,
+    }
+}
+
+priv fn oidc_str_in_list(items: [str], wanted: str) -> bool {
+    for item in items {
+        if item == wanted {
+            return true
+        }
+    }
+    false
+}
+
+priv fn oidc_extract_groups(keys: buf<str>, values: buf<std.json.Value>, groups_claim: str) -> Option<Vec<str>> {
+    let .Some(idx) = oidc_json_find_index(keys, groups_claim) else {
+        return .Some([])
+    }
+    match values[idx] {
+        .Null => .Some([]),
+        .List { items } => {
+            let out: Vec<str> = Vec.with_capacity(items.len())
+            for i in 0u64..items.len() {
+                if items[i] is .Str { value } {
+                    out.push(value.clone())
+                } else {
+                    return .None
+                }
+            }
+            .Some(out)
+        },
+        .Str { value } => {
+            let trimmed = value.trim()
+            if trimmed.is_empty() {
+                return .Some([])
+            }
+            // Only split comma-separated group lists; never split whitespace so
+            // multi-word group names stay intact.
+            let parts = trimmed.split(",")
+            let out: Vec<str> = Vec.with_capacity(parts.len())
+            for part in parts {
+                let g = part.trim()
+                if !g.is_empty() {
+                    out.push(g)
+                }
+            }
+            .Some(out)
+        },
+        _ => .None,
+    }
+}
+
+priv fn oidc_key_supports(key: OidcVerificationKey, alg: str) -> bool {
+    if alg == "RS256" {
+        return key.kty == "RSA" && !key.rsa_n.is_empty() && !key.rsa_e.is_empty() && (key.alg.is_empty() || key.alg == "RS256")
+    }
+    if alg == "ES256" {
+        return key.kty == "EC" && key.ec_point.len() == 65u64 && (key.alg.is_empty() || key.alg == "ES256")
+    }
+    false
+}
+
+priv fn oidc_select_keys(keys: [OidcVerificationKey], alg: str, kid: str) -> Vec<OidcVerificationKey> {
+    let matched: Vec<OidcVerificationKey> = []
+    for i in 0u64..keys.len() {
+        let key = keys[i].clone()
+        if !oidc_key_supports(key, alg) {
+            continue
+        }
+        if !kid.is_empty() && key.kid != kid {
+            continue
+        }
+        matched.push(key)
+    }
+    matched
+}
+
+priv fn oidc_parse_jwk_object(keys: buf<str>, values: buf<std.json.Value>) -> Option<OidcVerificationKey> {
+    if oidc_json_has_duplicate_keys(keys) {
+        return .None
+    }
+    let use_val = oidc_json_opt_str(keys, values, "use")
+    if !use_val.is_empty() && use_val != "sig" {
+        return .None
+    }
+    let alg = oidc_json_opt_str(keys, values, "alg")
+    if !alg.is_empty() && alg != "RS256" && alg != "ES256" {
+        return .None
+    }
+    let kid = oidc_json_opt_str(keys, values, "kid")
+    let kty = oidc_json_opt_str(keys, values, "kty")
+    if kty == "RSA" {
+        let .Some(n_raw) = oidc_base64url_decode_jwk(oidc_json_opt_str(keys, values, "n")) else {
+            return .None
+        }
+        let .Some(e_raw) = oidc_base64url_decode_jwk(oidc_json_opt_str(keys, values, "e")) else {
+            return .None
+        }
+        let n = oidc_strip_leading_zeros(n_raw.view_of())
+        let e = oidc_strip_leading_zeros(e_raw.view_of())
+        if n.is_empty() || e.is_empty() || e.len() > 4u64 {
+            return .None
+        }
+        if !tls.rsa_key_ok(n.view_of(), e.view_of()) {
+            return .None
+        }
+        return .Some(OidcVerificationKey {
+            kid,
+            alg,
+            kty: "RSA",
+            rsa_n: n,
+            rsa_e: e,
+            ec_point: [],
+        })
+    }
+    if kty == "EC" {
+        let crv = oidc_json_opt_str(keys, values, "crv")
+        if crv != "P-256" {
+            return .None
+        }
+        let .Some(x_raw) = oidc_base64url_decode_jwk(oidc_json_opt_str(keys, values, "x")) else {
+            return .None
+        }
+        let .Some(y_raw) = oidc_base64url_decode_jwk(oidc_json_opt_str(keys, values, "y")) else {
+            return .None
+        }
+        let .Some(x_pad) = oidc_pad_left_32(x_raw.view_of()) else {
+            return .None
+        }
+        let .Some(y_pad) = oidc_pad_left_32(y_raw.view_of()) else {
+            return .None
+        }
+        let point: Vec<u8> = Vec.with_capacity(65u64)
+        point.push(0x04u8)
+        for i in 0u64..32u64 {
+            point.push(x_pad[i])
+        }
+        for i in 0u64..32u64 {
+            point.push(y_pad[i])
+        }
+        if !tls.ec_point_valid(tls.Curve.P256, point.view_of()) {
+            return .None
+        }
+        return .Some(OidcVerificationKey {
+            kid,
+            alg,
+            kty: "EC",
+            rsa_n: [],
+            rsa_e: [],
+            ec_point: point,
+        })
+    }
+    .None
+}
+
+priv fn oidc_parse_jwks_json(body_text: str) -> Vec<OidcVerificationKey> fails { OidcFetchError } {
+    let root = try { std.json.Value.parse(body_text)? } catch {
+        std.json.Bad { .. } => fail OidcFetchError { message: "invalid JWKS JSON" },
+    }
+    let .Object { keys, values } = root else {
+        fail OidcFetchError { message: "JWKS document must be a JSON object" }
+    }
+    if oidc_json_has_duplicate_keys(keys) {
+        fail OidcFetchError { message: "JWKS document has duplicate keys" }
+    }
+    let out: Vec<OidcVerificationKey> = []
+    let .Some(idx) = oidc_json_find_index(keys, "keys") else {
+        return out
+    }
+    match values[idx] {
+        .Null => return out,
+        .List { items } => {
+            for i in 0u64..items.len() {
+                if items[i] is .Object { keys: jwk_keys, values: jwk_values } {
+                    if oidc_parse_jwk_object(jwk_keys, jwk_values) is .Some(parsed) {
+                        out.push(parsed)
+                    }
+                }
+            }
+        },
+        _ => fail OidcFetchError { message: "JWKS keys field must be an array" },
+    }
+    out
+}
+
+priv fn oidc_fetch_json_body(url: str, allow_insecure_http: bool) -> str needs { http.Client } fails { OidcFetchError } {
+    let checked = oidc_require_secure_url(url, allow_insecure_http, "OIDC metadata endpoint")?
+    let base = http.ClientRequest.get(checked).with_timeout(oidc_http_timeout())
+    let req = try { base.with_header("Accept", "application/json")? } catch {
+        http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => {
+            fail OidcFetchError { message: "failed to build metadata request" }
+        },
+    }
+    let resp = try { http.Client.execute(req)? } catch {
+        err => fail OidcFetchError { message: "request failed: ${err.describe()}" },
+    }
+    if resp.status != 200u16 {
+        fail OidcFetchError { message: "unexpected HTTP status ${resp.status}" }
+    }
+    if resp.body.len() > OIDC_MAX_RESPONSE_BYTES {
+        fail OidcFetchError { message: "metadata response too large" }
+    }
+    let text = try { std.text.from_utf8_slice(resp.body.view_of())? } catch {
+        std.Malformed { .. } => fail OidcFetchError { message: "invalid UTF-8 in metadata response" },
+    }
+    text
+}
+
+priv fn oidc_fetch_discovery(issuer: str, allow_insecure_http: bool, now_ms: i64) -> OidcCachedDiscovery needs { http.Client } fails { OidcFetchError } {
+    let discovery_base = oidc_trim_trailing_slashes(issuer)
+    let discovery_url = "${discovery_base}/.well-known/openid-configuration"
+    let body_text = oidc_fetch_json_body(discovery_url, allow_insecure_http)?
+    let doc = try { std.json.decode<OidcNativeDiscoveryDoc>(body_text)? } catch {
+        std.json.Bad { .. } => fail OidcFetchError { message: "decode discovery JSON failed" },
+    }
+    if doc.issuer.is_empty() {
+        fail OidcFetchError { message: "OIDC discovery document is missing issuer" }
+    }
+    if doc.issuer != issuer {
+        fail OidcFetchError { message: "OIDC discovery issuer mismatch" }
+    }
+    if doc.jwks_uri.trim().is_empty() {
+        fail OidcFetchError { message: "OIDC discovery document is missing jwks_uri" }
+    }
+    let jwks_uri = oidc_require_secure_url(doc.jwks_uri, allow_insecure_http, "OIDC discovery jwks_uri")?
+    OidcCachedDiscovery {
+        issuer: doc.issuer.clone(),
+        jwks_uri,
+        token_endpoint: doc.token_endpoint.trim().clone(),
+        fetched_at_ms: now_ms,
+    }
+}
+
+priv fn oidc_fetch_jwks(issuer: str, jwks_uri: str, allow_insecure_http: bool, now_ms: i64) -> OidcCachedJwks needs { http.Client } fails { OidcFetchError } {
+    let body_text = oidc_fetch_json_body(jwks_uri, allow_insecure_http)?
+    let keys = oidc_parse_jwks_json(body_text)?
+    OidcCachedJwks {
+        issuer: issuer.clone(),
+        keys,
+        fetched_at_ms: now_ms,
+    }
+}
+
+priv fn oidc_load_discovery_unlocked(cfg: OidcNativeConfig, issuer: str, force_refresh: bool, now_ms: i64) -> OidcCachedDiscovery needs { http.Client, OidcCache } fails { OidcFetchError } {
+    if !force_refresh {
+        if OidcCache.get_discovery(issuer, now_ms) is .Some(cached) {
+            return cached
+        }
+    }
+    let doc = oidc_fetch_discovery(issuer, cfg.allow_insecure_http_for_testing, now_ms)?
+    OidcCache.put_discovery(doc.clone())
+    doc
+}
+
+priv fn oidc_get_discovery(cfg: OidcNativeConfig, issuer: str, force_refresh: bool, now_ms: i64) -> OidcCachedDiscovery needs { http.Client, OidcCache } fails { OidcFetchError } {
+    if !force_refresh {
+        if OidcCache.get_discovery(issuer, now_ms) is .Some(cached) {
+            return cached
+        }
+    }
+    let waits: u64 = 0u64
+    while !OidcCache.try_begin_refresh(issuer, now_ms) {
+        if waits >= OIDC_SINGLEFLIGHT_MAX_WAITS {
+            break
+        }
+        OidcCache.wait_refresh_slice()
+        waits = waits + 1u64
+        if !force_refresh {
+            if OidcCache.get_discovery(issuer, now_ms) is .Some(cached) {
+                return cached
+            }
+        }
+    }
+    defer { OidcCache.finish_refresh(issuer) }
+    oidc_load_discovery_unlocked(cfg, issuer, force_refresh, now_ms)?
+}
+
+priv fn oidc_get_keys(cfg: OidcNativeConfig, issuer: str, force_refresh: bool, now_ms: i64) -> (Vec<OidcVerificationKey>, bool) needs { http.Client, OidcCache } fails { OidcFetchError } {
+    if !force_refresh {
+        if OidcCache.get_discovery(issuer, now_ms) is .Some(_) {
+            if OidcCache.get_jwks(issuer, now_ms) is .Some(cached_jwks) {
+                return (cached_jwks.keys, true)
+            }
+        }
+    }
+    let waits: u64 = 0u64
+    while !OidcCache.try_begin_refresh(issuer, now_ms) {
+        if waits >= OIDC_SINGLEFLIGHT_MAX_WAITS {
+            break
+        }
+        OidcCache.wait_refresh_slice()
+        waits = waits + 1u64
+        if !force_refresh {
+            if OidcCache.get_discovery(issuer, now_ms) is .Some(_) {
+                if OidcCache.get_jwks(issuer, now_ms) is .Some(cached_jwks) {
+                    return (cached_jwks.keys, true)
+                }
+            }
+        }
+    }
+    defer { OidcCache.finish_refresh(issuer) }
+    if !force_refresh {
+        if OidcCache.get_discovery(issuer, now_ms) is .Some(_) {
+            if OidcCache.get_jwks(issuer, now_ms) is .Some(cached_jwks) {
+                return (cached_jwks.keys, true)
+            }
+        }
+    }
+    let doc = oidc_load_discovery_unlocked(cfg, issuer, force_refresh, now_ms)?
+    let jwks = oidc_fetch_jwks(issuer, doc.jwks_uri, cfg.allow_insecure_http_for_testing, now_ms)?
+    OidcCache.put_jwks(jwks.clone())
+    (jwks.keys, false)
+}
+
+priv fn oidc_verify_key_signature(key: OidcVerificationKey, alg: str, digest: [u8], sig: [u8]) -> bool {
+    if alg == "RS256" {
+        if key.kty != "RSA" || key.rsa_n.is_empty() || key.rsa_e.is_empty() {
+            return false
+        }
+        return try {
+            tls.rsa_pkcs1_verify(key.rsa_n.view_of(), key.rsa_e.view_of(), tls.HashAlg.Sha256, digest, sig)?
+            true
+        } catch {
+            tls.BadSignature { .. } => false,
+        }
+    }
+    if alg == "ES256" {
+        if key.kty != "EC" || key.ec_point.len() != 65u64 {
+            return false
+        }
+        let .Some(der_sig) = oidc_raw_p256_sig_to_der(sig) else {
+            return false
+        }
+        return try {
+            tls.ecdsa_verify(tls.Curve.P256, key.ec_point.view_of(), digest, der_sig.view_of())?
+            true
+        } catch {
+            tls.BadSignature { .. } => false,
+        }
+    }
+    false
+}
+
+priv fn oidc_verify_any_key(keys: [OidcVerificationKey], alg: str, digest: [u8], sig: [u8]) -> bool {
+    for i in 0u64..keys.len() {
+        if oidc_verify_key_signature(keys[i], alg, digest, sig) {
+            return true
+        }
+    }
+    false
+}
+
+/// Verifies a compact OIDC JWT (RS256 or ES256) against cached discovery/JWKS and claims.
+/// Note: `OidcVerifyResponse` in `relay_clients.blood` does not carry an `expires_at` field.
+pub fn verify_oidc_jwt_native(
+    cfg: OidcNativeConfig,
+    jwt_token: str,
+    expected_nonce: str,
+    now_ms: i64,
+) -> OidcVerifyResponse needs { http.Client, OidcCache } {
+    let issuer_expected = cfg.issuer_url.trim()
+    if issuer_expected.is_empty() {
+        return oidc_invalid_verify("OIDC issuer URL is required")
+    }
+    let _ = try {
+        oidc_require_secure_url(issuer_expected, cfg.allow_insecure_http_for_testing, "OIDC issuer URL")?
+    } catch {
+        err => return oidc_invalid_verify(err.message),
+    }
+
+    let audience_expected = cfg.effective_audience()
+    if audience_expected.is_empty() {
+        return oidc_invalid_verify("OIDC audience is required")
+    }
+
+    let token = jwt_token.trim()
+    if token.is_empty() {
+        return oidc_invalid_verify("token is required")
+    }
+
+    let parts = token.split(".")
+    if parts.len() != 3u64 || parts[0].is_empty() || parts[1].is_empty() || parts[2].is_empty() {
+        return oidc_invalid_verify("malformed JWT")
+    }
+
+    let .Some(header_bytes) = oidc_base64url_decode_raw(parts[0]) else {
+        return oidc_invalid_verify("invalid JWT header encoding")
+    }
+    let header_text = try { std.text.from_utf8_slice(header_bytes.view_of())? } catch {
+        std.Malformed { .. } => return oidc_invalid_verify("invalid JWT header"),
+    }
+    let header_val = try { std.json.Value.parse(header_text)? } catch {
+        std.json.Bad { .. } => return oidc_invalid_verify("invalid JWT header"),
+    }
+    let .Object { keys: h_keys, values: h_values } = header_val else {
+        return oidc_invalid_verify("invalid JWT header")
+    }
+    if oidc_json_has_duplicate_keys(h_keys) {
+        return oidc_invalid_verify("invalid JWT header")
+    }
+    let alg = oidc_json_opt_str(h_keys, h_values, "alg")
+    if alg != "RS256" && alg != "ES256" {
+        return oidc_invalid_verify("unsupported JWT algorithm \"${alg}\"")
+    }
+    let kid = oidc_json_opt_str(h_keys, h_values, "kid")
+
+    let .Some(payload_bytes) = oidc_base64url_decode_raw(parts[1]) else {
+        return oidc_invalid_verify("invalid JWT payload encoding")
+    }
+    let payload_text = try { std.text.from_utf8_slice(payload_bytes.view_of())? } catch {
+        std.Malformed { .. } => return oidc_invalid_verify("invalid JWT claims"),
+    }
+    let claims_val = try { std.json.Value.parse(payload_text)? } catch {
+        std.json.Bad { .. } => return oidc_invalid_verify("invalid JWT claims"),
+    }
+    let .Object { keys: c_keys, values: c_values } = claims_val else {
+        return oidc_invalid_verify("invalid JWT claims")
+    }
+    if oidc_json_has_duplicate_keys(c_keys) {
+        return oidc_invalid_verify("invalid JWT claims")
+    }
+
+    let .Some(iss_idx) = oidc_json_find_index(c_keys, "iss") else {
+        return oidc_invalid_verify("missing iss claim")
+    }
+    let issuer = if c_values[iss_idx] is .Str { value } {
+        value.clone()
+    } else {
+        return oidc_invalid_verify("invalid iss claim")
+    }
+    if issuer.is_empty() {
+        return oidc_invalid_verify("missing iss claim")
+    }
+    if issuer != issuer_expected {
+        return oidc_invalid_verify("issuer mismatch")
+    }
+
+    let now_sec: f64 = now_ms.to_f64() / 1000.0
+
+    let .Some(exp_idx) = oidc_json_find_index(c_keys, "exp") else {
+        return oidc_invalid_verify("missing exp claim")
+    }
+    let exp_sec: f64 = if c_values[exp_idx] is .Number { value } {
+        let .Some(parsed_exp) = oidc_json_parse_number_f64(value) else {
+            return oidc_invalid_verify("invalid exp claim")
+        }
+        parsed_exp
+    } else {
+        return oidc_invalid_verify("invalid exp claim")
+    }
+    if exp_sec < 0.0 || exp_sec > OIDC_MAX_INT64_F64 {
+        return oidc_invalid_verify("invalid exp claim")
+    }
+    if now_sec > exp_sec + OIDC_CLOCK_SKEW_SEC {
+        return oidc_invalid_verify("token expired")
+    }
+
+    if oidc_json_find_index(c_keys, "nbf") is .Some(nbf_idx) {
+        let nbf_sec: f64 = if c_values[nbf_idx] is .Number { value } {
+            let .Some(parsed_nbf) = oidc_json_parse_number_f64(value) else {
+                return oidc_invalid_verify("invalid nbf claim")
+            }
+            parsed_nbf
+        } else {
+            return oidc_invalid_verify("invalid nbf claim")
+        }
+        if now_sec + OIDC_CLOCK_SKEW_SEC < nbf_sec {
+            return oidc_invalid_verify("token not yet valid")
+        }
+    }
+
+    let .Some(aud_idx) = oidc_json_find_index(c_keys, "aud") else {
+        return oidc_invalid_verify("audience mismatch")
+    }
+    let .Some(audiences) = oidc_parse_audience_value(c_values[aud_idx]) else {
+        return oidc_invalid_verify("audience mismatch")
+    }
+    if !oidc_str_in_list(audiences.view_of(), audience_expected) {
+        return oidc_invalid_verify("audience mismatch")
+    }
+    if audiences.len() > 1u64 {
+        let .Some(azp_idx) = oidc_json_find_index(c_keys, "azp") else {
+            return oidc_invalid_verify("missing azp claim for multi-audience token")
+        }
+        let azp = if c_values[azp_idx] is .Str { value } {
+            value.clone()
+        } else {
+            return oidc_invalid_verify("missing azp claim for multi-audience token")
+        }
+        if azp.is_empty() {
+            return oidc_invalid_verify("missing azp claim for multi-audience token")
+        }
+        let expected_azp = if !cfg.client_id.trim().is_empty() {
+            cfg.client_id.trim()
+        } else {
+            audience_expected
+        }
+        if azp != expected_azp {
+            return oidc_invalid_verify("azp mismatch")
+        }
+    }
+
+    let .Some(sub_idx) = oidc_json_find_index(c_keys, "sub") else {
+        return oidc_invalid_verify("missing sub claim")
+    }
+    let subject = if c_values[sub_idx] is .Str { value } {
+        value.clone()
+    } else {
+        return oidc_invalid_verify("invalid sub claim")
+    }
+    if subject.is_empty() {
+        return oidc_invalid_verify("missing sub claim")
+    }
+
+    if !expected_nonce.is_empty() {
+        let .Some(nonce_idx) = oidc_json_find_index(c_keys, "nonce") else {
+            return oidc_invalid_verify("missing nonce claim")
+        }
+        let nonce_val = if c_values[nonce_idx] is .Str { value } {
+            value.clone()
+        } else {
+            return oidc_invalid_verify("missing nonce claim")
+        }
+        if !constant_time_eq(nonce_val, expected_nonce) {
+            return oidc_invalid_verify("nonce mismatch")
+        }
+    }
+
+    let .Some(sig_bytes) = oidc_base64url_decode_raw(parts[2]) else {
+        return oidc_invalid_verify("invalid JWT signature encoding")
+    }
+    let signing_input = "${parts[0]}.${parts[1]}"
+    let digest: [u8; 32] = [0u8; 32]
+    std.crypto.sha256_into(std.bytes.of_str(signing_input), mut digest)
+
+    let (keys, from_cache) = try {
+        oidc_get_keys(cfg, issuer_expected, false, now_ms)?
+    } catch {
+        err => return oidc_invalid_verify("failed to load OIDC signing keys: ${err.message}"),
+    }
+    let matched = oidc_select_keys(keys.view_of(), alg, kid)
+    let refreshed = false
+    if matched.is_empty() && from_cache && OidcCache.try_begin_forced_refresh(issuer_expected, now_ms) {
+        refreshed = true
+        let fresh_res: Option<Vec<OidcVerificationKey>> = try {
+            let (fresh_keys, _) = oidc_get_keys(cfg, issuer_expected, true, now_ms)?
+            .Some(fresh_keys)
+        } catch {
+            OidcFetchError { .. } => .None,
+        }
+        if fresh_res is .Some(fresh_keys) {
+            matched = oidc_select_keys(fresh_keys.view_of(), alg, kid)
+        }
+    }
+    if matched.is_empty() {
+        return oidc_invalid_verify("no matching signing key for token")
+    }
+
+    let verified = oidc_verify_any_key(matched.view_of(), alg, digest, sig_bytes.view_of())
+    if !verified && !refreshed && from_cache && OidcCache.try_begin_forced_refresh(issuer_expected, now_ms) {
+        let fresh_res: Option<Vec<OidcVerificationKey>> = try {
+            let (fresh_keys, _) = oidc_get_keys(cfg, issuer_expected, true, now_ms)?
+            .Some(fresh_keys)
+        } catch {
+            OidcFetchError { .. } => .None,
+        }
+        if fresh_res is .Some(fresh_keys) {
+            let fresh_matched = oidc_select_keys(fresh_keys.view_of(), alg, kid)
+            verified = !fresh_matched.is_empty() && oidc_verify_any_key(fresh_matched.view_of(), alg, digest, sig_bytes.view_of())
+        }
+    }
+    if !verified {
+        return oidc_invalid_verify("signature verification failed")
+    }
+
+    let groups_claim = if cfg.groups_claim.trim().is_empty() {
+        "groups"
+    } else {
+        cfg.groups_claim.trim()
+    }
+    let .Some(groups) = oidc_extract_groups(c_keys, c_values, groups_claim) else {
+        return oidc_invalid_verify("invalid ${groups_claim} claim")
+    }
+
+    let email = oidc_json_opt_str(c_keys, c_values, "email")
+    let actor = oidc_json_opt_str(c_keys, c_values, "preferred_username")
+    if actor.is_empty() {
+        actor = oidc_json_opt_str(c_keys, c_values, "name")
+    }
+    if actor.is_empty() {
+        actor = email.clone()
+    }
+    if actor.is_empty() {
+        actor = subject.clone()
+    }
+
+    OidcVerifyResponse {
+        valid: true,
+        subject,
+        actor,
+        email,
+        groups,
+        error: "",
+    }
+}
+
+priv fn oidc_mapped_upstream_error(status: u16, body_text: str) -> (u16, str) {
+    let raw_code_opt: Option<str> = try {
+        .Some(std.json.decode<OidcUpstreamErrorBody>(body_text)?.error.trim())
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let raw_code = match raw_code_opt {
+        .Some(c) => c,
+        .None => "upstream_error",
+    }
+    let (code, reason) = match raw_code {
+        "invalid_request" => ("invalid_request", "upstream token endpoint rejected the request"),
+        "invalid_client" => ("invalid_client", "upstream token endpoint rejected the client"),
+        "invalid_grant" => ("invalid_grant", "upstream token endpoint rejected the authorization grant"),
+        "unauthorized_client" => ("unauthorized_client", "upstream token endpoint rejected the client authorization"),
+        "unsupported_grant_type" => ("unsupported_grant_type", "upstream token endpoint does not support the grant type"),
+        "invalid_scope" => ("invalid_scope", "upstream token endpoint rejected the requested scope"),
+        "access_denied" => ("access_denied", "upstream token endpoint denied access"),
+        "server_error" => ("server_error", "upstream token endpoint encountered a server error"),
+        "temporarily_unavailable" => ("temporarily_unavailable", "upstream token endpoint is temporarily unavailable"),
+        _ => ("upstream_error", "upstream token endpoint returned HTTP ${status}"),
+    }
+    let out_status: u16 = if status >= 400u16 && status < 500u16 && status != 408u16 && status != 429u16 {
+        400u16
+    } else {
+        502u16
+    }
+    oidc_exchange_err(out_status, code, reason)
+}
+
+priv fn oidc_sanitize_error(value: str, secret: str, max_len: u64) -> str {
+    let out = value.trim()
+    if !secret.is_empty() {
+        out = out.replace(secret, "[redacted]")
+        let enc = url_encode_param(secret)
+        if !enc.is_empty() && enc != secret {
+            out = out.replace(enc, "[redacted]")
+        }
+    }
+    let clean = ""
+    let count: u64 = 0u64
+    let truncated = false
+    for ch in out.chars() {
+        if count >= max_len {
+            truncated = true
+            break ()
+        }
+        let safe_ch: u32 = if ch < 32u32 || ch == 127u32 { 32u32 } else { ch }
+        std.text.push_scalar(mut clean, safe_ch)
+        count += 1u64
+    }
+    let trimmed = clean.trim()
+    if truncated {
+        "${trimmed}..."
+    } else {
+        trimmed
+    }
+}
+
+priv fn oidc_redirect_allowed(allowed_list: [str], redirect_uri: str) -> bool {
+    let has_any = false
+    for item in allowed_list {
+        let t = item.trim()
+        if !t.is_empty() {
+            has_any = true
+            if t == redirect_uri {
+                return true
+            }
+        }
+    }
+    !has_any
+}
+
+priv fn oidc_post_token_form(
+    cfg: OidcNativeConfig,
+    form_body: str,
+    expected_nonce: str,
+    now_ms: i64,
+) -> (u16, str) needs { http.Client, OidcCache } {
+    let issuer = cfg.issuer_url.trim()
+    let doc = try {
+        oidc_get_discovery(cfg, issuer, false, now_ms)?
+    } catch {
+        OidcFetchError { .. } => return oidc_exchange_err(502u16, "upstream_unavailable", "failed to load OIDC discovery"),
+    }
+    let raw_endpoint = doc.token_endpoint.trim()
+    if raw_endpoint.is_empty() {
+        return oidc_exchange_err(502u16, "invalid_token_endpoint", "OIDC discovery document is missing token_endpoint")
+    }
+    let endpoint = try {
+        oidc_require_secure_url(raw_endpoint, cfg.allow_insecure_http_for_testing, "OIDC token_endpoint")?
+    } catch {
+        err => return oidc_exchange_err(502u16, "invalid_token_endpoint", err.message),
+    }
+
+    let base_req = http.ClientRequest.post(endpoint)
+        .with_text_body(form_body)
+        .with_timeout(oidc_http_timeout())
+    let req_ct = try {
+        base_req.with_header("Content-Type", "application/x-www-form-urlencoded")?
+    } catch {
+        http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => {
+            return oidc_exchange_err(502u16, "upstream_unavailable", "failed to build token endpoint request")
+        },
+    }
+    let req = try {
+        req_ct.with_header("Accept", "application/json")?
+    } catch {
+        http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => {
+            return oidc_exchange_err(502u16, "upstream_unavailable", "failed to build token endpoint request")
+        },
+    }
+
+    // http.Client.execute does not follow 3xx redirects automatically.
+    let resp = try {
+        http.Client.execute(req)?
+    } catch {
+        err => {
+            let _ = err.describe()
+            return oidc_exchange_err(502u16, "upstream_unavailable", "upstream token endpoint unavailable")
+        },
+    }
+    if resp.body.len() > OIDC_MAX_RESPONSE_BYTES {
+        return oidc_exchange_err(502u16, "invalid_token_response", "token endpoint response too large")
+    }
+    let body_text = try {
+        std.text.from_utf8_slice(resp.body.view_of())?
+    } catch {
+        std.Malformed { .. } => {
+            if resp.status != 200u16 {
+                return oidc_mapped_upstream_error(resp.status, "")
+            }
+            return oidc_exchange_err(502u16, "invalid_token_response", "invalid JSON from token endpoint")
+        },
+    }
+    if resp.status != 200u16 {
+        return oidc_mapped_upstream_error(resp.status, body_text)
+    }
+
+    let token_resp = try {
+        std.json.decode<OidcRelayTokenPayload>(body_text)?
+    } catch {
+        std.json.Bad { .. } => {
+            return oidc_exchange_err(502u16, "invalid_token_response", "invalid JSON from token endpoint")
+        },
+    }
+    let secret = cfg.client_secret.trim()
+    if !secret.is_empty()
+        && (token_resp.id_token.contains(secret)
+            || token_resp.access_token.contains(secret)
+            || token_resp.refresh_token.contains(secret)
+            || token_resp.token_type.contains(secret))
+    {
+        return oidc_exchange_err(502u16, "upstream_error", "upstream token response rejected")
+    }
+    if token_resp.id_token.trim().is_empty() {
+        return oidc_exchange_err(502u16, "invalid_token_response", "token endpoint response missing id_token")
+    }
+
+    // OIDC Core 1.0 §3.1.3.7: ID tokens returned from token exchange/refresh MUST be
+    // verified against `client_id` as the expected audience (distinct from any API resource audience).
+    let id_token_cfg = OidcNativeConfig {
+        issuer_url: cfg.issuer_url.clone(),
+        audience: cfg.client_id.trim(),
+        client_id: cfg.client_id.trim(),
+        client_secret: "",
+        redirect_uris: [],
+        groups_claim: cfg.groups_claim.clone(),
+        allow_insecure_http_for_testing: cfg.allow_insecure_http_for_testing,
+    }
+    let verified = verify_oidc_jwt_native(id_token_cfg, token_resp.id_token, expected_nonce, now_ms)
+    if !verified.valid {
+        if verified.error.contains("failed to load OIDC signing keys") {
+            return oidc_exchange_err(502u16, "invalid_id_token", "failed to load OIDC signing keys")
+        }
+        return oidc_exchange_err(401u16, "invalid_id_token", oidc_sanitize_error(verified.error, secret, OIDC_MAX_ERROR_LEN))
+    }
+
+    (200u16, std.json.encode(token_resp))
+}
+
+/// Confidential OIDC Authorization Code + PKCE S256 token exchange.
+pub fn exchange_oidc_code_native(
+    cfg: OidcNativeConfig,
+    payload: OidcExchangeRequest,
+    now_ms: i64,
+) -> (u16, str) needs { http.Client, OidcCache } {
+    if !cfg.can_exchange() {
+        return oidc_exchange_err(503u16, "oidc_exchange_unconfigured", "OIDC confidential token exchange is not configured")
+    }
+    if payload.code.trim().is_empty() {
+        return oidc_exchange_err(400u16, "invalid_request", "code is required")
+    }
+    if payload.redirect_uri.trim().is_empty() {
+        return oidc_exchange_err(400u16, "invalid_request", "redirect_uri is required")
+    }
+    if payload.code_verifier.trim().is_empty() {
+        return oidc_exchange_err(400u16, "invalid_request", "code_verifier is required")
+    }
+    if payload.nonce.trim().is_empty() {
+        return oidc_exchange_err(400u16, "invalid_request", "nonce is required")
+    }
+    if !oidc_redirect_allowed(cfg.redirect_uris.view_of(), payload.redirect_uri) {
+        return oidc_exchange_err(400u16, "invalid_redirect_uri", "redirect_uri is not allowed")
+    }
+
+    let parts: Vec<str> = [
+        "grant_type=authorization_code",
+        "code=${url_encode_param(payload.code)}",
+        "redirect_uri=${url_encode_param(payload.redirect_uri)}",
+        "client_id=${url_encode_param(cfg.client_id.trim())}",
+        "client_secret=${url_encode_param(cfg.client_secret.trim())}",
+        "code_verifier=${url_encode_param(payload.code_verifier)}",
+    ]
+    oidc_post_token_form(cfg, std.text.join(parts, "&"), payload.nonce, now_ms)
+}
+
+/// Confidential OIDC refresh_token grant exchange.
+pub fn refresh_oidc_token_native(
+    cfg: OidcNativeConfig,
+    payload: OidcRefreshRequest,
+    now_ms: i64,
+) -> (u16, str) needs { http.Client, OidcCache } {
+    if !cfg.can_exchange() {
+        return oidc_exchange_err(503u16, "oidc_exchange_unconfigured", "OIDC confidential token exchange is not configured")
+    }
+    if payload.refresh_token.trim().is_empty() {
+        return oidc_exchange_err(400u16, "invalid_request", "refresh_token is required")
+    }
+
+    let parts: Vec<str> = [
+        "grant_type=refresh_token",
+        "refresh_token=${url_encode_param(payload.refresh_token)}",
+        "client_id=${url_encode_param(cfg.client_id.trim())}",
+        "client_secret=${url_encode_param(cfg.client_secret.trim())}",
+    ]
+    oidc_post_token_form(cfg, std.text.join(parts, "&"), "", now_ms)
+}

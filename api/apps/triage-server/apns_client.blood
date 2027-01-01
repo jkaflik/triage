@@ -1,0 +1,1519 @@
+namespace triage.server
+
+// Native Blood APNs HTTP/2 client:
+// - Direct ES256 JWT provider authentication (P-256 scalar cached & zeroized on drop)
+// - Text-only privacy firewall (rejects URLs, IPs, data URIs, media extensions)
+// - HTTP/2 over TLS 1.3 via `http.H2Socket` and `tls.TrustStore`
+// - Error classification matching Apple APNs semantics & single retry on ExpiredProviderToken
+
+priv const APNS_PRODUCTION_BASE_URL: str = "https://api.push.apple.com"
+priv const APNS_SANDBOX_BASE_URL: str = "https://api.sandbox.push.apple.com"
+priv const APNS_TOKEN_TTL_SEC: i64 = 2700
+priv const APNS_HTTP_TIMEOUT_MS: u64 = 15_000u64
+priv const APNS_MAX_DEVICE_TOKEN_LEN: u64 = 512u64
+priv const APNS_MAX_RESPONSE_BODY_BYTES: u64 = 65_536u64
+
+// Private key material (`key_pem`) is intentionally excluded from `Show` and `std.Json`
+// so signing secrets are never printed in diagnostics or serialized into dispatch plans.
+@derive(Eq)
+pub struct ApnsDirectConfig {
+    pub key_path: str = "",
+    pub key_pem: str = "",
+    pub key_id: str = "",
+    pub team_id: str = "",
+    pub bundle_id: str = "",
+    pub default_environment: str = "production",
+    pub base_url: str = "",
+}
+
+@derive(Eq, Show)
+pub enum ApnsPrepareError {
+    Invalid(str),
+}
+
+@derive(Eq, Show)
+pub struct ApnsPreparedRequest {
+    pub device_token: str,
+    pub environment: str,
+    pub url: str,
+    pub scheme: str,
+    pub authority: str,
+    pub path: str,
+    pub topic: str,
+    pub push_type: str,
+    pub priority: str,
+    pub body_json: str,
+}
+
+@derive(Eq, Show)
+pub enum ApnsSignError {
+    InvalidKey(str),
+    InvalidSignature(str),
+}
+
+@derive(std.Json)
+priv struct ApnsErrorBody {
+    pub reason: str = "",
+}
+
+priv struct ApnsDirectState {
+    pub configured: bool = false,
+    pub key_id: str = "",
+    pub team_id: str = "",
+    pub bundle_id: str = "",
+    pub default_environment: str = "production",
+    pub base_url: str = "",
+    pub has_scalar: bool = false,
+    pub scalar: [u8; 32] = [0u8; 32],
+    pub init_error: str = "",
+    pub cached_token: str = "",
+    pub cached_at_sec: i64 = 0,
+    pub roots: Option<tls.TrustStore> = .None,
+}
+
+pub fn ApnsDirectConfig.is_configured(cfg: ApnsDirectConfig) -> bool {
+    let has_key = !cfg.key_path.trim().is_empty() || !cfg.key_pem.trim().is_empty()
+    has_key
+        && !cfg.key_id.trim().is_empty()
+        && !cfg.team_id.trim().is_empty()
+        && !cfg.bundle_id.trim().is_empty()
+}
+
+pub fn ApnsDirectConfig.is_partially_configured(cfg: ApnsDirectConfig) -> bool {
+    let any_set = !cfg.key_path.trim().is_empty()
+        || !cfg.key_pem.trim().is_empty()
+        || !cfg.key_id.trim().is_empty()
+        || !cfg.team_id.trim().is_empty()
+        || !cfg.bundle_id.trim().is_empty()
+    any_set && !cfg.is_configured()
+}
+
+pub fn validate_apns_direct_config(
+    cfg: ApnsDirectConfig,
+    relay_url: str,
+    relay_auth_token: str = "",
+    allow_insecure_relay_http: bool = false,
+) fails { triage.store.Error } {
+    let has_direct = cfg.is_configured() || cfg.is_partially_configured()
+    let has_relay = !relay_url.trim().is_empty()
+    if has_direct && has_relay {
+        fail triage.store.Error.Conflict("cannot configure both direct APNs credentials and TRIAGE_APNS_RELAY_URL")
+    }
+    if cfg.is_partially_configured() {
+        let missing: Vec<str> = []
+        if cfg.key_path.trim().is_empty() && cfg.key_pem.trim().is_empty() {
+            missing.push("APNS_KEY_PATH or APNS_KEY_PEM")
+        }
+        if cfg.key_id.trim().is_empty() {
+            missing.push("APNS_KEY_ID")
+        }
+        if cfg.team_id.trim().is_empty() {
+            missing.push("APNS_TEAM_ID")
+        }
+        if cfg.bundle_id.trim().is_empty() {
+            missing.push("APNS_BUNDLE_ID")
+        }
+        let joined = ""
+        for i in 0..missing.len() {
+            if i > 0u64 {
+                joined.push(", ")
+            }
+            joined.push(missing[i])
+        }
+        fail triage.store.Error.Conflict("incomplete direct APNs configuration: missing ${joined}")
+    }
+    if cfg.is_configured() {
+        let env_norm = ascii_lower(cfg.default_environment.trim())
+        if !env_norm.is_empty()
+            && env_norm != "production"
+            && env_norm != "sandbox"
+            && env_norm != "development"
+        {
+            fail triage.store.Error.Conflict("invalid APNS_ENVIRONMENT: expected production, sandbox, or development")
+        }
+        let base = cfg.base_url.trim()
+        if !base.is_empty() {
+            if base.contains("?") || base.contains("#") || has_control_chars(base) {
+                fail triage.store.Error.Conflict("APNS_BASE_URL must not contain query strings, fragments, or control characters")
+            }
+            let lower_base = ascii_lower(base)
+            if !lower_base.starts_with("https://") {
+                fail triage.store.Error.Conflict("APNS_BASE_URL must use https://")
+            }
+            let after_scheme = base[8u64..base.len()]
+            let authority_end = after_scheme.find("/") ?? after_scheme.len()
+            if after_scheme[0u64..authority_end].contains("@") {
+                fail triage.store.Error.Conflict("APNS_BASE_URL must not contain userinfo")
+            }
+            let parsed = try {
+                http.parse_url(base)?
+            } catch {
+                http.BadUrl { .. } => fail triage.store.Error.Conflict("APNS_BASE_URL must be an absolute https:// URL"),
+            }
+            if parsed.host.trim().is_empty() {
+                fail triage.store.Error.Conflict("APNS_BASE_URL must include a host")
+            }
+        }
+    }
+    if has_relay {
+        validate_apns_relay_url(relay_url, relay_auth_token, allow_insecure_relay_http)?
+    }
+}
+
+/// Validates that the configured direct APNs signing key is readable and parses as a valid
+/// ECDSA P-256 private key at startup, wiping the temporary scalar immediately afterward.
+pub fn validate_apns_direct_key(cfg: ApnsDirectConfig) needs { std.sys.Fs } fails { triage.store.Error } {
+    if !cfg.is_configured() {
+        return
+    }
+    let scalar: [u8; 32] = [0u8; 32]
+    defer std.mem.volatile_zero(mut scalar)
+    scalar = try {
+        apns_load_scalar_from_config(cfg)?
+    } catch {
+        ApnsSignError.InvalidKey(msg) => fail triage.store.Error.Conflict("invalid APNs signing key: ${msg}"),
+        ApnsSignError.InvalidSignature(msg) => fail triage.store.Error.Conflict("invalid APNs signing key: ${msg}"),
+    }
+}
+
+pub fn is_apns_configured(direct_configured: bool, relay_url: str) -> bool {
+    direct_configured || !relay_url.trim().is_empty()
+}
+
+// ---------------------------------------------------------------------------
+// Base64URL (RFC 4648 §5, no padding) & small byte helpers
+// ---------------------------------------------------------------------------
+
+priv fn apns_base64url_nopad(bytes: [u8]) -> str {
+    let alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    let out = ""
+    let n = bytes.len
+    let i: u64 = 0u64
+    loop {
+        if i >= n { break () }
+        let b0 = bytes[i].to_u32()
+        let b1: u32 = if i + 1u64 < n { bytes[i + 1u64].to_u32() } else { 0u32 }
+        let b2: u32 = if i + 2u64 < n { bytes[i + 2u64].to_u32() } else { 0u32 }
+        let triple = (b0 << 16u32) | (b1 << 8u32) | b2
+        std.text.push_scalar(mut out, alpha.byte(((triple >> 18u32) & 63u32).to_u64()).to_u32())
+        std.text.push_scalar(mut out, alpha.byte(((triple >> 12u32) & 63u32).to_u64()).to_u32())
+        if i + 1u64 < n {
+            std.text.push_scalar(mut out, alpha.byte(((triple >> 6u32) & 63u32).to_u64()).to_u32())
+        }
+        if i + 2u64 < n {
+            std.text.push_scalar(mut out, alpha.byte((triple & 63u32).to_u64()).to_u32())
+        }
+        i = i + 3u64
+    }
+    out
+}
+
+priv fn apns_trim_trailing_slash(s: str) -> str {
+    let t = s.trim()
+    let end = t.len()
+    loop {
+        if end == 0u64 || t.byte(end - 1u64) != 47u8 { break () }
+        end = end - 1u64
+    }
+    t[0..end].clone()
+}
+
+priv fn apns_is_ascii_alpha(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8)
+}
+
+priv fn apns_is_ascii_lower(b: u8) -> bool {
+    b >= 97u8 && b <= 122u8
+}
+
+priv fn apns_is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn apns_is_ascii_alnum(b: u8) -> bool {
+    apns_is_ascii_alpha(b) || apns_is_ascii_digit(b)
+}
+
+priv fn apns_is_ascii_lower_alnum(b: u8) -> bool {
+    apns_is_ascii_lower(b) || apns_is_ascii_digit(b)
+}
+
+priv fn apns_is_ascii_hex(b: u8) -> bool {
+    apns_is_ascii_digit(b) || (b >= 97u8 && b <= 102u8) || (b >= 65u8 && b <= 70u8)
+}
+
+priv fn apns_is_ascii_space(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 11u8 || b == 12u8
+}
+
+priv fn apns_is_unicode_space(ch: u32) -> bool {
+    ch == 32u32
+        || (ch >= 9u32 && ch <= 13u32)
+        || ch == 0x85u32
+        || ch == 0xA0u32
+        || ch == 0x1680u32
+        || (ch >= 0x2000u32 && ch <= 0x200Au32)
+        || ch == 0x2028u32
+        || ch == 0x2029u32
+        || ch == 0x202Fu32
+        || ch == 0x205Fu32
+        || ch == 0x3000u32
+}
+
+priv fn apns_is_control_char(ch: u32) -> bool {
+    ch < 0x20u32 || (ch >= 0x7Fu32 && ch <= 0x9Fu32)
+}
+
+priv fn apns_default_port(scheme: http.Scheme) -> u16 {
+    match scheme {
+        http.Scheme.Http => 80u16,
+        http.Scheme.Https => 443u16,
+    }
+}
+
+priv fn apns_scheme_name(scheme: http.Scheme) -> str {
+    match scheme {
+        http.Scheme.Http => "http",
+        http.Scheme.Https => "https",
+    }
+}
+
+priv fn apns_authority_of(url: http.Url) -> str {
+    let authority = url.host.clone()
+    if url.port != 0u16 && url.port != apns_default_port(url.scheme) {
+        authority.push(":${url.port}")
+    }
+    authority
+}
+
+// ---------------------------------------------------------------------------
+// Text-only privacy firewall
+// ---------------------------------------------------------------------------
+
+priv fn apns_has_data_uri(lower: str) -> bool {
+    let n = lower.len()
+    if n < 5u64 { return false }
+    let i: u64 = 0u64
+    while i + 5u64 <= n {
+        if lower.byte(i) == 100u8
+            && lower.byte(i + 1u64) == 97u8
+            && lower.byte(i + 2u64) == 116u8
+            && lower.byte(i + 3u64) == 97u8
+            && lower.byte(i + 4u64) == 58u8
+        {
+            if i == 0u64 || !apns_is_ascii_lower_alnum(lower.byte(i - 1u64)) {
+                return true
+            }
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn apns_has_scheme_relative_url(lower: str) -> bool {
+    let n = lower.len()
+    if n < 3u64 { return false }
+    let i: u64 = 0u64
+    while i + 2u64 < n {
+        if lower.byte(i) == 47u8 && lower.byte(i + 1u64) == 47u8 {
+            let prev_ok = if i == 0u64 {
+                true
+            } else {
+                let p = lower.byte(i - 1u64)
+                !apns_is_ascii_lower_alnum(p) && p != 58u8
+            }
+            let next = lower.byte(i + 2u64)
+            let next_ok = !apns_is_ascii_space(next) && next != 47u8
+            if prev_ok && next_ok {
+                return true
+            }
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn apns_parse_ipv4_octet(lower: str, start: u64) -> Option<u64> {
+    let n = lower.len()
+    if start >= n || !apns_is_ascii_digit(lower.byte(start)) {
+        return .None
+    }
+    let val: u64 = (lower.byte(start) - 48u8).to_u64()
+    if val == 0u64 {
+        // Disallow leading zeroes like "01"
+        if start + 1u64 < n && apns_is_ascii_digit(lower.byte(start + 1u64)) {
+            return .None
+        }
+        return .Some(start + 1u64)
+    }
+    let pos = start + 1u64
+    let digits: u64 = 1u64
+    while pos < n && digits < 3u64 && apns_is_ascii_digit(lower.byte(pos)) {
+        val = val * 10u64 + (lower.byte(pos) - 48u8).to_u64()
+        pos = pos + 1u64
+        digits = digits + 1u64
+    }
+    if val <= 255u64 { .Some(pos) } else { .None }
+}
+
+priv fn apns_has_bare_ipv4(lower: str) -> bool {
+    let n = lower.len()
+    let i: u64 = 0u64
+    while i < n {
+        let prev_ok = if i == 0u64 {
+            true
+        } else {
+            let p = lower.byte(i - 1u64)
+            !apns_is_ascii_digit(p) && p != 46u8
+        }
+        if prev_ok && apns_is_ascii_digit(lower.byte(i)) {
+            let p1 = apns_parse_ipv4_octet(lower, i)
+            if p1 is .Some(end1) && end1 < n && lower.byte(end1) == 46u8 {
+                let p2 = apns_parse_ipv4_octet(lower, end1 + 1u64)
+                if p2 is .Some(end2) && end2 < n && lower.byte(end2) == 46u8 {
+                    let p3 = apns_parse_ipv4_octet(lower, end2 + 1u64)
+                    if p3 is .Some(end3) && end3 < n && lower.byte(end3) == 46u8 {
+                        let p4 = apns_parse_ipv4_octet(lower, end3 + 1u64)
+                        if p4 is .Some(end4) {
+                            let next_ok = if end4 == n {
+                                true
+                            } else {
+                                let nx = lower.byte(end4)
+                                !apns_is_ascii_digit(nx) && nx != 46u8
+                            }
+                            if next_ok {
+                                return true
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn apns_has_bracketed_ipv6(lower: str) -> bool {
+    let n = lower.len()
+    let i: u64 = 0u64
+    while i < n {
+        if lower.byte(i) == 91u8 { // '['
+            let j = i + 1u64
+            let saw_colon = false
+            let ok = true
+            while j < n && lower.byte(j) != 93u8 { // ']'
+                let b = lower.byte(j)
+                if b == 58u8 {
+                    saw_colon = true
+                } else if !apns_is_ascii_hex(b) && b != 46u8 {
+                    ok = false
+                    break ()
+                }
+                j = j + 1u64
+            }
+            if ok && saw_colon && j < n && lower.byte(j) == 93u8 {
+                return true
+            }
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn apns_is_ipv6_char(b: u8) -> bool {
+    apns_is_ascii_hex(b) || b == 58u8
+}
+
+priv fn apns_has_bare_ipv6(lower: str) -> bool {
+    let n = lower.len()
+    let i: u64 = 0u64
+    while i + 1u64 < n {
+        // Compressed IPv6 containing "::" bounded by non-[0-9a-z:]
+        if lower.byte(i) == 58u8 && lower.byte(i + 1u64) == 58u8 {
+            let left = i
+            while left > 0u64 && apns_is_ipv6_char(lower.byte(left - 1u64)) {
+                left = left - 1u64
+            }
+            let right = i + 2u64
+            while right < n && apns_is_ipv6_char(lower.byte(right)) {
+                right = right + 1u64
+            }
+            let left_bound_ok = if left == 0u64 {
+                true
+            } else {
+                !apns_is_ascii_lower_alnum(lower.byte(left - 1u64)) && lower.byte(left - 1u64) != 58u8
+            }
+            let right_bound_ok = if right == n {
+                true
+            } else {
+                !apns_is_ascii_lower_alnum(lower.byte(right)) && lower.byte(right) != 58u8
+            }
+            if left_bound_ok && right_bound_ok {
+                return true
+            }
+        }
+        i = i + 1u64
+    }
+    // Full 8-group IPv6: (?:[0-9a-f]{1,4}:){7}[0-9a-f]{1,4}
+    let start: u64 = 0u64
+    while start < n {
+        let prev_ok = if start == 0u64 {
+            true
+        } else {
+            let p = lower.byte(start - 1u64)
+            !apns_is_ascii_lower_alnum(p) && p != 58u8
+        }
+        if prev_ok && apns_is_ascii_hex(lower.byte(start)) {
+            let pos = start
+            let groups: u64 = 0u64
+            let valid = true
+            while groups < 8u64 {
+                let g0 = pos
+                while pos < n && apns_is_ascii_hex(lower.byte(pos)) && (pos - g0) < 4u64 {
+                    pos = pos + 1u64
+                }
+                if pos == g0 {
+                    valid = false
+                    break ()
+                }
+                if groups < 7u64 {
+                    if pos >= n || lower.byte(pos) != 58u8 {
+                        valid = false
+                        break ()
+                    }
+                    pos = pos + 1u64
+                }
+                groups = groups + 1u64
+            }
+            if valid {
+                let next_ok = if pos == n {
+                    true
+                } else {
+                    let nx = lower.byte(pos)
+                    !apns_is_ascii_lower_alnum(nx) && nx != 58u8
+                }
+                if next_ok {
+                    return true
+                }
+            }
+        }
+        start = start + 1u64
+    }
+    false
+}
+
+priv fn apns_is_common_tld(tld: str) -> bool {
+    tld == "com"
+        || tld == "net"
+        || tld == "org"
+        || tld == "io"
+        || tld == "app"
+        || tld == "dev"
+        || tld == "local"
+        || tld == "internal"
+        || tld == "example"
+        || tld == "info"
+        || tld == "biz"
+        || tld == "co"
+        || tld == "me"
+        || tld == "tv"
+        || tld == "xyz"
+        || tld == "top"
+        || tld == "site"
+        || tld == "online"
+        || tld == "tech"
+        || tld == "cloud"
+        || tld == "link"
+        || tld == "ly"
+        || tld == "arpa"
+        || tld == "lan"
+        || tld == "corp"
+        || tld == "home"
+        || tld == "test"
+        || tld == "invalid"
+}
+
+priv fn apns_is_label_char(b: u8) -> bool {
+    apns_is_ascii_lower_alnum(b) || b == 45u8
+}
+
+priv fn apns_has_domain_or_endpoint(lower: str) -> bool {
+    let n = lower.len()
+    let i: u64 = 0u64
+    while i < n {
+        if lower.byte(i) == 46u8 && i > 0u64 && i + 1u64 < n {
+            // Scan left label immediately preceding '.'
+            let left_end = i
+            let left_start = left_end
+            while left_start > 0u64 && apns_is_label_char(lower.byte(left_start - 1u64)) {
+                left_start = left_start - 1u64
+            }
+            let left_len = left_end - left_start
+            if left_len > 0u64
+                && apns_is_ascii_lower_alnum(lower.byte(left_start))
+                && apns_is_ascii_lower_alnum(lower.byte(left_end - 1u64))
+            {
+                // Scan right label immediately following '.'
+                let right_start = i + 1u64
+                let right_end = right_start
+                while right_end < n && apns_is_ascii_lower(lower.byte(right_end)) {
+                    right_end = right_end + 1u64
+                }
+                let right_len = right_end - right_start
+                if right_len >= 2u64 && right_len <= 63u64 {
+                    let right_word_end = right_end == n || !apns_is_ascii_lower_alnum(lower.byte(right_end))
+                    if right_word_end {
+                        // Common TLD anywhere as `<label>.<tld>` (mirrors embeddedURLPattern)
+                        if apns_is_ascii_lower(lower.byte(left_start)) {
+                            let tld = lower[right_start..right_end]
+                            if apns_is_common_tld(tld) {
+                                return true
+                            }
+                        }
+                        // Generic domain endpoint: `<domain>.<alpha_tld>(:<1..5 digits>|/|?|#)`
+                        if right_end < n {
+                            let sep = lower.byte(right_end)
+                            if sep == 47u8 || sep == 63u8 || sep == 35u8 {
+                                return true
+                            }
+                            if sep == 58u8 && right_end + 1u64 < n && apns_is_ascii_digit(lower.byte(right_end + 1u64)) {
+                                let d = right_end + 1u64
+                                let dc: u64 = 0u64
+                                while d < n && dc < 5u64 && apns_is_ascii_digit(lower.byte(d)) {
+                                    d = d + 1u64
+                                    dc = dc + 1u64
+                                }
+                                if dc >= 1u64 {
+                                    return true
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn apns_has_media_ext_token(token: str) -> bool {
+    let n = token.len()
+    let cut = n
+    let i: u64 = 0u64
+    while i < n {
+        let b = token.byte(i)
+        if b == 63u8 || b == 35u8 { // '?' or '#'
+            cut = i
+            break ()
+        }
+        i = i + 1u64
+    }
+    while cut > 0u64 {
+        let b = token.byte(cut - 1u64)
+        if b == 47u8 || b == 46u8 || b == 44u8 || b == 59u8 || b == 58u8 || b == 41u8 || b == 93u8 || b == 34u8 || b == 39u8 || b == 62u8 {
+            cut = cut - 1u64
+        } else {
+            break ()
+        }
+    }
+    let cand = token[0..cut]
+    cand.ends_with(".png")
+        || cand.ends_with(".jpg")
+        || cand.ends_with(".jpeg")
+        || cand.ends_with(".gif")
+        || cand.ends_with(".webp")
+        || cand.ends_with(".heic")
+        || cand.ends_with(".heif")
+        || cand.ends_with(".bmp")
+        || cand.ends_with(".tiff")
+        || cand.ends_with(".tif")
+        || cand.ends_with(".svg")
+        || cand.ends_with(".mp4")
+        || cand.ends_with(".mov")
+        || cand.ends_with(".m4v")
+        || cand.ends_with(".webm")
+        || cand.ends_with(".mkv")
+        || cand.ends_with(".avi")
+        || cand.ends_with(".m3u8")
+}
+
+priv fn apns_has_media_extension(lower_trimmed: str) -> bool {
+    if apns_has_media_ext_token(lower_trimmed) {
+        return true
+    }
+    let n = lower_trimmed.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && apns_is_ascii_space(lower_trimmed.byte(i)) {
+            i = i + 1u64
+        }
+        let start = i
+        while i < n && !apns_is_ascii_space(lower_trimmed.byte(i)) {
+            i = i + 1u64
+        }
+        if i > start && apns_has_media_ext_token(lower_trimmed[start..i]) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn apns_is_forbidden_value(value: str) -> bool {
+    let trimmed = value.trim()
+    if trimmed.is_empty() { return false }
+    let lower = ascii_lower(trimmed)
+    if lower.contains("://")
+        || lower.contains("http://")
+        || lower.contains("https://")
+        || lower.contains("www.")
+        || lower.contains("blob:")
+        || lower.starts_with("data:image/")
+        || lower.starts_with("data:video/")
+        || lower.starts_with("data:application/octet-stream")
+        || apns_has_data_uri(lower)
+        || apns_has_scheme_relative_url(lower)
+        || apns_has_bare_ipv4(lower)
+        || apns_has_bracketed_ipv6(lower)
+        || apns_has_bare_ipv6(lower)
+        || apns_has_domain_or_endpoint(lower)
+        || apns_has_media_extension(lower)
+    {
+        return true
+    }
+    false
+}
+
+priv fn apns_validate_device_token(token: str) fails { ApnsPrepareError } {
+    if token.is_empty() {
+        fail ApnsPrepareError.Invalid("device_token is required")
+    }
+    if token.len() > APNS_MAX_DEVICE_TOKEN_LEN {
+        fail ApnsPrepareError.Invalid("device_token is too long")
+    }
+    for ch in token.chars() {
+        if apns_is_unicode_space(ch) || apns_is_control_char(ch) || ch == 47u32 || ch == 63u32 || ch == 35u32 {
+            fail ApnsPrepareError.Invalid("device_token contains invalid characters")
+        }
+    }
+}
+
+priv fn apns_normalize_environment(env: str, default_env: str) -> str fails { ApnsPrepareError } {
+    let norm = ascii_lower(env.trim())
+    if norm.is_empty() {
+        norm = ascii_lower(default_env.trim())
+    }
+    if norm.is_empty() {
+        norm = "production"
+    }
+    if norm == "production" {
+        "production"
+    } else if norm == "sandbox" || norm == "development" {
+        "sandbox"
+    } else {
+        fail ApnsPrepareError.Invalid("environment must be production, sandbox, or development")
+    }
+}
+
+/// Shared local privacy firewall and request normalization enforced BEFORE dispatching
+/// to either direct APNs or an external HTTPS push relay (H2).
+pub fn validate_apns_request_for_forward(
+    req: ApnsRelayRequest,
+    default_env: str = "production",
+) -> ApnsRelayRequest fails { ApnsPrepareError } {
+    let token = req.device_token.trim()
+    apns_validate_device_token(token)?
+
+    if apns_is_forbidden_value(req.title)
+        || apns_is_forbidden_value(req.body)
+        || apns_is_forbidden_value(req.incident_id)
+        || apns_is_forbidden_value(req.device_id)
+        || apns_is_forbidden_value(req.source_type)
+        || apns_is_forbidden_value(req.severity)
+        || apns_is_forbidden_value(req.interruption_level)
+    {
+        fail ApnsPrepareError.Invalid("image/media URLs and binary data URIs are not allowed in APNs payloads")
+    }
+
+    let env = apns_normalize_environment(req.environment, default_env)?
+    let push_type_in = ascii_lower(req.push_type.trim())
+    if push_type_in.is_empty() {
+        fail ApnsPrepareError.Invalid("push_type is required")
+    }
+    if push_type_in != "alert" && push_type_in != "critical" {
+        fail ApnsPrepareError.Invalid("unsupported push_type: ${req.push_type}")
+    }
+    if req.body.trim().is_empty() {
+        fail ApnsPrepareError.Invalid("body is required for alert pushes")
+    }
+
+    let level = if push_type_in == "critical" {
+        "critical"
+    } else {
+        let lv = ascii_lower(req.interruption_level.trim())
+        if lv.is_empty() {
+            "active"
+        } else if lv == "active" || lv == "time-sensitive" {
+            lv
+        } else {
+            fail ApnsPrepareError.Invalid("interruption_level must be active or time-sensitive for alert pushes")
+        }
+    }
+
+    ApnsRelayRequest {
+        device_token: token,
+        device_id: req.device_id.trim(),
+        push_type: push_type_in,
+        interruption_level: level,
+        title: req.title.clone(),
+        body: req.body.clone(),
+        incident_id: req.incident_id.clone(),
+        source_type: ascii_lower(req.source_type.trim()),
+        severity: req.severity.clone(),
+        is_test: req.is_test,
+        escalation_step: req.escalation_step,
+        environment: env,
+        fence_token: req.fence_token.trim(),
+        idempotency_key: req.idempotency_key.trim(),
+    }
+}
+
+pub fn prepare_apns_request(
+    req: ApnsRelayRequest,
+    bundle_id: str,
+    default_env: str,
+    base_url_override: str,
+) -> ApnsPreparedRequest fails { ApnsPrepareError } {
+    let topic = bundle_id.trim()
+    if topic.is_empty() {
+        fail ApnsPrepareError.Invalid("APNs bundle ID is required")
+    }
+    let clean = validate_apns_request_for_forward(req, default_env)?
+    let token = clean.device_token
+    let env = clean.environment
+    let is_critical = clean.push_type == "critical"
+    let source_type = clean.source_type
+    let device_id = clean.device_id
+
+    let aps = "{\"alert\":{\"title\":${std.json.encode(clean.title)},\"body\":${std.json.encode(clean.body)}}"
+    if is_critical {
+        aps.push(",\"sound\":{\"critical\":1,\"name\":\"default\",\"volume\":1.0}")
+        aps.push(",\"interruption-level\":\"critical\"")
+        aps.push(",\"category\":\"TRIAGE_INCIDENT_CRITICAL\"")
+    } else {
+        let level = clean.interruption_level
+        let category = if source_type == "alertmanager" {
+            "TRIAGE_INCIDENT_ALERTMANAGER"
+        } else {
+            "TRIAGE_INCIDENT"
+        }
+        aps.push(",\"sound\":\"default\"")
+        aps.push(",\"interruption-level\":${std.json.encode(level)}")
+        aps.push(",\"category\":${std.json.encode(category)}")
+    }
+    if !clean.incident_id.is_empty() {
+        aps.push(",\"thread-id\":${std.json.encode(clean.incident_id)}")
+        if source_type == "frigate" {
+            aps.push(",\"mutable-content\":1")
+        }
+    }
+    aps.push("}")
+
+    let body_json = "{\"aps\":${aps}"
+    body_json.push(",\"incident_id\":${std.json.encode(clean.incident_id)}")
+    body_json.push(",\"severity\":${std.json.encode(clean.severity)}")
+    body_json.push(",\"is_test\":${if clean.is_test { "true" } else { "false" }}")
+    body_json.push(",\"escalation_step\":${clean.escalation_step}")
+    if !source_type.is_empty() {
+        body_json.push(",\"source_type\":${std.json.encode(source_type)}")
+    }
+    if !device_id.is_empty() {
+        body_json.push(",\"device_id\":${std.json.encode(device_id)}")
+    }
+    body_json.push("}")
+
+    let base = if !base_url_override.trim().is_empty() {
+        apns_trim_trailing_slash(base_url_override)
+    } else if env == "sandbox" {
+        APNS_SANDBOX_BASE_URL
+    } else {
+        APNS_PRODUCTION_BASE_URL
+    }
+    let suffix_path = "/3/device/${token}"
+    let url = "${base}${suffix_path}"
+    let parsed = try {
+        http.parse_url(url)?
+    } catch {
+        http.BadUrl { .. } => fail ApnsPrepareError.Invalid("invalid APNs target URL"),
+    }
+    if parsed.host.trim().is_empty() {
+        fail ApnsPrepareError.Invalid("APNs target URL must include a host")
+    }
+    let full_path = if parsed.target.is_empty() { suffix_path } else { parsed.target.clone() }
+
+    ApnsPreparedRequest {
+        device_token: token,
+        environment: env,
+        url,
+        scheme: apns_scheme_name(parsed.scheme),
+        authority: apns_authority_of(parsed),
+        path: full_path,
+        topic,
+        push_type: "alert",
+        priority: "10",
+        body_json,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ES256 JWT Signer
+// ---------------------------------------------------------------------------
+
+priv fn apns_normalize_pem(raw: str) -> str {
+    let trimmed = raw.trim()
+    if !trimmed.contains("\n") && trimmed.contains("\\n") {
+        let out = ""
+        let n = trimmed.len()
+        let i: u64 = 0u64
+        while i < n {
+            if i + 1u64 < n && trimmed.byte(i) == 92u8 && trimmed.byte(i + 1u64) == 110u8 {
+                std.text.push_byte(mut out, 10u8)
+                i = i + 2u64
+            } else {
+                std.text.push_scalar(mut out, trimmed.byte(i).to_u32())
+                i = i + 1u64
+            }
+        }
+        out
+    } else {
+        trimmed
+    }
+}
+
+pub fn parse_apns_p256_scalar(pem_raw: str) -> [u8; 32] fails { ApnsSignError } {
+    let norm = apns_normalize_pem(pem_raw)
+    if norm.is_empty() {
+        fail ApnsSignError.InvalidKey("APNs PEM key is empty")
+    }
+    let norm_bytes = std.bytes.of_str(norm)
+    let key = try {
+        tls.ServerKey.from_pem(norm_bytes.view_of())?
+    } catch {
+        _ => fail ApnsSignError.InvalidKey("failed to parse APNs P-256 PEM private key"),
+    }
+    let secret = try {
+        tls.ServerKey.into_p256_secret(move key)?
+    } catch {
+        _ => fail ApnsSignError.InvalidKey("APNs signing key must be an ECDSA P-256 private key"),
+    }
+    let scalar = tls.Secret32.expose(secret)
+    tls.Secret32.wipe(move secret)
+    scalar
+}
+
+priv fn apns_der_read_len(der: [u8], pos: u64) -> (u64, u64) fails { ApnsSignError } {
+    if pos >= der.len {
+        fail ApnsSignError.InvalidSignature("truncated DER length")
+    }
+    let first = der[pos]
+    if first < 0x80u8 {
+        return (first.to_u64(), pos + 1u64)
+    }
+    if first == 0x81u8 {
+        if pos + 1u64 >= der.len {
+            fail ApnsSignError.InvalidSignature("truncated DER long-form length")
+        }
+        let len = der[pos + 1u64].to_u64()
+        if len < 0x80u64 {
+            fail ApnsSignError.InvalidSignature("non-minimal DER length")
+        }
+        return (len, pos + 2u64)
+    }
+    fail ApnsSignError.InvalidSignature("unsupported DER length encoding")
+}
+
+priv fn apns_der_read_int_into(
+    der: [u8],
+    pos: u64,
+    limit: u64,
+    mut out: [u8; 64],
+    dst_offset: u64,
+) -> u64 fails { ApnsSignError } {
+    if pos >= limit || der[pos] != 0x02u8 {
+        fail ApnsSignError.InvalidSignature("expected DER INTEGER tag")
+    }
+    let (int_len, body_start) = apns_der_read_len(der, pos + 1u64)?
+    if int_len == 0u64 || body_start > limit || int_len > (limit - body_start) {
+        fail ApnsSignError.InvalidSignature("invalid DER INTEGER length")
+    }
+    let b0 = der[body_start]
+    if (b0 & 0x80u8) != 0u8 {
+        fail ApnsSignError.InvalidSignature("negative DER INTEGER in ECDSA signature")
+    }
+    if int_len >= 2u64 && b0 == 0x00u8 && (der[body_start + 1u64] & 0x80u8) == 0u8 {
+        fail ApnsSignError.InvalidSignature("non-minimal DER INTEGER padding")
+    }
+    let mag_start = body_start
+    let mag_len = int_len
+    if mag_len == 33u64 {
+        if der[mag_start] != 0x00u8 {
+            fail ApnsSignError.InvalidSignature("ECDSA signature component exceeds 32 bytes")
+        }
+        mag_start = mag_start + 1u64
+        mag_len = 32u64
+    } else if mag_len > 32u64 {
+        fail ApnsSignError.InvalidSignature("ECDSA signature component exceeds 32 bytes")
+    }
+    let pad = 32u64 - mag_len
+    for i in 0..mag_len {
+        out[dst_offset + pad + i] = der[mag_start + i]
+    }
+    body_start + int_len
+}
+
+pub fn der_ecdsa_to_raw64(der: [u8]) -> [u8; 64] fails { ApnsSignError } {
+    if der.len < 8u64 || der[0] != 0x30u8 {
+        fail ApnsSignError.InvalidSignature("expected DER SEQUENCE for ECDSA signature")
+    }
+    let (seq_len, body_start) = apns_der_read_len(der, 1u64)?
+    if body_start > der.len || seq_len > (der.len - body_start) {
+        fail ApnsSignError.InvalidSignature("truncated DER SEQUENCE body")
+    }
+    let seq_end = body_start + seq_len
+    if seq_end != der.len {
+        fail ApnsSignError.InvalidSignature("trailing bytes after DER ECDSA signature")
+    }
+    let out: [u8; 64] = [0u8; 64]
+    let after_r = apns_der_read_int_into(der, body_start, seq_end, mut out, 0u64)?
+    let after_s = apns_der_read_int_into(der, after_r, seq_end, mut out, 32u64)?
+    if after_s != seq_end {
+        fail ApnsSignError.InvalidSignature("trailing bytes inside DER ECDSA signature")
+    }
+    out
+}
+
+pub fn sign_apns_jwt(
+    scalar: [u8; 32],
+    key_id: str,
+    team_id: str,
+    iat_sec: i64,
+) -> str fails { ApnsSignError } {
+    let kid = key_id.trim()
+    let team = team_id.trim()
+    if kid.is_empty() {
+        fail ApnsSignError.InvalidKey("APNs key ID is required")
+    }
+    if team.is_empty() {
+        fail ApnsSignError.InvalidKey("APNs team ID is required")
+    }
+    let header_json = "{\"alg\":\"ES256\",\"kid\":${std.json.encode(kid)}}"
+    let claims_json = "{\"iss\":${std.json.encode(team)},\"iat\":${iat_sec}}"
+    let header_bytes = std.bytes.of_str(header_json)
+    let claims_bytes = std.bytes.of_str(claims_json)
+    let signing_input = "${apns_base64url_nopad(header_bytes.view_of())}.${apns_base64url_nopad(claims_bytes.view_of())}"
+    let signing_bytes = std.bytes.of_str(signing_input)
+    let digest: [u8; 32] = [0u8; 32]
+    std.crypto.sha256_into(signing_bytes.view_of(), mut digest)
+    let der = tls.ecdsa_p256_sign(scalar, digest)
+    let raw64 = der_ecdsa_to_raw64(der.view_of())?
+    "${signing_input}.${apns_base64url_nopad(raw64)}"
+}
+
+// ---------------------------------------------------------------------------
+// Response Classification
+// ---------------------------------------------------------------------------
+
+pub fn is_apns_invalid_token_reason(reason: str) -> bool {
+    reason == "BadDeviceToken"
+        || reason == "Unregistered"
+        || reason == "DeviceTokenNotForTopic"
+}
+
+priv fn apns_is_invalid_token_reason(reason: str) -> bool {
+    is_apns_invalid_token_reason(reason)
+}
+
+priv fn apns_is_retryable_response(status_code: u16, reason: str) -> bool {
+    if reason == "ExpiredProviderToken"
+        || reason == "TooManyProviderTokenUpdates"
+        || reason == "TooManyRequests"
+        || reason == "InternalServerError"
+        || reason == "ServiceUnavailable"
+        || reason == "Shutdown"
+    {
+        return true
+    }
+    status_code == 429u16 || status_code >= 500u16
+}
+
+priv fn apns_header_text(headers: [http.H2Field], name_lower: str) -> Option<str> {
+    for i in 0..headers.len {
+        let h_name = ascii_lower(std.text.from_utf8_lossy(headers[i].name.view_of()))
+        if h_name == name_lower {
+            return .Some(std.text.from_utf8_lossy(headers[i].value.view_of()))
+        }
+    }
+    .None
+}
+
+priv fn apns_parse_status(raw: str) -> u16 {
+    let t = raw.trim()
+    if t.is_empty() { return 0u16 }
+    let v: u32 = 0u32
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if !apns_is_ascii_digit(b) {
+            return 0u16
+        }
+        v = v * 10u32 + (b - 48u8).to_u32()
+        if v > 65535u32 {
+            return 0u16
+        }
+    }
+    v.to_u16()
+}
+
+priv fn apns_classify_h2_message(msg: http.H2Message) -> ApnsRelayResponse {
+    let status_raw = apns_header_text(msg.headers.view_of(), ":status") ?? ""
+    let status_code = apns_parse_status(status_raw)
+    let apns_id = apns_header_text(msg.headers.view_of(), "apns-id") ?? ""
+    if status_code == 200u16 {
+        return ApnsRelayResponse {
+            ok: true,
+            status_code: 200u16,
+            apns_id,
+            reason: "",
+            retryable: false,
+            invalid_token: false,
+        }
+    }
+    let reason = "Unknown"
+    if msg.body.len() > 0u64 {
+        let limit = if msg.body.len() > APNS_MAX_RESPONSE_BODY_BYTES {
+            APNS_MAX_RESPONSE_BODY_BYTES
+        } else {
+            msg.body.len()
+        }
+        let body_text = std.text.from_utf8_lossy(msg.body.view_of()[0..limit])
+        let parsed: Option<ApnsErrorBody> = try {
+            .Some(std.json.decode<ApnsErrorBody>(body_text)?)
+        } catch {
+            std.json.Bad { .. } => .None,
+        }
+        if parsed is .Some(eb) && !eb.reason.is_empty() {
+            reason = eb.reason
+        }
+    }
+    ApnsRelayResponse {
+        ok: false,
+        status_code,
+        apns_id,
+        reason,
+        retryable: apns_is_retryable_response(status_code, reason),
+        invalid_token: apns_is_invalid_token_reason(reason),
+    }
+}
+
+priv fn apns_bad_request_response(reason: str) -> ApnsRelayResponse {
+    let msg = reason.trim()
+    if msg.is_empty() {
+        msg = "invalid request"
+    }
+    ApnsRelayResponse {
+        ok: false,
+        status_code: 400u16,
+        apns_id: "",
+        reason: "BadRequest: ${msg}",
+        retryable: false,
+        invalid_token: false,
+    }
+}
+
+priv fn apns_transport_error_response(reason: str) -> ApnsRelayResponse {
+    ApnsRelayResponse {
+        ok: false,
+        status_code: 0u16,
+        apns_id: "",
+        reason: reason.clone(),
+        retryable: true,
+        invalid_token: false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shareable Service & HTTP/2 Transport
+// ---------------------------------------------------------------------------
+
+pub shareable service ApnsDirectTransport default ApnsDirectTransport.Disabled {
+    fn is_configured() -> bool;
+    fn send_direct(req: ApnsRelayRequest) -> ApnsRelayResponse;
+}
+
+pub layer ApnsDirectTransport.Disabled: ApnsDirectTransport {
+    fn is_configured() -> bool { false }
+    fn send_direct(_req: ApnsRelayRequest) -> ApnsRelayResponse {
+        ApnsRelayResponse {
+            ok: false,
+            status_code: 0u16,
+            apns_id: "",
+            reason: "APNs direct transport disabled",
+            retryable: false,
+            invalid_token: false,
+        }
+    }
+}
+
+priv fn apns_state_from_config(cfg: ApnsDirectConfig) -> std.sync.Mutex<ApnsDirectState> needs { std.sys.Fs } {
+    if !cfg.is_configured() {
+        return std.sync.Mutex.new(ApnsDirectState {})
+    }
+    let st = ApnsDirectState {
+        configured: true,
+        key_id: cfg.key_id.trim(),
+        team_id: cfg.team_id.trim(),
+        bundle_id: cfg.bundle_id.trim(),
+        default_environment: if cfg.default_environment.trim().is_empty() { "production" } else { cfg.default_environment.trim() },
+        base_url: cfg.base_url.trim(),
+    }
+    let loaded_res: std.Result<[u8; 32], ApnsSignError> = try {
+        .Ok(apns_load_scalar_from_config(cfg)?)
+    } catch {
+        e => .Err(e),
+    }
+    match loaded_res {
+        .Ok(scalar_val) => {
+            st.scalar = scalar_val
+            st.has_scalar = true
+        },
+        .Err(_) => {
+            st.init_error = "SigningError"
+        },
+    }
+    std.sync.Mutex.new(st)
+}
+
+priv fn apns_state_drop(move m: std.sync.Mutex<ApnsDirectState>) {
+    let st = std.sync.Mutex.into_inner(move m)
+    std.mem.volatile_zero(mut st.scalar)
+    st.has_scalar = false
+    st.cached_token = ""
+    st.cached_at_sec = 0
+}
+
+priv fn apns_load_scalar_from_config(cfg: ApnsDirectConfig) -> [u8; 32]
+    needs { std.sys.Fs }
+    fails { ApnsSignError }
+{
+    let path = cfg.key_path.trim()
+    if !path.is_empty() {
+        let content = try {
+            std.sys.Fs.read_text(path)?
+        } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => fail ApnsSignError.InvalidKey("failed to read APNS_KEY_PATH"),
+        }
+        parse_apns_p256_scalar(content)?
+    } else {
+        parse_apns_p256_scalar(cfg.key_pem)?
+    }
+}
+
+priv fn apns_get_or_sign_token(
+    state: view std.sync.Mutex<ApnsDirectState>,
+    now_sec: i64,
+    invalidate_token: str,
+) -> str fails { ApnsSignError } {
+    let token_res: std.Result<str, ApnsSignError> = state.with { mut s =>
+        if !s.configured || !s.has_scalar {
+            return .Err(ApnsSignError.InvalidKey("APNs signing key not initialized"))
+        }
+        if !invalidate_token.is_empty() && s.cached_token == invalidate_token {
+            s.cached_token = ""
+            s.cached_at_sec = 0
+        }
+        let age = now_sec - s.cached_at_sec
+        if !s.cached_token.is_empty() && age >= 0 && age < APNS_TOKEN_TTL_SEC {
+            return .Ok(s.cached_token.clone())
+        }
+        let signed: std.Result<str, ApnsSignError> = try {
+            .Ok(sign_apns_jwt(s.scalar, s.key_id, s.team_id, now_sec)?)
+        } catch {
+            e => .Err(e),
+        }
+        match signed {
+            .Ok(tok) => {
+                s.cached_token = tok.clone()
+                s.cached_at_sec = now_sec
+                .Ok(tok)
+            },
+            .Err(e) => .Err(e),
+        }
+    }
+    match token_res {
+        .Ok(tok) => tok,
+        .Err(e) => fail e,
+    }
+}
+
+priv fn apns_get_system_roots(
+    state: view std.sync.Mutex<ApnsDirectState>,
+) -> tls.TrustStore needs { std.sys.TlsRoots } fails { tls.Error } {
+    let cached: Option<tls.TrustStore> = state.with { mut s =>
+        match s.roots {
+            .Some(r) => .Some(r.clone()),
+            .None => .None,
+        }
+    }
+    if cached is .Some(r) {
+        return r
+    }
+    let loaded = tls.TrustStore.system()?
+    let stored = loaded.clone()
+    let _ = state.with { mut s =>
+        s.roots = .Some(stored)
+        true
+    }
+    loaded
+}
+
+priv fn apns_body_to_vec(body_json: str) -> Vec<u8> {
+    std.bytes.of_str(body_json)
+}
+
+priv fn apns_h2_field(name: str, value: str) -> http.H2Field {
+    let n = std.bytes.of_str(name)
+    let v = std.bytes.of_str(value)
+    http.H2Field.new(n.view_of(), v.view_of())
+}
+
+priv fn apns_h2_roundtrip(
+    prepared: ApnsPreparedRequest,
+    jwt_token: str,
+    roots: tls.TrustStore,
+    allow_private_ips: bool,
+) -> ApnsRelayResponse
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, tls.Tls }
+{
+    let parsed_url = try {
+        http.parse_url(prepared.url)?
+    } catch {
+        http.BadUrl { .. } => return apns_bad_request_response("invalid APNs URL"),
+    }
+    let deadline = http.read_deadline(std.sys.Clock.now(), APNS_HTTP_TIMEOUT_MS)
+    let policy = http.H2Policy {
+        allow_http: false,
+        allow_private_ips,
+    }
+    let config = http.H2Config {}
+    let socket = try {
+        http.H2Socket.connect(parsed_url, policy, roots, config, deadline)?
+    } catch {
+        http.FetchError.BadUrl { .. }
+        | http.FetchError.Insecure { .. }
+        | http.FetchError.BadRedirect { .. }
+        | http.FetchError.NoAddress { .. }
+        | http.FetchError.BadAddress { .. }
+        | http.FetchError.UnsupportedAddress { .. }
+        | http.FetchError.PrivateAddress { .. }
+        | http.FetchError.Timeout {}
+        | http.FetchError.Cancelled {}
+        | http.FetchError.Network { .. }
+        | http.FetchError.Tls { .. }
+        | http.FetchError.Reply { .. }
+        | http.FetchError.TooLarge { .. }
+        | http.FetchError.Short {} => return apns_transport_error_response("NetworkError"),
+    }
+    defer { http.H2Socket.close(move socket) }
+
+    let auth_value = "bearer ${jwt_token}"
+    let headers: Vec<http.H2Field> = [
+        apns_h2_field(":method", "POST"),
+        apns_h2_field(":scheme", prepared.scheme),
+        apns_h2_field(":authority", prepared.authority),
+        apns_h2_field(":path", prepared.path),
+        apns_h2_field("authorization", auth_value),
+        apns_h2_field("apns-topic", prepared.topic),
+        apns_h2_field("apns-push-type", prepared.push_type),
+        apns_h2_field("apns-priority", prepared.priority),
+        apns_h2_field("content-type", "application/json"),
+    ]
+    let message = http.H2Message {
+        headers,
+        body: apns_body_to_vec(prepared.body_json),
+        trailers: [],
+    }
+    let stream_id = try {
+        http.H2Socket.request(mut socket, move message)?
+    } catch {
+        http.H2Error { .. } => return apns_transport_error_response("RequestBuildError"),
+    }
+
+    loop {
+        let ev_opt = try {
+            http.H2Socket.next(mut socket, deadline)?
+        } catch {
+            http.FetchError.BadUrl { .. }
+            | http.FetchError.Insecure { .. }
+            | http.FetchError.BadRedirect { .. }
+            | http.FetchError.NoAddress { .. }
+            | http.FetchError.BadAddress { .. }
+            | http.FetchError.UnsupportedAddress { .. }
+            | http.FetchError.PrivateAddress { .. }
+            | http.FetchError.Timeout {}
+            | http.FetchError.Cancelled {}
+            | http.FetchError.Network { .. }
+            | http.FetchError.Tls { .. }
+            | http.FetchError.Reply { .. }
+            | http.FetchError.TooLarge { .. }
+            | http.FetchError.Short {}
+            | http.H2Error { .. } => return apns_transport_error_response("NetworkError"),
+        }
+        match ev_opt {
+            .None => return apns_transport_error_response("UnexpectedEof"),
+            .Some(http.H2Event.Informational { stream, .. }) => {
+                if stream == stream_id {
+                    continue
+                }
+            },
+            .Some(http.H2Event.Message { stream, message: resp_msg }) => {
+                if stream == stream_id {
+                    return apns_classify_h2_message(resp_msg)
+                }
+            },
+            .Some(http.H2Event.Reset { stream, .. }) => {
+                if stream == stream_id {
+                    return apns_transport_error_response("StreamReset")
+                }
+            },
+            .Some(http.H2Event.GoAway { .. }) => {
+                return apns_transport_error_response("GoAway")
+            },
+        }
+    }
+}
+
+priv fn apns_send_direct_with_roots(
+    state: view std.sync.Mutex<ApnsDirectState>,
+    req: ApnsRelayRequest,
+    roots: tls.TrustStore,
+    allow_private_ips: bool,
+) -> ApnsRelayResponse
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, tls.Tls }
+{
+    let (configured, bundle_id, default_env, base_url, init_error) = state.with { mut s =>
+        (s.configured, s.bundle_id.clone(), s.default_environment.clone(), s.base_url.clone(), s.init_error.clone())
+    }
+    if !configured {
+        return ApnsRelayResponse {
+            ok: false,
+            status_code: 0u16,
+            apns_id: "",
+            reason: "APNs direct transport is not configured",
+            retryable: false,
+            invalid_token: false,
+        }
+    }
+    if !init_error.is_empty() {
+        return apns_transport_error_response(init_error)
+    }
+    let prepared = try {
+        prepare_apns_request(req, bundle_id, default_env, base_url)?
+    } catch {
+        ApnsPrepareError.Invalid(msg) => return apns_bad_request_response(msg),
+    }
+
+    let now_sec = std.sys.Clock.wall().ns / 1_000_000_000
+    let first_jwt = try {
+        apns_get_or_sign_token(state, now_sec, "")?
+    } catch {
+        ApnsSignError.InvalidKey(_) | ApnsSignError.InvalidSignature(_) => return apns_transport_error_response("SigningError"),
+    }
+
+    let first_resp = apns_h2_roundtrip(prepared, first_jwt, roots, allow_private_ips)
+    if !first_resp.ok && first_resp.reason == "ExpiredProviderToken" {
+        let retry_now_sec = std.sys.Clock.wall().ns / 1_000_000_000
+        let retry_jwt = try {
+            apns_get_or_sign_token(state, retry_now_sec, first_jwt)?
+        } catch {
+            ApnsSignError.InvalidKey(_) | ApnsSignError.InvalidSignature(_) => return first_resp,
+        }
+        return apns_h2_roundtrip(prepared, retry_jwt, roots, allow_private_ips)
+    }
+    first_resp
+}
+
+pub layer ApnsDirectTransport.Live(cfg: ApnsDirectConfig): ApnsDirectTransport
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, tls.Tls, std.sys.TlsRoots }
+{
+    let state: std.sync.Mutex<ApnsDirectState> = apns_state_from_config(cfg)
+    defer apns_state_drop(move state)
+
+    fn is_configured() -> bool {
+        state.with { mut s => s.configured }
+    }
+
+    fn send_direct(req: ApnsRelayRequest) -> ApnsRelayResponse {
+        let roots = try {
+            apns_get_system_roots(state)?
+        } catch {
+            tls.Error.Cert { .. }
+            | tls.Error.Alert { .. }
+            | tls.Error.Protocol { .. }
+            | tls.Error.Truncated { .. }
+            | tls.Error.Io { .. }
+            | tls.Error.Disabled => return apns_transport_error_response("TlsRootsError"),
+        }
+        apns_send_direct_with_roots(state, req, roots, false)
+    }
+}
+
+pub layer ApnsDirectTransport.LiveWithRoots(
+    cfg: ApnsDirectConfig,
+    roots: tls.TrustStore,
+    allow_private_ips: bool,
+): ApnsDirectTransport
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, tls.Tls }
+{
+    let state: std.sync.Mutex<ApnsDirectState> = apns_state_from_config(cfg)
+    defer apns_state_drop(move state)
+
+    fn is_configured() -> bool {
+        state.with { mut s => s.configured }
+    }
+
+    fn send_direct(req: ApnsRelayRequest) -> ApnsRelayResponse {
+        apns_send_direct_with_roots(state, req, roots, allow_private_ips)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unified dispatch
+// ---------------------------------------------------------------------------
+
+pub fn send_apns_notification(
+    direct_configured: bool,
+    relay_url: str,
+    relay_auth_token: str,
+    allow_insecure_relay_http: bool,
+    payload: ApnsRelayRequest,
+) -> ApnsRelayResponse needs { http.Client, ApnsDirectTransport } {
+    let clean_payload = try {
+        validate_apns_request_for_forward(payload, "production")?
+    } catch {
+        ApnsPrepareError.Invalid(msg) => return apns_bad_request_response(msg),
+    }
+    if direct_configured || ApnsDirectTransport.is_configured() {
+        ApnsDirectTransport.send_direct(clean_payload)
+    } else if !relay_url.trim().is_empty() {
+        send_via_apns_relay(relay_url, relay_auth_token, allow_insecure_relay_http, clean_payload)
+    } else {
+        ApnsRelayResponse {
+            ok: false,
+            status_code: 0u16,
+            apns_id: "",
+            reason: "APNs is not configured",
+            retryable: false,
+            invalid_token: false,
+        }
+    }
+}

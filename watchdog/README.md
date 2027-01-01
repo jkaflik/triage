@@ -56,15 +56,29 @@ ALERTING --(heartbeat received)-------------------> RECOVERED -> HEALTHY
 | `WATCHDOG_NOTIFY_TIMEOUT` | `10s` | Per-request outbound timeout |
 | `WATCHDOG_NOTIFY_RETRIES` | `1` | Additional attempts per notifier per event |
 | `WATCHDOG_NOTIFY_RETRY_BACKOFF` | `250ms` | Delay between attempts |
-| `WATCHDOG_APNS_RELAY_URL` | _(empty)_ | Base URL of `apns-relay`; `/v1/apns/send` is appended |
+| `WATCHDOG_APNS_KEY_PATH` | _(empty)_ | Path to Apple APNs `.p8` private key for direct delivery (fallback: `APNS_KEY_PATH`) |
+| `WATCHDOG_APNS_KEY_PEM` | _(empty)_ | Inline Apple APNs `.p8` private key PEM for direct delivery; literal `\n` escapes are normalized (fallback: `APNS_KEY_PEM`) |
+| `WATCHDOG_APNS_KEY_ID` | _(empty)_ | Apple APNs Key ID for direct delivery (fallback: `APNS_KEY_ID`) |
+| `WATCHDOG_APNS_TEAM_ID` | _(empty)_ | Apple Developer Team ID for direct delivery (fallback: `APNS_TEAM_ID`) |
+| `WATCHDOG_APNS_BUNDLE_ID` | _(empty)_ | iOS app bundle ID (`apns-topic`) for direct delivery (fallback: `APNS_BUNDLE_ID`) |
+| `WATCHDOG_APNS_ENVIRONMENT` | `production` | APNs environment: `production` or `sandbox` (fallback: `APNS_ENVIRONMENT`) |
+| `WATCHDOG_APNS_BASE_URL` | _(empty)_ | Optional APNs endpoint override for testing (fallback: `APNS_BASE_URL`) |
+| `WATCHDOG_APNS_RELAY_URL` | _(empty)_ | Base URL of an external HTTPS push relay (for example, a Cloudflare `push-relay-worker`); `/v1/apns/send` is appended. Mutually exclusive with direct APNs credentials |
 | `WATCHDOG_APNS_DEVICE_TOKENS` | _(empty)_ | Comma/whitespace-separated APNs device tokens |
-| `WATCHDOG_APNS_RELAY_TOKEN` | _(empty)_ | Optional Bearer token for `apns-relay` |
+| `WATCHDOG_APNS_RELAY_TOKEN` | _(empty)_ | Optional Bearer token for the external push relay |
 | `WATCHDOG_WEBHOOK_URL` | _(empty)_ | Generic webhook endpoint |
 | `WATCHDOG_WEBHOOK_TOKEN` | _(empty)_ | Optional Bearer token for the webhook |
 
-### APNs relay payload
+### APNs delivery
 
-One `POST $WATCHDOG_APNS_RELAY_URL/v1/apns/send` request is sent per configured device token. Each request uses the single `device_token` field, integer Unix-seconds `timestamp`, `push_type` (`"critical"` on loss/repeats, `"alert"` on recovery), `interruption_level` (`"critical"` / `"time-sensitive"`), `title`, `body`, `incident_id`, `severity`, and `is_test: false`; no media or URLs are included. The relay JSON response (`ok`, `status_code`, `reason`, `retryable`, `invalid_token`) is decoded per device; only retryable errors and transport/5xx failures are retried, while `invalid_token` and other permanent failures are not. Failures are aggregated per device without leaking full device tokens.
+The watchdog supports two mutually exclusive APNs delivery modes (configuring both fails closed):
+
+1. **Direct Apple APNs (HTTP/2 + TLS + ES256 JWT):** Set `WATCHDOG_APNS_KEY_PATH` (or `WATCHDOG_APNS_KEY_PEM`), `WATCHDOG_APNS_KEY_ID`, `WATCHDOG_APNS_TEAM_ID`, and `WATCHDOG_APNS_BUNDLE_ID` (each falls back to the corresponding `APNS_*` variable), along with `WATCHDOG_APNS_DEVICE_TOKENS`. Requests are signed with a cached ES256 provider JWT and sent directly to Apple APNs over HTTP/2 (`apns-push-type: alert`, `apns-priority: 10`).
+2. **External push relay:** Set `WATCHDOG_APNS_RELAY_URL` (for example, a Cloudflare `push-relay-worker`) and `WATCHDOG_APNS_DEVICE_TOKENS`. One `POST $WATCHDOG_APNS_RELAY_URL/v1/apns/send` request is sent per configured device token. Each request uses the single `device_token` field, integer Unix-seconds `timestamp`, `push_type` (`"critical"` on loss/repeats, `"alert"` on recovery), `interruption_level` (`"critical"` / `"time-sensitive"`), `title`, `body`, `incident_id`, `severity`, and `is_test: false`; no media or URLs are included.
+
+In both modes, outcomes are tracked per device (`ok`, `status_code`, `reason`, `retryable`, `invalid_token`); only retryable errors (such as 429, 5xx, and transport errors) are retried, while permanent invalid-token errors (`BadDeviceToken`, `Unregistered`, `DeviceTokenNotForTopic`) and other permanent failures are not. Already delivered or permanently failed devices are deduplicated across retries, and failures are aggregated per device without leaking full device tokens.
+
+APNs relay URLs (`WATCHDOG_APNS_RELAY_URL`) and endpoint overrides (`WATCHDOG_APNS_BASE_URL`) require HTTPS by default and do not follow HTTP redirects.
 
 ### Webhook payload
 

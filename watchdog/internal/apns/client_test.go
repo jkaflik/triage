@@ -8,9 +8,28 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
+
+func newInsecureTestClient(t *testing.T, baseURL string, httpClient *http.Client) (*Client, *Signer) {
+	t.Helper()
+	signer, _ := newTestSigner(t)
+	client, err := NewClient(Config{
+		Signer:                      signer,
+		BundleID:                    "com.example.triage",
+		DefaultEnvironment:          EnvironmentProduction,
+		BaseURL:                     baseURL,
+		AllowInsecureHTTPForTesting: true,
+		HTTPClient:                  httpClient,
+		Now:                         func() time.Time { return time.Unix(1_700_000_000, 0).UTC() },
+	})
+	if err != nil {
+		t.Fatalf("new client: %v", err)
+	}
+	return client, signer
+}
 
 type capturedAPNSRequest struct {
 	Method     string
@@ -165,7 +184,7 @@ func TestSendCriticalAndAPNSResponses(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	client, _ := newTestClient(t, srv.URL, srv.Client())
+	client, _ := newInsecureTestClient(t, srv.URL, srv.Client())
 	ctx := context.Background()
 
 	critical := client.Send(ctx, SendRequest{
@@ -248,7 +267,7 @@ func TestSendLiveActivityHeaders(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	client, _ := newTestClient(t, srv.URL, srv.Client())
+	client, _ := newInsecureTestClient(t, srv.URL, srv.Client())
 	result := client.Send(context.Background(), SendRequest{
 		DeviceToken:    "live-token",
 		PushType:       "liveactivity",
@@ -292,7 +311,7 @@ func TestSendReusesCachedProviderToken(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	client, _ := newTestClient(t, srv.URL, srv.Client())
+	client, _ := newInsecureTestClient(t, srv.URL, srv.Client())
 	for i := 0; i < 2; i++ {
 		if res := client.Send(context.Background(), SendRequest{DeviceToken: "tok", PushType: "alert", Body: "hi"}); !res.OK {
 			t.Fatalf("send %d failed: %+v", i, res)
@@ -312,7 +331,7 @@ func TestSendNetworkError(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	}))
-	client, _ := newTestClient(t, srv.URL, srv.Client())
+	client, _ := newInsecureTestClient(t, srv.URL, srv.Client())
 	srv.Close()
 
 	result := client.Send(context.Background(), SendRequest{
@@ -329,7 +348,7 @@ func TestSendNetworkError(t *testing.T) {
 }
 
 func TestSendMalformedRequestResult(t *testing.T) {
-	client, _ := newTestClient(t, "http://127.0.0.1:1", nil)
+	client, _ := newInsecureTestClient(t, "http://127.0.0.1:1", nil)
 	result := client.Send(context.Background(), SendRequest{PushType: "alert", Body: "hello"})
 	if result.OK || result.StatusCode != 400 || result.Retryable || result.InvalidToken {
 		t.Fatalf("unexpected validation result: %+v", result)
@@ -415,10 +434,124 @@ func TestClientConfigValidation(t *testing.T) {
 	if _, err := NewClient(Config{Signer: signer, BundleID: "b", DefaultEnvironment: "staging"}); err == nil {
 		t.Fatal("expected invalid environment error")
 	}
-	if _, err := NewClient(Config{Signer: signer, BundleID: "b", BaseURL: "ftp://example.com"}); err == nil {
-		t.Fatal("expected invalid base URL error")
+	for _, badBaseURL := range []string{
+		"ftp://example.com",
+		"not-a-url",
+		"http://example.com",
+		"https://user:pass@example.com",
+		"https://example.com?debug=1",
+		"https://example.com?",
+		"https://example.com#frag",
+		"https://example.com/\r\n",
+		"https://:8443",
+	} {
+		if _, err := NewClient(Config{Signer: signer, BundleID: "b", BaseURL: badBaseURL}); err == nil {
+			t.Fatalf("expected BaseURL %q to be rejected", badBaseURL)
+		}
 	}
-	if _, err := NewClient(Config{Signer: signer, BundleID: "b", BaseURL: "not-a-url"}); err == nil {
-		t.Fatal("expected malformed base URL error")
+	if _, err := NewClient(Config{
+		Signer:                      signer,
+		BundleID:                    "b",
+		BaseURL:                     "http://127.0.0.1:8080",
+		AllowInsecureHTTPForTesting: true,
+	}); err != nil {
+		t.Fatalf("expected http BaseURL to be allowed with AllowInsecureHTTPForTesting: %v", err)
+	}
+}
+
+func TestSendExpiredProviderTokenInvalidatesAndRetriesOnce(t *testing.T) {
+	t.Run("retries once with fresh token and succeeds", func(t *testing.T) {
+		var (
+			mu          sync.Mutex
+			nowUnix     atomic.Int64
+			authHeaders []string
+		)
+		nowUnix.Store(1_700_000_000)
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			authHeaders = append(authHeaders, r.Header.Get("Authorization"))
+			attempt := len(authHeaders)
+			mu.Unlock()
+			if attempt == 1 {
+				nowUnix.Store(1_700_000_005)
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = io.WriteString(w, `{"reason":"ExpiredProviderToken"}`)
+				return
+			}
+			w.Header().Set("apns-id", "retried-ok")
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+
+		client, signer := newInsecureTestClient(t, srv.URL, srv.Client())
+		signer.now = func() time.Time { return time.Unix(nowUnix.Load(), 0).UTC() }
+
+		res := client.Send(context.Background(), SendRequest{
+			DeviceToken: "tok",
+			PushType:    "alert",
+			Body:        "hello",
+		})
+		if !res.OK || res.StatusCode != http.StatusOK || res.ApnsID != "retried-ok" {
+			t.Fatalf("expected retry success, got %+v", res)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if len(authHeaders) != 2 {
+			t.Fatalf("expected 2 requests, got %d", len(authHeaders))
+		}
+		if authHeaders[0] == authHeaders[1] {
+			t.Fatal("expected retry to use a freshly signed provider token")
+		}
+	})
+
+	t.Run("retries at most once when token stays expired", func(t *testing.T) {
+		var calls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			calls.Add(1)
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = io.WriteString(w, `{"reason":"ExpiredProviderToken"}`)
+		}))
+		defer srv.Close()
+
+		client, _ := newInsecureTestClient(t, srv.URL, srv.Client())
+		res := client.Send(context.Background(), SendRequest{
+			DeviceToken: "tok",
+			PushType:    "alert",
+			Body:        "hello",
+		})
+		if calls.Load() != 2 {
+			t.Fatalf("calls = %d, want 2 (initial + single retry)", calls.Load())
+		}
+		if res.OK || res.StatusCode != http.StatusForbidden || res.Reason != "ExpiredProviderToken" || !res.Retryable {
+			t.Fatalf("unexpected result: %+v", res)
+		}
+	})
+}
+
+func TestClientDefaultHTTPClientDoesNotFollowRedirects(t *testing.T) {
+	var targetHits atomic.Int32
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		targetHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer target.Close()
+
+	redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL+r.URL.Path, http.StatusTemporaryRedirect)
+	}))
+	defer redirector.Close()
+
+	client, _ := newInsecureTestClient(t, redirector.URL, nil)
+	res := client.Send(context.Background(), SendRequest{
+		DeviceToken: "tok",
+		PushType:    "alert",
+		Body:        "hello",
+	})
+	if res.OK || res.StatusCode != http.StatusTemporaryRedirect {
+		t.Fatalf("expected redirect response without following, got %+v", res)
+	}
+	if targetHits.Load() != 0 {
+		t.Fatalf("redirect target hits = %d, want 0", targetHits.Load())
 	}
 }

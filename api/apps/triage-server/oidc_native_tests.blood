@@ -1,0 +1,754 @@
+namespace triage.server
+
+priv const OIDC_TEST_ISSUER: str = "https://idp.example.com"
+priv const OIDC_TEST_AUD: str = "triage-web"
+priv const OIDC_TEST_CLIENT_ID: str = "triage-web"
+priv const OIDC_TEST_CLIENT_SECRET: str = "super-synthetic-test-secret-0123"
+priv const OIDC_TEST_NOW_MS: i64 = 1_700_000_000_000
+priv const OIDC_TEST_EXP_SEC: i64 = 1_700_003_600
+
+// Synthetic 2048-bit RSA public key & RS256 signature (private key discarded; leading 0x00 bytes included on n and e).
+priv const OIDC_TEST_RSA_N_B64U: str = "AJBBBvj0h_6xKS_adhmzZzYF8i6aqtNJflIPtiMx7YY6c0frOirecPUM_0AJsWahocr86hz9ku2y30ioJQldCktnzSlS9b7dxmGCTX5Kg7W_oKgc6MJiGnz0dfgvLhNakyY6vPGI30kZpYFPCfpSR3nIP_l1a9MTNBVnVsb-ymUCAZdrK1WJhe4WqEsNNi-TZ-dQvD_1f8v6cnl0_xEXEMYnFtPZgR-VpMwhMrB0XjTf7tgSpGK2qw6lE3Wz9XKM1yrZwQqcjH1jOs7A8AAcIHfvFwVwfUNC9fyNuaf8SNfT5VTanXcvNM6FECF5bjA9zRZAiH1uuwtfU9YT5Hqau0E"
+priv const OIDC_TEST_RSA_E_B64U: str = "AAEAAQ"
+priv const OIDC_TEST_RSA_SIG_B64U: str = "hZGHAYSPKmQi4-LKprF5PDtSKlLWpWUTazJ4ubT5QytMh4YJYZtkon4BPdjNN4fc_Av2gEb6VwhvcR3JzMJLwy_Sxfn1HemlYWFnCOIKC9ySy0u_YtdI8rhyMF2xPihNNbl8DOdMZOgw23yd2XRgt0AWhd8gmmlbBH1Gt3Efu_va8-KiDAeJPzZmXAXg0hSQBLjBx7JFJERxkLFAuVW0JbDuDq4VXdgQnMdThtNT7NNas7PbqmgMXD0CVhBelX8AeeNE7YjiH2Y37s-BVBbx68DYkR969PXVBS9o7A4-sD_0ehdWndyxNAsqUtVpxbXw7N5j2892oGRTXBbNh96SGA"
+
+priv fn oidc_test_b64url(bytes: [u8]) -> str {
+    let alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    let out = ""
+    let n = bytes.len()
+    let i: u64 = 0u64
+    loop {
+        if i >= n { break () }
+        let b0 = bytes[i].to_u32()
+        let b1: u32 = if i + 1u64 < n { bytes[i + 1u64].to_u32() } else { 0u32 }
+        let b2: u32 = if i + 2u64 < n { bytes[i + 2u64].to_u32() } else { 0u32 }
+        let triple = (b0 << 16u32) | (b1 << 8u32) | b2
+        std.text.push_scalar(mut out, alpha.byte(((triple >> 18u32) & 63u32).to_u64()).to_u32())
+        std.text.push_scalar(mut out, alpha.byte(((triple >> 12u32) & 63u32).to_u64()).to_u32())
+        if i + 1u64 < n {
+            std.text.push_scalar(mut out, alpha.byte(((triple >> 6u32) & 63u32).to_u64()).to_u32())
+        }
+        if i + 2u64 < n {
+            std.text.push_scalar(mut out, alpha.byte((triple & 63u32).to_u64()).to_u32())
+        }
+        i += 3u64
+    }
+    out
+}
+
+priv fn oidc_test_b64url_str(s: str) -> str {
+    oidc_test_b64url(std.bytes.of_str(s).view_of())
+}
+
+priv fn oidc_test_p256_scalar(seed: u8) -> [u8; 32] {
+    let d: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 {
+        d[i] = ((i.to_u8() * 7u8) ^ seed) | 1u8
+    }
+    d[0] = 0x12u8
+    d[31] = seed | 1u8
+    d
+}
+
+priv fn oidc_test_p256_jwk_json(d: [u8; 32], kid: str) -> str {
+    let pub_pt: [u8; 65] = [0u8; 65]
+    tls.p256_public_into(d, mut pub_pt)
+    let x_b64 = oidc_test_b64url(pub_pt[1u64..33u64])
+    let y_b64 = oidc_test_b64url(pub_pt[33u64..65u64])
+    "{\"kty\":\"EC\",\"use\":\"sig\",\"alg\":\"ES256\",\"kid\":\"${kid}\",\"crv\":\"P-256\",\"x\":\"${x_b64}\",\"y\":\"${y_b64}\"}"
+}
+
+priv fn oidc_test_der_uint_to_32(src: [u8]) -> Vec<u8> {
+    let start: u64 = 0u64
+    while start < src.len() && src[start] == 0u8 {
+        start += 1u64
+    }
+    let val_len = src.len() - start
+    assert val_len <= 32u64
+    let out: Vec<u8> = Vec.with_capacity(32u64)
+    for _ in 0u64..(32u64 - val_len) {
+        out.push(0u8)
+    }
+    for i in start..src.len() {
+        out.push(src[i])
+    }
+    out
+}
+
+priv fn oidc_test_der_to_raw_p256(der: [u8]) -> Vec<u8> {
+    assert der.len() >= 8u64
+    assert der[0] == 0x30u8
+    let seq_len = der[1].to_u64()
+    assert seq_len + 2u64 == der.len()
+    let pos: u64 = 2u64
+    assert der[pos] == 0x02u8
+    let r_len = der[pos + 1u64].to_u64()
+    let r_bytes = oidc_test_der_uint_to_32(der[pos + 2u64..pos + 2u64 + r_len])
+    pos = pos + 2u64 + r_len
+    assert der[pos] == 0x02u8
+    let s_len = der[pos + 1u64].to_u64()
+    let s_bytes = oidc_test_der_uint_to_32(der[pos + 2u64..pos + 2u64 + s_len])
+    let raw: Vec<u8> = Vec.with_capacity(64u64)
+    for i in 0u64..32u64 {
+        raw.push(r_bytes[i])
+    }
+    for i in 0u64..32u64 {
+        raw.push(s_bytes[i])
+    }
+    raw
+}
+
+priv fn oidc_test_sign_es256(d: [u8; 32], header_json: str, payload_json: str) -> str {
+    let signing_input = "${oidc_test_b64url_str(header_json)}.${oidc_test_b64url_str(payload_json)}"
+    let digest: [u8; 32] = [0u8; 32]
+    std.crypto.sha256_into(std.bytes.of_str(signing_input), mut digest)
+    let der = tls.ecdsa_p256_sign(d, digest)
+    let raw_sig = oidc_test_der_to_raw_p256(der.view_of())
+    "${signing_input}.${oidc_test_b64url(raw_sig.view_of())}"
+}
+
+priv fn oidc_test_json_reply(status: u16, json: str) -> http.StubReply {
+    .Ok {
+        status,
+        headers: http.ClientHeaders.new(),
+        body: std.bytes.of_str(json),
+    }
+}
+
+priv fn oidc_test_discovery_json() -> str {
+    "{\"issuer\":\"${OIDC_TEST_ISSUER}\",\"jwks_uri\":\"${OIDC_TEST_ISSUER}/jwks.json\",\"token_endpoint\":\"${OIDC_TEST_ISSUER}/oauth/token\"}"
+}
+
+priv fn oidc_test_cfg() -> OidcNativeConfig {
+    OidcNativeConfig {
+        issuer_url: OIDC_TEST_ISSUER,
+        audience: OIDC_TEST_AUD,
+        client_id: OIDC_TEST_CLIENT_ID,
+        client_secret: OIDC_TEST_CLIENT_SECRET,
+        redirect_uris: ["https://triage.example.com/callback"],
+        groups_claim: "groups",
+        allow_insecure_http_for_testing: false,
+    }
+}
+
+priv fn oidc_test_base_stub(jwks_json: str) -> http.ClientStubConfig {
+    http.ClientStubConfig {
+        routes: [
+            http.StubRoute {
+                method: .Some(.Get),
+                matcher: .Exact { path: "/.well-known/openid-configuration" },
+                reply: oidc_test_json_reply(200u16, oidc_test_discovery_json()),
+            },
+            http.StubRoute {
+                method: .Some(.Get),
+                matcher: .Exact { path: "/jwks.json" },
+                reply: oidc_test_json_reply(200u16, jwks_json),
+            },
+        ],
+        chunk_size: 0u64,
+        default_reply: .None,
+    }
+}
+
+priv fn oidc_test_req_body(req: http.ClientRequest) -> str {
+    match req.body {
+        .Json { data } | .Text { data } => data.clone(),
+        .Bytes { data } => std.text.from_utf8_lossy(data),
+        .Empty => "",
+    }
+}
+
+test "oidc_native config helpers" {
+    let empty = OidcNativeConfig {}
+    assert !empty.can_verify()
+    assert !empty.can_exchange()
+
+    let cid_only = OidcNativeConfig {
+        issuer_url: OIDC_TEST_ISSUER,
+        client_id: "client-a",
+    }
+    assert cid_only.effective_audience() == "client-a"
+    assert cid_only.can_verify()
+    assert !cid_only.can_exchange()
+
+    let full = oidc_test_cfg()
+    assert full.effective_audience() == OIDC_TEST_AUD
+    assert full.can_verify()
+    assert full.can_exchange()
+}
+
+test "oidc_native verifies ES256 JWT with array and CSV groups" {
+    let d = oidc_test_p256_scalar(0x21u8)
+    let jwks = "{\"keys\":[${oidc_test_p256_jwk_json(d, "ec-k1")}]}"
+    let header = "{\"alg\":\"ES256\",\"typ\":\"JWT\",\"kid\":\"ec-k1\"}"
+    let payload_arr = "{\"iss\":\"${OIDC_TEST_ISSUER}\",\"sub\":\"user-1\",\"aud\":\"${OIDC_TEST_AUD}\",\"exp\":${OIDC_TEST_EXP_SEC},\"email\":\"alice@example.com\",\"preferred_username\":\"alice\",\"groups\":[\"oncall\",\"admins\"]}"
+    let payload_csv = "{\"iss\":\"${OIDC_TEST_ISSUER}\",\"sub\":\"user-2\",\"aud\":\"${OIDC_TEST_AUD}\",\"exp\":${OIDC_TEST_EXP_SEC},\"name\":\"Bob Example\",\"groups\":\"Incident Commanders, On Call Ops , \"}"
+    let tok_arr = oidc_test_sign_es256(d, header, payload_arr)
+    let tok_csv = oidc_test_sign_es256(d, header, payload_csv)
+
+    provide { http.Client.Stub(oidc_test_base_stub(jwks)), OidcCache.Memory, std.sys.Clock.Fixed } {
+        let r1 = verify_oidc_jwt_native(oidc_test_cfg(), tok_arr, "", OIDC_TEST_NOW_MS)
+        assert r1.valid
+        assert r1.subject == "user-1"
+        assert r1.actor == "alice"
+        assert r1.email == "alice@example.com"
+        assert r1.groups == ["oncall", "admins"]
+        assert r1.error.is_empty()
+
+        let r2 = verify_oidc_jwt_native(oidc_test_cfg(), tok_csv, "", OIDC_TEST_NOW_MS)
+        assert r2.valid
+        assert r2.subject == "user-2"
+        assert r2.actor == "Bob Example"
+        assert r2.groups == ["Incident Commanders", "On Call Ops"]
+
+        // Both verifications share cached discovery + JWKS (1 discovery + 1 JWKS).
+        assert http.ClientStubCtrl.requests().len() == 2u64
+    }
+}
+
+test "oidc_native rejects invalid claims, alg none, tampered payload, and nonce mismatch" {
+    let d = oidc_test_p256_scalar(0x35u8)
+    let jwks = "{\"keys\":[${oidc_test_p256_jwk_json(d, "ec-k1")}]}"
+    let hdr = "{\"alg\":\"ES256\",\"kid\":\"ec-k1\"}"
+    let expired_tok = oidc_test_sign_es256(d, hdr, "{\"iss\":\"${OIDC_TEST_ISSUER}\",\"sub\":\"u1\",\"aud\":\"${OIDC_TEST_AUD}\",\"exp\":${(OIDC_TEST_NOW_MS / 1000) - 31}}")
+    let future_nbf_tok = oidc_test_sign_es256(d, hdr, "{\"iss\":\"${OIDC_TEST_ISSUER}\",\"sub\":\"u1\",\"aud\":\"${OIDC_TEST_AUD}\",\"exp\":${OIDC_TEST_EXP_SEC},\"nbf\":${(OIDC_TEST_NOW_MS / 1000) + 31}}")
+    let wrong_iss_tok = oidc_test_sign_es256(d, hdr, "{\"iss\":\"https://evil.example.com\",\"sub\":\"u1\",\"aud\":\"${OIDC_TEST_AUD}\",\"exp\":${OIDC_TEST_EXP_SEC}}")
+    let wrong_aud_tok = oidc_test_sign_es256(d, hdr, "{\"iss\":\"${OIDC_TEST_ISSUER}\",\"sub\":\"u1\",\"aud\":\"other-app\",\"exp\":${OIDC_TEST_EXP_SEC}}")
+    let multi_aud_ok = oidc_test_sign_es256(d, hdr, "{\"iss\":\"${OIDC_TEST_ISSUER}\",\"sub\":\"u1\",\"aud\":[\"${OIDC_TEST_AUD}\",\"other\"],\"azp\":\"${OIDC_TEST_AUD}\",\"exp\":${OIDC_TEST_EXP_SEC}}")
+    let multi_aud_no_azp = oidc_test_sign_es256(d, hdr, "{\"iss\":\"${OIDC_TEST_ISSUER}\",\"sub\":\"u1\",\"aud\":[\"${OIDC_TEST_AUD}\",\"other\"],\"exp\":${OIDC_TEST_EXP_SEC}}")
+    let multi_aud_bad_azp = oidc_test_sign_es256(d, hdr, "{\"iss\":\"${OIDC_TEST_ISSUER}\",\"sub\":\"u1\",\"aud\":[\"${OIDC_TEST_AUD}\",\"other\"],\"azp\":\"other\",\"exp\":${OIDC_TEST_EXP_SEC}}")
+    let nonce_tok = oidc_test_sign_es256(d, hdr, "{\"iss\":\"${OIDC_TEST_ISSUER}\",\"sub\":\"u1\",\"aud\":\"${OIDC_TEST_AUD}\",\"exp\":${OIDC_TEST_EXP_SEC},\"nonce\":\"nonce-abc\"}")
+    let alg_none_tok = "${oidc_test_b64url_str("{\"alg\":\"none\"}")}.${oidc_test_b64url_str("{\"iss\":\"${OIDC_TEST_ISSUER}\",\"sub\":\"u1\",\"aud\":\"${OIDC_TEST_AUD}\",\"exp\":${OIDC_TEST_EXP_SEC}}")}.sig"
+    let bad_groups_tok = oidc_test_sign_es256(d, hdr, "{\"iss\":\"${OIDC_TEST_ISSUER}\",\"sub\":\"u1\",\"aud\":\"${OIDC_TEST_AUD}\",\"exp\":${OIDC_TEST_EXP_SEC},\"groups\":123}")
+
+    let valid_parts = nonce_tok.split(".")
+    let tampered_payload = oidc_test_b64url_str("{\"iss\":\"${OIDC_TEST_ISSUER}\",\"sub\":\"admin\",\"aud\":\"${OIDC_TEST_AUD}\",\"exp\":${OIDC_TEST_EXP_SEC},\"nonce\":\"nonce-abc\"}")
+    let tampered_tok = "${valid_parts[0]}.${tampered_payload}.${valid_parts[2]}"
+
+    provide { http.Client.Stub(oidc_test_base_stub(jwks)), OidcCache.Memory, std.sys.Clock.Fixed } {
+        let cfg = oidc_test_cfg()
+        assert !verify_oidc_jwt_native(cfg, expired_tok, "", OIDC_TEST_NOW_MS).valid
+        assert !verify_oidc_jwt_native(cfg, future_nbf_tok, "", OIDC_TEST_NOW_MS).valid
+        assert !verify_oidc_jwt_native(cfg, wrong_iss_tok, "", OIDC_TEST_NOW_MS).valid
+        assert !verify_oidc_jwt_native(cfg, wrong_aud_tok, "", OIDC_TEST_NOW_MS).valid
+        assert verify_oidc_jwt_native(cfg, multi_aud_ok, "", OIDC_TEST_NOW_MS).valid
+        assert !verify_oidc_jwt_native(cfg, multi_aud_no_azp, "", OIDC_TEST_NOW_MS).valid
+        assert !verify_oidc_jwt_native(cfg, multi_aud_bad_azp, "", OIDC_TEST_NOW_MS).valid
+        assert verify_oidc_jwt_native(cfg, nonce_tok, "nonce-abc", OIDC_TEST_NOW_MS).valid
+        assert !verify_oidc_jwt_native(cfg, nonce_tok, "nonce-xyz", OIDC_TEST_NOW_MS).valid
+        assert !verify_oidc_jwt_native(cfg, multi_aud_ok, "nonce-abc", OIDC_TEST_NOW_MS).valid
+        assert !verify_oidc_jwt_native(cfg, alg_none_tok, "", OIDC_TEST_NOW_MS).valid
+        assert !verify_oidc_jwt_native(cfg, tampered_tok, "nonce-abc", OIDC_TEST_NOW_MS).valid
+        assert !verify_oidc_jwt_native(cfg, bad_groups_tok, "", OIDC_TEST_NOW_MS).valid
+    }
+}
+
+test "oidc_native cache refreshes once on unknown kid and respects 30s cooldown" {
+    let d = oidc_test_p256_scalar(0x47u8)
+    let jwks = "{\"keys\":[${oidc_test_p256_jwk_json(d, "ec-k1")}]}"
+    let known_tok = oidc_test_sign_es256(d, "{\"alg\":\"ES256\",\"kid\":\"ec-k1\"}", "{\"iss\":\"${OIDC_TEST_ISSUER}\",\"sub\":\"u1\",\"aud\":\"${OIDC_TEST_AUD}\",\"exp\":${OIDC_TEST_EXP_SEC}}")
+    let unknown_tok = oidc_test_sign_es256(d, "{\"alg\":\"ES256\",\"kid\":\"ec-missing\"}", "{\"iss\":\"${OIDC_TEST_ISSUER}\",\"sub\":\"u1\",\"aud\":\"${OIDC_TEST_AUD}\",\"exp\":${OIDC_TEST_EXP_SEC}}")
+
+    provide { http.Client.Stub(oidc_test_base_stub(jwks)), OidcCache.Memory, std.sys.Clock.Fixed } {
+        let cfg = oidc_test_cfg()
+        assert verify_oidc_jwt_native(cfg, known_tok, "", OIDC_TEST_NOW_MS).valid
+        assert http.ClientStubCtrl.requests().len() == 2u64
+
+        // Second verification with cached key does not refetch.
+        assert verify_oidc_jwt_native(cfg, known_tok, "", OIDC_TEST_NOW_MS + 1_000).valid
+        assert http.ClientStubCtrl.requests().len() == 2u64
+
+        // First unknown kid triggers one forced refresh (discovery + JWKS => 4 requests total).
+        assert !verify_oidc_jwt_native(cfg, unknown_tok, "", OIDC_TEST_NOW_MS + 2_000).valid
+        assert http.ClientStubCtrl.requests().len() == 4u64
+
+        // Second unknown kid within 30s cooldown does NOT refetch.
+        assert !verify_oidc_jwt_native(cfg, unknown_tok, "", OIDC_TEST_NOW_MS + 10_000).valid
+        assert http.ClientStubCtrl.requests().len() == 4u64
+
+        // After 30s cooldown passes, forced refresh runs again (6 requests total).
+        assert !verify_oidc_jwt_native(cfg, unknown_tok, "", OIDC_TEST_NOW_MS + 35_000).valid
+        assert http.ClientStubCtrl.requests().len() == 6u64
+    }
+}
+
+test "oidc_native verifies RS256 JWK with leading zeros and rejects bad signature" {
+    let jwks = "{\"keys\":[{\"kty\":\"RSA\",\"use\":\"sig\",\"alg\":\"RS256\",\"kid\":\"rsa-k1\",\"n\":\"${OIDC_TEST_RSA_N_B64U}\",\"e\":\"${OIDC_TEST_RSA_E_B64U}\"}]}"
+    let hdr_b64 = oidc_test_b64url_str("{\"alg\":\"RS256\",\"typ\":\"JWT\",\"kid\":\"rsa-k1\"}")
+    let pay_b64 = oidc_test_b64url_str("{\"iss\":\"https://idp.example.com\",\"sub\":\"user-rsa\",\"aud\":\"triage-web\",\"exp\":1700003600,\"email\":\"rsa@example.com\"}")
+    let rsa_jwt = "${hdr_b64}.${pay_b64}.${OIDC_TEST_RSA_SIG_B64U}"
+    let bad_sig_jwt = "${hdr_b64}.${pay_b64}.${OIDC_TEST_RSA_SIG_B64U[0u64..OIDC_TEST_RSA_SIG_B64U.len() - 1u64]}Q"
+
+    provide { http.Client.Stub(oidc_test_base_stub(jwks)), OidcCache.Memory, std.sys.Clock.Fixed } {
+        let cfg = oidc_test_cfg()
+        let ok = verify_oidc_jwt_native(cfg, rsa_jwt, "", OIDC_TEST_NOW_MS)
+        assert ok.valid
+        assert ok.subject == "user-rsa"
+        assert ok.email == "rsa@example.com"
+        assert ok.actor == "rsa@example.com"
+
+        let bad = verify_oidc_jwt_native(cfg, bad_sig_jwt, "", OIDC_TEST_NOW_MS)
+        assert !bad.valid
+    }
+}
+
+test "oidc_native rejects invalid RSA exponent and tiny RSA modulus in JWKS" {
+    let bad_e_jwks = "{\"keys\":[{\"kty\":\"RSA\",\"use\":\"sig\",\"alg\":\"RS256\",\"kid\":\"bad-e\",\"n\":\"${OIDC_TEST_RSA_N_B64U}\",\"e\":\"Aw\"}]}"
+    let parsed_bad_e = try {
+        oidc_parse_jwks_json(bad_e_jwks)?
+    } catch {
+        _ => {
+            assert false
+            return
+        },
+    }
+    assert parsed_bad_e.is_empty()
+
+    let tiny_n_jwks = "{\"keys\":[{\"kty\":\"RSA\",\"use\":\"sig\",\"alg\":\"RS256\",\"kid\":\"tiny\",\"n\":\"AAAB\",\"e\":\"AQAB\"}]}"
+    let parsed_tiny = try {
+        oidc_parse_jwks_json(tiny_n_jwks)?
+    } catch {
+        _ => {
+            assert false
+            return
+        },
+    }
+    assert parsed_tiny.is_empty()
+}
+
+test "oidc_native exchange_oidc_code_native happy path, redirect allowlist, and secret redaction" {
+    let d = oidc_test_p256_scalar(0x59u8)
+    let jwks = "{\"keys\":[${oidc_test_p256_jwk_json(d, "ec-k1")}]}"
+    let id_token = oidc_test_sign_es256(
+        d,
+        "{\"alg\":\"ES256\",\"kid\":\"ec-k1\"}",
+        "{\"iss\":\"${OIDC_TEST_ISSUER}\",\"sub\":\"user-ex\",\"aud\":\"${OIDC_TEST_AUD}\",\"exp\":${OIDC_TEST_EXP_SEC},\"nonce\":\"n-123\"}",
+    )
+    let stub_ok = http.ClientStubConfig {
+        routes: [
+            http.StubRoute {
+                method: .Some(.Get),
+                matcher: .Exact { path: "/.well-known/openid-configuration" },
+                reply: oidc_test_json_reply(200u16, oidc_test_discovery_json()),
+            },
+            http.StubRoute {
+                method: .Some(.Get),
+                matcher: .Exact { path: "/jwks.json" },
+                reply: oidc_test_json_reply(200u16, jwks),
+            },
+            http.StubRoute {
+                method: .Some(.Post),
+                matcher: .Exact { path: "/oauth/token" },
+                reply: oidc_test_json_reply(
+                    200u16,
+                    "{\"id_token\":\"${id_token}\",\"access_token\":\"at-ok\",\"refresh_token\":\"rt-ok\",\"expires_in\":3600,\"token_type\":\"Bearer\"}",
+                ),
+            },
+        ],
+        chunk_size: 0u64,
+        default_reply: .None,
+    }
+    provide { http.Client.Stub(move stub_ok), OidcCache.Memory, std.sys.Clock.Fixed } {
+        let cfg = oidc_test_cfg()
+        let (st_unconf, body_unconf) = exchange_oidc_code_native(
+            OidcNativeConfig {},
+            OidcExchangeRequest {
+                code: "c1",
+                code_verifier: "v1",
+                redirect_uri: "https://triage.example.com/callback",
+                nonce: "n-123",
+            },
+            OIDC_TEST_NOW_MS,
+        )
+        assert st_unconf == 503u16
+        assert body_unconf.contains("oidc_exchange_unconfigured")
+
+        let (st_redir, body_redir) = exchange_oidc_code_native(
+            cfg,
+            OidcExchangeRequest {
+                code: "c1",
+                code_verifier: "v1",
+                redirect_uri: "https://evil.example.com/callback",
+                nonce: "n-123",
+            },
+            OIDC_TEST_NOW_MS,
+        )
+        assert st_redir == 400u16
+        assert body_redir.contains("invalid_redirect_uri")
+
+        let (st_ok, body_ok) = exchange_oidc_code_native(
+            cfg,
+            OidcExchangeRequest {
+                code: "code+with/slash",
+                code_verifier: "verifier-1",
+                redirect_uri: "https://triage.example.com/callback",
+                nonce: "n-123",
+            },
+            OIDC_TEST_NOW_MS,
+        )
+        assert st_ok == 200u16
+        assert body_ok.contains("\"access_token\":\"at-ok\"")
+        assert body_ok.contains("\"refresh_token\":\"rt-ok\"")
+
+        let reqs = http.ClientStubCtrl.requests()
+        let post_req = reqs[1]
+        assert post_req.method == .Post
+        assert post_req.headers.get("Content-Type") == .Some("application/x-www-form-urlencoded")
+        assert post_req.headers.get("Accept") == .Some("application/json")
+        let form = oidc_test_req_body(post_req)
+        assert form.contains("grant_type=authorization_code")
+        assert form.contains("code=code%2Bwith%2Fslash")
+        assert form.contains("code_verifier=verifier-1")
+        assert form.contains("client_id=${OIDC_TEST_CLIENT_ID}")
+        assert form.contains("client_secret=${OIDC_TEST_CLIENT_SECRET}")
+    }
+
+    // Upstream error echoing client_secret must be mapped to static reason without leaking secret.
+    let stub_leak_err = http.ClientStubConfig {
+        routes: [
+            http.StubRoute {
+                method: .Some(.Get),
+                matcher: .Exact { path: "/.well-known/openid-configuration" },
+                reply: oidc_test_json_reply(200u16, oidc_test_discovery_json()),
+            },
+            http.StubRoute {
+                method: .Some(.Post),
+                matcher: .Exact { path: "/oauth/token" },
+                reply: oidc_test_json_reply(
+                    400u16,
+                    "{\"error\":\"invalid_client\",\"error_description\":\"bad secret ${OIDC_TEST_CLIENT_SECRET}\"}",
+                ),
+            },
+        ],
+        chunk_size: 0u64,
+        default_reply: .None,
+    }
+    provide { http.Client.Stub(move stub_leak_err), OidcCache.Memory, std.sys.Clock.Fixed } {
+        let (st, body) = exchange_oidc_code_native(
+            oidc_test_cfg(),
+            OidcExchangeRequest {
+                code: "c1",
+                code_verifier: "v1",
+                redirect_uri: "https://triage.example.com/callback",
+                nonce: "n-123",
+            },
+            OIDC_TEST_NOW_MS,
+        )
+        assert st == 400u16
+        assert body.contains("\"error\":\"invalid_client\"")
+        assert body.contains("upstream token endpoint rejected the client")
+        assert !body.contains(OIDC_TEST_CLIENT_SECRET)
+    }
+
+    // Upstream 200 echoing client_secret in access_token must be rejected with 502.
+    let stub_leak_ok = http.ClientStubConfig {
+        routes: [
+            http.StubRoute {
+                method: .Some(.Get),
+                matcher: .Exact { path: "/.well-known/openid-configuration" },
+                reply: oidc_test_json_reply(200u16, oidc_test_discovery_json()),
+            },
+            http.StubRoute {
+                method: .Some(.Post),
+                matcher: .Exact { path: "/oauth/token" },
+                reply: oidc_test_json_reply(
+                    200u16,
+                    "{\"id_token\":\"${id_token}\",\"access_token\":\"leak-${OIDC_TEST_CLIENT_SECRET}\"}",
+                ),
+            },
+        ],
+        chunk_size: 0u64,
+        default_reply: .None,
+    }
+    provide { http.Client.Stub(move stub_leak_ok), OidcCache.Memory, std.sys.Clock.Fixed } {
+        let (st, body) = exchange_oidc_code_native(
+            oidc_test_cfg(),
+            OidcExchangeRequest {
+                code: "c1",
+                code_verifier: "v1",
+                redirect_uri: "https://triage.example.com/callback",
+                nonce: "n-123",
+            },
+            OIDC_TEST_NOW_MS,
+        )
+        assert st == 502u16
+        assert body.contains("upstream_error")
+        assert !body.contains(OIDC_TEST_CLIENT_SECRET)
+    }
+}
+
+test "oidc_native refresh_oidc_token_native happy path and invalid_grant" {
+    let d = oidc_test_p256_scalar(0x6bu8)
+    let jwks = "{\"keys\":[${oidc_test_p256_jwk_json(d, "ec-k1")}]}"
+    let id_token = oidc_test_sign_es256(
+        d,
+        "{\"alg\":\"ES256\",\"kid\":\"ec-k1\"}",
+        "{\"iss\":\"${OIDC_TEST_ISSUER}\",\"sub\":\"user-rf\",\"aud\":\"${OIDC_TEST_AUD}\",\"exp\":${OIDC_TEST_EXP_SEC}}",
+    )
+    let stub_ok = http.ClientStubConfig {
+        routes: [
+            http.StubRoute {
+                method: .Some(.Get),
+                matcher: .Exact { path: "/.well-known/openid-configuration" },
+                reply: oidc_test_json_reply(200u16, oidc_test_discovery_json()),
+            },
+            http.StubRoute {
+                method: .Some(.Get),
+                matcher: .Exact { path: "/jwks.json" },
+                reply: oidc_test_json_reply(200u16, jwks),
+            },
+            http.StubRoute {
+                method: .Some(.Post),
+                matcher: .Exact { path: "/oauth/token" },
+                reply: oidc_test_json_reply(
+                    200u16,
+                    "{\"id_token\":\"${id_token}\",\"access_token\":\"at-rf\",\"expires_in\":1800,\"token_type\":\"Bearer\"}",
+                ),
+            },
+        ],
+        chunk_size: 0u64,
+        default_reply: .None,
+    }
+    provide { http.Client.Stub(move stub_ok), OidcCache.Memory, std.sys.Clock.Fixed } {
+        let (st, body) = refresh_oidc_token_native(
+            oidc_test_cfg(),
+            OidcRefreshRequest { refresh_token: "rt-prev" },
+            OIDC_TEST_NOW_MS,
+        )
+        assert st == 200u16
+        assert body.contains("\"access_token\":\"at-rf\"")
+        let reqs = http.ClientStubCtrl.requests()
+        let form = oidc_test_req_body(reqs[1])
+        assert form.contains("grant_type=refresh_token")
+        assert form.contains("refresh_token=rt-prev")
+    }
+
+    let stub_err = http.ClientStubConfig {
+        routes: [
+            http.StubRoute {
+                method: .Some(.Get),
+                matcher: .Exact { path: "/.well-known/openid-configuration" },
+                reply: oidc_test_json_reply(200u16, oidc_test_discovery_json()),
+            },
+            http.StubRoute {
+                method: .Some(.Post),
+                matcher: .Exact { path: "/oauth/token" },
+                reply: oidc_test_json_reply(400u16, "{\"error\":\"invalid_grant\"}"),
+            },
+        ],
+        chunk_size: 0u64,
+        default_reply: .None,
+    }
+    provide { http.Client.Stub(move stub_err), OidcCache.Memory, std.sys.Clock.Fixed } {
+        let (st, body) = refresh_oidc_token_native(
+            oidc_test_cfg(),
+            OidcRefreshRequest { refresh_token: "rt-expired" },
+            OIDC_TEST_NOW_MS,
+        )
+        assert st == 400u16
+        assert body.contains("\"error\":\"invalid_grant\"")
+        assert body.contains("upstream token endpoint rejected the authorization grant")
+    }
+}
+
+test "oidc_native distinguishes API resource audience from OAuth client_id on exchange, refresh, and bearer verify (H3)" {
+    let key_d = oidc_test_p256_scalar(0x71u8)
+    let jwks = "{\"keys\":[${oidc_test_p256_jwk_json(key_d, "k-aud")}]}"
+    let hdr = "{\"alg\":\"ES256\",\"kid\":\"k-aud\"}"
+    let split_cfg = OidcNativeConfig {
+        issuer_url: OIDC_TEST_ISSUER,
+        audience: "https://api.example.com",
+        client_id: "triage-web",
+        client_secret: OIDC_TEST_CLIENT_SECRET,
+        redirect_uris: ["https://triage.example.com/callback"],
+        groups_claim: "groups",
+    }
+
+    // 1) ID token with aud == client_id ("triage-web") succeeds on exchange & refresh even when cfg.audience != client_id
+    let good_id_tok = oidc_test_sign_es256(
+        key_d,
+        hdr,
+        "{\"iss\":\"${OIDC_TEST_ISSUER}\",\"sub\":\"user-h3\",\"aud\":\"triage-web\",\"exp\":${OIDC_TEST_EXP_SEC},\"nonce\":\"nonce-h3\"}",
+    )
+    let good_ref_tok = oidc_test_sign_es256(
+        key_d,
+        hdr,
+        "{\"iss\":\"${OIDC_TEST_ISSUER}\",\"sub\":\"user-h3\",\"aud\":\"triage-web\",\"exp\":${OIDC_TEST_EXP_SEC}}",
+    )
+    // 2) ID token with aud == resource audience ("https://api.example.com") MUST be rejected on exchange & refresh
+    let wrong_id_tok = oidc_test_sign_es256(
+        key_d,
+        hdr,
+        "{\"iss\":\"${OIDC_TEST_ISSUER}\",\"sub\":\"user-h3\",\"aud\":\"https://api.example.com\",\"exp\":${OIDC_TEST_EXP_SEC},\"nonce\":\"nonce-h3\"}",
+    )
+    // 3) Multi-aud Bearer token with aud containing API audience + azp == client_id succeeds on verify_oidc_jwt_native
+    let good_bearer = oidc_test_sign_es256(
+        key_d,
+        hdr,
+        "{\"iss\":\"${OIDC_TEST_ISSUER}\",\"sub\":\"user-h3\",\"aud\":[\"https://api.example.com\",\"https://other.example.com\"],\"azp\":\"triage-web\",\"exp\":${OIDC_TEST_EXP_SEC}}",
+    )
+    let bad_azp_bearer = oidc_test_sign_es256(
+        key_d,
+        hdr,
+        "{\"iss\":\"${OIDC_TEST_ISSUER}\",\"sub\":\"user-h3\",\"aud\":[\"https://api.example.com\",\"https://other.example.com\"],\"azp\":\"other-client\",\"exp\":${OIDC_TEST_EXP_SEC}}",
+    )
+
+    let stub_good_ex = http.ClientStubConfig {
+        routes: [
+            http.StubRoute { method: .Some(.Get), matcher: .Exact { path: "/.well-known/openid-configuration" }, reply: oidc_test_json_reply(200u16, oidc_test_discovery_json()) },
+            http.StubRoute { method: .Some(.Get), matcher: .Exact { path: "/jwks.json" }, reply: oidc_test_json_reply(200u16, jwks.clone()) },
+            http.StubRoute { method: .Some(.Post), matcher: .Exact { path: "/oauth/token" }, reply: oidc_test_json_reply(200u16, "{\"id_token\":\"${good_id_tok}\",\"access_token\":\"at\",\"expires_in\":300,\"token_type\":\"Bearer\"}") },
+        ],
+        chunk_size: 0u64,
+        default_reply: .None,
+    }
+    provide { http.Client.Stub(move stub_good_ex), OidcCache.Memory, std.sys.Clock.Fixed } {
+        let (st, _) = exchange_oidc_code_native(
+            split_cfg.clone(),
+            OidcExchangeRequest {
+                code: "code-1",
+                code_verifier: "verifier-1",
+                redirect_uri: "https://triage.example.com/callback",
+                nonce: "nonce-h3",
+            },
+            OIDC_TEST_NOW_MS,
+        )
+        assert st == 200u16
+
+        let v_good = verify_oidc_jwt_native(split_cfg.clone(), good_bearer, "", OIDC_TEST_NOW_MS)
+        assert v_good.valid && v_good.subject == "user-h3"
+
+        let v_bad_azp = verify_oidc_jwt_native(split_cfg.clone(), bad_azp_bearer, "", OIDC_TEST_NOW_MS)
+        assert !v_bad_azp.valid && v_bad_azp.error == "azp mismatch"
+    }
+
+    let stub_good_ref = http.ClientStubConfig {
+        routes: [
+            http.StubRoute { method: .Some(.Get), matcher: .Exact { path: "/.well-known/openid-configuration" }, reply: oidc_test_json_reply(200u16, oidc_test_discovery_json()) },
+            http.StubRoute { method: .Some(.Get), matcher: .Exact { path: "/jwks.json" }, reply: oidc_test_json_reply(200u16, jwks.clone()) },
+            http.StubRoute { method: .Some(.Post), matcher: .Exact { path: "/oauth/token" }, reply: oidc_test_json_reply(200u16, "{\"id_token\":\"${good_ref_tok}\",\"access_token\":\"at\",\"expires_in\":300,\"token_type\":\"Bearer\"}") },
+        ],
+        chunk_size: 0u64,
+        default_reply: .None,
+    }
+    provide { http.Client.Stub(move stub_good_ref), OidcCache.Memory, std.sys.Clock.Fixed } {
+        let (st, _) = refresh_oidc_token_native(
+            split_cfg.clone(),
+            OidcRefreshRequest { refresh_token: "rt-1" },
+            OIDC_TEST_NOW_MS,
+        )
+        assert st == 200u16
+    }
+
+    let stub_bad_aud = http.ClientStubConfig {
+        routes: [
+            http.StubRoute { method: .Some(.Get), matcher: .Exact { path: "/.well-known/openid-configuration" }, reply: oidc_test_json_reply(200u16, oidc_test_discovery_json()) },
+            http.StubRoute { method: .Some(.Get), matcher: .Exact { path: "/jwks.json" }, reply: oidc_test_json_reply(200u16, jwks) },
+            http.StubRoute { method: .Some(.Post), matcher: .Exact { path: "/oauth/token" }, reply: oidc_test_json_reply(200u16, "{\"id_token\":\"${wrong_id_tok}\",\"access_token\":\"at\",\"expires_in\":300,\"token_type\":\"Bearer\"}") },
+        ],
+        chunk_size: 0u64,
+        default_reply: .None,
+    }
+    provide { http.Client.Stub(move stub_bad_aud), OidcCache.Memory, std.sys.Clock.Fixed } {
+        let (st_ex, body_ex) = exchange_oidc_code_native(
+            split_cfg.clone(),
+            OidcExchangeRequest {
+                code: "code-2",
+                code_verifier: "verifier-2",
+                redirect_uri: "https://triage.example.com/callback",
+                nonce: "nonce-h3",
+            },
+            OIDC_TEST_NOW_MS,
+        )
+        assert st_ex == 401u16 && body_ex.contains("audience mismatch")
+
+        let (st_ref, body_ref) = refresh_oidc_token_native(
+            split_cfg,
+            OidcRefreshRequest { refresh_token: "rt-2" },
+            OIDC_TEST_NOW_MS,
+        )
+        assert st_ref == 401u16 && body_ref.contains("audience mismatch")
+    }
+}
+
+test "oidc_native startup config validation rejects incomplete enabled and server-exchange configs (M3)" {
+    // Disabled OIDC always passes
+    validate_oidc_startup_config(OidcConfig {})?
+
+    // Enabled without issuer fails
+    let no_iss = try {
+        validate_oidc_startup_config(OidcConfig { enabled: true, client_id: "c1" })?
+        false
+    } catch {
+        triage.store.Error.Conflict(_) => true,
+        triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) => false,
+    }
+    assert no_iss
+
+    // Enabled without client_id or audience fails
+    let no_aud = try {
+        validate_oidc_startup_config(OidcConfig { enabled: true, issuer_url: "https://idp.example.com" })?
+        false
+    } catch {
+        triage.store.Error.Conflict(_) => true,
+        triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) => false,
+    }
+    assert no_aud
+
+    // Server exchange without client_secret fails
+    let no_secret = try {
+        validate_oidc_startup_config(OidcConfig {
+            enabled: true,
+            issuer_url: "https://idp.example.com",
+            client_id: "c1",
+            token_exchange_mode: "server",
+            redirect_uris: ["https://triage.example.com/callback"],
+        })?
+        false
+    } catch {
+        triage.store.Error.Conflict(_) => true,
+        triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) => false,
+    }
+    assert no_secret
+
+    // Server exchange without redirect_uris fails
+    let no_redir = try {
+        validate_oidc_startup_config(OidcConfig {
+            enabled: true,
+            issuer_url: "https://idp.example.com",
+            client_id: "c1",
+            client_secret: "s1",
+            token_exchange_mode: "server",
+        })?
+        false
+    } catch {
+        triage.store.Error.Conflict(_) => true,
+        triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) => false,
+    }
+    assert no_redir
+
+    // Complete server exchange config passes
+    validate_oidc_startup_config(OidcConfig {
+        enabled: true,
+        issuer_url: "https://idp.example.com",
+        client_id: "c1",
+        client_secret: "s1",
+        token_exchange_mode: "server",
+        redirect_uris: ["https://triage.example.com/callback"],
+    })?
+}
+
+test "oidc_native OidcCache.Memory coalesces concurrent single-flight refresh guards (M5)" {
+    provide { std.sys.Clock.Fixed, OidcCache.Memory } {
+        assert OidcCache.try_begin_refresh(OIDC_TEST_ISSUER, OIDC_TEST_NOW_MS)
+        // Second concurrent caller for the same issuer must wait rather than start a duplicate fetch
+        assert !OidcCache.try_begin_refresh(OIDC_TEST_ISSUER, OIDC_TEST_NOW_MS + 100)
+        // Independent issuer is not blocked
+        assert OidcCache.try_begin_refresh("https://other-idp.example.com", OIDC_TEST_NOW_MS)
+        OidcCache.finish_refresh(OIDC_TEST_ISSUER)
+        // After leader finishes, a subsequent refresh can acquire again
+        assert OidcCache.try_begin_refresh(OIDC_TEST_ISSUER, OIDC_TEST_NOW_MS + 200)
+        OidcCache.finish_refresh(OIDC_TEST_ISSUER)
+        OidcCache.finish_refresh("https://other-idp.example.com")
+    }
+}

@@ -1,10 +1,10 @@
 # triage-push-relay-worker
 
-Stateless Cloudflare Worker APNs push relay for **Triage**, implementing the same `POST /v1/apns/send` `SendRequest` / `SendResult` wire contract as the Go `apns-relay` sidecar.
+Stateless Cloudflare Worker APNs push relay for **Triage**, implementing the shared `POST /v1/apns/send` `SendRequest` / `SendResult` wire contract.
 
 All APNs payload handling is stateless. The only persistent state is a lightweight SQLite-backed Durable Object (`DeviceRateLimiter`) used solely for rate limiting (hashed device-token buckets and, in public mode, hashed client-IP buckets). Alert content, titles, bodies, raw device tokens, and raw client IPs are never stored.
 
-> **Critical Alerts migration note:** Unlike local `apns-relay` — which sends `interruption-level: "critical"` whenever `push_type: "critical"` is requested — `push-relay-worker` defaults `ALLOW_CRITICAL_ALERTS="false"` and downgrades `critical` pushes to `interruption-level: "time-sensitive"` with the default sound for App Store builds without Apple's Critical Alerts entitlement. If you are migrating an entitled deployment that expects true Critical Alerts, set `ALLOW_CRITICAL_ALERTS="true"` in `wrangler.jsonc` (or the Cloudflare dashboard).
+> **Critical Alerts migration note:** Unlike direct APNs dispatch from `triage-server` — which sends `interruption-level: "critical"` whenever `push_type: "critical"` is requested — `push-relay-worker` defaults `ALLOW_CRITICAL_ALERTS="false"` and downgrades `critical` pushes to `interruption-level: "time-sensitive"` with the default sound for App Store builds without Apple's Critical Alerts entitlement. If you are migrating an entitled deployment that expects true Critical Alerts, set `ALLOW_CRITICAL_ALERTS="true"` in `wrangler.jsonc` (or the Cloudflare dashboard).
 
 ## Privacy & Security by Design
 
@@ -16,21 +16,21 @@ All APNs payload handling is stateless. The only persistent state is a lightweig
 - **Strict outbound APNs settings:** Only Apple's official endpoints (`api.push.apple.com` / `api.sandbox.push.apple.com`) are used. Requests set `redirect: "manual"` and reject 3xx responses, abort after 10 seconds, and sign ES256 JWTs with native Web Crypto using a per-isolate 50-minute cache.
 - **Request bounds:** Bodies are read as a stream with a hard 16 KiB limit (`413` if exceeded), and `device_token` must be 64–200 hex characters before any rate-limiter DO is touched.
 
-## Deployment Architecture (Blood TLS Rule)
+## Deployment Architecture
 
-`triage-server` (written in Blood) must not perform internet-facing TLS itself. Keep the local Go `apns-relay` sidecar in front of this Worker:
+`triage-server` connects directly to `push-relay-worker` over HTTPS (TLS 1.3 via AWS-LC), with no local sidecar needed:
 
 ```
-triage-server --plain HTTP--> apns-relay (http://127.0.0.1:8091) --audited Go TLS--> push-relay-worker --> Apple APNs
+triage-server --HTTPS (TLS 1.3)--> push-relay-worker --> Apple APNs
 ```
 
-- `triage-server` continues talking plain HTTP to local `apns-relay` (`TRIAGE_APNS_RELAY_URL=http://127.0.0.1:8091`); `TRIAGE_APNS_RELAY_AUTH_TOKEN` matches the local sidecar's `APNS_RELAY_AUTH_TOKEN`. **Do not** point `TRIAGE_APNS_RELAY_URL` directly at an `https://` Worker URL (such as `https://triage-push-relay.<subdomain>.workers.dev`).
-- `apns-relay` continues to host `/v1/oidc/*`, `/v1/sms/relay`, and `/v1/watchdog/heartbeat`. To forward APNs sends to this Worker over Go's audited TLS client, configure `apns-relay` with:
+- Point `triage-server` directly at this Worker:
   ```bash
-  APNS_UPSTREAM_RELAY_URL=https://triage-push-relay.<subdomain>.workers.dev
-  APNS_UPSTREAM_RELAY_TOKEN=<RELAY_AUTH_TOKEN>   # Private Bearer mode only; omit in public mode
+  TRIAGE_APNS_RELAY_URL=https://triage-push-relay.<subdomain>.workers.dev
+  TRIAGE_APNS_RELAY_AUTH_TOKEN=<RELAY_AUTH_TOKEN>   # Private Bearer mode only; omit in Public Relay mode
   ```
-- Self-hosted deployments using the App Store Triage app do not need a local Apple `.p8` signing key (`APNS_KEY_PATH` / `APNS_KEY_PEM`, `APNS_KEY_ID`, `APNS_TEAM_ID`) when using `APNS_UPSTREAM_RELAY_URL`; the `.p8` key and identifiers live only as Worker secrets.
+- Self-hosted deployments using the App Store Triage app do not need a local Apple `.p8` signing key (`TRIAGE_APNS_KEY_PATH` / `TRIAGE_APNS_KEY_PEM`, `TRIAGE_APNS_KEY_ID`, `TRIAGE_APNS_TEAM_ID`, `TRIAGE_APNS_BUNDLE_ID`) when using `TRIAGE_APNS_RELAY_URL`; the `.p8` key and identifiers live only as Worker secrets.
+- The `POST /v1/apns/send` wire contract (`SendRequest` / `SendResult`) and the Critical Alerts downgrade behavior remain unchanged.
 
 ## Deployment Modes
 
@@ -48,13 +48,13 @@ For self-hosted Triage servers that cannot ship a private APNs `.p8` key (for ex
 }
 ```
 
-Configure the local sidecar with `APNS_UPSTREAM_RELAY_URL` (no `APNS_UPSTREAM_RELAY_TOKEN` needed in public mode). Worker requests remain protected by strict hex token validation, the media firewall, the 16 KiB cap, per-device-token rate limiting, and aggregate per-client-IP rate limiting (`429` + `Retry-After`).
+Configure `triage-server` with `TRIAGE_APNS_RELAY_URL` (no `TRIAGE_APNS_RELAY_AUTH_TOKEN` needed in Public Relay mode). Worker requests remain protected by strict hex token validation, the media firewall, the 16 KiB cap, per-device-token rate limiting, and aggregate per-client-IP rate limiting (`429` + `Retry-After`).
 
-Keep `ALLOW_CRITICAL_ALERTS` at `"false"` unless the app's provisioning profile includes Apple's Critical Alerts entitlement. With `"false"`, `push_type: "critical"` gracefully degrades to `interruption-level: "time-sensitive"` with the default sound, so App Store builds still deliver loud alerts instead of failing. See the migration note at the top if you are moving an entitled deployment from local `apns-relay`.
+Keep `ALLOW_CRITICAL_ALERTS` at `"false"` unless the app's provisioning profile includes Apple's Critical Alerts entitlement. With `"false"`, `push_type: "critical"` gracefully degrades to `interruption-level: "time-sensitive"` with the default sound, so App Store builds still deliver loud alerts instead of failing. See the migration note at the top if you are moving an entitled deployment from direct APNs.
 
 ### Private Bearer Token Mode (default)
 
-This is the default and fail-closed configuration (`RELAY_PUBLIC_MODE: "false"`). Configure `RELAY_AUTH_TOKEN` via `wrangler secret put`, then set the same value as `APNS_UPSTREAM_RELAY_TOKEN` on the local `apns-relay` sidecar that forwards to this Worker. `triage-server` still authenticates only to the local sidecar via `APNS_RELAY_AUTH_TOKEN` / `TRIAGE_APNS_RELAY_AUTH_TOKEN`. Requests to the Worker must carry `Authorization: Bearer <RELAY_AUTH_TOKEN>`.
+This is the default and fail-closed configuration (`RELAY_PUBLIC_MODE: "false"`). Configure `RELAY_AUTH_TOKEN` via `wrangler secret put`, then set the same value as `TRIAGE_APNS_RELAY_AUTH_TOKEN` on `triage-server`. Requests to the Worker must carry `Authorization: Bearer <RELAY_AUTH_TOKEN>`.
 
 ## Quick Deploy (2 Steps)
 
@@ -82,7 +82,7 @@ npx wrangler secret put RELAY_AUTH_TOKEN
 npx wrangler deploy
 ```
 
-Then configure the local `apns-relay` sidecar with `APNS_UPSTREAM_RELAY_URL=https://triage-push-relay.<subdomain>.workers.dev` (and `APNS_UPSTREAM_RELAY_TOKEN` in Private Bearer mode). Keep `triage-server` pointed at plain HTTP `http://127.0.0.1:8091`; do not point `TRIAGE_APNS_RELAY_URL` directly at the Worker.
+Then configure `triage-server` with `TRIAGE_APNS_RELAY_URL=https://triage-push-relay.<subdomain>.workers.dev` (and `TRIAGE_APNS_RELAY_AUTH_TOKEN=<RELAY_AUTH_TOKEN>` in Private Bearer mode; omit in Public Relay mode). No local sidecar is required.
 
 ## HTTP Contract
 
@@ -124,7 +124,7 @@ Accepts the Triage `SendRequest` JSON contract:
 ```
 
 - `device_token` also accepts `apns_token` / `token` aliases and must be 64–200 hex characters (canonicalized lowercase). Malformed tokens are rejected with `400` before any Durable Object is touched.
-- `push_type` is **required**; missing or blank values return `400` with `reason: "BadRequest: push_type is required"` (matching Go `apns-relay`). Supported values are `"alert"`, `"critical"`, and `"liveactivity"`.
+- `push_type` is **required**; missing or blank values return `400` with `reason: "BadRequest: push_type is required"`. Supported values are `"alert"`, `"critical"`, and `"liveactivity"`.
 - `environment` accepts `"production"`, `"sandbox"` / `"development"`; empty uses `APNS_DEFAULT_ENVIRONMENT`. Unknown values return `400`.
 - `liveactivity` accepts `event` (`start` | `update` | `end`), `content_state`, `timestamp`, and for `start` also `attributes_type` + `attributes`, using topic `<APNS_BUNDLE_ID>.push-type.liveactivity`. `content_state` and `attributes` accept only the allowlisted flat scalar/text fields; unknown keys or nested objects are rejected with `400`.
 - Responses use the shared `SendResult` shape:
@@ -140,9 +140,9 @@ Accepts the Triage `SendRequest` JSON contract:
 }
 ```
 
-`invalid_token` is `true` **only** when Apple's returned `reason` is `"BadDeviceToken"`, `"Unregistered"`, or `"DeviceTokenNotForTopic"` (matching Go `apns-relay`). HTTP `410` with a missing or unrecognized reason is not classified as an invalid token, so a valid Triage device is never falsely deleted. `retryable` is `true` for `429`, `5xx`, retryable Apple reasons, and transport timeouts (`status_code: 0`).
+`invalid_token` is `true` **only** when Apple's returned `reason` is `"BadDeviceToken"`, `"Unregistered"`, or `"DeviceTokenNotForTopic"`. HTTP `410` with a missing or unrecognized reason is not classified as an invalid token, so a valid Triage device is never falsely deleted. `retryable` is `true` for `429`, `5xx`, retryable Apple reasons, and transport timeouts (`status_code: 0`).
 
-Relay-level HTTP statuses: `400` validation/media-firewall errors, `401` invalid Bearer token, `413` body over 16 KiB, `429` per-device or per-client-IP rate limit (with `Retry-After`), and `503` when relay auth or APNs credentials are not configured. APNs delivery outcomes are returned as HTTP `200` with the structured `SendResult`, matching the Go `apns-relay` contract.
+Relay-level HTTP statuses: `400` validation/media-firewall errors, `401` invalid Bearer token, `413` body over 16 KiB, `429` per-device or per-client-IP rate limit (with `Retry-After`), and `503` when relay auth or APNs credentials are not configured. APNs delivery outcomes are returned as HTTP `200` with the structured `SendResult`.
 
 ## Configuration
 

@@ -2,7 +2,7 @@ import Foundation
 
 /// Dynamic state of an incident Live Activity.
 ///
-/// The keys are the ones `apns-relay` lets through. The next escalation travels in Unix seconds: ActivityKit
+/// The keys are the ones the `triage-server` APNs push payload lets through. The next escalation travels in Unix seconds: ActivityKit
 /// decodes push updates with a default `JSONDecoder`, which would read a `Date` as seconds since 2001.
 public struct LiveActivityContentState: Codable, Hashable, Sendable {
     public var status: IncidentStatus

@@ -28,6 +28,35 @@ priv fn env_bool(name: str, fallback: bool) -> bool needs { std.sys.Env } {
     }
 }
 
+/// Loads direct APNs credentials from environment variables (`TRIAGE_APNS_*` with `APNS_*` fallback).
+/// Kept separate from `RuntimeConfig` so private key PEM material is never retained in runtime/dispatch state (M4).
+pub fn load_apns_direct_config_from_env() -> ApnsDirectConfig needs { std.sys.Env } {
+    let apns_key_path_raw = env_or("TRIAGE_APNS_KEY_PATH", "")
+    let apns_key_path = if !apns_key_path_raw.is_empty() { apns_key_path_raw } else { env_or("APNS_KEY_PATH", "") }
+    let apns_key_pem_raw = env_or("TRIAGE_APNS_KEY_PEM", "")
+    let apns_key_pem = if !apns_key_pem_raw.is_empty() { apns_key_pem_raw } else { env_or("APNS_KEY_PEM", "") }
+    let apns_key_id_raw = env_or("TRIAGE_APNS_KEY_ID", "")
+    let apns_key_id = if !apns_key_id_raw.is_empty() { apns_key_id_raw } else { env_or("APNS_KEY_ID", "") }
+    let apns_team_id_raw = env_or("TRIAGE_APNS_TEAM_ID", "")
+    let apns_team_id = if !apns_team_id_raw.is_empty() { apns_team_id_raw } else { env_or("APNS_TEAM_ID", "") }
+    let apns_bundle_id_raw = env_or("TRIAGE_APNS_BUNDLE_ID", "")
+    let apns_bundle_id = if !apns_bundle_id_raw.is_empty() { apns_bundle_id_raw } else { env_or("APNS_BUNDLE_ID", "") }
+    let apns_env_raw = env_or("TRIAGE_APNS_ENVIRONMENT", "")
+    let apns_env_fb = if !apns_env_raw.is_empty() { apns_env_raw } else { env_or("APNS_ENVIRONMENT", "") }
+    let apns_environment = if !apns_env_fb.is_empty() { apns_env_fb } else { "production" }
+    let apns_base_url_raw = env_or("TRIAGE_APNS_BASE_URL", "")
+    let apns_base_url = if !apns_base_url_raw.is_empty() { apns_base_url_raw } else { env_or("APNS_BASE_URL", "") }
+    ApnsDirectConfig {
+        key_path: apns_key_path,
+        key_pem: apns_key_pem,
+        key_id: apns_key_id,
+        team_id: apns_team_id,
+        bundle_id: apns_bundle_id,
+        default_environment: apns_environment,
+        base_url: apns_base_url,
+    }
+}
+
 pub fn load_config_from_env() -> (u16, RuntimeConfig) needs { std.sys.Env } {
 
     let port_str = env_or("TRIAGE_PORT", "8080")
@@ -43,15 +72,27 @@ pub fn load_config_from_env() -> (u16, RuntimeConfig) needs { std.sys.Env } {
     let trust_proxy = env_bool("TRIAGE_TRUST_PROXY_HEADERS", false)
     let allow_anon = env_bool("TRIAGE_ALLOW_ANON_DEV", false)
     let oidc_enabled = env_bool("TRIAGE_OIDC_ENABLED", false)
-    let oidc_issuer = env_or("TRIAGE_OIDC_ISSUER_URL", "")
-    let oidc_client_id = env_or("TRIAGE_OIDC_CLIENT_ID", "")
+    let oidc_issuer_raw = env_or("TRIAGE_OIDC_ISSUER_URL", "")
+    let oidc_issuer = if !oidc_issuer_raw.is_empty() { oidc_issuer_raw } else { env_or("OIDC_ISSUER_URL", "") }
+    let oidc_client_id_raw = env_or("TRIAGE_OIDC_CLIENT_ID", "")
+    let oidc_client_id = if !oidc_client_id_raw.is_empty() { oidc_client_id_raw } else { env_or("OIDC_CLIENT_ID", "") }
+    let oidc_audience_raw = env_or("TRIAGE_OIDC_AUDIENCE", "")
+    let oidc_audience_fb = if !oidc_audience_raw.is_empty() { oidc_audience_raw } else { env_or("OIDC_AUDIENCE", "") }
+    let oidc_audience = if !oidc_audience_fb.is_empty() { oidc_audience_fb } else { oidc_client_id.clone() }
+    let oidc_client_secret_raw = env_or("TRIAGE_OIDC_CLIENT_SECRET", "")
+    let oidc_client_secret = if !oidc_client_secret_raw.is_empty() { oidc_client_secret_raw } else { env_or("OIDC_CLIENT_SECRET", "") }
+    let oidc_redirect_uris_raw = env_or("TRIAGE_OIDC_REDIRECT_URIS", "")
+    let oidc_redirect_uris_str = if !oidc_redirect_uris_raw.is_empty() { oidc_redirect_uris_raw } else { env_or("OIDC_REDIRECT_URIS", "") }
+    let oidc_groups_claim_raw = env_or("TRIAGE_OIDC_GROUPS_CLAIM", "")
+    let oidc_groups_claim_fb = if !oidc_groups_claim_raw.is_empty() { oidc_groups_claim_raw } else { env_or("OIDC_GROUPS_CLAIM", "") }
+    let oidc_groups_claim = if !oidc_groups_claim_fb.is_empty() { oidc_groups_claim_fb } else { "groups" }
     let oidc_scopes = env_or("TRIAGE_OIDC_SCOPES", "openid profile email groups")
-    let oidc_verify_url = env_or("TRIAGE_OIDC_VERIFY_RELAY_URL", "")
     let oidc_exchange_mode_raw = env_or("TRIAGE_OIDC_TOKEN_EXCHANGE_MODE", "direct")
     let oidc_exchange_mode = if oidc_exchange_mode_raw == "server" { "server" } else { "direct" }
     let oidc_admin_groups = env_or("TRIAGE_OIDC_ADMIN_GROUPS", "triage-admins,admins")
     let oidc_responder_groups = env_or("TRIAGE_OIDC_RESPONDER_GROUPS", "triage-responders,responders")
     let oidc_viewer_groups = env_or("TRIAGE_OIDC_VIEWER_GROUPS", "triage-viewers,viewers")
+    let oidc_allow_insecure_http = env_bool("TRIAGE_OIDC_ALLOW_INSECURE_HTTP_FOR_TESTING", false)
     let public_url_raw = env_or("TRIAGE_PUBLIC_URL", "")
     let public_url = if !public_url_raw.trim().is_empty() {
         public_url_raw
@@ -59,8 +100,10 @@ pub fn load_config_from_env() -> (u16, RuntimeConfig) needs { std.sys.Env } {
         env_or("TRIAGE_OAUTH_ISSUER_URL", "")
     }
     let test_redirect = env_or("TRIAGE_TEST_REDIRECT_PHONE", "")
+    let apns_direct_configured = load_apns_direct_config_from_env().is_configured()
     let apns_url = env_or("TRIAGE_APNS_RELAY_URL", "")
     let apns_auth_token = env_or("TRIAGE_APNS_RELAY_AUTH_TOKEN", "")
+    let apns_allow_insecure_http = env_bool("TRIAGE_APNS_ALLOW_INSECURE_HTTP_FOR_TESTING", false)
     let sms_url = env_or("TRIAGE_SMS_GATEWAY_URL", "")
     let sms_mode = env_or("TRIAGE_SMS_GATEWAY_MODE", "mock")
     let watchdog_url = env_or("TRIAGE_WATCHDOG_URL", "")
@@ -131,13 +174,17 @@ pub fn load_config_from_env() -> (u16, RuntimeConfig) needs { std.sys.Env } {
             oidc: OidcConfig {
                 enabled: oidc_enabled,
                 issuer_url: oidc_issuer,
+                audience: oidc_audience,
                 client_id: oidc_client_id,
+                client_secret: oidc_client_secret,
+                redirect_uris: parse_csv_list(oidc_redirect_uris_str),
+                groups_claim: oidc_groups_claim,
                 scopes: oidc_scopes,
-                verify_relay_url: oidc_verify_url,
                 token_exchange_mode: oidc_exchange_mode,
                 admin_groups: parse_csv_list(oidc_admin_groups),
                 responder_groups: parse_csv_list(oidc_responder_groups),
                 viewer_groups: parse_csv_list(oidc_viewer_groups),
+                allow_insecure_http_for_testing: oidc_allow_insecure_http,
             },
             trust_proxy_headers: trust_proxy,
             allow_anonymous_dev: allow_anon,
@@ -146,8 +193,10 @@ pub fn load_config_from_env() -> (u16, RuntimeConfig) needs { std.sys.Env } {
             test_redirect_phone: test_redirect,
         },
         public_url,
+        apns_direct_configured,
         apns_relay_url: apns_url,
         apns_relay_auth_token: apns_auth_token,
+        apns_allow_insecure_http_for_testing: apns_allow_insecure_http,
         sms_gateway_url: sms_url,
         sms_gateway_mode: sms_mode,
         alertmanager_url,
@@ -232,11 +281,20 @@ priv fn parse_bounded_days(raw: str, fallback: u64) -> u64 {
 /// Strict startup configuration loader (H10): when `TRIAGE_CLUSTER_ENABLED=true`,
 /// validates `TRIAGE_NODE_ID`/`TRIAGE_NODE_NAME`, `TRIAGE_CLUSTER_PEERS`, and all
 /// HA Raft invariants fail-closed rather than silently dropping malformed entries.
-pub fn load_config_from_env_strict() -> (u16, RuntimeConfig) needs { std.sys.Env } fails { triage.store.Error } {
+pub fn load_config_from_env_strict() -> (u16, RuntimeConfig) needs { std.sys.Env, std.sys.Fs } fails { triage.store.Error } {
     let (port, cfg) = load_config_from_env()
     let shadow_profile_id = env_or("TRIAGE_SHADOW_PROFILE_ID", "")
     let shadow_model = env_or("TRIAGE_SHADOW_DECISION_MODEL", "")
     let _ = validate_shadow_decision_config(shadow_profile_id, shadow_model)?
+    let apns_direct_cfg = load_apns_direct_config_from_env()
+    validate_apns_direct_config(
+        apns_direct_cfg.clone(),
+        cfg.apns_relay_url.clone(),
+        cfg.apns_relay_auth_token.clone(),
+        cfg.apns_allow_insecure_http_for_testing,
+    )?
+    validate_apns_direct_key(apns_direct_cfg)?
+    validate_oidc_startup_config(cfg.auth.oidc.clone())?
     cfg.shadow_profile_id = shadow_profile_id
     let grouping = env_or("TRIAGE_GROUPING", "on")
     if grouping != "on" && grouping != "off" {
@@ -283,10 +341,11 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net,
 
     let (port, cfg) = try { load_config_from_env_strict()? } catch {
         e => {
-            std.sys.Stdio.eprintln("triage-server: invalid cluster configuration: $e")
+            std.sys.Stdio.eprintln("triage-server: invalid configuration: $e")
             return 1u8
         },
     }
+    let apns_direct_cfg = load_apns_direct_config_from_env()
     let rt = try { Runtime.open(cfg)? } catch {
         e => {
             log_err("triage-server: failed to open store: $e")
@@ -453,6 +512,8 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net,
             tls.awslc.Live,
             http.DnsLookup,
             http.ClientFetch(client_cfg),
+            ApnsDirectTransport.Live(apns_direct_cfg),
+            OidcCache.Memory,
             http.SseHub.Memory(http.SseHubConfig {}),
             RaftOutboundQueue.Live,
             BgIoQueue.Live,
@@ -622,8 +683,12 @@ priv layer TestClusterMqttEnv(node_id: str): std.sys.Env {
 }
 
 test "strict cluster startup preserves shared MQTT client_id across distinct node IDs" {
-    let (_, cfg1) = provide { TestClusterMqttEnv("1") } { load_config_from_env_strict()? }
-    let (_, cfg2) = provide { TestClusterMqttEnv("2") } { load_config_from_env_strict()? }
+    let (_, cfg1) = provide { std.sys.Host } {
+        provide { TestClusterMqttEnv("1") } { load_config_from_env_strict()? }
+    }
+    let (_, cfg2) = provide { std.sys.Host } {
+        provide { TestClusterMqttEnv("2") } { load_config_from_env_strict()? }
+    }
     assert cfg1.cluster.enabled
     assert cfg2.cluster.enabled
     assert cfg1.cluster.node_id == 1u64

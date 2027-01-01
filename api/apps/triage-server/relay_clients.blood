@@ -1,10 +1,11 @@
 namespace triage.server
 
-// Real HTTP client integrations over `http.Client` service:
-// - `apns-relay` localhost sidecar (`POST /v1/apns/send`, `POST /v1/oidc/verify`) — audited Go TLS/HTTP2/ES256/JWKS
+// Real HTTP client integrations over `http.Client` service (backed by Blood `http.ClientFetch` + `tls.awslc` TLS 1.3):
+// - External APNs push relay (`POST /v1/apns/send`, e.g. Cloudflare `push-relay-worker`)
 // - Prometheus Alertmanager (`POST /api/v2/silences`)
-// - Hardware SMS HiLink HTTP gateway (`POST /api/sms/send-sms`)
-// - External Dead Man's Switch watchdog (`POST /v1/heartbeat`)
+// - Hardware SMS gateways (HTTP and direct HTTPS over TLS 1.3)
+// - External Dead Man's Switch watchdog (`POST /v1/heartbeat`, HTTP and direct HTTPS over TLS 1.3)
+// - Local Frigate/go2rtc camera media proxy
 
 @derive(Eq, Show, std.Json)
 pub struct ApnsRelayRequest {
@@ -35,11 +36,6 @@ pub struct ApnsRelayResponse {
 }
 
 @derive(Eq, Show, std.Json)
-pub struct OidcVerifyRequest {
-    pub token: str,
-}
-
-@derive(Eq, Show, std.Json)
 pub struct OidcVerifyResponse {
     pub valid: bool = false,
     pub subject: str = "",
@@ -62,19 +58,6 @@ pub struct OidcExchangeRequest {
 pub struct OidcRefreshRequest {
     pub refresh_token: str = "",
     pub session_mode: str = "",
-}
-
-@derive(Eq, Show, std.Json)
-priv struct RelayOidcExchangePayload {
-    pub code: str,
-    pub code_verifier: str = "",
-    pub redirect_uri: str,
-    pub nonce: str = "",
-}
-
-@derive(Eq, Show, std.Json)
-priv struct RelayOidcRefreshPayload {
-    pub refresh_token: str,
 }
 
 @derive(Eq, Show, std.Json)
@@ -107,13 +90,6 @@ pub struct WatchdogHeartbeatPayload {
     pub raft_term: u64 = 0u64,
 }
 
-@derive(Eq, Show, std.Json)
-pub struct WatchdogRelayProxyRequest {
-    pub url: str,
-    pub auth_token: str = "",
-    pub payload: WatchdogHeartbeatPayload,
-}
-
 @derive(Eq, Show)
 pub struct SmsHttpCall {
     pub url: str,
@@ -123,39 +99,6 @@ pub struct SmsHttpCall {
     pub body: str,
     pub is_hilink: bool = false,
     pub timeout_ms: u64 = 10_000u64,
-}
-
-/// Backwards-compatible POST payload for older `apns-relay` sidecars using `DisallowUnknownFields`.
-@derive(Eq, Show, std.Json)
-pub struct SmsRelayPostRequest {
-    pub url: str,
-    pub content_type: str,
-    pub auth_header: str = "",
-    pub auth_value: str = "",
-    pub body: str,
-    pub reject_xml_error: bool = false,
-}
-
-@derive(Eq, Show, std.Json)
-pub struct SmsRelayRequest {
-    pub method: str = "POST",
-    pub url: str,
-    pub content_type: str,
-    pub auth_header: str = "",
-    pub auth_value: str = "",
-    pub body: str,
-    pub reject_xml_error: bool = false,
-    pub return_body: bool = false,
-}
-
-@derive(Eq, Show, std.Json)
-pub struct SmsRelayResponse {
-    pub ok: bool = false,
-    pub status_code: u16 = 0u16,
-    pub reason: str = "",
-    pub error: str = "",
-    pub message: str = "",
-    pub body: str = "",
 }
 
 priv fn sms_http_auth_error(auth_header: str, auth_value: str) -> str {
@@ -174,94 +117,149 @@ priv fn sms_http_auth_error(auth_header: str, auth_value: str) -> str {
     ""
 }
 
-/// Dispatches an SMS HTTP request honoring Blood's pre-alpha TLS rule:
-/// `https://` targets go through the audited Go `apns-relay` `/v1/sms/relay` sidecar,
-/// while plain `http://` targets are sent directly via `http.Client`.
-pub fn send_sms_http_call(
-    call: SmsHttpCall,
-    apns_relay_url: str,
-    apns_relay_auth_token: str,
-) -> (bool, str) needs { http.Client } {
+priv fn strip_ip_brackets(host: str) -> str {
+    let t = host.trim()
+    if t.len() >= 2u64 && t.byte(0u64) == 91u8 && t.byte(t.len() - 1u64) == 93u8 {
+        t[1u64..t.len() - 1u64].clone()
+    } else {
+        t.clone()
+    }
+}
+
+priv fn is_blocked_sms_ipv4(addr: u32, allow_loopback: bool) -> bool {
+    let a = (addr >> 24u32) & 0xffu32
+    let b = (addr >> 16u32) & 0xffu32
+    // Unspecified / "this network": 0.0.0.0/8
+    if a == 0u32 {
+        return true
+    }
+    // Loopback: 127.0.0.0/8
+    if a == 127u32 {
+        return !allow_loopback
+    }
+    // Link-local unicast: 169.254.0.0/16 (includes cloud metadata 169.254.169.254)
+    if a == 169u32 && b == 254u32 {
+        return true
+    }
+    // Multicast: 224.0.0.0/4 and limited broadcast 255.255.255.255
+    if (a >= 224u32 && a <= 239u32) || addr == 0xffff_ffffu32 {
+        return true
+    }
+    false
+}
+
+pub fn is_blocked_sms_ip(ip: http.Ip, allow_loopback: bool) -> bool {
+    match ip {
+        http.Ip.V4 { addr } => is_blocked_sms_ipv4(addr, allow_loopback),
+        http.Ip.V6 { hi, lo } => {
+            // IPv4-mapped IPv6 ::ffff:a.b.c.d -> unmap and apply IPv4 policy
+            if hi == 0u64 && (lo >> 32u64) == 0xffffu64 {
+                return is_blocked_sms_ipv4((lo & 0xffff_ffffu64).to_u32(), allow_loopback)
+            }
+            // Unspecified ::
+            if hi == 0u64 && lo == 0u64 {
+                return true
+            }
+            // Loopback ::1
+            if hi == 0u64 && lo == 1u64 {
+                return !allow_loopback
+            }
+            let top16 = (hi >> 48u64) & 0xffffu64
+            // Link-local unicast fe80::/10
+            if (top16 & 0xffc0u64) == 0xfe80u64 {
+                return true
+            }
+            // Multicast ff00::/8
+            if (top16 & 0xff00u64) == 0xff00u64 {
+                return true
+            }
+            false
+        },
+    }
+}
+
+priv fn url_has_userinfo(url: str, scheme_len: u64) -> bool {
+    if url.len() <= scheme_len {
+        return false
+    }
+    let rest = url[scheme_len..url.len()]
+    let authority_end = rest.find("/") ?? rest.len()
+    let q_end = rest.find("?") ?? rest.len()
+    let end = if q_end < authority_end { q_end } else { authority_end }
+    rest[0u64..end].contains("@")
+}
+
+priv fn validate_sms_http_url(raw: str) -> str needs { std.sys.Dns } {
+    let target = raw.trim()
+    if target.is_empty() {
+        return "SMS gateway URL is not configured"
+    }
+    let lower = ascii_lower(target)
+    let scheme_len = if lower.starts_with("https://") {
+        8u64
+    } else if lower.starts_with("http://") {
+        7u64
+    } else {
+        return "SMS gateway URL must use http:// or https://"
+    }
+    if target.contains("#") || has_control_chars(target.clone()) || url_has_userinfo(target.clone(), scheme_len) {
+        return "invalid SMS gateway URL"
+    }
+    for i in 0..target.len() {
+        let b = target.byte(i)
+        if b <= 32u8 || b == 127u8 {
+            return "invalid SMS gateway URL"
+        }
+    }
+    let parsed = try { http.parse_url(target)? } catch {
+        http.BadUrl { .. } => return "invalid SMS gateway URL",
+    }
+    let bare = strip_ip_brackets(parsed.host)
+    if bare.is_empty() {
+        return "SMS gateway URL host is not allowed"
+    }
+    if http.parse_ip(bare) is .Some(ip) {
+        if is_blocked_sms_ip(ip, false) {
+            return "SMS gateway URL host is not allowed"
+        }
+        return ""
+    }
+    let resolved = try { std.sys.Dns.resolve(bare)? } catch {
+        std.sys.DnsError.InvalidHost { .. }
+        | std.sys.DnsError.NotFound { .. }
+        | std.sys.DnsError.TemporaryFailure { .. }
+        | std.sys.DnsError.ServerFailure { .. }
+        | std.sys.DnsError.OutOfMemory { .. }
+        | std.sys.DnsError.Platform { .. } => return "SMS gateway host resolution failed",
+    }
+    if resolved.is_empty() {
+        return "SMS gateway host resolution failed"
+    }
+    for addr_str in resolved {
+        let .Some(ip) = http.parse_ip(strip_ip_brackets(addr_str)) else {
+            return "SMS gateway URL host is not allowed"
+        }
+        if is_blocked_sms_ip(ip, false) {
+            return "SMS gateway URL host is not allowed"
+        }
+    }
+    ""
+}
+
+/// Dispatches an SMS HTTP/HTTPS POST request directly via `http.Client` (TLS 1.3 via AWS-LC for `https://`).
+/// Redirects are never followed by `http.ClientFetch`.
+pub fn send_sms_http_call(call: SmsHttpCall) -> (bool, str) needs { http.Client, std.sys.Dns } {
     let url = call.url.trim()
-    if url.is_empty() {
-        return (false, "SMS gateway URL is not configured")
+    let url_err = validate_sms_http_url(url.clone())
+    if !url_err.is_empty() {
+        return (false, url_err)
     }
     let auth_header_clean = call.auth_header.trim()
     let auth_err = sms_http_auth_error(call.auth_header, call.auth_value)
     if !auth_err.is_empty() {
         return (false, auth_err)
     }
-    let lower_url = ascii_lower(url)
     let timeout = sms_http_timeout(call.timeout_ms)
-    if lower_url.starts_with("https://") {
-        let relay_base = trim_trailing_slash(apns_relay_url.trim())
-        if !ascii_lower(relay_base).starts_with("http://") {
-            return (false, "HTTPS SMS gateway requires apns-relay sidecar")
-        }
-        let proxy_url = "${relay_base}/v1/sms/relay"
-        let relay_body = SmsRelayPostRequest {
-            url: url.clone(),
-            content_type: call.content_type.clone(),
-            auth_header: call.auth_header.clone(),
-            auth_value: call.auth_value.clone(),
-            body: call.body.clone(),
-            reject_xml_error: call.is_hilink,
-        }
-        let req = build_post_json_req_with_timeout(proxy_url, std.json.encode(relay_body), apns_relay_auth_token, timeout)
-        let resp = try { http.Client.execute(req)? } catch {
-            err => return (false, err.describe()),
-        }
-        let text = std.text.from_utf8_lossy(resp.body)
-        let parsed: Option<SmsRelayResponse> = try {
-            .Some(std.json.decode<SmsRelayResponse>(text)?)
-        } catch {
-            std.json.Bad { .. } => .None,
-        }
-        if resp.is_ok() {
-            match parsed {
-                .Some(r) => {
-                    if r.ok {
-                        return (true, "")
-                    }
-                    if r.status_code >= 400u16 {
-                        return (false, "SMS gateway HTTP ${r.status_code}")
-                    }
-                    if !r.reason.trim().is_empty() {
-                        return (false, r.reason)
-                    }
-                    if !r.message.trim().is_empty() {
-                        return (false, r.message)
-                    }
-                    if !r.error.trim().is_empty() {
-                        return (false, r.error)
-                    }
-                    return (false, "SMS relay rejected request")
-                },
-                .None => return (false, "unexpected SMS relay response"),
-            }
-        }
-        match parsed {
-            .Some(r) => {
-                if r.status_code >= 400u16 {
-                    return (false, "SMS gateway HTTP ${r.status_code}")
-                }
-                if !r.reason.trim().is_empty() {
-                    return (false, r.reason)
-                }
-                if !r.message.trim().is_empty() {
-                    return (false, r.message)
-                }
-                if !r.error.trim().is_empty() {
-                    return (false, r.error)
-                }
-            },
-            .None => {},
-        }
-        return (false, "SMS relay HTTP ${resp.status}")
-    }
-    if !lower_url.starts_with("http://") {
-        return (false, "SMS gateway URL must use http:// or https://")
-    }
     let req = http.ClientRequest.post(url)
         .with_text_body(call.body)
         .with_timeout(timeout)
@@ -281,11 +279,14 @@ pub fn send_sms_http_call(
     if resp.is_ok() {
         if call.is_hilink {
             let text = std.text.from_utf8_lossy(resp.body)
-            if text.contains("<error>") {
+            if ascii_lower(text).contains("<error>") {
                 return (false, "HiLink HTTP ${resp.status}")
             }
         }
         return (true, "")
+    }
+    if resp.status >= 300u16 && resp.status < 400u16 {
+        return (false, "SMS gateway returned redirect HTTP ${resp.status}")
     }
     if call.is_hilink {
         (false, "HiLink HTTP ${resp.status}")
@@ -294,99 +295,22 @@ pub fn send_sms_http_call(
     }
 }
 
-/// Fetches an SMS gateway REST resource (e.g. RouterOS inbox) honoring Blood's TLS rule:
-/// `https://` targets go through `apns-relay` `/v1/sms/relay` with `return_body: true`,
-/// while plain `http://` targets use `http.Client` directly. Response body is capped at 256 KiB.
+/// Fetches an SMS gateway REST resource (e.g. RouterOS inbox) directly over HTTP or HTTPS (TLS 1.3 via AWS-LC).
+/// Response body is capped at 256 KiB; redirects are never followed.
 pub fn fetch_sms_http_get(
     url: str,
     auth_header: str,
     auth_value: str,
-    apns_relay_url: str,
-    apns_relay_auth_token: str,
-) -> (bool, str, str) needs { http.Client } {
+) -> (bool, str, str) needs { http.Client, std.sys.Dns } {
     let target = url.trim()
-    if target.is_empty() {
-        return (false, "", "SMS gateway URL is not configured")
+    let url_err = validate_sms_http_url(target.clone())
+    if !url_err.is_empty() {
+        return (false, "", url_err)
     }
     let auth_header_clean = auth_header.trim()
     let auth_err = sms_http_auth_error(auth_header, auth_value)
     if !auth_err.is_empty() {
         return (false, "", auth_err)
-    }
-    let lower_url = ascii_lower(target)
-    if lower_url.starts_with("https://") {
-        let relay_base = trim_trailing_slash(apns_relay_url.trim())
-        if !ascii_lower(relay_base).starts_with("http://") {
-            return (false, "", "HTTPS SMS gateway requires apns-relay sidecar")
-        }
-        let proxy_url = "${relay_base}/v1/sms/relay"
-        let relay_body = SmsRelayRequest {
-            method: "GET",
-            url: target.clone(),
-            content_type: "",
-            auth_header: auth_header.clone(),
-            auth_value: auth_value.clone(),
-            body: "",
-            reject_xml_error: false,
-            return_body: true,
-        }
-        let req = build_post_json_req(proxy_url, std.json.encode(relay_body), apns_relay_auth_token)
-        let resp = try { http.Client.execute(req)? } catch {
-            err => return (false, "", err.describe()),
-        }
-        let text = std.text.from_utf8_lossy(resp.body)
-        let parsed: Option<SmsRelayResponse> = try {
-            .Some(std.json.decode<SmsRelayResponse>(text)?)
-        } catch {
-            std.json.Bad { .. } => .None,
-        }
-        if resp.is_ok() {
-            match parsed {
-                .Some(r) => {
-                    if r.ok {
-                        if r.body.len() > 262_144u64 {
-                            return (false, "", "SMS gateway response body too large")
-                        }
-                        return (true, r.body.clone(), "")
-                    }
-                    if r.status_code >= 400u16 {
-                        return (false, "", "SMS gateway HTTP ${r.status_code}")
-                    }
-                    if !r.reason.trim().is_empty() {
-                        return (false, "", r.reason)
-                    }
-                    if !r.message.trim().is_empty() {
-                        return (false, "", r.message)
-                    }
-                    if !r.error.trim().is_empty() {
-                        return (false, "", r.error)
-                    }
-                    return (false, "", "SMS relay rejected request")
-                },
-                .None => return (false, "", "unexpected SMS relay response"),
-            }
-        }
-        match parsed {
-            .Some(r) => {
-                if r.status_code >= 400u16 {
-                    return (false, "", "SMS gateway HTTP ${r.status_code}")
-                }
-                if !r.reason.trim().is_empty() {
-                    return (false, "", r.reason)
-                }
-                if !r.message.trim().is_empty() {
-                    return (false, "", r.message)
-                }
-                if !r.error.trim().is_empty() {
-                    return (false, "", r.error)
-                }
-            },
-            .None => {},
-        }
-        return (false, "", "SMS relay HTTP ${resp.status}")
-    }
-    if !lower_url.starts_with("http://") {
-        return (false, "", "SMS gateway URL must use http:// or https://")
     }
     let req = http.ClientRequest.get(target)
         .with_timeout(http.ClientTimeout { connect_ms: 3_000u64, headers_ms: 5_000u64, idle_ms: 5_000u64, total_ms: 10_000u64 })
@@ -400,6 +324,9 @@ pub fn fetch_sms_http_get(
     let resp = try { http.Client.execute(req)? } catch {
         err => return (false, "", err.describe()),
     }
+    if resp.status >= 300u16 && resp.status < 400u16 {
+        return (false, "", "SMS gateway returned redirect HTTP ${resp.status}")
+    }
     if !resp.is_ok() {
         return (false, "", "SMS gateway HTTP ${resp.status}")
     }
@@ -410,92 +337,22 @@ pub fn fetch_sms_http_get(
     (true, text, "")
 }
 
-/// Sends an SMS gateway HTTP DELETE request honoring Blood's TLS rule.
+/// Sends an SMS gateway HTTP/HTTPS DELETE request directly via `http.Client`.
 /// Treats 2xx and 404 (already deleted) as success for idempotent inbox cleanup.
 pub fn send_sms_http_delete(
     url: str,
     auth_header: str,
     auth_value: str,
-    apns_relay_url: str,
-    apns_relay_auth_token: str,
-) -> (bool, str) needs { http.Client } {
+) -> (bool, str) needs { http.Client, std.sys.Dns } {
     let target = url.trim()
-    if target.is_empty() {
-        return (false, "SMS gateway URL is not configured")
+    let url_err = validate_sms_http_url(target.clone())
+    if !url_err.is_empty() {
+        return (false, url_err)
     }
     let auth_header_clean = auth_header.trim()
     let auth_err = sms_http_auth_error(auth_header, auth_value)
     if !auth_err.is_empty() {
         return (false, auth_err)
-    }
-    let lower_url = ascii_lower(target)
-    if lower_url.starts_with("https://") {
-        let relay_base = trim_trailing_slash(apns_relay_url.trim())
-        if !ascii_lower(relay_base).starts_with("http://") {
-            return (false, "HTTPS SMS gateway requires apns-relay sidecar")
-        }
-        let proxy_url = "${relay_base}/v1/sms/relay"
-        let relay_body = SmsRelayRequest {
-            method: "DELETE",
-            url: target.clone(),
-            content_type: "",
-            auth_header: auth_header.clone(),
-            auth_value: auth_value.clone(),
-            body: "",
-            reject_xml_error: false,
-            return_body: false,
-        }
-        let req = build_post_json_req(proxy_url, std.json.encode(relay_body), apns_relay_auth_token)
-        let resp = try { http.Client.execute(req)? } catch {
-            err => return (false, err.describe()),
-        }
-        let text = std.text.from_utf8_lossy(resp.body)
-        let parsed: Option<SmsRelayResponse> = try {
-            .Some(std.json.decode<SmsRelayResponse>(text)?)
-        } catch {
-            std.json.Bad { .. } => .None,
-        }
-        if resp.is_ok() {
-            match parsed {
-                .Some(r) => {
-                    if r.ok || r.status_code == 404u16 {
-                        return (true, "")
-                    }
-                    if !r.reason.trim().is_empty() {
-                        return (false, r.reason)
-                    }
-                    if !r.message.trim().is_empty() {
-                        return (false, r.message)
-                    }
-                    if !r.error.trim().is_empty() {
-                        return (false, r.error)
-                    }
-                    return (false, "SMS relay rejected request")
-                },
-                .None => return (false, "unexpected SMS relay response"),
-            }
-        }
-        match parsed {
-            .Some(r) => {
-                if r.ok || r.status_code == 404u16 {
-                    return (true, "")
-                }
-                if !r.reason.trim().is_empty() {
-                    return (false, r.reason)
-                }
-                if !r.message.trim().is_empty() {
-                    return (false, r.message)
-                }
-                if !r.error.trim().is_empty() {
-                    return (false, r.error)
-                }
-            },
-            .None => {},
-        }
-        return (false, "SMS relay HTTP ${resp.status}")
-    }
-    if !lower_url.starts_with("http://") {
-        return (false, "SMS gateway URL must use http:// or https://")
     }
     let req = http.ClientRequest.delete(target)
         .with_timeout(http.ClientTimeout { connect_ms: 3_000u64, headers_ms: 5_000u64, idle_ms: 5_000u64, total_ms: 10_000u64 })
@@ -512,6 +369,9 @@ pub fn send_sms_http_delete(
     if resp.is_ok() || resp.status == 404u16 {
         return (true, "")
     }
+    if resp.status >= 300u16 && resp.status < 400u16 {
+        return (false, "SMS gateway returned redirect HTTP ${resp.status}")
+    }
     (false, "SMS gateway HTTP ${resp.status}")
 }
 
@@ -525,6 +385,231 @@ priv fn sms_http_timeout(total_timeout_ms: u64) -> http.ClientTimeout {
         }
     } else {
         http.ClientTimeout { connect_ms: 3_000u64, headers_ms: 5_000u64, idle_ms: 5_000u64, total_ms: 10_000u64 }
+    }
+}
+
+@derive(std.Json)
+priv struct ApnsExternalRelayPayload {
+    pub device_token: str,
+    pub device_id: str = "",
+    pub push_type: str,
+    pub interruption_level: str,
+    pub title: str,
+    pub body: str,
+    pub incident_id: str,
+    pub source_type: str = "",
+    pub severity: str,
+    pub is_test: bool,
+    pub escalation_step: u32,
+    pub environment: str = "production",
+}
+
+pub fn validate_apns_relay_url(
+    raw: str,
+    auth_token: str,
+    allow_insecure_http: bool,
+) fails { triage.store.Error } {
+    if has_control_chars(raw.clone()) {
+        fail triage.store.Error.Conflict("TRIAGE_APNS_RELAY_URL contains invalid control characters")
+    }
+    if has_control_chars(auth_token.clone()) {
+        fail triage.store.Error.Conflict("TRIAGE_APNS_RELAY_AUTH_TOKEN contains invalid control characters")
+    }
+    let target = raw.trim()
+    if target.is_empty() {
+        fail triage.store.Error.Conflict("TRIAGE_APNS_RELAY_URL is empty")
+    }
+    for i in 0..target.len() {
+        let b = target.byte(i)
+        if b <= 32u8 || b == 127u8 {
+            fail triage.store.Error.Conflict("TRIAGE_APNS_RELAY_URL contains whitespace or control characters")
+        }
+    }
+    if target.contains("?") || target.contains("#") {
+        fail triage.store.Error.Conflict("TRIAGE_APNS_RELAY_URL must not contain query strings or fragments")
+    }
+    let lower = ascii_lower(target.clone())
+    let scheme_len = if lower.starts_with("https://") {
+        8u64
+    } else if lower.starts_with("http://") {
+        if !allow_insecure_http {
+            fail triage.store.Error.Conflict("TRIAGE_APNS_RELAY_URL must use https:// (set TRIAGE_APNS_ALLOW_INSECURE_HTTP_FOR_TESTING=true only for local testing)")
+        }
+        7u64
+    } else {
+        fail triage.store.Error.Conflict("TRIAGE_APNS_RELAY_URL must use https://")
+    }
+    if url_has_userinfo(target.clone(), scheme_len) {
+        fail triage.store.Error.Conflict("TRIAGE_APNS_RELAY_URL must not contain userinfo")
+    }
+    let parsed = try { http.parse_url(target)? } catch {
+        http.BadUrl { .. } => fail triage.store.Error.Conflict("TRIAGE_APNS_RELAY_URL must be a valid absolute URL"),
+    }
+    if parsed.host.trim().is_empty() {
+        fail triage.store.Error.Conflict("TRIAGE_APNS_RELAY_URL must include a host")
+    }
+}
+
+priv fn upstream_apns_relay_error() -> ApnsRelayResponse {
+    ApnsRelayResponse {
+        ok: false,
+        status_code: 502u16,
+        apns_id: "",
+        reason: "UpstreamRelayError",
+        retryable: true,
+        invalid_token: false,
+    }
+}
+
+priv fn relay_json_find_key(keys: [str], target: str) -> Option<u64> {
+    for i in 0u64..keys.len {
+        if keys[i] == target {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn relay_parse_status_num(raw: str) -> Option<u16> {
+    let t = raw.trim()
+    if t.is_empty() {
+        return .None
+    }
+    let val: u32 = 0u32
+    for i in 0u64..t.len() {
+        let b = t.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        val = val * 10u32 + (b - 48u8).to_u32()
+        if val > 599u32 {
+            return .None
+        }
+    }
+    .Some(val.to_u16())
+}
+
+/// Strictly validates external push relay JSON responses (H1).
+/// Never converts undecodable 2xx replies into `ok: true`, rejects contradictory
+/// status/flag combinations as retryable `UpstreamRelayError`, and permits
+/// destructive `invalid_token: true` ONLY for permanent Apple APNs token errors.
+pub fn decode_validated_apns_relay_response(body_text: str, http_status: u16) -> ApnsRelayResponse {
+    if http_status < 100u16 || http_status > 599u16 {
+        return upstream_apns_relay_error()
+    }
+    let parsed_val = try { std.json.Value.parse(body_text)? } catch {
+        std.json.Bad { .. } => return upstream_apns_relay_error(),
+    }
+    let .Object { keys, values } = parsed_val else {
+        return upstream_apns_relay_error()
+    }
+    let .Some(ok_idx) = relay_json_find_key(keys.view_of(), "ok") else {
+        return upstream_apns_relay_error()
+    }
+    let .Bool { value: ok_val } = values[ok_idx] else {
+        return upstream_apns_relay_error()
+    }
+
+    let status_code = 0u16
+    if relay_json_find_key(keys.view_of(), "status_code") is .Some(sc_idx) {
+        let .Number { value: sc_raw } = values[sc_idx] else {
+            return upstream_apns_relay_error()
+        }
+        let .Some(sc_num) = relay_parse_status_num(sc_raw.text) else {
+            return upstream_apns_relay_error()
+        }
+        status_code = sc_num
+    }
+    let apns_id = ""
+    if relay_json_find_key(keys.view_of(), "apns_id") is .Some(id_idx) {
+        let .Str { value: id_val } = values[id_idx] else {
+            return upstream_apns_relay_error()
+        }
+        apns_id = id_val.clone()
+    }
+    let reason = ""
+    if relay_json_find_key(keys.view_of(), "reason") is .Some(r_idx) {
+        let .Str { value: r_val } = values[r_idx] else {
+            return upstream_apns_relay_error()
+        }
+        reason = r_val.clone()
+    }
+    let retryable = false
+    if relay_json_find_key(keys.view_of(), "retryable") is .Some(ret_idx) {
+        let .Bool { value: ret_val } = values[ret_idx] else {
+            return upstream_apns_relay_error()
+        }
+        retryable = ret_val
+    }
+    let invalid_token = false
+    if relay_json_find_key(keys.view_of(), "invalid_token") is .Some(inv_idx) {
+        let .Bool { value: inv_val } = values[inv_idx] else {
+            return upstream_apns_relay_error()
+        }
+        invalid_token = inv_val
+    }
+
+    let http_2xx = http_status >= 200u16 && http_status < 300u16
+    if ok_val {
+        let sc_ok = status_code == 0u16 || (status_code >= 200u16 && status_code < 300u16)
+        if !http_2xx || !sc_ok || invalid_token || retryable || !reason.is_empty() {
+            return upstream_apns_relay_error()
+        }
+        return ApnsRelayResponse {
+            ok: true,
+            status_code: if status_code == 0u16 { http_status } else { status_code },
+            apns_id,
+            reason: "",
+            retryable: false,
+            invalid_token: false,
+        }
+    }
+
+    if status_code > 0u16 && status_code < 100u16 {
+        return upstream_apns_relay_error()
+    }
+    if http_2xx && status_code >= 200u16 && status_code < 300u16 {
+        return upstream_apns_relay_error()
+    }
+    if invalid_token && retryable {
+        return upstream_apns_relay_error()
+    }
+    if invalid_token && !is_apns_invalid_token_reason(reason) {
+        return upstream_apns_relay_error()
+    }
+
+    ApnsRelayResponse {
+        ok: false,
+        status_code: if status_code == 0u16 { http_status } else { status_code },
+        apns_id,
+        reason,
+        retryable,
+        invalid_token,
+    }
+}
+
+priv fn build_post_json_req_strict(
+    url: str,
+    body_json: str,
+    bearer_token: str,
+    timeout: http.ClientTimeout,
+) -> Option<http.ClientRequest> {
+    let base = http.ClientRequest.post(url)
+        .with_json_body(body_json)
+        .with_timeout(timeout)
+    if !bearer_token.is_empty() {
+        if has_control_chars(bearer_token.clone()) {
+            return .None
+        }
+        let trimmed = bearer_token.trim()
+        if trimmed.is_empty() {
+            return .None
+        }
+        try { .Some(base.with_bearer(trimmed)?) } catch {
+            http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => .None,
+        }
+    } else {
+        .Some(base)
     }
 }
 
@@ -555,27 +640,99 @@ priv fn build_post_json_req(url: str, body_json: str, bearer_token: str) -> http
     )
 }
 
-/// Dispatches a text-only push notification through the localhost Go `apns-relay` sidecar.
+/// Dispatches a text-only push notification to an external push relay (e.g., Cloudflare `push-relay-worker`
+/// over HTTPS/TLS 1.3 or a local HTTP mock sink when `allow_insecure_http` is explicitly enabled for testing).
 pub fn send_via_apns_relay(
     relay_base_url: str,
     relay_auth_token: str,
+    allow_insecure_http: bool,
     payload: ApnsRelayRequest,
 ) -> ApnsRelayResponse needs { http.Client } {
-    let url = "${trim_trailing_slash(relay_base_url)}/v1/apns/send"
-    let fence_token = payload.fence_token.trim()
-    let idem_key = payload.idempotency_key.trim()
-    let body_json = std.json.encode(payload)
-    let base = build_post_json_req(url, body_json, relay_auth_token)
+    let url_ok = try {
+        validate_apns_relay_url(relay_base_url.clone(), relay_auth_token.clone(), allow_insecure_http)?
+        true
+    } catch {
+        triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => false,
+    }
+    if !url_ok {
+        return ApnsRelayResponse {
+            ok: false,
+            status_code: 0u16,
+            apns_id: "",
+            reason: "InvalidPushRelayConfig",
+            retryable: false,
+            invalid_token: false,
+        }
+    }
+    let clean_payload = try {
+        validate_apns_request_for_forward(payload, "production")?
+    } catch {
+        ApnsPrepareError.Invalid(msg) => return ApnsRelayResponse {
+            ok: false,
+            status_code: 400u16,
+            apns_id: "",
+            reason: "BadRequest: ${msg}",
+            retryable: false,
+            invalid_token: false,
+        },
+    }
+    let url = "${trim_trailing_slash(relay_base_url.trim())}/v1/apns/send"
+    let fence_token = clean_payload.fence_token.trim()
+    let idem_key = clean_payload.idempotency_key.trim()
+    let wire_payload = ApnsExternalRelayPayload {
+        device_token: clean_payload.device_token,
+        device_id: clean_payload.device_id,
+        push_type: clean_payload.push_type,
+        interruption_level: clean_payload.interruption_level,
+        title: clean_payload.title,
+        body: clean_payload.body,
+        incident_id: clean_payload.incident_id,
+        source_type: clean_payload.source_type,
+        severity: clean_payload.severity,
+        is_test: clean_payload.is_test,
+        escalation_step: clean_payload.escalation_step,
+        environment: clean_payload.environment,
+    }
+    let body_json = std.json.encode(wire_payload)
+    let .Some(base) = build_post_json_req_strict(
+        url,
+        body_json,
+        relay_auth_token,
+        http.ClientTimeout { connect_ms: 3_000u64, headers_ms: 5_000u64, idle_ms: 5_000u64, total_ms: 10_000u64 },
+    ) else {
+        return ApnsRelayResponse {
+            ok: false,
+            status_code: 0u16,
+            apns_id: "",
+            reason: "InvalidPushRelayAuthHeader",
+            retryable: false,
+            invalid_token: false,
+        }
+    }
     let req = if !fence_token.is_empty() {
-        try { base.clone().with_header("X-Triage-Fence", fence_token.clone())? } catch {
-            http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => base,
+        try { base.with_header("X-Triage-Fence", fence_token)? } catch {
+            http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => return ApnsRelayResponse {
+                ok: false,
+                status_code: 0u16,
+                apns_id: "",
+                reason: "InvalidPushRelayHeader",
+                retryable: false,
+                invalid_token: false,
+            },
         }
     } else {
         base
     }
     let req = if !idem_key.is_empty() {
-        try { req.clone().with_header("Idempotency-Key", idem_key.clone())? } catch {
-            http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => req,
+        try { req.with_header("Idempotency-Key", idem_key)? } catch {
+            http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => return ApnsRelayResponse {
+                ok: false,
+                status_code: 0u16,
+                apns_id: "",
+                reason: "InvalidPushRelayHeader",
+                retryable: false,
+                invalid_token: false,
+            },
         }
     } else {
         req
@@ -588,100 +745,11 @@ pub fn send_via_apns_relay(
             retryable: true,
         },
     }
-    let text = std.text.from_utf8_lossy(resp.body)
-    try { std.json.decode<ApnsRelayResponse>(text)? } catch {
-        std.json.Bad { .. } => ApnsRelayResponse {
-            ok: resp.is_ok(),
-            status_code: resp.status,
-            reason: if resp.is_ok() { "" } else { "unexpected apns-relay response" },
-            retryable: resp.status >= 500u16,
-        },
-    }
-}
-
-/// Verifies a native OIDC Bearer JWT through the audited Go `apns-relay` `/v1/oidc/verify` endpoint.
-pub fn verify_oidc_via_relay(
-    verify_base_url: str,
-    relay_auth_token: str,
-    jwt_token: str,
-) -> Option<OidcVerifyResponse> needs { http.Client } {
-    if verify_base_url.trim().is_empty() {
-        return .None
-    }
-    let url = "${trim_trailing_slash(verify_base_url)}/v1/oidc/verify"
-    let req = build_post_json_req(url, std.json.encode(OidcVerifyRequest { token: jwt_token.clone() }), relay_auth_token)
-    let resp = try { http.Client.execute(req)? } catch {
-        err => {
-            let _ = err.describe()
-            return .None
-        },
-    }
-    if !resp.is_ok() {
-        return .None
+    if resp.status >= 300u16 && resp.status < 400u16 {
+        return upstream_apns_relay_error()
     }
     let text = std.text.from_utf8_lossy(resp.body)
-    try { .Some(std.json.decode<OidcVerifyResponse>(text)?) } catch {
-        std.json.Bad { .. } => .None,
-    }
-}
-
-/// Proxies an OIDC Authorization Code (+ PKCE) exchange through the audited Go `apns-relay`
-/// sidecar (`POST /v1/oidc/exchange`), keeping `OIDC_CLIENT_SECRET` strictly server-side.
-pub fn exchange_oidc_via_relay(
-    verify_base_url: str,
-    relay_auth_token: str,
-    payload: OidcExchangeRequest,
-) -> (u16, str) needs { http.Client } {
-    if verify_base_url.trim().is_empty() {
-        return (503u16, "{\"error\":\"oidc_exchange_unconfigured\",\"message\":\"OIDC relay URL not configured\"}")
-    }
-    let url = "${trim_trailing_slash(verify_base_url)}/v1/oidc/exchange"
-    let relay_payload = RelayOidcExchangePayload {
-        code: payload.code.clone(),
-        code_verifier: payload.code_verifier.clone(),
-        redirect_uri: payload.redirect_uri.clone(),
-        nonce: payload.nonce.clone(),
-    }
-    let req = build_post_json_req(url, std.json.encode(relay_payload), relay_auth_token)
-    let resp = try { http.Client.execute(req)? } catch {
-        err => {
-            let _ = err.describe()
-            return (502u16, "{\"error\":\"oidc_relay_unreachable\",\"message\":\"OIDC token relay unreachable\"}")
-        },
-    }
-    let text = std.text.from_utf8_lossy(resp.body)
-    if text.trim().is_empty() {
-        return (resp.status, "{\"error\":\"oidc_relay_empty\",\"message\":\"Empty response from OIDC relay\"}")
-    }
-    (resp.status, text)
-}
-
-/// Proxies an OIDC refresh_token grant through the audited Go `apns-relay` sidecar
-/// (`POST /v1/oidc/refresh`), keeping `OIDC_CLIENT_SECRET` strictly server-side.
-pub fn refresh_oidc_via_relay(
-    verify_base_url: str,
-    relay_auth_token: str,
-    payload: OidcRefreshRequest,
-) -> (u16, str) needs { http.Client } {
-    if verify_base_url.trim().is_empty() {
-        return (503u16, "{\"error\":\"oidc_exchange_unconfigured\",\"message\":\"OIDC relay URL not configured\"}")
-    }
-    let url = "${trim_trailing_slash(verify_base_url)}/v1/oidc/refresh"
-    let relay_payload = RelayOidcRefreshPayload {
-        refresh_token: payload.refresh_token.clone(),
-    }
-    let req = build_post_json_req(url, std.json.encode(relay_payload), relay_auth_token)
-    let resp = try { http.Client.execute(req)? } catch {
-        err => {
-            let _ = err.describe()
-            return (502u16, "{\"error\":\"oidc_relay_unreachable\",\"message\":\"OIDC token relay unreachable\"}")
-        },
-    }
-    let text = std.text.from_utf8_lossy(resp.body)
-    if text.trim().is_empty() {
-        return (resp.status, "{\"error\":\"oidc_relay_empty\",\"message\":\"Empty response from OIDC relay\"}")
-    }
-    (resp.status, text)
+    decode_validated_apns_relay_response(text, resp.status)
 }
 
 /// Dispatches an Alertmanager v2 Silence to `<alertmanager_url>/api/v2/silences`.
@@ -736,8 +804,6 @@ pub fn post_hilink_sms(gateway_url: str, xml_body: str) -> (bool, str) needs { h
 pub struct WatchdogHeartbeatDispatch {
     pub watchdog_url: str,
     pub watchdog_token: str = "",
-    pub apns_relay_url: str = "",
-    pub apns_relay_auth_token: str = "",
     pub instance_id: str = "primary",
     pub active_incidents: i64 = 0,
     pub apns_device_tokens: Vec<str> = [],
@@ -748,15 +814,45 @@ pub struct WatchdogHeartbeatDispatch {
     pub raft_term: u64 = 0u64,
 }
 
-/// Sends a minimal Dead Man's Switch heartbeat to the external watchdog (`POST /v1/heartbeat`).
-/// Honors the Blood pre-alpha TLS rule: `https://` watchdog URLs are routed through the audited
-/// Go `apns-relay` sidecar (`POST /v1/watchdog/heartbeat`) instead of Blood's `pkg/tls`.
+priv fn normalize_watchdog_base_url(raw: str) -> Option<str> {
+    let trimmed = trim_trailing_slash(raw.trim())
+    if trimmed.is_empty() || trimmed.contains("?") || trimmed.contains("#") || has_control_chars(trimmed.clone()) {
+        return .None
+    }
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b <= 32u8 || b == 127u8 {
+            return .None
+        }
+    }
+    let lower = ascii_lower(trimmed.clone())
+    let scheme_len = if lower.starts_with("https://") {
+        8u64
+    } else if lower.starts_with("http://") {
+        7u64
+    } else {
+        return .None
+    }
+    let normalized = if lower.starts_with("https://") {
+        "https://${trimmed[scheme_len..trimmed.len()]}"
+    } else {
+        "http://${trimmed[scheme_len..trimmed.len()]}"
+    }
+    let parsed = try { http.parse_url(normalized.clone())? } catch {
+        http.BadUrl { .. } => return .None,
+    }
+    if parsed.host.is_empty() {
+        return .None
+    }
+    .Some(normalized)
+}
+
+/// Sends a minimal Dead Man's Switch heartbeat directly to the external watchdog (`POST /v1/heartbeat`)
+/// over HTTP or HTTPS (TLS 1.3 via AWS-LC).
 pub fn send_watchdog_heartbeat(d: WatchdogHeartbeatDispatch) -> bool needs { http.Client } {
-    let target_base = trim_trailing_slash(d.watchdog_url.trim())
-    if target_base.is_empty() {
+    let .Some(target_base) = normalize_watchdog_base_url(d.watchdog_url) else {
         return false
     }
-    let lower_target = ascii_lower(target_base)
     let heartbeat_url = "${target_base}/v1/heartbeat"
     let payload = WatchdogHeartbeatPayload {
         instance_id: d.instance_id.clone(),
@@ -768,22 +864,12 @@ pub fn send_watchdog_heartbeat(d: WatchdogHeartbeatDispatch) -> bool needs { htt
         raft_role: d.raft_role.clone(),
         raft_term: d.raft_term,
     }
-    let req = if lower_target.starts_with("https://") {
-        let relay_base = trim_trailing_slash(d.apns_relay_url.trim())
-        // Sidecar relay must be plain HTTP on localhost/pod loopback so Blood never invokes pkg/tls.
-        if !ascii_lower(relay_base).starts_with("http://") {
-            return false
-        }
-        let proxy_url = "${relay_base}/v1/watchdog/heartbeat"
-        let proxy_body = WatchdogRelayProxyRequest {
-            url: heartbeat_url,
-            auth_token: d.watchdog_token.clone(),
-            payload,
-        }
-        build_post_json_req(proxy_url, std.json.encode(proxy_body), d.apns_relay_auth_token)
-    } else if lower_target.starts_with("http://") {
-        build_post_json_req(heartbeat_url, std.json.encode(payload), d.watchdog_token)
-    } else {
+    let .Some(req) = build_post_json_req_strict(
+        heartbeat_url,
+        std.json.encode(payload),
+        d.watchdog_token,
+        http.ClientTimeout { connect_ms: 3_000u64, headers_ms: 5_000u64, idle_ms: 5_000u64, total_ms: 8_000u64 },
+    ) else {
         return false
     }
     let resp = try { http.Client.execute(req)? } catch {

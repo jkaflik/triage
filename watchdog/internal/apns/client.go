@@ -25,9 +25,11 @@ type Config struct {
 	BundleID           string
 	DefaultEnvironment string
 	// BaseURL overrides the production/sandbox APNs endpoint (useful for tests).
-	BaseURL    string
-	HTTPClient *http.Client
-	Now        func() time.Time
+	BaseURL string
+	// AllowInsecureHTTPForTesting permits http:// BaseURL overrides in tests only.
+	AllowInsecureHTTPForTesting bool
+	HTTPClient                  *http.Client
+	Now                         func() time.Time
 }
 
 // Client sends HTTP/2 requests to Apple APNs using an ES256 provider token.
@@ -54,14 +56,27 @@ func NewClient(cfg Config) (*Client, error) {
 		return nil, fmt.Errorf("invalid default APNs environment: %w", err)
 	}
 
+	if containsControlChars(cfg.BaseURL) {
+		return nil, errors.New("APNS_BASE_URL must not contain control characters")
+	}
 	baseURL := strings.TrimSpace(cfg.BaseURL)
 	if baseURL != "" {
 		parsed, err := url.Parse(baseURL)
-		if err != nil || parsed.Scheme == "" || parsed.Host == "" {
-			return nil, errors.New("APNS_BASE_URL must be an absolute http(s) URL")
+		if err != nil || parsed.Scheme == "" || parsed.Host == "" || parsed.Hostname() == "" {
+			return nil, errors.New("APNS_BASE_URL must be an absolute https URL")
 		}
-		if parsed.Scheme != "http" && parsed.Scheme != "https" {
-			return nil, errors.New("APNS_BASE_URL must use http or https")
+		scheme := strings.ToLower(parsed.Scheme)
+		if scheme != "https" && !(cfg.AllowInsecureHTTPForTesting && scheme == "http") {
+			return nil, errors.New("APNS_BASE_URL must use https")
+		}
+		if parsed.User != nil {
+			return nil, errors.New("APNS_BASE_URL must not contain userinfo")
+		}
+		if parsed.RawQuery != "" || parsed.ForceQuery {
+			return nil, errors.New("APNS_BASE_URL must not contain a query string")
+		}
+		if parsed.Fragment != "" {
+			return nil, errors.New("APNS_BASE_URL must not contain a fragment")
 		}
 		baseURL = strings.TrimRight(baseURL, "/")
 	}
@@ -74,6 +89,9 @@ func NewClient(cfg Config) (*Client, error) {
 		httpClient = &http.Client{
 			Timeout:   defaultHTTPTimeout,
 			Transport: transport,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
 		}
 	}
 	now := cfg.Now
@@ -106,7 +124,9 @@ func (c *Client) Send(ctx context.Context, req SendRequest) SendResult {
 	return c.SendPrepared(ctx, prepared)
 }
 
-// SendPrepared signs and sends an already prepared APNs request.
+// SendPrepared signs and sends an already prepared APNs request. If Apple
+// rejects the request with ExpiredProviderToken, the cached token is
+// conditionally invalidated and the request is retried once with a fresh token.
 func (c *Client) SendPrepared(ctx context.Context, prepared *PreparedRequest) SendResult {
 	if prepared == nil {
 		return BadRequestResult("prepared request is nil")
@@ -122,6 +142,19 @@ func (c *Client) SendPrepared(ctx context.Context, prepared *PreparedRequest) Se
 		}
 	}
 
+	res := c.sendPreparedOnce(ctx, prepared, token)
+	if !res.OK && res.Reason == "ExpiredProviderToken" {
+		c.signer.InvalidateToken(token)
+		retryToken, err := c.signer.Token()
+		if err != nil {
+			return res
+		}
+		return c.sendPreparedOnce(ctx, prepared, retryToken)
+	}
+	return res
+}
+
+func (c *Client) sendPreparedOnce(ctx context.Context, prepared *PreparedRequest, token string) SendResult {
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, prepared.URL, bytes.NewReader(prepared.Body))
 	if err != nil {
 		return SendResult{
@@ -182,6 +215,15 @@ func (c *Client) SendPrepared(ctx context.Context, prepared *PreparedRequest) Se
 		Retryable:    isRetryableResponse(resp.StatusCode, reason),
 		InvalidToken: isInvalidTokenReason(reason),
 	}
+}
+
+func containsControlChars(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return true
+		}
+	}
+	return false
 }
 
 // IsInvalidTokenReason reports whether an Apple APNs error reason guarantees
