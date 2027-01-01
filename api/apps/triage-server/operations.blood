@@ -1728,8 +1728,10 @@ pub enum ExternalOpEffect {
         channel: triage.core.ChannelKind,
         critical: bool,
         clean_msg: str,
+        apns_direct_configured: bool,
         apns_relay_url: str,
         apns_relay_auth_token: str,
+        apns_allow_insecure_http_for_testing: bool,
     },
     AlertmanagerSilence {
         am_url: str,
@@ -1745,16 +1747,12 @@ pub enum ExternalOpEffect {
         guardrail: triage.core.SmsGuardrailConfig,
         destination_phone: str,
         message: str,
-        apns_relay_url: str,
-        apns_relay_auth_token: str,
     },
     HardwareSmsTest {
         sms_cfg: SmsDestinationConfigStored,
         guardrail: triage.core.SmsGuardrailConfig,
         destination_phone: str,
         message: str,
-        apns_relay_url: str,
-        apns_relay_auth_token: str,
     },
 }
 
@@ -1794,19 +1792,21 @@ pub fn execute_external_op_effect(
     move effect: ExternalOpEffect,
     move ev_id: str,
     now_ms: i64,
-) -> (OperationResult, Option<triage.core.IncidentEvent>, Option<str>, Option<DispatchedNotification>) needs { http.Client } {
+) -> (OperationResult, Option<triage.core.IncidentEvent>, Option<str>, Option<DispatchedNotification>) needs { http.Client, ApnsDirectTransport, std.sys.Dns } {
     match effect {
-        .DeviceTestPush { device_id, device_token, environment, channel, critical, clean_msg, apns_relay_url, apns_relay_auth_token } => {
-            let relay_configured = !apns_relay_url.trim().is_empty()
+        .DeviceTestPush { device_id, device_token, environment, channel, critical, clean_msg, apns_direct_configured, apns_relay_url, apns_relay_auth_token, apns_allow_insecure_http_for_testing } => {
+            let apns_configured = is_apns_configured(apns_direct_configured, apns_relay_url.clone())
             let invalid_tok = false
-            let (status, err_msg): (triage.core.DeliveryStatus, str) = if !relay_configured {
-                (.SkippedDryRun, "apns_relay_url not configured")
+            let (status, err_msg): (triage.core.DeliveryStatus, str) = if !apns_configured {
+                (.SkippedDryRun, "APNs not configured")
             } else {
                 let push_type = if critical { "critical" } else { "alert" }
                 let level = if critical { "critical" } else { "time-sensitive" }
-                let relay_res = send_via_apns_relay(
+                let relay_res = send_apns_notification(
+                    apns_direct_configured,
                     apns_relay_url,
                     apns_relay_auth_token,
+                    apns_allow_insecure_http_for_testing,
                     ApnsRelayRequest {
                         device_token,
                         device_id: device_id.clone(),
@@ -1837,14 +1837,14 @@ pub fn execute_external_op_effect(
                 body: clean_msg,
                 is_test: true,
                 is_cancel: false,
-                dry_run: !relay_configured,
+                dry_run: !apns_configured,
                 redirected: false,
                 status,
                 error: classify_delivery_error(err_msg.clone()),
             }
             let del_dev: Option<str> = if invalid_tok { .Some(device_id) } else { .None }
             let res = if status == .Failed {
-                err_result(502u16, "apns_dispatch_failed", if err_msg.trim().is_empty() { "APNs relay rejected test push" } else { err_msg })
+                err_result(502u16, "apns_dispatch_failed", if err_msg.trim().is_empty() { "APNs rejected test push" } else { err_msg })
             } else {
                 ok_json(200u16, dispatch.clone())
             }
@@ -1881,7 +1881,7 @@ pub fn execute_external_op_effect(
             }
             (ok_json(200u16, out), ev_opt, .None, .None)
         },
-        .DestinationTest { dest_id, sms_cfg, guardrail, destination_phone, message, apns_relay_url, apns_relay_auth_token } => {
+        .DestinationTest { dest_id, sms_cfg, guardrail, destination_phone, message } => {
             let outcome = try {
                 dispatch_sms(
                     sms_cfg.clone(),
@@ -1890,8 +1890,6 @@ pub fn execute_external_op_effect(
                     destination_phone,
                     message,
                     false,
-                    apns_relay_url,
-                    apns_relay_auth_token,
                 )?
             } catch {
                 triage.core.SmsGuardrailError.MissingTestRedirectPhone => {
@@ -1910,7 +1908,7 @@ pub fn execute_external_op_effect(
             }
             (ok_json(200u16, out), .None, .None, .None)
         },
-        .HardwareSmsTest { sms_cfg, guardrail, destination_phone, message, apns_relay_url, apns_relay_auth_token } => {
+        .HardwareSmsTest { sms_cfg, guardrail, destination_phone, message } => {
             let outcome = try {
                 dispatch_sms(
                     sms_cfg,
@@ -1919,8 +1917,6 @@ pub fn execute_external_op_effect(
                     destination_phone,
                     message,
                     false,
-                    apns_relay_url,
-                    apns_relay_auth_token,
                 )?
             } catch {
                 triage.core.SmsGuardrailError.MissingTestRedirectPhone => {
@@ -1983,8 +1979,10 @@ priv fn stage_external_op_intent(
                 channel: ch,
                 critical: input.critical,
                 clean_msg,
+                apns_direct_configured: rt.config.apns_direct_configured,
                 apns_relay_url: rt.config.apns_relay_url.clone(),
                 apns_relay_auth_token: rt.config.apns_relay_auth_token.clone(),
+                apns_allow_insecure_http_for_testing: rt.config.apns_allow_insecure_http_for_testing,
             }))
         },
         "alertmanager_create_silence" => {
@@ -2064,8 +2062,6 @@ priv fn stage_external_op_intent(
                 guardrail,
                 destination_phone: input.destination_phone,
                 message: input.message,
-                apns_relay_url: rt.config.apns_relay_url.clone(),
-                apns_relay_auth_token: rt.config.apns_relay_auth_token.clone(),
             }))
         },
         "hardware_sms_send_test" => {
@@ -2092,8 +2088,6 @@ priv fn stage_external_op_intent(
                 guardrail,
                 destination_phone: input.destination_phone,
                 message: input.message,
-                apns_relay_url: rt.config.apns_relay_url.clone(),
-                apns_relay_auth_token: rt.config.apns_relay_auth_token.clone(),
             }))
         },
         _ => (.None, "", .None),
@@ -2109,7 +2103,7 @@ pub fn execute_operation_staged(
     params_json: str,
     idempotency_key: Option<str>,
     now_ms: i64,
-) -> StagedRaftOp needs { std.sys.Fs, http.Client, std.sys.Clock, std.sys.Random } {
+) -> StagedRaftOp needs { std.sys.Fs, http.Client, ApnsDirectTransport, std.sys.Dns, std.sys.Clock, std.sys.Random } {
     let .Some(spec) = find_operation(operation_id) else {
         return .Immediate(err_result(404u16, "unknown_operation", "Unknown operationId: ${operation_id}"))
     }
@@ -2380,7 +2374,7 @@ pub fn execute_operation(
     params_json: str,
     idempotency_key: Option<str>,
     now_ms: i64,
-) -> OperationResult needs { std.sys.Fs, http.Client, std.sys.Clock, std.sys.Random } {
+) -> OperationResult needs { std.sys.Fs, http.Client, ApnsDirectTransport, std.sys.Dns, std.sys.Clock, std.sys.Random } {
     match execute_operation_staged(mut rt, principal, operation_id, params_json, idempotency_key, now_ms) {
         .Immediate(res) => res,
         .Proposed { result, sse_events, .. } => {
@@ -3416,7 +3410,7 @@ priv fn stage_legacy_ext_op_for_raft(
     operation_id: str,
     params_json: str,
     now_ms: i64,
-) -> (OperationResult, str, Option<triage.store.TxnPlan>, Vec<LiveEvent>, bool, bool, bool) needs { std.sys.Fs, http.Client } fails { triage.store.Error } {
+) -> (OperationResult, str, Option<triage.store.TxnPlan>, Vec<LiveEvent>, bool, bool, bool) needs { std.sys.Fs, http.Client, ApnsDirectTransport, std.sys.Dns } fails { triage.store.Error } {
     let no_plan: Option<triage.store.TxnPlan> = .None
     let no_sse: Vec<LiveEvent> = []
     match operation_id {
@@ -3432,16 +3426,18 @@ priv fn stage_legacy_ext_op_for_raft(
             }
             let ch: triage.core.ChannelKind = if input.critical { .IosCritical } else { .IosPush }
             let clean_msg = triage.core.sanitize_plain_text("[TEST] ${input.message}", 256u64)
-            let relay_configured = !rt.config.apns_relay_url.trim().is_empty()
+            let apns_configured = is_apns_configured(rt.config.apns_direct_configured, rt.config.apns_relay_url.clone())
             let invalid_tok = false
-            let (status, err_msg): (triage.core.DeliveryStatus, str) = if !relay_configured {
-                (.SkippedDryRun, "apns_relay_url not configured")
+            let (status, err_msg): (triage.core.DeliveryStatus, str) = if !apns_configured {
+                (.SkippedDryRun, "APNs not configured")
             } else {
                 let push_type = if input.critical { "critical" } else { "alert" }
                 let level = if input.critical { "critical" } else { "time-sensitive" }
-                let relay_res = send_via_apns_relay(
+                let relay_res = send_apns_notification(
+                    rt.config.apns_direct_configured,
                     rt.config.apns_relay_url,
                     rt.config.apns_relay_auth_token,
+                    rt.config.apns_allow_insecure_http_for_testing,
                     ApnsRelayRequest {
                         device_token: dev.apns_token.clone(),
                         device_id: dev.id.clone(),
@@ -3472,7 +3468,7 @@ priv fn stage_legacy_ext_op_for_raft(
                 body: clean_msg,
                 is_test: true,
                 is_cancel: false,
-                dry_run: !relay_configured,
+                dry_run: !apns_configured,
                 redirected: false,
                 status,
                 error: err_msg.clone(),
@@ -3488,7 +3484,7 @@ priv fn stage_legacy_ext_op_for_raft(
             }
             if status == .Failed {
                 return (
-                    err_result(502u16, "apns_dispatch_failed", if err_msg.trim().is_empty() { "APNs relay rejected test push" } else { err_msg }),
+                    err_result(502u16, "apns_dispatch_failed", if err_msg.trim().is_empty() { "APNs rejected test push" } else { err_msg }),
                     dev.id,
                     .Some(plan),
                     no_sse,
@@ -3723,7 +3719,7 @@ priv fn stage_op_for_raft(
     operation_id: str,
     params_json: str,
     now_ms: i64,
-) -> (OperationResult, str, Option<triage.store.TxnPlan>, Vec<LiveEvent>, bool, bool, bool) needs { std.sys.Fs, http.Client, std.sys.Clock, std.sys.Random } fails { triage.store.Error } {
+) -> (OperationResult, str, Option<triage.store.TxnPlan>, Vec<LiveEvent>, bool, bool, bool) needs { std.sys.Fs, http.Client, ApnsDirectTransport, std.sys.Dns, std.sys.Clock, std.sys.Random } fails { triage.store.Error } {
     let no_sse: Vec<LiveEvent> = []
     match operation_id {
         "incidents_ack" | "incidents_mark_false_alarm" | "incidents_escalate_now" | "incidents_resolve" | "incidents_add_note" | "incidents_ungroup" => {
@@ -3829,7 +3825,7 @@ priv fn dispatch_op_inner(
     operation_id: str,
     params_json: str,
     now_ms: i64,
-) -> (OperationResult, str) needs { std.sys.Fs, http.Client, std.sys.Clock, std.sys.Random } fails { triage.store.Error } {
+) -> (OperationResult, str) needs { std.sys.Fs, http.Client, ApnsDirectTransport, std.sys.Dns, std.sys.Clock, std.sys.Random } fails { triage.store.Error } {
     match operation_id {
         "intelligence_replay" => {
             if principal.auth_method == "ai_mcp_key" {
@@ -4209,15 +4205,17 @@ priv fn dispatch_op_inner(
             }
             let ch: triage.core.ChannelKind = if input.critical { .IosCritical } else { .IosPush }
             let clean_msg = triage.core.sanitize_plain_text("[TEST] ${input.message}", 256u64)
-            let relay_configured = !rt.config.apns_relay_url.trim().is_empty()
-            let (status, err_msg): (triage.core.DeliveryStatus, str) = if !relay_configured {
-                (.SkippedDryRun, "apns_relay_url not configured")
+            let apns_configured = is_apns_configured(rt.config.apns_direct_configured, rt.config.apns_relay_url.clone())
+            let (status, err_msg): (triage.core.DeliveryStatus, str) = if !apns_configured {
+                (.SkippedDryRun, "APNs not configured")
             } else {
                 let push_type = if input.critical { "critical" } else { "alert" }
                 let level = if input.critical { "critical" } else { "time-sensitive" }
-                let relay_res = send_via_apns_relay(
+                let relay_res = send_apns_notification(
+                    rt.config.apns_direct_configured,
                     rt.config.apns_relay_url,
                     rt.config.apns_relay_auth_token,
+                    rt.config.apns_allow_insecure_http_for_testing,
                     ApnsRelayRequest {
                         device_token: dev.apns_token.clone(),
                         device_id: dev.id.clone(),
@@ -4250,14 +4248,14 @@ priv fn dispatch_op_inner(
                 body: clean_msg,
                 is_test: true,
                 is_cancel: false,
-                dry_run: !relay_configured,
+                dry_run: !apns_configured,
                 redirected: false,
                 status,
                 error: err_msg.clone(),
             }
             push_bounded_dispatch(mut rt.recent_dispatches, dispatch.clone())
             if status == .Failed {
-                return (err_result(502u16, "apns_dispatch_failed", if err_msg.trim().is_empty() { "APNs relay rejected test push" } else { err_msg }), dev.id)
+                return (err_result(502u16, "apns_dispatch_failed", if err_msg.trim().is_empty() { "APNs rejected test push" } else { err_msg }), dev.id)
             }
             (ok_json(200u16, dispatch), dev.id)
         },
@@ -4907,8 +4905,6 @@ priv fn dispatch_op_inner(
                     input.destination_phone,
                     input.message,
                     false,
-                    rt.config.apns_relay_url,
-                    rt.config.apns_relay_auth_token,
                 )?
             } catch {
                 triage.core.SmsGuardrailError.MissingTestRedirectPhone => {
@@ -4967,8 +4963,6 @@ priv fn dispatch_op_inner(
                     input.destination_phone,
                     input.message,
                     false,
-                    rt.config.apns_relay_url,
-                    rt.config.apns_relay_auth_token,
                 )?
             } catch {
                 triage.core.SmsGuardrailError.MissingTestRedirectPhone => {

@@ -66,7 +66,6 @@ Connect your agent's MCP client to your Triage server's Streamable HTTP endpoint
 ```text
 triage/
 ├── api/           # Blood 0.0.28 workspace (core domain, bsqlite store, HTTP+MCP server)
-├── apns-relay/    # Minimal Go localhost sidecar for Apple APNs (HTTP/2+ES256) & OIDC JWKS verification
 ├── watchdog/      # External Dead Man's Switch monitor (Go)
 ├── web/           # Web management console (React 19 + Vite + Tailwind v4 + shadcn/ui)
 ├── ios/           # Native SwiftUI iOS application (SwiftPM packages + XcodeGen project)
@@ -88,10 +87,9 @@ blood lint
 blood run triage.server.main
 ```
 
-### Sidecars (Go)
+### Watchdog (Go)
 
 ```sh
-cd apns-relay && go test -race ./...
 cd watchdog && go test -race ./...
 ```
 

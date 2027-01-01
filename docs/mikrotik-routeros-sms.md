@@ -15,7 +15,7 @@ Triage can use a MikroTik RouterOS v7 router with an LTE/GSM modem as a local Ha
 Requirements:
 
 - RouterOS v7 with an LTE/GSM modem configured and visible as an interface (for example `lte1`; check `/port/print` and `/interface/lte/print`).
-- Network reachability from the Triage server (or its local `apns-relay` sidecar for HTTPS) to the router's web service.
+- Network reachability from the Triage server to the router's web service.
 - Administrative access to configure RouterOS (SSH, WinBox, or WebFig).
 
 Enable the web service used by the REST API and restrict it to the Triage server (`192.0.2.10` in these examples):
@@ -62,7 +62,7 @@ Triage's Web Console **Destinations → Add gateway → MikroTik RouterOS** show
 - Optional provisioning needs `write` **and** `policy` on the temporary admin account because RouterOS requires `policy` to manage users and groups. The dedicated Triage account never receives `policy`.
 - Optional provisioning is the only flow that needs an administrative login, and only transiently (see [section 6](#6-optional-automatic-provisioning)).
 
-> **Security:** REST API authentication uses HTTP Basic credentials on every request. Prefer `www-ssl` with a certificate trusted by the Triage/`apns-relay` host; Triage routes `https://` SMS gateway calls through the local `apns-relay` sidecar (`TRIAGE_APNS_RELAY_URL`), which verifies the certificate. Use plain `www` only on an isolated management network — otherwise credentials cross the network in clear text.
+> **Security:** REST API authentication uses HTTP Basic credentials on every request. Prefer `www-ssl` with a certificate trusted by the Triage server container; `triage-server` connects directly to `https://` RouterOS REST endpoints over TLS 1.3 (AWS-LC) and verifies the server certificate against the container's trust store (RouterOS 7.13+ TLS 1.3 is required for HTTPS). Use plain `www` only on an isolated management network — otherwise credentials cross the network in clear text.
 
 ## 2. Enabling SMS Receive and Delivery Reports in RouterOS v7
 
@@ -264,7 +264,7 @@ Successful response (`200`):
 - **`500` with `std failure: not allowed (9)`** — The user group has `rest-api` but lacks `api`; recreate or update the group with `policy=read,write,test,api,rest-api`.
 - **`500` with `not enough permissions (9)`** — The group lacks `write` (sending SMS / deleting inbox entries) or `test` (running tools).
 - **Connection refused / reset or `403`** — `www` or `www-ssl` is disabled, or `/ip/service` `address` / `available-from` does not include the Triage server IP.
-- **TLS or certificate error** — `www-ssl` has no certificate, the certificate is not trusted by the `apns-relay` host, or its subject/SAN does not match the host or IP in `gateway_url`.
+- **TLS or certificate error** — `www-ssl` has no certificate, the router runs an older version without TLS 1.3 (RouterOS 7.13+ is required for direct HTTPS), the certificate is not trusted by the `triage-server` container's trust store, or its subject/SAN does not match the host or IP in `gateway_url`.
 - **No delivery confirmations** — `poll_inbox` is off, `/tool/sms` `receive-enabled` or `polling` is off, or the carrier/modem does not return GSM 03.40 status reports.
 - **Probe reports `SMS gateway HTTP 401`** — Wrong probe credentials, the account lacks `read`/`api`/`rest-api`, or the saved secret belongs to a different URL/username (submit the password explicitly or re-enter it).
 - **Provisioning returns `group_exists` / `user_exists`** — Run it again with `overwrite: true` to keep the existing group and update the user, or choose new names.

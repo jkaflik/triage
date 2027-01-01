@@ -30,8 +30,10 @@ pub struct RuntimeConfig {
     pub auth: AuthConfig = AuthConfig {},
     pub public_url: str = "",
     pub sms_guardrail: triage.core.SmsGuardrailConfig = triage.core.SmsGuardrailConfig {},
+    pub apns_direct_configured: bool = false,
     pub apns_relay_url: str = "",
     pub apns_relay_auth_token: str = "",
+    pub apns_allow_insecure_http_for_testing: bool = false,
     pub sms_gateway_url: str = "",
     pub sms_gateway_mode: str = "mock",
     pub alertmanager_url: str = "",
@@ -114,8 +116,10 @@ pub struct PlannedDispatch {
     pub fence_epoch: u64 = 0u64,
     pub reservation_gen: u64 = 0u64,
     pub fence_header: str = "",
+    pub apns_direct_configured: bool = false,
     pub apns_relay_url: str = "",
     pub apns_relay_auth_token: str = "",
+    pub apns_allow_insecure_http_for_testing: bool = false,
     pub apns_req: ApnsRelayRequest = ApnsRelayRequest {
         device_token: "",
         push_type: "alert",
@@ -155,6 +159,8 @@ pub struct PlannedDispatchResult {
     pub rendered_text: str = "",
     pub redirected: bool = false,
     pub invalid_token: bool = false,
+    pub retryable: bool = false,
+    pub provider_status: u16 = 0u16,
 }
 
 @derive(Eq, Show, std.Json)
@@ -200,8 +206,6 @@ pub struct PlannedCancelItem {
     pub sms_cfg: Option<SmsDestinationConfigStored> = .None,
     pub sms_guardrail: triage.core.SmsGuardrailConfig = triage.core.SmsGuardrailConfig {},
     pub resolve_error: str = "",
-    pub apns_relay_url: str = "",
-    pub apns_relay_auth_token: str = "",
 }
 
 @derive(Eq, Show, std.Json)
@@ -1257,7 +1261,7 @@ pub fn Runtime.plan_due_escalations(
 
 /// Startup & periodic crash-recovery reconciler for FALSE_ALARM cancellation notices.
 /// Guarded by `can_run_escalations()` so followers never dispatch cancels in cluster mode (H3).
-pub fn Runtime.reconcile_pending_cancels(mut rt: Runtime, now_ms: i64) -> u64 needs { std.sys.Fs, http.Client } fails { triage.store.Error } {
+pub fn Runtime.reconcile_pending_cancels(mut rt: Runtime, now_ms: i64) -> u64 needs { std.sys.Fs, http.Client, std.sys.Dns } fails { triage.store.Error } {
     if !rt.can_run_escalations() {
         return 0u64
     }
@@ -1357,8 +1361,6 @@ pub fn Runtime.plan_pending_cancels(
                 sms_cfg: sms_cfg_opt,
                 sms_guardrail: sms_guard,
                 resolve_error: resolve_err,
-                apns_relay_url: rt.config.apns_relay_url.clone(),
-                apns_relay_auth_token: rt.config.apns_relay_auth_token.clone(),
             })
         }
     }
@@ -1368,7 +1370,7 @@ pub fn Runtime.plan_pending_cancels(
 /// Phase 2 (OUTSIDE `Mutex<Runtime>` and off-reactor): sends planned FALSE_ALARM cancel SMSes (H3).
 pub fn execute_planned_cancels(
     items: Vec<PlannedCancelItem>,
-) -> Vec<PlannedCancelResult> needs { http.Client } {
+) -> Vec<PlannedCancelResult> needs { http.Client, std.sys.Dns } {
     let out: Vec<PlannedCancelResult> = []
     for item in items {
         let final_dest = item.destination.clone()
@@ -1387,8 +1389,6 @@ pub fn execute_planned_cancels(
                             item.destination.clone(),
                             item.rendered_text.clone(),
                             item.dry_run,
-                            item.apns_relay_url.clone(),
-                            item.apns_relay_auth_token.clone(),
                         )?)
                     } catch {
                         triage.core.SmsGuardrailError.MissingTestRedirectPhone | triage.core.SmsGuardrailError.EmptyDestinationPhone => .None,
@@ -1451,16 +1451,19 @@ pub fn classify_delivery_error(msg: str) -> str {
     if clean.contains("401") || clean.contains("403") || clean.contains("unauthorized") || clean.contains("forbidden") {
         return "unauthorized"
     }
-    if clean.contains("429") || clean.contains("rate") || clean.contains("too many") {
+    if clean.contains("429") || clean.contains("rate") || clean.contains("too many") || clean.contains("toomanyrequests") || clean.contains("toomanyprovidertokenupdates") {
         return "rate_limited"
     }
-    if clean.contains("500") || clean.contains("502") || clean.contains("503") || clean.contains("504") {
+    if clean.contains("500") || clean.contains("502") || clean.contains("503") || clean.contains("504")
+        || clean.contains("serviceunavailable") || clean.contains("internalservererror") || clean.contains("shutdown")
+        || clean.contains("upstreamrelayerror") || clean.contains("expiredprovidertoken")
+    {
         return "upstream_5xx"
     }
     if clean.contains("400") || clean.contains("404") || clean.contains("409") || clean.contains("410") {
         return "upstream_4xx"
     }
-    if clean.contains("connect") || clean.contains("refused") || clean.contains("dns") || clean.contains("network") {
+    if clean.contains("connect") || clean.contains("refused") || clean.contains("dns") || clean.contains("network") || clean.contains("goaway") || clean.contains("streamreset") || clean.contains("unexpectedeof") {
         return "connection_failed"
     }
     "delivery_failed"
@@ -1503,6 +1506,7 @@ priv fn safe_attempt_error(msg: str) -> str {
     if t == "AT serial transport requires a local modem daemon; live dispatch unavailable"
         || t == "blocked: test_redirect_phone must be configured for test incidents"
         || t == "apns_relay_url not configured"
+        || t == "APNs not configured"
         || t == "no registered iOS devices for contact"
         || t == "sms test guardrail blocked cancel"
         || t == "failed to resolve SMS destination"
@@ -1688,7 +1692,7 @@ pub fn Runtime.plan_due_test_escalations(
 
 /// Executes all due escalation steps from `bsqlite` at `now_ms`.
 /// Internally uses the same 3-phase out-of-lock planning/execution/commit flow.
-pub fn Runtime.run_due_escalations(mut rt: Runtime, now_ms: i64) -> u64 needs { std.sys.Fs, http.Client } fails { triage.store.Error } {
+pub fn Runtime.run_due_escalations(mut rt: Runtime, now_ms: i64) -> u64 needs { std.sys.Fs, http.Client, ApnsDirectTransport, std.sys.Dns } fails { triage.store.Error } {
     let batches = rt.plan_due_escalations(now_ms)?
     if batches.is_empty() {
         return 0u64
@@ -1699,7 +1703,7 @@ pub fn Runtime.run_due_escalations(mut rt: Runtime, now_ms: i64) -> u64 needs { 
 
 /// Simulator-isolated escalation runner: ONLY queries and advances `is_test = 1` incidents.
 /// Guarantees simulator ticks can NEVER touch production escalations.
-pub fn Runtime.run_due_test_escalations(mut rt: Runtime, now_ms: i64) -> u64 needs { std.sys.Fs, http.Client } fails { triage.store.Error } {
+pub fn Runtime.run_due_test_escalations(mut rt: Runtime, now_ms: i64) -> u64 needs { std.sys.Fs, http.Client, ApnsDirectTransport, std.sys.Dns } fails { triage.store.Error } {
     let batches = rt.plan_due_test_escalations(now_ms)?
     if batches.is_empty() {
         return 0u64
@@ -1708,10 +1712,10 @@ pub fn Runtime.run_due_test_escalations(mut rt: Runtime, now_ms: i64) -> u64 nee
     rt.commit_planned_dispatches(results, now_ms)?
 }
 
-/// Phase 2 (outside `Mutex<Runtime>`): executes all planned dispatches over HTTP.
+/// Phase 2 (outside `Mutex<Runtime>`): executes all planned dispatches over HTTP/2 or HTTP.
 pub fn execute_planned_dispatches(
     batches: Vec<PlannedRunBatch>,
-) -> Vec<PlannedRunResult> needs { http.Client } {
+) -> Vec<PlannedRunResult> needs { http.Client, ApnsDirectTransport, std.sys.Dns } {
     let out: Vec<PlannedRunResult> = []
     for batch_item in batches {
         let batch = batch_item.clone()
@@ -1727,7 +1731,7 @@ pub fn execute_planned_dispatches(
 /// Executes a flat list of planned dispatches outside the runtime lock.
 pub fn execute_planned_dispatch_list(
     dispatches: Vec<PlannedDispatch>,
-) -> Vec<PlannedDispatchResult> needs { http.Client } {
+) -> Vec<PlannedDispatchResult> needs { http.Client, ApnsDirectTransport, std.sys.Dns } {
     let out: Vec<PlannedDispatchResult> = []
     for dispatch_item in dispatches {
         let dispatch = dispatch_item.clone()
@@ -1736,22 +1740,27 @@ pub fn execute_planned_dispatch_list(
                 let status: triage.core.DeliveryStatus = .SkippedDryRun
                 let err_msg = ""
                 let invalid_token = false
+                let retryable = false
+                let provider_status = 0u16
                 if dispatch.dry_run {
                     status = .SkippedDryRun
                     err_msg = ""
                 } else if dispatch.simulate_push_failure {
                     status = .Failed
                     err_msg = "simulated push delivery failure"
-                } else if dispatch.apns_relay_url.trim().is_empty() {
+                } else if !is_apns_configured(dispatch.apns_direct_configured, dispatch.apns_relay_url.clone()) {
                     // Never record .Sent without provider acceptance
                     status = .SkippedDryRun
-                    err_msg = "apns_relay_url not configured"
+                    err_msg = "APNs not configured"
                 } else {
-                    let relay_res = send_via_apns_relay(
+                    let relay_res = send_apns_notification(
+                        dispatch.apns_direct_configured,
                         dispatch.apns_relay_url.clone(),
                         dispatch.apns_relay_auth_token.clone(),
+                        dispatch.apns_allow_insecure_http_for_testing,
                         dispatch.apns_req.clone(),
                     )
+                    provider_status = relay_res.status_code
                     if relay_res.invalid_token {
                         invalid_token = true
                     }
@@ -1761,6 +1770,7 @@ pub fn execute_planned_dispatch_list(
                     } else {
                         status = .Failed
                         err_msg = relay_res.reason
+                        retryable = relay_res.retryable
                     }
                 }
                 let dest_label = if dispatch.destination_label.is_empty() {
@@ -1778,6 +1788,8 @@ pub fn execute_planned_dispatch_list(
                     rendered_text: body_text,
                     redirected: false,
                     invalid_token,
+                    retryable,
+                    provider_status,
                 })
             },
             .HardwareSms => {
@@ -1825,8 +1837,6 @@ pub fn execute_planned_dispatch_list(
                         dispatch.contact_phone.clone(),
                         dispatch.body.clone(),
                         dispatch.dry_run,
-                        dispatch.apns_relay_url.clone(),
-                        dispatch.apns_relay_auth_token.clone(),
                     )?)
                 } catch {
                     triage.core.SmsGuardrailError.MissingTestRedirectPhone | triage.core.SmsGuardrailError.EmptyDestinationPhone => .None,
@@ -2051,7 +2061,9 @@ pub fn Runtime.commit_planned_dispatches(
                 _ => {
                     rt.metrics.deliveries_failed.inc()
                     any_failure = true
-                    if is_temporary_delivery_error(d.channel, failure_code) { temporary_failure = true }
+                    if (d.channel != .HardwareSms && res.retryable) || is_temporary_delivery_error(d.channel, failure_code) {
+                        temporary_failure = true
+                    }
                 },
             }
         }
@@ -2381,8 +2393,10 @@ pub fn Runtime.plan_step_dispatch(
                                 fence_epoch: epoch,
                                 reservation_gen: res_gen,
                                 fence_header: fence_header.clone(),
+                                apns_direct_configured: rt.config.apns_direct_configured,
                                 apns_relay_url: rt.config.apns_relay_url.clone(),
                                 apns_relay_auth_token: rt.config.apns_relay_auth_token.clone(),
+                                apns_allow_insecure_http_for_testing: rt.config.apns_allow_insecure_http_for_testing,
                                 apns_req,
                                 device_id: dev.id.clone(),
                                 simulate_push_failure: rt.config.simulate_push_failure,
@@ -2505,8 +2519,10 @@ pub fn Runtime.plan_step_dispatch(
                             fence_epoch: epoch,
                             reservation_gen: res_gen,
                             fence_header: fence_header.clone(),
-                            apns_relay_url: rt.config.apns_relay_url.clone(),
-                            apns_relay_auth_token: rt.config.apns_relay_auth_token.clone(),
+                            apns_direct_configured: false,
+                            apns_relay_url: "",
+                            apns_relay_auth_token: "",
+                            apns_allow_insecure_http_for_testing: false,
                             apns_req: ApnsRelayRequest {
                                 device_token: "",
                                 push_type: "alert",
@@ -2569,7 +2585,7 @@ pub fn Runtime.dispatch_false_alarm_cancels(
     mut rt: Runtime,
     inc: triage.core.Incident,
     now_ms: i64,
-) -> u64 needs { std.sys.Fs, http.Client } fails { triage.store.Error } {
+) -> u64 needs { std.sys.Fs, http.Client, std.sys.Dns } fails { triage.store.Error } {
     let attempts = rt.store.list_delivery_attempts(inc.id)?
     let plans = triage.core.plan_false_alarm_cancels(inc, attempts)
     if plans.is_empty() {
@@ -2616,8 +2632,6 @@ pub fn Runtime.dispatch_false_alarm_cancels(
                             plan.destination,
                             rendered,
                             inc.dry_run,
-                            rt.config.apns_relay_url,
-                            rt.config.apns_relay_auth_token,
                         )?)
                     } catch {
                         triage.core.SmsGuardrailError.MissingTestRedirectPhone | triage.core.SmsGuardrailError.EmptyDestinationPhone => .None,
@@ -2807,8 +2821,6 @@ pub fn Runtime.try_build_sms_poller_snapshot(mut rt: Runtime) -> SmsPollerSnapsh
                 auth_username: cfg.auth_username.clone(),
                 auth_secret: cfg.auth_secret.clone(),
                 poll_interval_sec: cfg.poll_interval_sec,
-                apns_relay_url: rt.config.apns_relay_url.clone(),
-                apns_relay_auth_token: rt.config.apns_relay_auth_token.clone(),
             })
         }
     }

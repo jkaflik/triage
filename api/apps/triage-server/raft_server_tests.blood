@@ -441,7 +441,7 @@ test "Raft retention prunes the same bounded stale rows on three replicas" {
 priv fn leader_escalation_exercise(
     mut rt: Runtime,
     now_ms: i64,
-) -> (u64, u64, bool, u64, u64, u64) needs { std.sys.Fs, http.Client } fails { triage.store.Error } {
+) -> (u64, u64, bool, u64, u64, u64) needs { std.sys.Fs, http.Client, ApnsDirectTransport, std.sys.Dns } fails { triage.store.Error } {
     let first = rt.plan_due_escalations(now_ms)?
     let first_len = first.len()
     let dispatch_count = if first_len > 0u64 { first[0].dispatches.len() } else { 0u64 }
@@ -483,7 +483,7 @@ test "cluster helpers parse ordinals and peers and cluster auth fails closed" {
 }
 
 test "3-node in-process Raft cluster elects one leader, replicates TxnPlan, and runs leader-only escalations" {
-    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}) } {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}), ApnsDirectTransport.Disabled, OidcCache.Empty } {
         let dir = std.r#test.TempDir.with_prefix("triage-raft-cluster-")?
         defer { std.r#test.TempDir.close(move dir)? }
         let db1 = dir.join("n1.db")?
@@ -655,7 +655,7 @@ test "3-node in-process Raft cluster elects one leader, replicates TxnPlan, and 
 }
 
 test "effect fencing rejects stale (term, epoch) and deduplicates replayed Idempotency-Key" {
-    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}) } {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}), ApnsDirectTransport.Disabled, OidcCache.Empty } {
         let dir = std.r#test.TempDir.with_prefix("triage-raft-fence-")?
         defer { std.r#test.TempDir.close(move dir)? }
         let db_path = dir.join("triage.db")?
@@ -753,14 +753,14 @@ test "DEGRADED-MINORITY rejects replicated writes but dispatches critical non-te
         chunk_size: 0u64,
         default_reply: .None,
     }
-    provide { std.sys.Host, http.Client.Stub(move stub_cfg) } {
+    provide { std.sys.Host, http.Client.Stub(move stub_cfg), ApnsDirectTransport.Disabled, OidcCache.Empty } {
         let dir = std.r#test.TempDir.with_prefix("triage-raft-minority-")?
         defer { std.r#test.TempDir.close(move dir)? }
         let db_path = dir.join("triage.db")?
         let peers = raft_test_peers()
         let base_cfg = raft_test_config(db_path, 1u64, peers, "cluster-secret", 500u64)
         let rt = Runtime.open(RuntimeConfig {
-            apns_relay_url: "http://127.0.0.1:8090",
+            apns_relay_url: "https://relay.example.com",
             ..base_cfg
         })?
         defer { Runtime.close(move rt) }
@@ -829,7 +829,7 @@ test "DEGRADED-MINORITY rejects replicated writes but dispatches critical non-te
 }
 
 test "C1+M2 commit-before-visibility hides uncommitted writes until quorum commit and emits one canonical audit" {
-    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}) } {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}), ApnsDirectTransport.Disabled, OidcCache.Empty } {
         let dir = std.r#test.TempDir.with_prefix("triage-raft-c1-")?
         defer { std.r#test.TempDir.close(move dir)? }
         let peers = raft_test_peers()
@@ -910,7 +910,7 @@ test "C1+M2 commit-before-visibility hides uncommitted writes until quorum commi
 }
 
 test "C2 malformed committed TxnPlan halts application, sets storage_fault, and withholds RPC reply" {
-    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}) } {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}), ApnsDirectTransport.Disabled, OidcCache.Empty } {
         let dir = std.r#test.TempDir.with_prefix("triage-raft-c2-")?
         defer { std.r#test.TempDir.close(move dir)? }
         let peers = raft_test_peers()
@@ -944,7 +944,7 @@ test "C2 malformed committed TxnPlan halts application, sets storage_fault, and 
 }
 
 test "C3 delayed dispatch completion never overwrites concurrent ACK" {
-    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}) } {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}), ApnsDirectTransport.Disabled, OidcCache.Empty } {
         let dir = std.r#test.TempDir.with_prefix("triage-raft-c3-")?
         defer { std.r#test.TempDir.close(move dir)? }
         let rt = Runtime.open(RuntimeConfig { db_path: dir.join("triage.db")? })?
@@ -992,7 +992,7 @@ test "C3 delayed dispatch completion never overwrites concurrent ACK" {
 }
 
 test "H2 release reservation recovers dropped enqueue and repeating step uses distinct occurrence key" {
-    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}) } {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}), ApnsDirectTransport.Disabled, OidcCache.Empty } {
         let dir = std.r#test.TempDir.with_prefix("triage-raft-h2-")?
         defer { std.r#test.TempDir.close(move dir)? }
         let rt = Runtime.open(RuntimeConfig { db_path: dir.join("triage.db")? })?
@@ -1090,7 +1090,7 @@ test "H2 release reservation recovers dropped enqueue and repeating step uses di
 }
 
 test "H8 follower minority emergency records reconcile durably across all nodes via Raft" {
-    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}) } {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}), ApnsDirectTransport.Disabled, OidcCache.Empty } {
         let dir = std.r#test.TempDir.with_prefix("triage-raft-h8-")?
         defer { std.r#test.TempDir.close(move dir)? }
         let peers = raft_test_peers()
@@ -1230,7 +1230,7 @@ test "H10 strict cluster config validation rejects malformed peers, missing auth
 }
 
 test "H5 cluster member validation rejects unknown nodes and forwarded writes require valid client credentials" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig {}), http.SseHub.Memory(http.SseHubConfig {}), RaftOutboundQueue.Noop } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig {}), ApnsDirectTransport.Disabled, OidcCache.Empty, http.SseHub.Memory(http.SseHubConfig {}), RaftOutboundQueue.Noop } {
         let dir = std.r#test.TempDir.with_prefix("triage-raft-h5-")?
         defer { std.r#test.TempDir.close(move dir)? }
         let peers: Vec<ClusterPeer> = [ClusterPeer { id: 1u64, url: "http://127.0.0.1:19101" }]
@@ -1296,7 +1296,7 @@ test "H5 cluster member validation rejects unknown nodes and forwarded writes re
 }
 
 test "R5 non-zero grace period escalation run advances from PendingGrace through step 0 to step 1" {
-    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}) } {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}), ApnsDirectTransport.Disabled, OidcCache.Empty } {
         let dir = std.r#test.TempDir.with_prefix("triage-raft-grace-")?
         defer { std.r#test.TempDir.close(move dir)? }
         let rt = Runtime.open(RuntimeConfig { db_path: dir.join("triage.db")? })?
@@ -1422,7 +1422,7 @@ test "R5 non-zero grace period escalation run advances from PendingGrace through
 }
 
 test "R6 hardware SMS in-flight reservation does not count as delivered or advance escalation run" {
-    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}) } {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}), ApnsDirectTransport.Disabled, OidcCache.Empty } {
         let dir = std.r#test.TempDir.with_prefix("triage-raft-sms-inflight-")?
         defer { std.r#test.TempDir.close(move dir)? }
         let rt = Runtime.open(RuntimeConfig {
@@ -1508,7 +1508,7 @@ test "R6 hardware SMS in-flight reservation does not count as delivered or advan
 }
 
 test "R9 minority mode refuses to count unconfigured dry-run as emergency delivery success" {
-    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}) } {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}), ApnsDirectTransport.Disabled, OidcCache.Empty } {
         let dir = std.r#test.TempDir.with_prefix("triage-raft-r9-")?
         defer { std.r#test.TempDir.close(move dir)? }
         let peers = raft_test_peers()
@@ -1537,7 +1537,7 @@ test "R9 minority mode refuses to count unconfigured dry-run as emergency delive
 }
 
 test "R11+R12 per-peer token binding rejects spoofed node IDs and persisted membership rejects silent scaling" {
-    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}) } {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}), ApnsDirectTransport.Disabled, OidcCache.Empty } {
         let peer_toks = parse_cluster_peer_tokens("1=tok-n1,2=tok-n2,3=tok-n3")?
         let cfg_auth = ClusterConfig {
             enabled: true,
@@ -1577,7 +1577,7 @@ test "R11+R12 per-peer token binding rejects spoofed node IDs and persisted memb
 }
 
 test "S6+S12+S15 stale reservation_gen discarded, waiter outcomes survive compaction, and peer_tokens validation rejects gaps/dups" {
-    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}) } {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}), ApnsDirectTransport.Disabled, OidcCache.Empty } {
         // #15: Duplicate peer ID and duplicate secret token MUST be rejected.
         let dup_id_err = try {
             let _ = parse_cluster_peer_tokens("1=tokA,1=tokB")?
@@ -1653,7 +1653,7 @@ test "S6+S12+S15 stale reservation_gen discarded, waiter outcomes survive compac
 }
 
 test "S2+S5+S14 external ops stage intent before I/O, MQTT defers QoS1 PUBACK until commit, and storage fault blocks outbound" {
-    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}) } {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}), ApnsDirectTransport.Disabled, OidcCache.Empty } {
         let dir = std.r#test.TempDir.with_prefix("triage-raft-s2514-")?
         defer { std.r#test.TempDir.close(move dir)? }
         let peers: Vec<ClusterPeer> = [ClusterPeer { id: 1u64, url: "http://127.0.0.1:19201" }]
@@ -1751,7 +1751,7 @@ test "S2+S5+S14 external ops stage intent before I/O, MQTT defers QoS1 PUBACK un
 }
 
 test "R4 MCP staged external intent, leader-only persistent MQTT, and waiter survival across compaction" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig {}) } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig {}), ApnsDirectTransport.Disabled, OidcCache.Empty } {
         let dir = std.r#test.TempDir.with_prefix("triage-raft-r4-")?
         defer { std.r#test.TempDir.close(move dir)? }
         let peers: Vec<ClusterPeer> = [ClusterPeer { id: 1u64, url: "http://127.0.0.1:19211" }]
@@ -1857,7 +1857,7 @@ test "R4 MCP staged external intent, leader-only persistent MQTT, and waiter sur
 }
 
 test "HA cluster mode stages ClickHouse source/monitors via Raft, enforces leader-only polling, and stages atomic poll TxnPlan" {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig {}) } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig {}), ApnsDirectTransport.Disabled, OidcCache.Empty } {
         let dir = std.r#test.TempDir.with_prefix("triage-raft-ch-mon-")?
         defer { std.r#test.TempDir.close(move dir)? }
         let db_path = dir.join("ch-mon.db")?
@@ -2071,7 +2071,7 @@ test "HA cluster mode stages ClickHouse source/monitors via Raft, enforces leade
 }
 
 test "3-node Raft cluster replicates AI profile CRUD and escalation path ai_config commit-before-visibility" {
-    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}) } {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}), ApnsDirectTransport.Disabled, OidcCache.Empty } {
         let dir = std.r#test.TempDir.with_prefix("triage-raft-ai-ops-")?
         defer { std.r#test.TempDir.close(move dir)? }
         let db1 = dir.join("n1.db")?
@@ -2337,7 +2337,7 @@ test "3-node Raft cluster replicates oauth_consents atomically and falls back to
         chunk_size: 0u64,
         default_reply: .None,
     }
-    provide { std.sys.Host, http.Client.Stub(move stub) } {
+    provide { std.sys.Host, http.Client.Stub(move stub), ApnsDirectTransport.Disabled, OidcCache.Empty } {
         let dir = std.r#test.TempDir.with_prefix("triage-raft-oauth-")?
         defer { std.r#test.TempDir.close(move dir)? }
         let peers = raft_test_peers()
@@ -2525,7 +2525,7 @@ priv fn Runtime.ingest_if_leader(mut rt: Runtime, sig: triage.core.Signal, now_m
 }
 
 test "3-node Raft cluster replicates live groups and keeps paging an alert that returns" {
-    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}) } {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}), ApnsDirectTransport.Disabled, OidcCache.Empty } {
         let dir = std.r#test.TempDir.with_prefix("triage-raft-group-")?
         defer { std.r#test.TempDir.close(move dir)? }
         let peers = raft_test_peers()
@@ -2614,7 +2614,7 @@ priv fn Runtime.empty_path(mut rt: Runtime, id: str, now_ms: i64) needs { std.sy
 }
 
 test "staged Raft intelligence_config_update and reset compute response pre-commit and replicate" {
-    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}) } {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}), ApnsDirectTransport.Disabled, OidcCache.Empty } {
         let dir = std.r#test.TempDir.with_prefix("triage-raft-intel-")?
         defer { std.r#test.TempDir.close(move dir)? }
         let peers = raft_test_peers()

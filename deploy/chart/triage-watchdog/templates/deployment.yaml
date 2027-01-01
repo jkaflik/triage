@@ -1,3 +1,8 @@
+{{- if kindIs "map" .Values.apnsRelay -}}
+{{- if or .Values.apnsRelay.enabled .Values.apnsRelay.existingSecret .Values.apnsRelay.envFrom .Values.apnsRelay.env -}}
+{{- fail "apnsRelay sidecar was removed: move APNs settings to top-level existingSecret or envFrom (WATCHDOG_APNS_KEY_PEM or WATCHDOG_APNS_KEY_PATH, WATCHDOG_APNS_KEY_ID, WATCHDOG_APNS_TEAM_ID, WATCHDOG_APNS_BUNDLE_ID — each falling back to APNS_* — for direct APNs, or WATCHDOG_APNS_RELAY_URL for an external push relay) and remove the apnsRelay block from your values." -}}
+{{- end -}}
+{{- end -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -41,10 +46,6 @@ spec:
             - name: {{ $key }}
               value: {{ $value | quote }}
             {{- end }}
-            {{- if and .Values.apnsRelay.enabled (not (hasKey .Values.env "WATCHDOG_APNS_RELAY_URL")) }}
-            - name: WATCHDOG_APNS_RELAY_URL
-              value: "http://{{ .Values.apnsRelay.addr }}"
-            {{- end }}
           {{- if or .Values.existingSecret .Values.envFrom }}
           envFrom:
             {{- if .Values.existingSecret }}
@@ -69,23 +70,6 @@ spec:
             periodSeconds: 5
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
-        {{- if .Values.apnsRelay.enabled }}
-        - name: apns-relay
-          image: "{{ .Values.apnsRelay.image.repository }}:{{ .Values.apnsRelay.image.tag | default .Chart.AppVersion }}"
-          imagePullPolicy: {{ .Values.apnsRelay.image.pullPolicy }}
-          securityContext:
-            {{- toYaml .Values.securityContext | nindent 12 }}
-          env:
-            - name: APNS_RELAY_ADDR
-              value: {{ .Values.apnsRelay.addr | quote }}
-          {{- if .Values.apnsRelay.existingSecret }}
-          envFrom:
-            - secretRef:
-                name: {{ .Values.apnsRelay.existingSecret }}
-          {{- end }}
-          resources:
-            {{- toYaml .Values.apnsRelay.resources | nindent 12 }}
-        {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}

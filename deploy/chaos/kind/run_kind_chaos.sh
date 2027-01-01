@@ -413,6 +413,7 @@ env:
   TRIAGE_PUBLIC_BASE_URL: "http://triage.example.com"
   TRIAGE_ALLOW_ANON_DEV: "false"
   TRIAGE_APNS_RELAY_URL: "http://mock-sink:8099"
+  TRIAGE_APNS_ALLOW_INSECURE_HTTP_FOR_TESTING: "true"
   TRIAGE_APNS_RELAY_AUTH_TOKEN: "${RELAY_TOKEN}"
   TRIAGE_SMS_GATEWAY_URL: "http://mock-sink:8099/sms"
   TRIAGE_SMS_GATEWAY_MODE: "http_json"
@@ -438,7 +439,6 @@ helm upgrade --install triage "${REPO_ROOT}/deploy/chart/triage" \
   --set cluster.pdb.enabled=true \
   --set cluster.pdb.minAvailable=2 \
   --set web.enabled=false \
-  --set apnsRelay.enabled=false \
   --set image.repository="${IMAGE_REPO}" \
   --set image.tag="${IMAGE_TAG}" \
   --set image.pullPolicy=Never \

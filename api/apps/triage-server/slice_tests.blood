@@ -183,6 +183,8 @@ test "profile validation, avatar magic bytes, owner isolation, and auth me proje
             http.SseHub.None,
             std.tasks.PoolTasks,
             PrometheusQueryState.Empty,
+            ApnsDirectTransport.Disabled,
+            OidcCache.Empty,
             TriageExchange(shared),
         } {
             let srv = http.TestServer.new()?
@@ -401,6 +403,8 @@ test "sources config validation, delete, and Alertmanager/Frigate overrides" {
             http.SseHub.None,
             std.tasks.PoolTasks,
             PrometheusQueryState.Empty,
+            ApnsDirectTransport.Disabled,
+            OidcCache.Empty,
             TriageExchange(shared),
         } {
             let srv = http.TestServer.new()?
@@ -754,9 +758,12 @@ test "destinations test transports, HTTPS relay rule, and hard SMS guardrail" {
 
         provide {
             http.Client.Stub(move stub_cfg),
+            SmsTestDnsStub,
             http.SseHub.None,
             std.tasks.PoolTasks,
             PrometheusQueryState.Empty,
+            ApnsDirectTransport.Disabled,
+            OidcCache.Empty,
             TriageExchange(shared),
         } {
             let srv = http.TestServer.new()?
@@ -988,7 +995,7 @@ test "destinations test transports, HTTPS relay rule, and hard SMS guardrail" {
             }
             let at_guard = triage.core.SmsGuardrailConfig { test_redirect_phone: "+15550111", test_prefix: "[TEST] " }
             let dry_at_opt: Option<SmsSendOutcome> = try {
-                .Some(dispatch_sms(at_cfg, at_guard, true, "+15550000", "ping", true, "", "")?)
+                .Some(dispatch_sms(at_cfg, at_guard, true, "+15550000", "ping", true)?)
             } catch {
                 triage.core.SmsGuardrailError.MissingTestRedirectPhone | triage.core.SmsGuardrailError.EmptyDestinationPhone => .None,
             }
@@ -998,7 +1005,7 @@ test "destinations test transports, HTTPS relay rule, and hard SMS guardrail" {
             }
             assert dry_at.status == .SkippedDryRun
 
-            // 7. HTTPS target routed through apns-relay /v1/sms/relay
+            // 7. HTTPS target dispatched directly via Blood native TLS 1.3 (no apns-relay sidecar)
             http.ClientStubCtrl.clear_requests()
             let r_https = srv.call(
                 http.TestReq.post("/api/destinations/https-dest/test")
@@ -1012,17 +1019,14 @@ test "destinations test transports, HTTPS relay rule, and hard SMS guardrail" {
             assert https_out.status == .Sent
             let reqs_https = http.ClientStubCtrl.requests()
             assert reqs_https.len() == 1u64
-            assert reqs_https[0].url == "http://127.0.0.1:8091/v1/sms/relay"
-            assert reqs_https[0].headers.get("Authorization") == .Some("Bearer relay-secret")
-            let relay_body = slice_req_body(reqs_https[0].clone())
-            assert relay_body.contains("\"url\":\"https://secure.example.com/hook\"")
-            assert relay_body.contains("\"content_type\":\"application/json\"")
-            assert relay_body.contains("\"auth_header\":\"X-API-Key\"")
-            assert relay_body.contains("\"auth_value\":\"https-key\"")
-            assert relay_body.contains("\"reject_xml_error\":false")
-            assert relay_body.contains("[TEST] ping")
+            assert reqs_https[0].url == "https://secure.example.com/hook"
+            assert reqs_https[0].headers.get("X-API-Key") == .Some("https-key")
+            let https_ct = reqs_https[0].headers.get("Content-Type") ?? ""
+            assert https_ct.contains("application/json")
+            let https_body = slice_req_body(reqs_https[0].clone())
+            assert https_body.contains("[TEST] ping")
 
-            // 7b. HTTPS HiLink sets reject_xml_error: true in relay request
+            // 7b. HTTPS HiLink dispatched directly with XML body
             http.ClientStubCtrl.clear_requests()
             let r_hilink_https = srv.call(
                 http.TestReq.post("/api/destinations/hilink-https/test")
@@ -1035,13 +1039,13 @@ test "destinations test transports, HTTPS relay rule, and hard SMS guardrail" {
             assert hilink_https_out.status == .Sent
             let reqs_hilink_https = http.ClientStubCtrl.requests()
             assert reqs_hilink_https.len() == 1u64
-            assert reqs_hilink_https[0].url == "http://127.0.0.1:8091/v1/sms/relay"
-            let hilink_https_relay = slice_req_body(reqs_hilink_https[0].clone())
-            assert hilink_https_relay.contains("\"url\":\"https://hilink.example.com/api/sms/send-sms\"")
-            assert hilink_https_relay.contains("\"content_type\":\"application/xml\"")
-            assert hilink_https_relay.contains("\"reject_xml_error\":true")
+            assert reqs_hilink_https[0].url == "https://hilink.example.com/api/sms/send-sms"
+            let hilink_https_ct = reqs_hilink_https[0].headers.get("Content-Type") ?? ""
+            assert hilink_https_ct.contains("application/xml")
+            let hilink_https_body = slice_req_body(reqs_hilink_https[0].clone())
+            assert hilink_https_body.contains("<Content>[TEST] ping</Content>")
 
-            // 8. HTTPS target fails closed without apns-relay
+            // 8. HTTPS target succeeds even when apns_relay_url is empty (no sidecar required)
             let _ = shared.with { mut rt =>
                 rt.config.apns_relay_url = ""
                 true
@@ -1055,9 +1059,8 @@ test "destinations test transports, HTTPS relay rule, and hard SMS guardrail" {
             )
             assert r_https_no_relay.status == 200u16
             let no_relay_out = std.json.decode<DestinationTestOutput>(slice_body_str(r_https_no_relay))?
-            assert no_relay_out.status == .Failed
-            assert no_relay_out.error == "HTTPS SMS gateway requires apns-relay sidecar"
-            assert http.ClientStubCtrl.request_count() == 0u64
+            assert no_relay_out.status == .Sent
+            assert http.ClientStubCtrl.request_count() == 1u64
 
             // 9. Destination without test_redirect_phone falls back to runtime env guardrail
             let r_fallback = srv.call(
@@ -1153,7 +1156,7 @@ test "destinations test transports, HTTPS relay rule, and hard SMS guardrail" {
 }
 
 test "escalation step destination_id routing, disabled/missing failures, cancel guardrail, and legacy fallback" {
-    provide { std.sys.Host, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+    provide { std.sys.Host, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), ApnsDirectTransport.Disabled } {
         let dir = std.r#test.TempDir.with_prefix("triage-slice-routing-")?
         defer { std.r#test.TempDir.close(move dir)? }
         let db_path = dir.join("triage.db")?
@@ -1559,6 +1562,8 @@ test "destinations CRUD, secret redaction, validation, and legacy SMS compatibil
             http.SseHub.None,
             std.tasks.PoolTasks,
             PrometheusQueryState.Empty,
+            ApnsDirectTransport.Disabled,
+            OidcCache.Empty,
             TriageExchange(shared),
         } {
             let srv = http.TestServer.new()?
@@ -2078,8 +2083,8 @@ test "mikrotik_routeros destination validation, secret handling, and HTTP/HTTPS 
                 },
                 http.StubRoute {
                     method: .Some(.Post),
-                    matcher: .Exact { path: "/v1/sms/relay" },
-                    reply: .Ok { status: 200u16, headers: http.ClientHeaders.new(), body: std.bytes.of_str("{\"ok\":true,\"status_code\":200,\"reason\":\"\",\"body\":\"\"}") },
+                    matcher: .Exact { path: "/gw/rest/tool/sms/send" },
+                    reply: .Ok { status: 200u16, headers: http.ClientHeaders.new(), body: std.bytes.of_str("{\"status\":\"sent\"}") },
                 },
             ],
             chunk_size: 0u64,
@@ -2088,9 +2093,12 @@ test "mikrotik_routeros destination validation, secret handling, and HTTP/HTTPS 
 
         provide {
             http.Client.Stub(move stub_cfg),
+            SmsTestDnsStub,
             http.SseHub.None,
             std.tasks.PoolTasks,
             PrometheusQueryState.Empty,
+            ApnsDirectTransport.Disabled,
+            OidcCache.Empty,
             TriageExchange(shared),
         } {
             let srv = http.TestServer.new()?
@@ -2321,7 +2329,7 @@ test "mikrotik_routeros destination validation, secret handling, and HTTP/HTTPS 
             assert req_body.contains("\"message\":\"[TEST] Lodz alarm - {check}\"")
             assert req_body.contains("\"status-report-request\":\"yes\"")
 
-            // HTTPS dispatch routes through apns-relay /v1/sms/relay with normalized base URL
+            // HTTPS dispatch goes directly to RouterOS REST endpoint with normalized base URL
             let r_https_create = srv.call(
                 http.TestReq.post("/api/destinations")
                     .bearer("tok-admin")
@@ -2343,27 +2351,16 @@ test "mikrotik_routeros destination validation, secret handling, and HTTP/HTTPS 
             assert https_out.plan.message == "[TEST] ping"
             let reqs_https = http.ClientStubCtrl.requests()
             assert reqs_https.len() == 1u64
-            assert reqs_https[0].url == "http://127.0.0.1:8091/v1/sms/relay"
-            assert reqs_https[0].headers.get("Authorization") == .Some("Bearer relay-secret")
-            let relay = slice_req_body(reqs_https[0].clone())
-            assert !relay.contains("\"method\"")
-            assert !relay.contains("\"return_body\"")
-            assert relay.contains("\"url\":\"https://router.example.com/gw/rest/tool/sms/send\"")
-            assert relay.contains("\"content_type\":\"application/json\"")
-            assert relay.contains("\"auth_header\":\"Authorization\"")
+            assert reqs_https[0].url == "https://router.example.com/gw/rest/tool/sms/send"
             let expected_https_auth = "Basic ${base64_standard_encode(std.bytes.of_str("triage:s3cr3t"))}"
-            assert relay.contains("\"auth_value\":\"${expected_https_auth}\"")
-            assert relay.contains("\"reject_xml_error\":false")
-            let relay_req = std.json.decode<SmsRelayPostRequest>(relay)?
-            assert relay_req.url == "https://router.example.com/gw/rest/tool/sms/send"
-            assert relay_req.content_type == "application/json"
-            assert relay_req.auth_header == "Authorization"
-            assert relay_req.auth_value == expected_https_auth
-            assert !relay_req.reject_xml_error
-            assert relay_req.body.contains("\"port\":\"lte1\"")
-            assert relay_req.body.contains("\"phone-number\":\"+15550111\"")
-            assert relay_req.body.contains("\"message\":\"[TEST] ping\"")
-            assert relay_req.body.contains("\"status-report-request\":\"no\"")
+            assert reqs_https[0].headers.get("Authorization") == .Some(expected_https_auth)
+            let https_ct = reqs_https[0].headers.get("Content-Type") ?? ""
+            assert https_ct.contains("application/json")
+            let https_body = slice_req_body(reqs_https[0].clone())
+            assert https_body.contains("\"port\":\"lte1\"")
+            assert https_body.contains("\"phone-number\":\"+15550111\"")
+            assert https_body.contains("\"message\":\"[TEST] ping\"")
+            assert https_body.contains("\"status-report-request\":\"no\"")
 
             // Invalid E.164 recipient and emoji-only message fail before any HTTP dispatch
             let mik_cfg = SmsDestinationConfigStored {
@@ -2378,7 +2375,7 @@ test "mikrotik_routeros destination validation, secret handling, and HTTP/HTTPS 
             let mik_guard = triage.core.SmsGuardrailConfig { test_redirect_phone: "+15550111", test_prefix: "[TEST] " }
             http.ClientStubCtrl.clear_requests()
             let bad_phone_opt: Option<SmsSendOutcome> = try {
-                .Some(dispatch_sms(mik_cfg.clone(), mik_guard.clone(), false, "not-a-phone", "hello", false, "http://127.0.0.1:8091", "relay-secret")?)
+                .Some(dispatch_sms(mik_cfg.clone(), mik_guard.clone(), false, "not-a-phone", "hello", false)?)
             } catch {
                 triage.core.SmsGuardrailError.MissingTestRedirectPhone | triage.core.SmsGuardrailError.EmptyDestinationPhone => .None,
             }
@@ -2389,7 +2386,7 @@ test "mikrotik_routeros destination validation, secret handling, and HTTP/HTTPS 
             assert bad_phone_out.status == .Failed
             assert bad_phone_out.error == "invalid E.164 destination phone"
             let empty_msg_opt: Option<SmsSendOutcome> = try {
-                .Some(dispatch_sms(mik_cfg, mik_guard, false, "+15550111", "🚨🔥", false, "http://127.0.0.1:8091", "relay-secret")?)
+                .Some(dispatch_sms(mik_cfg, mik_guard, false, "+15550111", "🚨🔥", false)?)
             } catch {
                 triage.core.SmsGuardrailError.MissingTestRedirectPhone | triage.core.SmsGuardrailError.EmptyDestinationPhone => .None,
             }
@@ -2410,6 +2407,25 @@ test "mikrotik_routeros destination validation, secret handling, and HTTP/HTTPS 
             assert r_del.status == 200u16
             let dirty_after_delete = shared.with { mut rt => rt.sms_poller_config_dirty }
             assert dirty_after_delete
+        }
+    }
+}
+
+priv layer SmsTestDnsStub: std.sys.Dns {
+    fn resolve(host: str) -> Vec<str> fails { std.sys.DnsError } {
+        match host {
+            "router.example.com" => ["192.0.2.1"],
+            "gateway.example.com" => ["192.0.2.1"],
+            "secure.example.com" => ["192.0.2.1"],
+            "hilink.example.com" => ["192.0.2.1"],
+            "sms.example.com" => ["192.0.2.1"],
+            "feature.example.com" => ["192.0.2.2"],
+            "lan-router.local" => ["192.168.1.1"],
+            "rebind-loopback.example.com" => ["127.0.0.1"],
+            "rebind-meta.example.com" => ["169.254.169.254"],
+            "rebind-mapped.example.com" => ["::ffff:127.0.0.1"],
+            "rebind-ll6.example.com" => ["fe80::1"],
+            _ => fail std.sys.DnsError.NotFound { host: host.clone() },
         }
     }
 }
@@ -2450,13 +2466,13 @@ test "SMS HTTP GET and DELETE helpers enforce auth, body cap, and 404 idempotenc
         chunk_size: 0u64,
         default_reply: .None,
     }
-    provide { http.Client.Stub(move stub_cfg) } {
-        let (bad_ok, bad_body, bad_err) = fetch_sms_http_get("http://192.0.2.1/rest/tool/sms/inbox", "Authorization", "", "", "")
+    provide { http.Client.Stub(move stub_cfg), SmsTestDnsStub } {
+        let (bad_ok, bad_body, bad_err) = fetch_sms_http_get("http://192.0.2.1/rest/tool/sms/inbox", "Authorization", "")
         assert !bad_ok
         assert bad_body == ""
         assert bad_err == "invalid SMS authentication header"
 
-        let (ok, body, err) = fetch_sms_http_get("http://192.0.2.1/rest/tool/sms/inbox", "Authorization", "Basic abc", "", "")
+        let (ok, body, err) = fetch_sms_http_get("http://192.0.2.1/rest/tool/sms/inbox", "Authorization", "Basic abc")
         assert ok
         assert body == "[{\".id\":\"*1\"}]"
         assert err == ""
@@ -2467,18 +2483,18 @@ test "SMS HTTP GET and DELETE helpers enforce auth, body cap, and 404 idempotenc
         assert reqs[0].headers.get("Authorization") == .Some("Basic abc")
 
         http.ClientStubCtrl.clear_requests()
-        let (big_ok, big_text, big_err) = fetch_sms_http_get("http://192.0.2.1/large", "", "", "", "")
+        let (big_ok, big_text, big_err) = fetch_sms_http_get("http://192.0.2.1/large", "", "")
         assert !big_ok
         assert big_text == ""
         assert big_err == "SMS gateway response body too large"
 
-        let (d1_ok, d1_err) = send_sms_http_delete("http://192.0.2.1/rest/tool/sms/inbox/*1", "Authorization", "Basic abc", "", "")
+        let (d1_ok, d1_err) = send_sms_http_delete("http://192.0.2.1/rest/tool/sms/inbox/*1", "Authorization", "Basic abc")
         assert d1_ok
         assert d1_err == ""
-        let (d2_ok, d2_err) = send_sms_http_delete("http://192.0.2.1/missing", "", "", "", "")
+        let (d2_ok, d2_err) = send_sms_http_delete("http://192.0.2.1/missing", "", "")
         assert d2_ok
         assert d2_err == ""
-        let (d3_ok, d3_err) = send_sms_http_delete("http://192.0.2.1/fail", "", "", "", "")
+        let (d3_ok, d3_err) = send_sms_http_delete("http://192.0.2.1/fail", "", "")
         assert !d3_ok
         assert d3_err == "SMS gateway HTTP 500"
         let after_reqs = http.ClientStubCtrl.requests()
@@ -2489,88 +2505,96 @@ test "SMS HTTP GET and DELETE helpers enforce auth, body cap, and 404 idempotenc
     }
 }
 
-test "SMS HTTP GET and DELETE helpers route HTTPS through apns-relay" {
+test "SMS HTTP GET and DELETE helpers send HTTPS directly and block metadata hosts" {
     let stub_cfg = http.ClientStubConfig {
         routes: [
             http.StubRoute {
-                method: .Some(.Post),
-                matcher: .Exact { path: "/v1/sms/relay" },
-                reply: .Ok { status: 200u16, headers: http.ClientHeaders.new(), body: std.bytes.of_str("{\"ok\":true,\"status_code\":200,\"reason\":\"\",\"body\":\"{\\\"entries\\\":1}\"}") },
+                method: .Some(.Get),
+                matcher: .Exact { path: "/rest/tool/sms/inbox" },
+                reply: .Ok { status: 200u16, headers: http.ClientHeaders.new(), body: std.bytes.of_str("{\"entries\":1}") },
+            },
+            http.StubRoute {
+                method: .Some(.Delete),
+                matcher: .Exact { path: "/rest/tool/sms/inbox/*1" },
+                reply: .Ok { status: 404u16, headers: http.ClientHeaders.new(), body: [] },
             },
         ],
         chunk_size: 0u64,
         default_reply: .None,
     }
-    provide { http.Client.Stub(move stub_cfg) } {
+    provide { http.Client.Stub(move stub_cfg), SmsTestDnsStub } {
         let (ok, body, err) = fetch_sms_http_get(
             "https://router.example.com/rest/tool/sms/inbox",
             "Authorization",
             "Basic xyz",
-            "http://127.0.0.1:8091",
-            "relay-secret",
         )
         assert ok
         assert body == "{\"entries\":1}"
         assert err == ""
         let reqs = http.ClientStubCtrl.requests()
         assert reqs.len() == 1u64
-        assert reqs[0].url == "http://127.0.0.1:8091/v1/sms/relay"
-        assert reqs[0].headers.get("Authorization") == .Some("Bearer relay-secret")
-        let relay_req = std.json.decode<SmsRelayRequest>(slice_req_body(reqs[0].clone()))?
-        assert relay_req.method == "GET"
-        assert relay_req.url == "https://router.example.com/rest/tool/sms/inbox"
-        assert relay_req.content_type == ""
-        assert relay_req.auth_header == "Authorization"
-        assert relay_req.auth_value == "Basic xyz"
-        assert relay_req.body == ""
-        assert !relay_req.reject_xml_error
-        assert relay_req.return_body
+        assert reqs[0].method == .Get
+        assert reqs[0].url == "https://router.example.com/rest/tool/sms/inbox"
+        assert reqs[0].headers.get("Authorization") == .Some("Basic xyz")
 
-        let (no_relay_ok, no_relay_body, no_relay_err) = fetch_sms_http_get(
-            "https://router.example.com/rest/tool/sms/inbox",
-            "Authorization",
-            "Basic xyz",
+        // Cloud metadata / link-local hosts are rejected before dialing
+        let (meta_ok, meta_body, meta_err) = fetch_sms_http_get(
+            "http://169.254.169.254/latest/meta-data/",
             "",
             "",
         )
-        assert !no_relay_ok
-        assert no_relay_body == ""
-        assert no_relay_err == "HTTPS SMS gateway requires apns-relay sidecar"
+        assert !meta_ok
+        assert meta_body == ""
+        assert meta_err == "SMS gateway URL host is not allowed"
 
-        // Relay DELETE with upstream 404 is treated as idempotent success
-        http.ClientStubCtrl.clear_routes()
-        http.ClientStubCtrl.add_route(http.StubRoute {
-            method: .Some(.Post),
-            matcher: .Exact { path: "/v1/sms/relay" },
-            reply: .Ok { status: 502u16, headers: http.ClientHeaders.new(), body: std.bytes.of_str("{\"ok\":false,\"status_code\":404,\"reason\":\"upstream_error\"}") },
-        })
+        // Direct HTTPS DELETE with 404 is treated as idempotent success
         http.ClientStubCtrl.clear_requests()
         let (del_ok, del_err) = send_sms_http_delete(
             "https://router.example.com/rest/tool/sms/inbox/*1",
             "Authorization",
             "Basic xyz",
-            "http://127.0.0.1:8091",
-            "relay-secret",
         )
         assert del_ok
         assert del_err == ""
         let del_reqs = http.ClientStubCtrl.requests()
         assert del_reqs.len() == 1u64
-        let del_relay = std.json.decode<SmsRelayRequest>(slice_req_body(del_reqs[0].clone()))?
-        assert del_relay.method == "DELETE"
-        assert del_relay.url == "https://router.example.com/rest/tool/sms/inbox/*1"
-        assert del_relay.body == ""
-        assert !del_relay.return_body
-        assert !del_relay.reject_xml_error
+        assert del_reqs[0].method == .Delete
+        assert del_reqs[0].url == "https://router.example.com/rest/tool/sms/inbox/*1"
+        assert del_reqs[0].headers.get("Authorization") == .Some("Basic xyz")
 
-        let (del_no_relay_ok, del_no_relay_err) = send_sms_http_delete(
-            "https://router.example.com/rest/tool/sms/inbox/*1",
-            "",
-            "",
-            "",
-            "",
-        )
-        assert !del_no_relay_ok
-        assert del_no_relay_err == "HTTPS SMS gateway requires apns-relay sidecar"
+        // H4: Address-level SSRF checks allow RFC 1918 LAN routers and DNS names like feature.example.com
+        // while rejecting loopback, link-local, multicast, IPv4-mapped IPv6, userinfo, and DNS rebinds.
+        http.ClientStubCtrl.clear_requests()
+        let (feat_ok, _, feat_err) = fetch_sms_http_get("https://feature.example.com/rest/tool/sms/inbox", "", "")
+        assert feat_ok
+        assert feat_err == ""
+        let (lan_ok, _, lan_err) = fetch_sms_http_get("http://192.168.1.1/rest/tool/sms/inbox", "", "")
+        assert lan_ok
+        assert lan_err == ""
+
+        http.ClientStubCtrl.clear_requests()
+        let blocked_urls: Vec<str> = [
+            "http://127.0.0.1/rest/tool/sms/inbox",
+            "http://[::1]/rest/tool/sms/inbox",
+            "http://[::ffff:127.0.0.1]/rest/tool/sms/inbox",
+            "http://[fe80::1]/rest/tool/sms/inbox",
+            "http://224.0.0.1/rest/tool/sms/inbox",
+            "http://0.0.0.0/rest/tool/sms/inbox",
+            "http://user:pass@192.0.2.1/rest/tool/sms/inbox",
+            "https://rebind-loopback.example.com/rest/tool/sms/inbox",
+            "https://rebind-meta.example.com/rest/tool/sms/inbox",
+            "https://rebind-mapped.example.com/rest/tool/sms/inbox",
+            "https://rebind-ll6.example.com/rest/tool/sms/inbox",
+            "https://nonexistent.example.invalid/rest/tool/sms/inbox",
+        ]
+        for bad_url in blocked_urls {
+            let (b_ok, _, b_err) = fetch_sms_http_get(bad_url.clone(), "", "")
+            assert !b_ok
+            assert !b_err.is_empty()
+            let (d_ok, d_err) = send_sms_http_delete(bad_url.clone(), "", "")
+            assert !d_ok
+            assert !d_err.is_empty()
+        }
+        assert http.ClientStubCtrl.request_count() == 0u64
     }
 }

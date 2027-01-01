@@ -33,36 +33,10 @@ app.kubernetes.io/name: {{ include "triage.name" . }}
 app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end -}}
 
-{{/*
-Native sidecar (Kubernetes 1.29+): starts before the server and stops after it,
-so a page sent during shutdown still leaves the pod.
-*/}}
-{{- define "triage.apnsRelay.sidecar" -}}
-{{- if .Values.apnsRelay.enabled }}
-- name: apns-relay
-  restartPolicy: Always
-  image: "{{ .Values.apnsRelay.image.repository }}:{{ .Values.apnsRelay.image.tag | default .Chart.AppVersion }}"
-  imagePullPolicy: {{ .Values.apnsRelay.image.pullPolicy }}
-  securityContext:
-    {{- toYaml .Values.securityContext | nindent 4 }}
-  env:
-    - name: APNS_RELAY_ADDR
-      value: {{ .Values.apnsRelay.addr | quote }}
-    {{- range $key, $value := .Values.apnsRelay.env }}
-    - name: {{ $key }}
-      value: {{ $value | quote }}
-    {{- end }}
-  {{- if or .Values.apnsRelay.existingSecret .Values.apnsRelay.envFrom }}
-  envFrom:
-    {{- if .Values.apnsRelay.existingSecret }}
-    - secretRef:
-        name: {{ .Values.apnsRelay.existingSecret }}
-    {{- end }}
-    {{- with .Values.apnsRelay.envFrom }}
-    {{- toYaml . | nindent 4 }}
-    {{- end }}
-  {{- end }}
-  resources:
-    {{- toYaml .Values.apnsRelay.resources | nindent 4 }}
-{{- end }}
-{{- end }}
+{{- define "triage.validateRemovedApnsRelay" -}}
+{{- if kindIs "map" .Values.apnsRelay -}}
+{{- if or .Values.apnsRelay.enabled .Values.apnsRelay.existingSecret .Values.apnsRelay.envFrom .Values.apnsRelay.env -}}
+{{- fail "apnsRelay sidecar was removed: configure APNs directly via triage-server env/envFrom (TRIAGE_APNS_KEY_PEM or TRIAGE_APNS_KEY_PATH, TRIAGE_APNS_KEY_ID, TRIAGE_APNS_TEAM_ID, TRIAGE_APNS_BUNDLE_ID) or point TRIAGE_APNS_RELAY_URL at an external push relay (e.g. push-relay-worker), move OIDC secrets (TRIAGE_OIDC_*) to triage-server env/envFrom, and remove the apnsRelay block from your values." -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}

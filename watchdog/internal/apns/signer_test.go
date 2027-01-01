@@ -219,3 +219,52 @@ func TestSignerConcurrentAccess(t *testing.T) {
 		t.Fatal("concurrently generated signature did not verify")
 	}
 }
+
+func TestSignerInvalidateToken(t *testing.T) {
+	signer, _ := newTestSigner(t)
+	var nowUnix atomic.Int64
+	nowUnix.Store(1_700_000_000)
+	signer.now = func() time.Time { return time.Unix(nowUnix.Load(), 0).UTC() }
+
+	first, err := signer.Token()
+	if err != nil {
+		t.Fatalf("first token: %v", err)
+	}
+
+	// Empty or non-matching stale token must not evict the cached token.
+	signer.InvalidateToken("")
+	signer.InvalidateToken("some-other-token")
+	nowUnix.Store(1_700_000_005)
+	stillCached, err := signer.Token()
+	if err != nil {
+		t.Fatalf("stillCached token: %v", err)
+	}
+	if stillCached != first {
+		t.Fatal("expected non-matching InvalidateToken to preserve cached token")
+	}
+
+	// Matching stale token clears the cache so the next call signs a fresh token.
+	signer.InvalidateToken(first)
+	fresh, err := signer.Token()
+	if err != nil {
+		t.Fatalf("fresh token: %v", err)
+	}
+	if fresh == first {
+		t.Fatal("expected matching InvalidateToken to force a fresh token")
+	}
+	_, claims, _, _ := decodeTokenParts(t, fresh)
+	if iat, ok := claims["iat"].(float64); !ok || int64(iat) != 1_700_000_005 {
+		t.Fatalf("expected fresh iat 1700000005, got %v", claims["iat"])
+	}
+
+	// Late invalidation of the old token must not evict the freshly rotated token.
+	signer.InvalidateToken(first)
+	nowUnix.Store(1_700_000_010)
+	afterLateInvalidate, err := signer.Token()
+	if err != nil {
+		t.Fatalf("afterLateInvalidate token: %v", err)
+	}
+	if afterLateInvalidate != fresh {
+		t.Fatal("expected late InvalidateToken with stale token to preserve fresh token")
+	}
+}

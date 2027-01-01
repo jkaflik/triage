@@ -83,6 +83,8 @@ test "HTTP and MCP OperationRegistry parity, actor-scoped idempotency, webhook a
             http.SseHub.None,
             std.tasks.PoolTasks,
             PrometheusQueryState.Empty,
+            ApnsDirectTransport.Disabled,
+            OidcCache.Empty,
             TriageExchange(mtx),
         } {
             let srv = http.TestServer.new()?
@@ -255,6 +257,8 @@ test "MCP OAuth 2.1 Dynamic Client Registration, explicit consent, RFC 7636 S256
             http.SseHub.None,
             std.tasks.PoolTasks,
             PrometheusQueryState.Empty,
+            ApnsDirectTransport.Disabled,
+            OidcCache.Empty,
             TriageExchange(mtx),
         } {
             let srv = http.TestServer.new()?
@@ -481,7 +485,7 @@ test "MCP OAuth 2.1 Dynamic Client Registration, explicit consent, RFC 7636 S256
 }
 
 test "simulator isolation from production, 10x time_scale, test_redirect_phone, and crash-safe DB restart cancel recovery" {
-    provide { std.sys.Host, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+    provide { std.sys.Host, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), ApnsDirectTransport.Disabled, OidcCache.Empty } {
         let dir = std.r#test.TempDir.with_prefix("triage-srv-sim-")?
         defer { std.r#test.TempDir.close(move dir)? }
         let db_path = dir.join("triage.db")?
@@ -661,7 +665,7 @@ test "simulator isolation from production, 10x time_scale, test_redirect_phone, 
 }
 
 test "Alertmanager webhook, unmatched CLEAR ignored, Frigate fail-safe HA cache, MQTT 3.1.1 codec, and 2-way offline SMS ACK" {
-    provide { std.sys.Host, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+    provide { std.sys.Host, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), ApnsDirectTransport.Disabled, OidcCache.Empty } {
         let dir = std.r#test.TempDir.with_prefix("triage-srv-adapters-")?
         defer { std.r#test.TempDir.close(move dir)? }
         let db_path = dir.join("triage.db")?
@@ -780,7 +784,7 @@ test "Alertmanager webhook, unmatched CLEAR ignored, Frigate fail-safe HA cache,
 }
 
 test "frigate camera proxy urls and persisted source config" {
-    provide { std.sys.Host, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+    provide { std.sys.Host, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), ApnsDirectTransport.Disabled, OidcCache.Empty } {
         let dir = std.r#test.TempDir.with_prefix("triage-cam-proxy-")?
         defer { std.r#test.TempDir.close(move dir)? }
         let db_path = dir.join("triage.db")?
@@ -851,7 +855,7 @@ test "HTTP router compiles and matches parameterized routes with {param} capture
 }
 
 test "alertmanager_create_silence enforces source type, real matchers, and real dispatch without bogus timeline entries" {
-    provide { std.sys.Host, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+    provide { std.sys.Host, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), ApnsDirectTransport.Disabled, OidcCache.Empty } {
         let dir = std.r#test.TempDir.with_prefix("triage-silence-")?
         defer { std.r#test.TempDir.close(move dir)? }
         let db_path = dir.join("triage.db")?
@@ -946,7 +950,7 @@ test "RBAC admin vs responder, eligible_contacts, device contact validation, tok
         let db_path = dir.join("triage.db")?
         let cfg = test_config(db_path)
         cfg.auth.oidc.token_exchange_mode = "server"
-        cfg.auth.oidc.verify_relay_url = ""
+        cfg.auth.oidc.client_secret = ""
         let rt = Runtime.open(cfg)?
         let shared = std.sync.Mutex.new(move rt)
         defer {
@@ -989,17 +993,19 @@ test "RBAC admin vs responder, eligible_contacts, device contact validation, tok
             http.SseHub.None,
             std.tasks.PoolTasks,
             PrometheusQueryState.Empty,
+            ApnsDirectTransport.Disabled,
+            OidcCache.Empty,
             TriageExchange(shared),
         } {
             let srv = http.TestServer.new()?
 
-            // 1. /api/auth/config stays "direct" when verify_relay_url is empty, and advertises "server" once configured
+            // 1. /api/auth/config stays "direct" when client_secret is empty, and advertises "server" once configured
             let r_cfg = srv.get("/api/auth/config")
             assert r_cfg.status == 200u16
             let pub_cfg = std.json.decode<OidcPublicConfig>(body_str(r_cfg))?
             assert pub_cfg.token_exchange_mode == "direct"
 
-            // 2. /api/auth/oidc/exchange and /refresh fail-closed with 503 + no-store when relay URL unconfigured
+            // 2. /api/auth/oidc/exchange and /refresh fail-closed with 503 + no-store when client_secret unconfigured
             let r_ex = srv.call(
                 http.TestReq.post("/api/auth/oidc/exchange")
                     .header("Content-Type", "application/json")
@@ -1016,9 +1022,9 @@ test "RBAC admin vs responder, eligible_contacts, device contact validation, tok
             assert r_rf.status == 503u16
             assert header_val(r_rf, "Cache-Control") == .Some("no-store")
 
-            // Once verify_relay_url is set, /api/auth/config advertises token_exchange_mode = "server"
+            // Once client_secret is set, /api/auth/config advertises token_exchange_mode = "server"
             let _ = shared.with { mut rt =>
-                rt.config.auth.oidc.verify_relay_url = "http://127.0.0.1:8091"
+                rt.config.auth.oidc.client_secret = "synthetic-oidc-client-secret"
                 true
             }
             let r_cfg_srv = srv.get("/api/auth/config")
@@ -1026,7 +1032,7 @@ test "RBAC admin vs responder, eligible_contacts, device contact validation, tok
             let pub_cfg_srv = std.json.decode<OidcPublicConfig>(body_str(r_cfg_srv))?
             assert pub_cfg_srv.token_exchange_mode == "server"
 
-            // Missing code_verifier or nonce on /api/auth/oidc/exchange returns 400 before contacting relay
+            // Missing code_verifier or nonce on /api/auth/oidc/exchange returns 400 before contacting IdP
             let r_ex_no_pkce = srv.call(
                 http.TestReq.post("/api/auth/oidc/exchange")
                     .header("Content-Type", "application/json")
@@ -1043,7 +1049,7 @@ test "RBAC admin vs responder, eligible_contacts, device contact validation, tok
             assert r_ex_no_nonce.status == 400u16
             assert header_val(r_ex_no_nonce, "Cache-Control") == .Some("no-store")
 
-            // When OIDC is disabled even with verify_relay_url set, public config stays "direct" and exchange returns 503
+            // When OIDC is disabled even with client_secret set, public config stays "direct" and exchange returns 503
             let _ = shared.with { mut rt =>
                 rt.config.auth.oidc.enabled = false
                 true
@@ -1346,9 +1352,11 @@ test "API-to-relay OIDC exchange and refresh forward credentials, payloads, and 
         let db_path = dir.join("triage.db")?
         let cfg = test_config(db_path)
         cfg.auth.oidc.enabled = true
+        cfg.auth.oidc.issuer_url = "https://idp.example.com"
+        cfg.auth.oidc.client_id = "triage-web"
+        cfg.auth.oidc.audience = "triage-web"
+        cfg.auth.oidc.client_secret = "synthetic-oidc-client-secret"
         cfg.auth.oidc.token_exchange_mode = "server"
-        cfg.auth.oidc.verify_relay_url = "http://127.0.0.1:8091"
-        cfg.apns_relay_auth_token = "relay-internal-secret"
         let rt = Runtime.open(cfg)?
         let shared = std.sync.Mutex.new(move rt)
         defer {
@@ -1356,24 +1364,48 @@ test "API-to-relay OIDC exchange and refresh forward credentials, payloads, and 
             Runtime.close(move inner)
         }
 
+        let key_d = oidc_test_p256_scalar(0x41u8)
+        let exp_sec = (current_wall_ms() / 1_000) + 3_600
+        let id_tok_1 = oidc_test_sign_es256(
+            key_d,
+            "{\"alg\":\"ES256\",\"kid\":\"srv-k1\"}",
+            "{\"iss\":\"https://idp.example.com\",\"sub\":\"user-1\",\"aud\":\"triage-web\",\"exp\":${exp_sec},\"nonce\":\"nonce-abc\",\"groups\":[\"triage-admins\"]}",
+        )
+        let id_tok_2 = oidc_test_sign_es256(
+            key_d,
+            "{\"alg\":\"ES256\",\"kid\":\"srv-k1\"}",
+            "{\"iss\":\"https://idp.example.com\",\"sub\":\"user-1\",\"aud\":\"triage-web\",\"exp\":${exp_sec},\"groups\":[\"triage-admins\"]}",
+        )
+        let disc_json = "{\"issuer\":\"https://idp.example.com\",\"jwks_uri\":\"https://idp.example.com/jwks\",\"token_endpoint\":\"https://idp.example.com/oauth/token\"}"
+        let jwks_json = "{\"keys\":[${oidc_test_p256_jwk_json(key_d, "srv-k1")}]}"
+
         let stub_cfg = http.ClientStubConfig {
             routes: [
                 http.StubRoute {
-                    method: .Some(.Post),
-                    matcher: .Exact { path: "/v1/oidc/exchange" },
+                    method: .Some(.Get),
+                    matcher: .Exact { path: "/.well-known/openid-configuration" },
                     reply: .Ok {
                         status: 200u16,
                         headers: http.ClientHeaders.new(),
-                        body: std.bytes.of_str("{\"id_token\":\"hdr.pay.sig\",\"refresh_token\":\"rt-new-1\",\"expires_in\":300,\"token_type\":\"Bearer\"}"),
+                        body: std.bytes.of_str(disc_json),
+                    },
+                },
+                http.StubRoute {
+                    method: .Some(.Get),
+                    matcher: .Exact { path: "/jwks" },
+                    reply: .Ok {
+                        status: 200u16,
+                        headers: http.ClientHeaders.new(),
+                        body: std.bytes.of_str(jwks_json),
                     },
                 },
                 http.StubRoute {
                     method: .Some(.Post),
-                    matcher: .Exact { path: "/v1/oidc/refresh" },
+                    matcher: .Exact { path: "/oauth/token" },
                     reply: .Ok {
                         status: 200u16,
                         headers: http.ClientHeaders.new(),
-                        body: std.bytes.of_str("{\"id_token\":\"hdr.pay.sig2\",\"refresh_token\":\"rt-new-2\",\"expires_in\":300,\"token_type\":\"Bearer\"}"),
+                        body: std.bytes.of_str("{\"id_token\":\"${id_tok_1}\",\"refresh_token\":\"rt-new-1\",\"expires_in\":300,\"token_type\":\"Bearer\"}"),
                     },
                 },
             ],
@@ -1383,6 +1415,8 @@ test "API-to-relay OIDC exchange and refresh forward credentials, payloads, and 
 
         provide {
             http.Client.Stub(move stub_cfg),
+            OidcCache.Memory,
+            ApnsDirectTransport.Disabled,
             http.SseHub.None,
             std.tasks.PoolTasks,
             PrometheusQueryState.Empty,
@@ -1398,8 +1432,20 @@ test "API-to-relay OIDC exchange and refresh forward credentials, payloads, and 
             assert r_ex.status == 200u16
             assert header_val(r_ex, "Cache-Control") == .Some("no-store")
             assert header_val(r_ex, "Pragma") == .Some("no-cache")
-            assert body_str(r_ex).contains("\"id_token\":\"hdr.pay.sig\"")
+            assert body_str(r_ex).contains("\"id_token\":\"${id_tok_1}\"")
             assert body_str(r_ex).contains("\"refresh_token\":\"rt-new-1\"")
+
+            // Swap token endpoint reply to refreshed id_token
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.add_route(http.StubRoute {
+                method: .Some(.Post),
+                matcher: .Exact { path: "/oauth/token" },
+                reply: .Ok {
+                    status: 200u16,
+                    headers: http.ClientHeaders.new(),
+                    body: std.bytes.of_str("{\"id_token\":\"${id_tok_2}\",\"refresh_token\":\"rt-new-2\",\"expires_in\":300,\"token_type\":\"Bearer\"}"),
+                },
+            })
 
             let r_rf = srv.call(
                 http.TestReq.post("/api/auth/oidc/refresh")
@@ -1409,28 +1455,31 @@ test "API-to-relay OIDC exchange and refresh forward credentials, payloads, and 
             assert r_rf.status == 200u16
             assert header_val(r_rf, "Cache-Control") == .Some("no-store")
             assert header_val(r_rf, "Pragma") == .Some("no-cache")
-            assert body_str(r_rf).contains("\"id_token\":\"hdr.pay.sig2\"")
+            assert body_str(r_rf).contains("\"id_token\":\"${id_tok_2}\"")
             assert body_str(r_rf).contains("\"refresh_token\":\"rt-new-2\"")
 
             let reqs = http.ClientStubCtrl.requests()
-            assert reqs.len() == 2u64
-            assert reqs[0].url == "http://127.0.0.1:8091/v1/oidc/exchange"
-            assert reqs[0].headers.get("Authorization") == .Some("Bearer relay-internal-secret")
-            let ex_body = match reqs[0].body {
+            // Discovery + token exchange + JWKS + cached refresh token POST (4 calls total)
+            assert reqs.len() == 4u64
+            assert reqs[0].url == "https://idp.example.com/.well-known/openid-configuration"
+            assert reqs[1].url == "https://idp.example.com/oauth/token"
+            let ex_body = match reqs[1].body {
                 .Json { data } | .Text { data } => data,
                 .Bytes { data } => std.text.from_utf8_lossy(data),
                 .Empty => "",
             }
-            assert ex_body.contains("\"code_verifier\":\"ver-123\"")
-            assert ex_body.contains("\"nonce\":\"nonce-abc\"")
-            assert reqs[1].url == "http://127.0.0.1:8091/v1/oidc/refresh"
-            assert reqs[1].headers.get("Authorization") == .Some("Bearer relay-internal-secret")
-            let rf_body = match reqs[1].body {
+            assert ex_body.contains("grant_type=authorization_code")
+            assert ex_body.contains("code_verifier=ver-123")
+            assert ex_body.contains("client_secret=synthetic-oidc-client-secret")
+            assert reqs[2].url == "https://idp.example.com/jwks"
+            assert reqs[3].url == "https://idp.example.com/oauth/token"
+            let rf_body = match reqs[3].body {
                 .Json { data } | .Text { data } => data,
                 .Bytes { data } => std.text.from_utf8_lossy(data),
                 .Empty => "",
             }
-            assert rf_body.contains("\"refresh_token\":\"rt-new-1\"")
+            assert rf_body.contains("grant_type=refresh_token")
+            assert rf_body.contains("refresh_token=rt-new-1")
         }
     }
 }
@@ -1444,9 +1493,11 @@ test "OIDC HttpOnly cookie session mode hides refresh_token from JS, supports 30
         cfg.public_base_url = "https://triage.example.com"
         cfg.auth.cors_allowed_origin = "https://console.example.com"
         cfg.auth.oidc.enabled = true
+        cfg.auth.oidc.issuer_url = "https://idp.example.com"
+        cfg.auth.oidc.client_id = "triage-web"
+        cfg.auth.oidc.audience = "triage-web"
+        cfg.auth.oidc.client_secret = "synthetic-oidc-client-secret"
         cfg.auth.oidc.token_exchange_mode = "server"
-        cfg.auth.oidc.verify_relay_url = "http://127.0.0.1:8091"
-        cfg.apns_relay_auth_token = "relay-internal-secret"
         let rt = Runtime.open(cfg)?
         let shared = std.sync.Mutex.new(move rt)
         defer {
@@ -1454,24 +1505,48 @@ test "OIDC HttpOnly cookie session mode hides refresh_token from JS, supports 30
             Runtime.close(move inner)
         }
 
+        let key_d = oidc_test_p256_scalar(0x42u8)
+        let exp_sec = (current_wall_ms() / 1_000) + 3_600
+        let id_tok_1 = oidc_test_sign_es256(
+            key_d,
+            "{\"alg\":\"ES256\",\"kid\":\"cookie-k1\"}",
+            "{\"iss\":\"https://idp.example.com\",\"sub\":\"user-cookie\",\"aud\":\"triage-web\",\"exp\":${exp_sec},\"nonce\":\"nonce-abc\",\"groups\":[\"triage-admins\"]}",
+        )
+        let id_tok_2 = oidc_test_sign_es256(
+            key_d,
+            "{\"alg\":\"ES256\",\"kid\":\"cookie-k1\"}",
+            "{\"iss\":\"https://idp.example.com\",\"sub\":\"user-cookie\",\"aud\":\"triage-web\",\"exp\":${exp_sec},\"groups\":[\"triage-admins\"]}",
+        )
+        let disc_json = "{\"issuer\":\"https://idp.example.com\",\"jwks_uri\":\"https://idp.example.com/jwks\",\"token_endpoint\":\"https://idp.example.com/oauth/token\"}"
+        let jwks_json = "{\"keys\":[${oidc_test_p256_jwk_json(key_d, "cookie-k1")}]}"
+
         let stub_cfg = http.ClientStubConfig {
             routes: [
                 http.StubRoute {
-                    method: .Some(.Post),
-                    matcher: .Exact { path: "/v1/oidc/exchange" },
+                    method: .Some(.Get),
+                    matcher: .Exact { path: "/.well-known/openid-configuration" },
                     reply: .Ok {
                         status: 200u16,
                         headers: http.ClientHeaders.new(),
-                        body: std.bytes.of_str("{\"id_token\":\"hdr.pay.sig1\",\"refresh_token\":\"rt-cookie-1\",\"expires_in\":300,\"token_type\":\"Bearer\"}"),
+                        body: std.bytes.of_str(disc_json),
+                    },
+                },
+                http.StubRoute {
+                    method: .Some(.Get),
+                    matcher: .Exact { path: "/jwks" },
+                    reply: .Ok {
+                        status: 200u16,
+                        headers: http.ClientHeaders.new(),
+                        body: std.bytes.of_str(jwks_json),
                     },
                 },
                 http.StubRoute {
                     method: .Some(.Post),
-                    matcher: .Exact { path: "/v1/oidc/refresh" },
+                    matcher: .Exact { path: "/oauth/token" },
                     reply: .Ok {
                         status: 200u16,
                         headers: http.ClientHeaders.new(),
-                        body: std.bytes.of_str("{\"id_token\":\"hdr.pay.sig2\",\"refresh_token\":\"rt-cookie-2\",\"expires_in\":300,\"token_type\":\"Bearer\"}"),
+                        body: std.bytes.of_str("{\"id_token\":\"${id_tok_1}\",\"refresh_token\":\"rt-cookie-1\",\"expires_in\":300,\"token_type\":\"Bearer\"}"),
                     },
                 },
             ],
@@ -1481,6 +1556,8 @@ test "OIDC HttpOnly cookie session mode hides refresh_token from JS, supports 30
 
         provide {
             http.Client.Stub(move stub_cfg),
+            OidcCache.Memory,
+            ApnsDirectTransport.Disabled,
             http.SseHub.None,
             std.tasks.PoolTasks,
             PrometheusQueryState.Empty,
@@ -1515,7 +1592,7 @@ test "OIDC HttpOnly cookie session mode hides refresh_token from JS, supports 30
             )
             assert r_conflict.status == 400u16
 
-            // 2. Exchange in cookie mode sets HttpOnly+Secure cookie and strips refresh_token from JSON
+            // 2. Exchange in cookie mode mints a durable web_session cookie (clearing triage_refresh) and strips refresh_token from JSON
             let r_ex = srv.call(
                 http.TestReq.post("/api/auth/oidc/exchange")
                     .header("Content-Type", "application/json")
@@ -1524,15 +1601,27 @@ test "OIDC HttpOnly cookie session mode hides refresh_token from JS, supports 30
             )
             assert r_ex.status == 200u16
             assert header_val(r_ex, "Access-Control-Allow-Credentials") == .Some("true")
-            assert body_str(r_ex).contains("\"id_token\":\"hdr.pay.sig1\"")
-            assert body_str(r_ex).contains("\"refresh_cookie\":true")
+            assert body_str(r_ex).contains("\"id_token\":\"${id_tok_1}\"")
+            assert body_str(r_ex).contains("\"web_session\":true")
+            assert body_str(r_ex).contains("\"refresh_cookie\":false")
             assert !body_str(r_ex).contains("rt-cookie-1")
-            let set_cookie_1 = header_val(r_ex, "Set-Cookie") ?? ""
-            assert set_cookie_1.contains("triage_refresh=rt-cookie-1")
-            assert set_cookie_1.contains("HttpOnly")
-            assert set_cookie_1.contains("SameSite=Lax")
-            assert set_cookie_1.contains("Path=/api/auth/oidc")
-            assert set_cookie_1.contains("Secure")
+            assert header_has(r_ex, "Set-Cookie", "triage_session=")
+            assert header_has(r_ex, "Set-Cookie", "HttpOnly")
+            assert header_has(r_ex, "Set-Cookie", "SameSite=Lax")
+            assert header_has(r_ex, "Set-Cookie", "Secure")
+
+            // Switch token endpoint to refresh response (discovery + JWKS already cached in OidcCache.Memory)
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.add_route(http.StubRoute {
+                method: .Some(.Post),
+                matcher: .Exact { path: "/oauth/token" },
+                reply: .Ok {
+                    status: 200u16,
+                    headers: http.ClientHeaders.new(),
+                    body: std.bytes.of_str("{\"id_token\":\"${id_tok_2}\",\"refresh_token\":\"rt-cookie-2\",\"expires_in\":300,\"token_type\":\"Bearer\"}"),
+                },
+            })
+            http.ClientStubCtrl.clear_requests()
 
             // 3. Cookie refresh reads Cookie header without JSON refresh_token, rotates Set-Cookie, and strips JSON refresh_token
             let r_rf1 = srv.call(
@@ -1543,13 +1632,13 @@ test "OIDC HttpOnly cookie session mode hides refresh_token from JS, supports 30
                     .body_json("{\"session_mode\":\"cookie\"}")
             )
             assert r_rf1.status == 200u16
-            assert body_str(r_rf1).contains("\"id_token\":\"hdr.pay.sig2\"")
+            assert body_str(r_rf1).contains("\"id_token\":\"${id_tok_2}\"")
             assert body_str(r_rf1).contains("\"refresh_cookie\":true")
             assert !body_str(r_rf1).contains("rt-cookie-2")
             let set_cookie_2 = header_val(r_rf1, "Set-Cookie") ?? ""
             assert set_cookie_2.contains("triage_refresh=rt-cookie-2")
 
-            // 4. Second refresh with the SAME old token hits 30s grace cache (no extra relay call!)
+            // 4. Second refresh with the SAME old token hits 30s grace cache (no extra IdP call!)
             let r_rf_grace_cookie = srv.call(
                 http.TestReq.post("/api/auth/oidc/refresh")
                     .header("Content-Type", "application/json")
@@ -1558,7 +1647,7 @@ test "OIDC HttpOnly cookie session mode hides refresh_token from JS, supports 30
                     .body_json("{\"session_mode\":\"cookie\"}")
             )
             assert r_rf_grace_cookie.status == 200u16
-            assert body_str(r_rf_grace_cookie).contains("\"id_token\":\"hdr.pay.sig2\"")
+            assert body_str(r_rf_grace_cookie).contains("\"id_token\":\"${id_tok_2}\"")
             assert (header_val(r_rf_grace_cookie, "Set-Cookie") ?? "").contains("triage_refresh=rt-cookie-2")
 
             // Also works for iOS/JSON clients retrying a dropped refresh response
@@ -1571,9 +1660,9 @@ test "OIDC HttpOnly cookie session mode hides refresh_token from JS, supports 30
             assert body_str(r_rf_grace_json).contains("\"refresh_token\":\"rt-cookie-2\"")
             assert header_val(r_rf_grace_json, "Set-Cookie") is .None
 
-            // Exchange also asks the relay to verify the ID token before minting a browser session.
-            // Grace hits still avoid the relay: 1 exchange + 1 verify + 1 refresh.
-            assert http.ClientStubCtrl.requests().len() == 3u64
+            // Only 1 upstream token POST after clear_requests (2 grace hits avoided IdP;
+            // web-session verification reused the cached discovery/JWKS from exchange).
+            assert http.ClientStubCtrl.requests().len() == 1u64
 
             // 5. Logout with the ACTUAL rotated cookie (rt-cookie-2) clears the cookie AND transitively evicts rt-cookie-1 -> rt-cookie-2 from grace cache!
             let r_logout = srv.call(
@@ -1589,14 +1678,14 @@ test "OIDC HttpOnly cookie session mode hides refresh_token from JS, supports 30
             assert header_has(r_logout, "Set-Cookie", "HttpOnly")
             assert header_has(r_logout, "Set-Cookie", "Secure")
 
-            // Retrying rt-cookie-1 after logout of rt-cookie-2 must miss grace cache and hit relay (4th call)
+            // Retrying rt-cookie-1 after logout of rt-cookie-2 must miss grace cache and hit IdP (2nd call)
             let r_after_logout = srv.call(
                 http.TestReq.post("/api/auth/oidc/refresh")
                     .header("Content-Type", "application/json")
                     .body_json("{\"refresh_token\":\"rt-cookie-1\"}")
             )
             assert r_after_logout.status == 200u16
-            assert http.ClientStubCtrl.requests().len() == 4u64
+            assert http.ClientStubCtrl.requests().len() == 2u64
 
             // 6. Secure flag stays true even with spoofed X-Forwarded-Proto: http when public_base_url is HTTPS
             let r_spoofed = srv.call(
@@ -1640,7 +1729,7 @@ test "watchdog public discovery on /api/auth/me, HTTPS heartbeat relay routing, 
         cfg.watchdog_token = "super-secret-write-token"
         cfg.watchdog_status_token = "readonly-status-token"
         cfg.watchdog_instance_id = "home-1"
-        cfg.apns_relay_url = "http://127.0.0.1:8091"
+        cfg.apns_relay_url = "https://relay.example.com"
         cfg.apns_relay_auth_token = "relay-secret"
         let rt = Runtime.open(cfg)?
         let shared = std.sync.Mutex.new(move rt)
@@ -1674,7 +1763,7 @@ test "watchdog public discovery on /api/auth/me, HTTPS heartbeat relay routing, 
             routes: [
                 http.StubRoute {
                     method: .Some(.Post),
-                    matcher: .Exact { path: "/v1/watchdog/heartbeat" },
+                    matcher: .Exact { path: "/v1/heartbeat" },
                     reply: .Ok {
                         status: 200u16,
                         headers: http.ClientHeaders.new(),
@@ -1700,6 +1789,8 @@ test "watchdog public discovery on /api/auth/me, HTTPS heartbeat relay routing, 
             http.SseHub.None,
             std.tasks.PoolTasks,
             PrometheusQueryState.Empty,
+            ApnsDirectTransport.Disabled,
+            OidcCache.Empty,
             TriageExchange(shared),
         } {
             let srv = http.TestServer.new()?
@@ -1735,32 +1826,30 @@ test "watchdog public discovery on /api/auth/me, HTTPS heartbeat relay routing, 
             assert wd.status_token == "readonly-status-token"
             assert !body_str(r_me_https).contains("super-secret-write-token")
 
-            // 3. HTTPS heartbeat fails closed when apns_relay_url is empty (Blood TLS rule)
-            let ok_no_relay = send_watchdog_heartbeat(WatchdogHeartbeatDispatch {
-                watchdog_url: "https://watchdog.example.com",
+            // 3. Invalid watchdog URL fails closed without making an HTTP request
+            let ok_bad_scheme = send_watchdog_heartbeat(WatchdogHeartbeatDispatch {
+                watchdog_url: "ftp://watchdog.example.com",
                 watchdog_token: "super-secret-write-token",
                 instance_id: "home-1",
                 active_incidents: 2,
                 apns_device_tokens: ["aabbccdd11223344"],
                 now_ms: 1_767_200_000_000,
             })
-            assert !ok_no_relay
+            assert !ok_bad_scheme
             assert http.ClientStubCtrl.request_count() == 0u64
 
-            // 4. HTTPS heartbeat routes through apns-relay /v1/watchdog/heartbeat with apns_device_tokens
-            let ok_via_relay = send_watchdog_heartbeat(WatchdogHeartbeatDispatch {
+            // 4. HTTPS heartbeat posts directly to <watchdog_url>/v1/heartbeat with apns_device_tokens
+            let ok_direct_https = send_watchdog_heartbeat(WatchdogHeartbeatDispatch {
                 watchdog_url: "https://watchdog.example.com/",
                 watchdog_token: "super-secret-write-token",
-                apns_relay_url: "http://127.0.0.1:8091",
-                apns_relay_auth_token: "relay-secret",
                 instance_id: "home-1",
                 active_incidents: 2,
                 apns_device_tokens: ["aabbccdd11223344"],
                 now_ms: 1_767_200_000_000,
             })
-            assert ok_via_relay
+            assert ok_direct_https
 
-            // 5. devices_test_push forwards device_id to apns-relay
+            // 5. devices_test_push forwards device_id to external push relay
             let r_tp = srv.call(
                 http.TestReq.post("/api/devices/dev-owner-1/test-push")
                     .header("Authorization", "Bearer tok-admin")
@@ -1771,17 +1860,17 @@ test "watchdog public discovery on /api/auth/me, HTTPS heartbeat relay routing, 
 
             let reqs = http.ClientStubCtrl.requests()
             assert reqs.len() == 2u64
-            assert reqs[0].url == "http://127.0.0.1:8091/v1/watchdog/heartbeat"
-            assert reqs[0].headers.get("Authorization") == .Some("Bearer relay-secret")
+            assert reqs[0].url == "https://watchdog.example.com/v1/heartbeat"
+            assert reqs[0].headers.get("Authorization") == .Some("Bearer super-secret-write-token")
             let hb_body = match reqs[0].body {
                 .Json { data } | .Text { data } => data,
                 .Bytes { data } => std.text.from_utf8_lossy(data),
                 .Empty => "",
             }
-            assert hb_body.contains("\"url\":\"https://watchdog.example.com/v1/heartbeat\"")
+            assert hb_body.contains("\"instance_id\":\"home-1\"")
             assert hb_body.contains("\"apns_device_tokens\":[\"aabbccdd11223344\"]")
 
-            assert reqs[1].url == "http://127.0.0.1:8091/v1/apns/send"
+            assert reqs[1].url == "https://relay.example.com/v1/apns/send"
             let apns_body = match reqs[1].body {
                 .Json { data } | .Text { data } => data,
                 .Bytes { data } => std.text.from_utf8_lossy(data),
@@ -1806,14 +1895,19 @@ test "watchdog public discovery on /api/auth/me, HTTPS heartbeat relay routing, 
             let ok_loopback = RuntimeConfig { db_path: "", watchdog_public_url: "http://127.0.0.1:8092/" }
             assert resolve_public_watchdog(ok_loopback) is .Some(_)
 
-            // Mixed-case HTTPS scheme still enforces relay rule and rejects https:// relay URL
-            let ok_upper_no_relay = send_watchdog_heartbeat(WatchdogHeartbeatDispatch {
+            // Mixed-case HTTPS scheme normalizes cleanly to direct https:// heartbeat; userinfo fails closed
+            let ok_upper = send_watchdog_heartbeat(WatchdogHeartbeatDispatch {
                 watchdog_url: "HTTPS://watchdog.example.com",
                 watchdog_token: "secret",
-                apns_relay_url: "https://relay.example.com",
                 now_ms: 1_767_200_000_000,
             })
-            assert !ok_upper_no_relay
+            assert ok_upper
+            let bad_hb_userinfo = send_watchdog_heartbeat(WatchdogHeartbeatDispatch {
+                watchdog_url: "https://user:pass@watchdog.example.com",
+                watchdog_token: "secret",
+                now_ms: 1_767_200_000_000,
+            })
+            assert !bad_hb_userinfo
 
             // 7. collect_watchdog_apns_tokens filters external/disabled contacts, deduplicates, canonicalizes, and caps at 16 (Findings 3 & 7)
             let collected = shared.with { mut rt =>
@@ -2332,6 +2426,8 @@ test "POST /api/sources/frigate/mqtt/discover enforces ConfigWrite RBAC and reje
             http.SseHub.None,
             std.tasks.PoolTasks,
             PrometheusQueryState.Empty,
+            ApnsDirectTransport.Disabled,
+            OidcCache.Empty,
             TriageExchange(mtx),
         } {
             let srv = http.TestServer.new()?
@@ -3230,6 +3326,8 @@ test "Frigate templates, multi-camera correlation, API discovery, cameras list, 
             http.SseHub.None,
             std.tasks.PoolTasks,
             PrometheusQueryState.Empty,
+            ApnsDirectTransport.Disabled,
+            OidcCache.Empty,
             TriageExchange(runtime),
         } {
             let srv = http.TestServer.new()?
@@ -4007,6 +4105,8 @@ test "Live PipeLane MJPEG streaming scrubs upstream headers/statuses (H4) and Wo
             http.SseHub.Memory(http.SseHubConfig {}),
             FrigateMediaState.Memory(initial_media),
             PrometheusQueryState.Memory,
+            ApnsDirectTransport.Disabled,
+            OidcCache.Empty,
             http.PipeLane.Live(pipe_cfg),
             TriageDiscoveryWorker(db_path.clone(), "https://console.example.com", [], ["127.0.0.1"], ["127.0.0.1"]),
             TriageExchange(runtime),
@@ -4283,6 +4383,8 @@ test "Alertmanager PromQL extraction, window math, fail-closed host policy, test
             http.SseHub.None,
             std.tasks.PoolTasks,
             PrometheusQueryState.Memory,
+            ApnsDirectTransport.Disabled,
+            OidcCache.Empty,
             TriageExchange(runtime),
         } {
             let srv = http.TestServer.new()?
@@ -4593,6 +4695,8 @@ test "live WorkerPool PromQL executes query_range and instant query concurrently
             http.SseHub.Memory(http.SseHubConfig {}),
             FrigateMediaState.Empty,
             PrometheusQueryState.Memory,
+            ApnsDirectTransport.Disabled,
+            OidcCache.Empty,
             http.PipeLane.Live(pipe_cfg),
             TriageDiscoveryWorker(db_path.clone(), "https://console.example.com", [], [], ["127.0.0.1"]),
             TriageExchange(runtime),
@@ -4699,7 +4803,7 @@ test "live WorkerPool PromQL executes query_range and instant query concurrently
 }
 
 test "clickhouse source config redaction, password handling, monitor CRUD, and source cascade delete" {
-    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}) } {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}), ApnsDirectTransport.Disabled, OidcCache.Empty } {
         let dir = std.r#test.TempDir.with_prefix("triage-ch-crud-")?
         defer { std.r#test.TempDir.close(move dir)? }
         let db_path = dir.join("triage.db")?
@@ -5104,7 +5208,7 @@ test "clickhouse source config redaction, password handling, monitor CRUD, and s
 }
 
 test "source monitors are isolated per ClickHouse source and source delete cascades only its own" {
-    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}) } {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}), ApnsDirectTransport.Disabled, OidcCache.Empty } {
         let dir = std.r#test.TempDir.with_prefix("triage-mon-iso-")?
         defer { std.r#test.TempDir.close(move dir)? }
         let db_path = dir.join("triage.db")?
@@ -5476,6 +5580,8 @@ test "monitor poll results drive incidents, runtime stats, and persisted context
             http.SseHub.None,
             std.tasks.PoolTasks,
             PrometheusQueryState.Empty,
+            ApnsDirectTransport.Disabled,
+            OidcCache.Empty,
             TriageExchange(shared),
         } {
             let srv = http.TestServer.new()?
@@ -5659,6 +5765,8 @@ test "clickhouse HTTP test, monitor preview, and live incident context endpoints
             http.SseHub.None,
             std.tasks.PoolTasks,
             PrometheusQueryState.Empty,
+            ApnsDirectTransport.Disabled,
+            OidcCache.Empty,
             TriageExchange(shared),
         } {
             let srv = http.TestServer.new()?
@@ -6162,6 +6270,8 @@ test "clickhouse live refresh rejects disabled or deleted monitors while snapsho
             http.SseHub.None,
             std.tasks.PoolTasks,
             PrometheusQueryState.Empty,
+            ApnsDirectTransport.Disabled,
+            OidcCache.Empty,
             TriageExchange(shared),
         } {
             let srv = http.TestServer.new()?
@@ -6324,6 +6434,8 @@ test "monitor preview evaluates against source max_result_rows before display sl
             http.SseHub.None,
             std.tasks.PoolTasks,
             PrometheusQueryState.Empty,
+            ApnsDirectTransport.Disabled,
+            OidcCache.Empty,
             TriageExchange(shared),
         } {
             let srv = http.TestServer.new()?
@@ -6378,7 +6490,7 @@ test "monitor preview evaluates against source max_result_rows before display sl
 }
 
 test "deleting a monitor or source preserves historical incident clickhouse snapshots" {
-    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}) } {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}), ApnsDirectTransport.Disabled, OidcCache.Empty } {
         let dir = std.r#test.TempDir.with_prefix("triage-ch-hist-")?
         defer { std.r#test.TempDir.close(move dir)? }
         let db_path = dir.join("triage.db")?
@@ -6638,7 +6750,7 @@ test "monitor poll result is rejected while monitors_config_dirty is true" {
 }
 
 test "clickhouse incident context rejects mismatched incident source attributes" {
-    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}) } {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}), ApnsDirectTransport.Disabled, OidcCache.Empty } {
         let dir = std.r#test.TempDir.with_prefix("triage-ch-mismatch-")?
         defer { std.r#test.TempDir.close(move dir)? }
         let db_path = dir.join("triage.db")?
@@ -6892,6 +7004,8 @@ test "clickhouse schema endpoint 404s for missing source and fetches schema for 
             http.SseHub.None,
             std.tasks.PoolTasks,
             PrometheusQueryState.Empty,
+            ApnsDirectTransport.Disabled,
+            OidcCache.Empty,
             TriageExchange(shared),
         } {
             let missing_outcome = execute_clickhouse_schema(shared, "missing", "", "https://console.example.com")
@@ -7016,7 +7130,7 @@ test "clickhouse schema endpoint 404s for missing source and fetches schema for 
 }
 
 test "RouterOS SMS delivery reports, inbox batches, and 2-way ACK handling" {
-    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}) } {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}), ApnsDirectTransport.Disabled, OidcCache.Empty } {
         let dir = std.r#test.TempDir.with_prefix("triage-srv-mikrotik-dlr-")?
         defer { std.r#test.TempDir.close(move dir)? }
         let db_path = dir.join("triage.db")?
@@ -7066,8 +7180,6 @@ test "RouterOS SMS delivery reports, inbox batches, and 2-way ACK handling" {
         assert snap.jobs[0].auth_username == "triage"
         assert snap.jobs[0].auth_secret == "secret"
         assert snap.jobs[0].poll_interval_sec == 15u32
-        assert snap.jobs[0].apns_relay_url == "http://127.0.0.1:8091"
-        assert snap.jobs[0].apns_relay_auth_token == "relay-secret"
 
         let sig1 = triage.core.Signal {
             source_type: "mikrotik-dlr",
@@ -7484,6 +7596,8 @@ test "RouterOS SMS delivery report webhook endpoint decodes PDU and is idempoten
             http.SseHub.None,
             std.tasks.PoolTasks,
             PrometheusQueryState.Empty,
+            ApnsDirectTransport.Disabled,
+            OidcCache.Empty,
             TriageExchange(shared),
         } {
             let srv = http.TestServer.new()?
@@ -7654,7 +7768,7 @@ test "RouterOS SMS inbox poller loop polls GET and sends DELETE commands" {
 }
 
 test "RouterOS SMS DLR atomic replay, masked phone, and delete command policy" {
-    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}) } {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}), ApnsDirectTransport.Disabled, OidcCache.Empty } {
         let dir = std.r#test.TempDir.with_prefix("triage-srv-dlr-replay-")?
         defer { std.r#test.TempDir.close(move dir)? }
         let db_path = dir.join("triage.db")?
@@ -7879,7 +7993,7 @@ test "RouterOS SMS DLR atomic replay, masked phone, and delete command policy" {
 }
 
 test "RouterOS SMS inbox batch survives unrelated destination edits and large backlogs" {
-    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}) } {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}), ApnsDirectTransport.Disabled, OidcCache.Empty } {
         let dir = std.r#test.TempDir.with_prefix("triage-srv-inbox-batch-")?
         defer { std.r#test.TempDir.close(move dir)? }
         let db_path = dir.join("triage.db")?
@@ -8038,7 +8152,7 @@ test "RouterOS SMS inbox batch survives unrelated destination edits and large ba
 }
 
 test "RouterOS SMS inbound authorization, freshness, and responder incident association" {
-    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}) } {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}), ApnsDirectTransport.Disabled, OidcCache.Empty } {
         let dir = std.r#test.TempDir.with_prefix("triage-srv-inbound-assoc-")?
         defer { std.r#test.TempDir.close(move dir)? }
         let db_path = dir.join("triage.db")?
@@ -8564,6 +8678,8 @@ test "RouterOS probe and provisioning HTTP endpoints" {
             http.SseHub.None,
             std.tasks.PoolTasks,
             PrometheusQueryState.Empty,
+            ApnsDirectTransport.Disabled,
+            OidcCache.Empty,
             TriageExchange(mtx),
         } {
             let srv = http.TestServer.new()?
@@ -8917,7 +9033,7 @@ priv fn participant_incident(id: str, path_id: Option<str>, updated_at_ms: i64) 
     }
 }
 
-priv fn listed_ids(mut rt: Runtime, p: Principal, params: str) -> Vec<str> needs { std.sys.Fs, http.Client, std.sys.Clock, std.sys.Random } {
+priv fn listed_ids(mut rt: Runtime, p: Principal, params: str) -> Vec<str> needs { std.sys.Fs, http.Client, ApnsDirectTransport, std.sys.Dns, std.sys.Clock, std.sys.Random } {
     let res = execute_operation(mut rt, p, "incidents_list", params, .None, 1_767_200_000_000)
     let items: Vec<triage.core.Incident> = try { std.json.decode<Vec<triage.core.Incident>>(res.body_json)? } catch {
         std.json.Bad { .. } => [],
@@ -8928,7 +9044,7 @@ priv fn listed_ids(mut rt: Runtime, p: Principal, params: str) -> Vec<str> needs
 }
 
 test "incidents_list mine covers the escalation path, deliveries, and own actions, and is limited after filtering" {
-    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}) } {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}), ApnsDirectTransport.Disabled } {
         let dir = std.r#test.TempDir.with_prefix("triage-mine-")?
         defer { std.r#test.TempDir.close(move dir)? }
         let rt = Runtime.open(test_config(dir.join("triage.db")?))?

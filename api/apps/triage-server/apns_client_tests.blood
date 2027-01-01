@@ -1,0 +1,901 @@
+namespace triage.server
+
+// Synthetic test helpers for native Blood APNs client tests.
+// All keys, tokens, hosts, and identifiers are strictly synthetic placeholders.
+
+priv const APNS_TEST_SIGN_KEY: [u8; 32] = [
+    0x12u8, 0x34u8, 0x56u8, 0x78u8, 0x9au8, 0xbcu8, 0xdeu8, 0xf0u8,
+    0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8, 0x66u8, 0x77u8, 0x88u8,
+    0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8, 0x07u8, 0x08u8,
+    0x21u8, 0x22u8, 0x23u8, 0x24u8, 0x25u8, 0x26u8, 0x27u8, 0x28u8,
+]
+
+priv const APNS_TEST_CA_KEY: [u8; 32] = [
+    0x41u8, 0x42u8, 0x43u8, 0x44u8, 0x45u8, 0x46u8, 0x47u8, 0x48u8,
+    0x51u8, 0x52u8, 0x53u8, 0x54u8, 0x55u8, 0x56u8, 0x57u8, 0x58u8,
+    0x61u8, 0x62u8, 0x63u8, 0x64u8, 0x65u8, 0x66u8, 0x67u8, 0x68u8,
+    0x71u8, 0x72u8, 0x73u8, 0x74u8, 0x75u8, 0x76u8, 0x77u8, 0x78u8,
+]
+
+priv const APNS_TEST_LEAF_KEY: [u8; 32] = [
+    0x31u8, 0x32u8, 0x33u8, 0x34u8, 0x35u8, 0x36u8, 0x37u8, 0x38u8,
+    0x21u8, 0x22u8, 0x23u8, 0x24u8, 0x25u8, 0x26u8, 0x27u8, 0x28u8,
+    0x11u8, 0x12u8, 0x13u8, 0x14u8, 0x15u8, 0x16u8, 0x17u8, 0x18u8,
+    0x09u8, 0x0au8, 0x0bu8, 0x0cu8, 0x0du8, 0x0eu8, 0x0fu8, 0x10u8,
+]
+
+priv fn apns_test_base_req() -> ApnsRelayRequest {
+    ApnsRelayRequest {
+        device_token: "deadbeef0123456789abcdef0123456789abcdef0123456789abcdef01234567",
+        device_id: "dev-1",
+        push_type: "alert",
+        interruption_level: "time-sensitive",
+        title: "High Latency",
+        body: "Service latency exceeded threshold",
+        incident_id: "inc-42",
+        source_type: "manual",
+        severity: "warning",
+        is_test: true,
+        escalation_step: 1u32,
+        environment: "production",
+    }
+}
+
+priv fn apns_test_escape_newlines(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 10u8 {
+            out.push("\\n")
+        } else {
+            std.text.push_scalar(mut out, b.to_u32())
+        }
+    }
+    out
+}
+
+priv fn apns_test_decode_b64url(s: str) -> Vec<u8> {
+    let s_bytes = std.bytes.of_str(s)
+    let out = std.buf.new<u8>()
+    let _ = try {
+        std.enc.base64_decode(s_bytes.view_of(), std.enc.Base64.UrlNoPad, mut out)?
+    } catch {
+        _ => {
+            assert false
+            0u64
+        },
+    }
+    Vec<u8> { items: move out }
+}
+
+priv fn apns_test_push_der_int(mut out: std.bytes.Bytes, raw32: [u8]) {
+    let start: u64 = 0u64
+    while start + 1u64 < raw32.len && raw32[start] == 0u8 {
+        start = start + 1u64
+    }
+    let needs_pad = (raw32[start] & 0x80u8) != 0u8
+    let int_len = (raw32.len - start) + (if needs_pad { 1u64 } else { 0u64 })
+    out.push_byte(0x02u8)
+    out.push_byte(int_len.to_u8())
+    if needs_pad {
+        out.push_byte(0x00u8)
+    }
+    out.push_bytes(raw32[start..raw32.len])
+}
+
+priv fn apns_test_raw64_to_der(raw64: [u8]) -> Vec<u8> {
+    assert raw64.len == 64u64
+    let body = std.bytes.Bytes.with_capacity(72u64)
+    apns_test_push_der_int(mut body, raw64[0..32])
+    apns_test_push_der_int(mut body, raw64[32..64])
+    let seq = std.bytes.Bytes.with_capacity(body.len() + 2u64)
+    seq.push_byte(0x30u8)
+    seq.push_byte(body.len().to_u8())
+    seq.push_bytes(body.view_of())
+    seq.into_vec()
+}
+
+priv fn apns_test_split_dot(s: str) -> Vec<str> {
+    let parts: Vec<str> = []
+    let start: u64 = 0u64
+    for i in 0..s.len() {
+        if s.byte(i) == 46u8 {
+            parts.push(s[start..i].clone())
+            start = i + 1u64
+        }
+    }
+    parts.push(s[start..s.len()].clone())
+    parts
+}
+
+priv fn apns_test_vec_from_str(s: str) -> Vec<u8> {
+    std.bytes.of_str(s)
+}
+
+priv fn apns_test_h2_field(name: str, value: str) -> http.H2Field {
+    let n = std.bytes.of_str(name)
+    let v = std.bytes.of_str(value)
+    http.H2Field.new(n.view_of(), v.view_of())
+}
+
+priv fn apns_test_header_val(headers: [http.H2Field], name: str) -> str {
+    let want = ascii_lower(name)
+    for i in 0..headers.len {
+        let h_name = ascii_lower(std.text.from_utf8_lossy(headers[i].name.view_of()))
+        if h_name == want {
+            return std.text.from_utf8_lossy(headers[i].value.view_of())
+        }
+    }
+    ""
+}
+
+@derive(std.Json)
+priv struct ApnsTestJwtHeader {
+    pub alg: str = "",
+    pub kid: str = "",
+}
+
+@derive(std.Json)
+priv struct ApnsTestJwtClaims {
+    pub iss: str = "",
+    pub iat: i64 = 0,
+}
+
+priv struct ApnsTestCapturedReq {
+    pub path: str = "",
+    pub authorization: str = "",
+    pub topic: str = "",
+    pub push_type: str = "",
+    pub priority: str = "",
+    pub content_type: str = "",
+    pub body: str = "",
+}
+
+// ---------------------------------------------------------------------------
+// Config validation tests
+// ---------------------------------------------------------------------------
+
+test "apns_client config validation enforces mutual exclusion, completeness, and URL rules" {
+    let empty_cfg = ApnsDirectConfig {}
+    assert !empty_cfg.is_configured()
+    assert !empty_cfg.is_partially_configured()
+    assert !is_apns_configured(empty_cfg.is_configured(), "")
+    assert is_apns_configured(empty_cfg.is_configured(), "https://relay.example.com")
+    validate_apns_direct_config(empty_cfg, "")?
+    validate_apns_direct_config(empty_cfg, "https://relay.example.com")?
+    validate_apns_direct_config(empty_cfg, "http://127.0.0.1:8091", "", true)?
+
+    // Plaintext http:// external push relay rejected by default (H5)
+    let insecure_relay_rejected = try {
+        validate_apns_direct_config(empty_cfg, "http://127.0.0.1:8091")?
+        false
+    } catch {
+        triage.store.Error.Conflict(_) => true,
+        triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) => false,
+    }
+    assert insecure_relay_rejected
+
+    let partial = ApnsDirectConfig { key_id: "KEY1234567" }
+    assert !partial.is_configured()
+    assert partial.is_partially_configured()
+    let partial_rejected = try {
+        validate_apns_direct_config(partial, "")?
+        false
+    } catch {
+        triage.store.Error.Conflict(_) => true,
+        triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) => false,
+    }
+    assert partial_rejected
+
+    let valid = ApnsDirectConfig {
+        key_pem: "synthetic-pem",
+        key_id: "KEY1234567",
+        team_id: "TEAM123456",
+        bundle_id: "com.example.triage",
+        default_environment: "sandbox",
+        base_url: "https://apns.example.com:8443/",
+    }
+    assert valid.is_configured()
+    assert !valid.is_partially_configured()
+    assert is_apns_configured(valid.is_configured(), "")
+    validate_apns_direct_config(valid, "")?
+
+    // Plaintext http:// APNS_BASE_URL rejected (M3)
+    let http_base_url = ApnsDirectConfig {
+        key_pem: "synthetic-pem",
+        key_id: "KEY1234567",
+        team_id: "TEAM123456",
+        bundle_id: "com.example.triage",
+        base_url: "http://apns.example.com",
+    }
+    let http_base_rejected = try {
+        validate_apns_direct_config(http_base_url, "")?
+        false
+    } catch {
+        triage.store.Error.Conflict(_) => true,
+        triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) => false,
+    }
+    assert http_base_rejected
+
+    // Both direct and relay URL must be rejected
+    let both_rejected = try {
+        validate_apns_direct_config(valid, "https://relay.example.com")?
+        false
+    } catch {
+        triage.store.Error.Conflict(_) => true,
+        triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) => false,
+    }
+    assert both_rejected
+
+    // Partial + relay URL must also be rejected
+    let partial_both_rejected = try {
+        validate_apns_direct_config(partial, "https://relay.example.com")?
+        false
+    } catch {
+        triage.store.Error.Conflict(_) => true,
+        triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) => false,
+    }
+    assert partial_both_rejected
+
+    // Invalid environment rejected
+    let bad_env = ApnsDirectConfig {
+        key_pem: "synthetic-pem",
+        key_id: "KEY1234567",
+        team_id: "TEAM123456",
+        bundle_id: "com.example.triage",
+        default_environment: "staging",
+    }
+    let bad_env_rejected = try {
+        validate_apns_direct_config(bad_env, "")?
+        false
+    } catch {
+        triage.store.Error.Conflict(_) => true,
+        triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) => false,
+    }
+    assert bad_env_rejected
+
+    // Invalid base URL scheme rejected
+    let bad_url = ApnsDirectConfig {
+        key_pem: "synthetic-pem",
+        key_id: "KEY1234567",
+        team_id: "TEAM123456",
+        bundle_id: "com.example.triage",
+        base_url: "ftp://apns.example.com",
+    }
+    let bad_url_rejected = try {
+        validate_apns_direct_config(bad_url, "")?
+        false
+    } catch {
+        triage.store.Error.Conflict(_) => true,
+        triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) => false,
+    }
+    assert bad_url_rejected
+}
+
+// ---------------------------------------------------------------------------
+// PEM parsing & ES256 JWT signing + verification tests
+// ---------------------------------------------------------------------------
+
+test "apns_client parses PKCS8 PEM, normalizes literal newlines, and rejects invalid PEM" {
+    let pem_bytes = tls.p256_pkcs8_pem(APNS_TEST_SIGN_KEY)?
+    let pem_str = std.text.from_utf8_lossy(pem_bytes.view_of())
+
+    let parsed = parse_apns_p256_scalar(pem_str)?
+    assert std.crypto.ct_eq(parsed, APNS_TEST_SIGN_KEY)
+
+    // Literal "\n" escaped single-line PEM (env-var style)
+    let escaped = apns_test_escape_newlines(pem_str)
+    assert !escaped.contains("\n")
+    assert escaped.contains("\\n")
+    let parsed_escaped = parse_apns_p256_scalar(escaped)?
+    assert std.crypto.ct_eq(parsed_escaped, APNS_TEST_SIGN_KEY)
+
+    // Invalid PEM rejected
+    let bad_rejected = try {
+        let _ = parse_apns_p256_scalar("not a pem key")?
+        false
+    } catch {
+        ApnsSignError.InvalidKey(_) => true,
+        ApnsSignError.InvalidSignature(_) => false,
+    }
+    assert bad_rejected
+
+    let empty_rejected = try {
+        let _ = parse_apns_p256_scalar("   ")?
+        false
+    } catch {
+        ApnsSignError.InvalidKey(_) => true,
+        ApnsSignError.InvalidSignature(_) => false,
+    }
+    assert empty_rejected
+}
+
+test "apns_client der_ecdsa_to_raw64 rejects malformed DER signatures" {
+    let digest: [u8; 32] = [0xabu8; 32]
+    let valid_der = tls.ecdsa_p256_sign(APNS_TEST_SIGN_KEY, digest)
+    let raw64 = der_ecdsa_to_raw64(valid_der.view_of())?
+    assert raw64.len == 64u64
+
+    // Trailing byte must fail
+    let with_trailing = valid_der.clone()
+    with_trailing.push(0x00u8)
+    let trailing_err = try {
+        let _ = der_ecdsa_to_raw64(with_trailing.view_of())?
+        false
+    } catch {
+        ApnsSignError.InvalidSignature(_) => true,
+        ApnsSignError.InvalidKey(_) => false,
+    }
+    assert trailing_err
+
+    // Wrong outer tag must fail
+    let bad_tag_err = try {
+        let _ = der_ecdsa_to_raw64([0x31u8, 0x06u8, 0x02u8, 0x01u8, 0x01u8, 0x02u8, 0x01u8, 0x01u8])?
+        false
+    } catch {
+        ApnsSignError.InvalidSignature(_) => true,
+        ApnsSignError.InvalidKey(_) => false,
+    }
+    assert bad_tag_err
+
+    // Negative integer must fail
+    let neg_err = try {
+        let _ = der_ecdsa_to_raw64([0x30u8, 0x06u8, 0x02u8, 0x01u8, 0x80u8, 0x02u8, 0x01u8, 0x01u8])?
+        false
+    } catch {
+        ApnsSignError.InvalidSignature(_) => true,
+        ApnsSignError.InvalidKey(_) => false,
+    }
+    assert neg_err
+
+    // Non-minimal zero padding must fail
+    let pad_err = try {
+        let _ = der_ecdsa_to_raw64([0x30u8, 0x07u8, 0x02u8, 0x02u8, 0x00u8, 0x01u8, 0x02u8, 0x01u8, 0x01u8])?
+        false
+    } catch {
+        ApnsSignError.InvalidSignature(_) => true,
+        ApnsSignError.InvalidKey(_) => false,
+    }
+    assert pad_err
+}
+
+test "apns_client signs ES256 JWT with valid structure and verifies cryptographically" {
+    let iat: i64 = 1_767_225_600
+    let jwt = sign_apns_jwt(APNS_TEST_SIGN_KEY, "KEY9988776", "TEAM112233", iat)?
+
+    let parts = apns_test_split_dot(jwt)
+    assert parts.len() == 3u64
+
+    let header_bytes = apns_test_decode_b64url(parts[0])
+    let header_str = std.text.from_utf8_lossy(header_bytes.view_of())
+    let header = std.json.decode<ApnsTestJwtHeader>(header_str)?
+    assert header.alg == "ES256"
+    assert header.kid == "KEY9988776"
+
+    let claims_bytes = apns_test_decode_b64url(parts[1])
+    let claims_str = std.text.from_utf8_lossy(claims_bytes.view_of())
+    let claims = std.json.decode<ApnsTestJwtClaims>(claims_str)?
+    assert claims.iss == "TEAM112233"
+    assert claims.iat == iat
+
+    let sig_raw = apns_test_decode_b64url(parts[2])
+    assert sig_raw.len() == 64u64
+
+    // Cryptographic verification roundtrip via tls.p256_public_into + tls.ecdsa_verify
+    let signing_input = "${parts[0]}.${parts[1]}"
+    let signing_bytes = std.bytes.of_str(signing_input)
+    let digest: [u8; 32] = [0u8; 32]
+    std.crypto.sha256_into(signing_bytes.view_of(), mut digest)
+
+    let pub_pt: [u8; 65] = [0u8; 65]
+    tls.p256_public_into(APNS_TEST_SIGN_KEY, mut pub_pt)
+    let der_sig = apns_test_raw64_to_der(sig_raw.view_of())
+    tls.ecdsa_verify(tls.Curve.P256, pub_pt, digest, der_sig.view_of())?
+
+    // Tampered payload must fail verification
+    let bad_digest: [u8; 32] = [0u8; 32]
+    let tampered = "${parts[0]}.${parts[1]}x"
+    let tampered_bytes = std.bytes.of_str(tampered)
+    std.crypto.sha256_into(tampered_bytes.view_of(), mut bad_digest)
+    let bad_rejected = try {
+        tls.ecdsa_verify(tls.Curve.P256, pub_pt, bad_digest, der_sig.view_of())?
+        false
+    } catch {
+        tls.BadSignature { .. } => true,
+    }
+    assert bad_rejected
+}
+
+// ---------------------------------------------------------------------------
+// Payload builder & privacy firewall tests
+// ---------------------------------------------------------------------------
+
+test "apns_client builds alert, critical, alertmanager, frigate, sandbox, and custom base_url payloads" {
+    // Regular alert (production)
+    let req = apns_test_base_req()
+    let prep = prepare_apns_request(req, "com.example.triage", "production", "")?
+    assert prep.environment == "production"
+    assert prep.scheme == "https"
+    assert prep.authority == "api.push.apple.com"
+    assert prep.path == "/3/device/${req.device_token}"
+    assert prep.url == "https://api.push.apple.com/3/device/${req.device_token}"
+    assert prep.topic == "com.example.triage"
+    assert prep.push_type == "alert"
+    assert prep.priority == "10"
+    assert prep.body_json.contains("\"interruption-level\":\"time-sensitive\"")
+    assert prep.body_json.contains("\"category\":\"TRIAGE_INCIDENT\"")
+    assert prep.body_json.contains("\"sound\":\"default\"")
+    assert prep.body_json.contains("\"thread-id\":\"inc-42\"")
+    assert !prep.body_json.contains("mutable-content")
+    assert prep.body_json.contains("\"source_type\":\"manual\"")
+    assert prep.body_json.contains("\"device_id\":\"dev-1\"")
+
+    // Critical alert (Apple still requires apns-push-type: alert)
+    let crit_req = apns_test_base_req()
+    crit_req.push_type = "critical"
+    crit_req.environment = "development"
+    let crit_prep = prepare_apns_request(crit_req, "com.example.triage", "production", "")?
+    assert crit_prep.environment == "sandbox"
+    assert crit_prep.authority == "api.sandbox.push.apple.com"
+    assert crit_prep.push_type == "alert"
+    assert crit_prep.body_json.contains("\"sound\":{\"critical\":1,\"name\":\"default\",\"volume\":1.0}")
+    assert crit_prep.body_json.contains("\"interruption-level\":\"critical\"")
+    assert crit_prep.body_json.contains("\"category\":\"TRIAGE_INCIDENT_CRITICAL\"")
+
+    // Alertmanager category
+    let am_req = apns_test_base_req()
+    am_req.source_type = "Alertmanager"
+    am_req.interruption_level = ""
+    let am_prep = prepare_apns_request(am_req, "com.example.triage", "", "")?
+    assert am_prep.body_json.contains("\"interruption-level\":\"active\"")
+    assert am_prep.body_json.contains("\"category\":\"TRIAGE_INCIDENT_ALERTMANAGER\"")
+    assert am_prep.body_json.contains("\"source_type\":\"alertmanager\"")
+
+    // Frigate mutable-content: 1
+    let fr_req = apns_test_base_req()
+    fr_req.source_type = "Frigate"
+    let fr_prep = prepare_apns_request(fr_req, "com.example.triage", "production", "https://127.0.0.1:8443/")?
+    assert fr_prep.url == "https://127.0.0.1:8443/3/device/${fr_req.device_token}"
+    assert fr_prep.authority == "127.0.0.1:8443"
+    assert fr_prep.body_json.contains("\"mutable-content\":1")
+    assert fr_prep.body_json.contains("\"source_type\":\"frigate\"")
+
+    // Normal text containing "metadata:ok" must NOT trip data: firewall
+    let meta_req = apns_test_base_req()
+    meta_req.body = "Check metadata:ok on worker node"
+    let meta_prep = prepare_apns_request(meta_req, "com.example.triage", "production", "")?
+    assert meta_prep.body_json.contains("metadata:ok")
+}
+
+test "apns_client privacy firewall rejects URLs, IPs, data URIs, media extensions, and bad tokens" {
+    let bad_bodies: Vec<str> = [
+        "see https://example.com/snapshot",
+        "see http://example.com/a",
+        "connect to 192.0.2.10 now",
+        "inline data:image/png;base64,AAAA",
+        "snapshot camera_front.jpg ready",
+        "video clip.mp4 attached",
+        "visit api.custom.tld/path",
+        "check service.custom.tld:8443",
+        "fetch //cdn.example/file",
+        "open www.example.org",
+        "blob:12345",
+        "ipv6 [2001:db8::1] unreachable",
+        "compressed ::1 refused",
+    ]
+    for sample in bad_bodies {
+        let req = apns_test_base_req()
+        req.body = sample.clone()
+        let rejected = try {
+            let _ = prepare_apns_request(req, "com.example.triage", "production", "")?
+            false
+        } catch {
+            ApnsPrepareError.Invalid(_) => true,
+        }
+        assert rejected
+    }
+
+    // Invalid device tokens
+    let bad_tokens: Vec<str> = [
+        "",
+        "abc def",
+        "abc/def",
+        "abc?def",
+        "abc#def",
+    ]
+    for tok in bad_tokens {
+        let req = apns_test_base_req()
+        req.device_token = tok.clone()
+        let rejected = try {
+            let _ = prepare_apns_request(req, "com.example.triage", "production", "")?
+            false
+        } catch {
+            ApnsPrepareError.Invalid(_) => true,
+        }
+        assert rejected
+    }
+
+    // Unsupported push_type
+    let bad_type = apns_test_base_req()
+    bad_type.push_type = "background"
+    let bad_type_rejected = try {
+        let _ = prepare_apns_request(bad_type, "com.example.triage", "production", "")?
+        false
+    } catch {
+        ApnsPrepareError.Invalid(_) => true,
+    }
+    assert bad_type_rejected
+}
+
+priv fn apns_test_run_loopback_server(
+    listener: std.os.Fd,
+    leaf_pem: Vec<u8>,
+    leaf_der: Vec<u8>,
+    ca_der: Vec<u8>,
+    captured: view std.sync.Mutex<Vec<ApnsTestCapturedReq>>,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+    let key_opt: Option<tls.ServerKey> = try {
+        .Some(tls.ServerKey.from_pem(leaf_pem.view_of())?)
+    } catch {
+        err => {
+            let _ = err
+            .None
+        },
+    }
+    let srv_key = match move key_opt {
+        .Some(k) => k,
+        .None => return false,
+    }
+    let srv_cfg = tls.ServerConfig {
+        identities: [
+            tls.ServerIdentity {
+                chain: [leaf_der.clone(), ca_der.clone()],
+                key: move srv_key,
+                names: [],
+            },
+        ],
+        fallback: .Some(0u64),
+        alpn: ["h2"],
+    }
+    let tls_srv_opt: Option<tls.Server> = try {
+        .Some(tls.Tls.open_server(move srv_cfg)?)
+    } catch {
+        err => {
+            let _ = err
+            .None
+        },
+    }
+    let tls_server = match move tls_srv_opt {
+        .Some(s) => s,
+        .None => return false,
+    }
+    defer { tls.Tls.close_server(move tls_server) }
+    let all_ok = true
+    let step: u64 = 0u64
+    while step < 5u64 {
+        let conn_opt: Option<std.os.Fd> = try {
+            .Some(std.sys.Net.accept(listener)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        let conn_fd = match move conn_opt {
+            .Some(f) => f,
+            .None => {
+                all_ok = false
+                break ()
+            },
+        }
+        let deadline = http.read_deadline(std.sys.Clock.now(), 10_000u64)
+        let neg_opt: Option<http.Negotiated> = try {
+            .Some(http.accept_tls(move conn_fd, tls_server, http.H2Config {}, deadline)?)
+        } catch {
+            err => {
+                let _ = err
+                .None
+            },
+        }
+        let neg = match move neg_opt {
+            .Some(n) => n,
+            .None => {
+                all_ok = false
+                break ()
+            },
+        }
+        match move neg {
+            http.Negotiated.Http1 { peer } => {
+                http.H1Server.close(move peer)
+                all_ok = false
+                break ()
+            },
+            http.Negotiated.Http2 { peer: h2 } => {
+                defer { http.H2Socket.close(move h2) }
+                loop {
+                    let ev_res: std.Result<Option<http.H2Event>, bool> = try {
+                        .Ok(http.H2Socket.next(mut h2, deadline)?)
+                    } catch {
+                        _ => .Err(false),
+                    }
+                    let ev = match ev_res {
+                        .Ok(e) => e,
+                        .Err(_) => {
+                            all_ok = false
+                            break ()
+                        },
+                    }
+                    match ev {
+                        .None => break (),
+                        .Some(http.H2Event.Message { stream, message: req_msg }) => {
+                            let hdrs = req_msg.headers.view_of()
+                            let rec = ApnsTestCapturedReq {
+                                path: apns_test_header_val(hdrs, ":path"),
+                                authorization: apns_test_header_val(hdrs, "authorization"),
+                                topic: apns_test_header_val(hdrs, "apns-topic"),
+                                push_type: apns_test_header_val(hdrs, "apns-push-type"),
+                                priority: apns_test_header_val(hdrs, "apns-priority"),
+                                content_type: apns_test_header_val(hdrs, "content-type"),
+                                body: std.text.from_utf8_lossy(req_msg.body.view_of()),
+                            }
+                            let _ = captured.with { mut list =>
+                                list.push(rec)
+                                true
+                            }
+                            let (status_s, apns_id_s, resp_body_s) = if step == 0u64 {
+                                ("200", "apns-id-ok-001", "")
+                            } else if step == 1u64 {
+                                ("410", "apns-id-unreg-002", "{\"reason\":\"Unregistered\"}")
+                            } else if step == 2u64 {
+                                ("429", "apns-id-rate-003", "{\"reason\":\"TooManyRequests\"}")
+                            } else if step == 3u64 {
+                                ("403", "apns-id-exp-004", "{\"reason\":\"ExpiredProviderToken\"}")
+                            } else {
+                                ("200", "apns-id-retry-005", "")
+                            }
+                            let resp_headers: Vec<http.H2Field> = [
+                                apns_test_h2_field(":status", status_s),
+                                apns_test_h2_field("apns-id", apns_id_s),
+                            ]
+                            let resp_msg = http.H2Message {
+                                headers: resp_headers,
+                                body: apns_test_vec_from_str(resp_body_s),
+                                trailers: [],
+                            }
+                            let sent_ok = try {
+                                http.H2Socket.respond(mut h2, stream, move resp_msg)?
+                                true
+                            } catch {
+                                http.H2Error { .. } => false,
+                            }
+                            let flushed_ok = if sent_ok {
+                                try {
+                                    http.H2Socket.flush(mut h2, deadline)?
+                                    true
+                                } catch {
+                                    err => {
+                                        let _ = err
+                                        false
+                                    },
+                                }
+                            } else {
+                                false
+                            }
+                            if !flushed_ok {
+                                all_ok = false
+                            }
+                            break ()
+                        },
+                        .Some(_) => {},
+                    }
+                }
+            },
+        }
+        step = step + 1u64
+    }
+    all_ok
+}
+
+// ---------------------------------------------------------------------------
+// End-to-end loopback TLS 1.3 + HTTP/2 test
+// ---------------------------------------------------------------------------
+
+test "apns_client sends HTTP/2 over TLS 1.3, classifies errors, and retries once on ExpiredProviderToken" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        tls.awslc.Sys,
+        tls.awslc.Live,
+        http.DnsLookup,
+    } {
+        let now_ts = std.sys.Clock.wall()
+        let validity = tls.CertValidity {
+            not_before: std.time.Timestamp { ns: now_ts.ns - 3_600_000_000_000 },
+            not_after: std.time.Timestamp { ns: now_ts.ns + 86_400_000_000_000 },
+        }
+        let ca_serial: [u8; 16] = [1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8]
+        let leaf_serial: [u8; 16] = [1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 2u8]
+        let ca_der = tls.cert_ca_p256(tls.CertAuthority {
+            common_name: "Triage Test CA",
+            key: APNS_TEST_CA_KEY,
+            serial: ca_serial,
+            validity,
+        })?
+        let leaf_der = tls.cert_leaf_p256("127.0.0.1", validity, ca_der.view_of(), APNS_TEST_CA_KEY, APNS_TEST_LEAF_KEY, leaf_serial)?
+        let ca_pem = tls.cert_pem(ca_der.view_of())
+        let roots = tls.TrustStore.from_pem(ca_pem.view_of())?
+
+        let leaf_pem = tls.p256_pkcs8_pem(APNS_TEST_LEAF_KEY)?
+
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer { std.sys.Net.close_quiet(move listener) }
+        let port = std.sys.Net.local_port(listener)?
+
+        let captured = std.sync.Mutex.new<Vec<ApnsTestCapturedReq>>([])
+        defer { let _ = std.sync.Mutex.into_inner(move captured) }
+
+        let sign_pem_bytes = tls.p256_pkcs8_pem(APNS_TEST_SIGN_KEY)?
+        let sign_pem = std.text.from_utf8_lossy(sign_pem_bytes.view_of())
+        let direct_cfg = ApnsDirectConfig {
+            key_pem: sign_pem,
+            key_id: "KEYTEST123",
+            team_id: "TEAMTEST99",
+            bundle_id: "com.example.triage",
+            default_environment: "production",
+            base_url: "https://127.0.0.1:${port}",
+        }
+
+        scope {
+            let server_task = fork {
+                apns_test_run_loopback_server(listener, leaf_pem.clone(), leaf_der.clone(), ca_der.clone(), captured)
+            }
+
+            provide {
+                ApnsDirectTransport.LiveWithRoots(direct_cfg.clone(), roots, true),
+                http.ClientFetch(http.ClientFetchConfig { allow_http: false, allow_private_ips: true }),
+            } {
+                // 1) 200 OK
+                let r1 = send_apns_notification(true, "", "", false, apns_test_base_req())
+                assert r1.ok
+                assert r1.status_code == 200u16
+                assert r1.apns_id == "apns-id-ok-001"
+                assert !r1.retryable
+                assert !r1.invalid_token
+
+                // 2) 410 Unregistered -> invalid_token && !retryable
+                let r2 = send_apns_notification(true, "", "", false, apns_test_base_req())
+                assert !r2.ok
+                assert r2.status_code == 410u16
+                assert r2.reason == "Unregistered"
+                assert r2.invalid_token
+                assert !r2.retryable
+
+                // 3) 429 TooManyRequests -> retryable && !invalid_token
+                let r3 = send_apns_notification(true, "", "", false, apns_test_base_req())
+                assert !r3.ok
+                assert r3.status_code == 429u16
+                assert r3.reason == "TooManyRequests"
+                assert r3.retryable
+                assert !r3.invalid_token
+
+                // 4) 403 ExpiredProviderToken -> invalidates cache and retries once (hits step 3 then step 4)
+                let r4 = send_apns_notification(true, "", "", false, apns_test_base_req())
+                assert r4.ok
+                assert r4.status_code == 200u16
+                assert r4.apns_id == "apns-id-retry-005"
+                assert !r4.retryable
+                assert !r4.invalid_token
+            }
+
+            let server_ok = std.tasks.Task.join_ok(move server_task)
+            assert server_ok
+        }
+
+        let _ = captured.with { mut list =>
+            assert list.len() == 5u64
+            let first = list[0].clone()
+            assert first.path == "/3/device/deadbeef0123456789abcdef0123456789abcdef0123456789abcdef01234567"
+            assert first.authorization.starts_with("bearer ")
+            assert first.topic == "com.example.triage"
+            assert first.push_type == "alert"
+            assert first.priority == "10"
+            assert first.content_type == "application/json"
+            assert first.body.contains("\"title\":\"High Latency\"")
+            assert list[1].authorization == first.authorization
+            assert list[2].authorization == first.authorization
+            assert list[3].authorization.starts_with("bearer ")
+            assert list[4].authorization.starts_with("bearer ")
+            true
+        }
+    }
+}
+
+test "apns_client external relay enforces strict response validation (H1), local privacy firewall (H2), HTTPS (H5), and path prefix (L1)" {
+    // L1: base_url path prefix is preserved in :path pseudo-header
+    let prefixed = prepare_apns_request(
+        apns_test_base_req(),
+        "com.example.triage",
+        "production",
+        "https://proxy.example.com/v2/apns/",
+    )?
+    assert prefixed.path == "/v2/apns/3/device/deadbeef0123456789abcdef0123456789abcdef0123456789abcdef01234567"
+
+    // H1: Strict external relay response validation
+    let r_bad_200 = decode_validated_apns_relay_response("not-json", 200u16)
+    assert !r_bad_200.ok && r_bad_200.retryable && !r_bad_200.invalid_token && r_bad_200.reason == "UpstreamRelayError"
+
+    let r_missing_ok = decode_validated_apns_relay_response("{\"status_code\":200}", 200u16)
+    assert !r_missing_ok.ok && r_missing_ok.retryable && !r_missing_ok.invalid_token
+
+    let r_contra_ok = decode_validated_apns_relay_response("{\"ok\":true,\"status_code\":200,\"invalid_token\":true}", 200u16)
+    assert !r_contra_ok.ok && r_contra_ok.retryable && !r_contra_ok.invalid_token
+
+    let r_ok_on_500 = decode_validated_apns_relay_response("{\"ok\":true,\"status_code\":200}", 500u16)
+    assert !r_ok_on_500.ok && r_ok_on_500.retryable && !r_ok_on_500.invalid_token
+
+    let r_bogus_invalid_tok = decode_validated_apns_relay_response("{\"ok\":false,\"status_code\":400,\"reason\":\"SomeCustomReason\",\"invalid_token\":true,\"retryable\":false}", 400u16)
+    assert !r_bogus_invalid_tok.ok && !r_bogus_invalid_tok.invalid_token && r_bogus_invalid_tok.retryable
+
+    let r_real_unreg = decode_validated_apns_relay_response("{\"ok\":false,\"status_code\":410,\"reason\":\"Unregistered\",\"invalid_token\":true,\"retryable\":false}", 410u16)
+    assert !r_real_unreg.ok && r_real_unreg.invalid_token && !r_real_unreg.retryable && r_real_unreg.reason == "Unregistered"
+
+    let r_valid_ok = decode_validated_apns_relay_response("{\"ok\":true,\"status_code\":200,\"apns_id\":\"id-123\"}", 200u16)
+    assert r_valid_ok.ok && !r_valid_ok.retryable && !r_valid_ok.invalid_token && r_valid_ok.apns_id == "id-123"
+
+    // H2 & H5: External relay rejects URLs/media locally, strips internal fence/idem fields from JSON body,
+    // and rejects plaintext HTTP and malformed auth tokens before issuing any HTTP request.
+    let stub_cfg = http.ClientStubConfig {
+        routes: [
+            http.StubRoute {
+                method: .Some(.Post),
+                matcher: .Exact { path: "/v1/apns/send" },
+                reply: .Ok {
+                    status: 200u16,
+                    headers: http.ClientHeaders.new(),
+                    body: std.bytes.of_str("{\"ok\":true,\"status_code\":200,\"apns_id\":\"ext-1\"}"),
+                },
+            },
+        ],
+        chunk_size: 0u64,
+        default_reply: .None,
+    }
+    provide { http.Client.Stub(move stub_cfg), ApnsDirectTransport.Disabled } {
+        // H2: privacy firewall blocks URL before crossing network boundary
+        let leaky_req = ApnsRelayRequest {
+            body: "See snapshot https://camera.example.com/snap.jpg",
+            ..apns_test_base_req()
+        }
+        let r_leaky = send_apns_notification(false, "https://relay.example.com", "tok-1", false, leaky_req)
+        assert !r_leaky.ok && r_leaky.status_code == 400u16 && !r_leaky.retryable
+        assert http.ClientStubCtrl.request_count() == 0u64
+
+        // H5: plaintext HTTP relay rejected by default
+        let r_plain = send_apns_notification(false, "http://relay.example.com", "tok-1", false, apns_test_base_req())
+        assert !r_plain.ok && r_plain.reason == "InvalidPushRelayConfig"
+        assert http.ClientStubCtrl.request_count() == 0u64
+
+        // H5: control chars in auth token fail closed without sending unauthenticated request
+        let r_bad_tok = send_apns_notification(false, "https://relay.example.com", "bad\r\ntok", false, apns_test_base_req())
+        assert !r_bad_tok.ok && r_bad_tok.reason == "InvalidPushRelayConfig"
+        assert http.ClientStubCtrl.request_count() == 0u64
+
+        // H2: valid external relay sends fence/idempotency ONLY in headers, never in JSON body
+        let clean_req = ApnsRelayRequest {
+            fence_token: "2:5",
+            idempotency_key: "inc-1:0:ios_push:dev-1",
+            ..apns_test_base_req()
+        }
+        let r_ok = send_apns_notification(false, "https://relay.example.com", "relay-secret", false, clean_req)
+        assert r_ok.ok && r_ok.apns_id == "ext-1"
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1u64
+        assert reqs[0].headers.get("Authorization") == .Some("Bearer relay-secret")
+        assert reqs[0].headers.get("X-Triage-Fence") == .Some("2:5")
+        assert reqs[0].headers.get("Idempotency-Key") == .Some("inc-1:0:ios_push:dev-1")
+        let body_text = match reqs[0].body {
+            .Json { data } | .Text { data } => data,
+            .Bytes { data } => std.text.from_utf8_lossy(data),
+            .Empty => "",
+        }
+        assert !body_text.contains("\"fence_token\"")
+        assert !body_text.contains("\"idempotency_key\"")
+        assert body_text.contains("\"device_token\"")
+    }
+}

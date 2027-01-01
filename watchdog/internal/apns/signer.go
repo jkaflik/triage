@@ -139,6 +139,20 @@ func (s *Signer) Token() (string, error) {
 	return token, nil
 }
 
+// InvalidateToken clears the cached provider token only when it still matches
+// staleToken, preventing concurrent callers from evicting a freshly rotated token.
+func (s *Signer) InvalidateToken(staleToken string) {
+	if staleToken == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.cachedToken == staleToken {
+		s.cachedToken = ""
+		s.cachedAt = time.Time{}
+	}
+}
+
 func (s *Signer) sign(now time.Time) (string, error) {
 	header := struct {
 		Alg string `json:"alg"`

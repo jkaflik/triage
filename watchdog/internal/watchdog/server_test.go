@@ -376,10 +376,11 @@ func TestFullFlowAPNsWebhookMetrics(t *testing.T) {
 	defer webhookServer.Close()
 
 	apns, err := NewAPNsNotifier(APNsConfig{
-		RelayURL:     apnsServer.URL,
-		DeviceTokens: []string{"device-a", "device-b"},
-		RelayToken:   "relay-token",
-		Timeout:      2 * time.Second,
+		RelayURL:                    apnsServer.URL,
+		DeviceTokens:                []string{"device-a", "device-b"},
+		RelayToken:                  "relay-token",
+		Timeout:                     2 * time.Second,
+		AllowInsecureHTTPForTesting: true,
 	})
 	if err != nil {
 		t.Fatalf("NewAPNsNotifier: %v", err)
@@ -630,7 +631,7 @@ func TestRuntimeLoadAndNotifiers(t *testing.T) {
 		"WATCHDOG_NOTIFY_TIMEOUT":       "3s",
 		"WATCHDOG_NOTIFY_RETRIES":       "2",
 		"WATCHDOG_NOTIFY_RETRY_BACKOFF": "10ms",
-		"WATCHDOG_APNS_RELAY_URL":       "http://127.0.0.1:8091",
+		"WATCHDOG_APNS_RELAY_URL":       "https://127.0.0.1:8091",
 		"WATCHDOG_APNS_DEVICE_TOKENS":   "tok1,tok2 tok1",
 		"WATCHDOG_APNS_RELAY_TOKEN":     "relay-token",
 		"WATCHDOG_WEBHOOK_URL":          "https://hooks.example.com/triage",

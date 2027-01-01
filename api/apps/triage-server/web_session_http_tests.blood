@@ -47,6 +47,8 @@ test "web session cookie authenticates /api/auth/me, rejects cross-site mutation
             http.SseHub.None,
             std.tasks.PoolTasks,
             PrometheusQueryState.Empty,
+            ApnsDirectTransport.Disabled,
+            OidcCache.Empty,
             TriageExchange(shared),
         } {
             let srv = http.TestServer.new()?
@@ -106,28 +108,49 @@ test "web session cookie authenticates /api/auth/me, rejects cross-site mutation
     }
 }
 
-test "POST /api/auth/session verifies an ID token and sets a durable cookie" {
+test "POST /api/auth/session verifies an ID token natively and sets a durable cookie" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("triage-web-session-issue-")?
         defer { std.r#test.TempDir.close(move dir)? }
         let cfg = test_config(dir.join("triage.db")?)
-        cfg.auth.oidc.verify_relay_url = "http://127.0.0.1:8091"
-        cfg.apns_relay_auth_token = "relay-secret"
+        let issuer = "https://idp.example.com"
+        cfg.auth.oidc.enabled = true
+        cfg.auth.oidc.issuer_url = issuer.clone()
+        cfg.auth.oidc.client_id = "triage-web"
+        cfg.auth.oidc.audience = "https://api.example.com"
         let rt = Runtime.open(cfg)?
         let shared = std.sync.Mutex.new(move rt)
         defer {
             let inner = std.sync.Mutex.into_inner(move shared)
             Runtime.close(move inner)
         }
+        let key_d = oidc_test_p256_scalar(0x5au8)
+        let jwks_json = "{\"keys\":[${oidc_test_p256_jwk_json(key_d, "ws-k1")}]}"
+        let discovery_json = "{\"issuer\":\"${issuer}\",\"jwks_uri\":\"${issuer}/jwks.json\",\"token_endpoint\":\"${issuer}/oauth/token\"}"
+        let exp_sec = (current_wall_ms() / 1_000) + 3_600
+        let id_tok = oidc_test_sign_es256(
+            key_d,
+            "{\"alg\":\"ES256\",\"kid\":\"ws-k1\"}",
+            "{\"iss\":\"${issuer}\",\"sub\":\"user-1\",\"preferred_username\":\"ada\",\"email\":\"ada@example.com\",\"groups\":[\"triage-admins\"],\"aud\":\"triage-web\",\"exp\":${exp_sec}}",
+        )
         let stub = http.ClientStubConfig {
             routes: [
                 http.StubRoute {
-                    method: .Some(.Post),
-                    matcher: .Exact { path: "/v1/oidc/verify" },
+                    method: .Some(.Get),
+                    matcher: .Exact { path: "/.well-known/openid-configuration" },
                     reply: .Ok {
                         status: 200u16,
                         headers: http.ClientHeaders.new(),
-                        body: std.bytes.of_str("{\"valid\":true,\"subject\":\"user-1\",\"actor\":\"ada\",\"email\":\"ada@example.com\",\"groups\":[\"triage-admins\"],\"error\":\"\"}"),
+                        body: std.bytes.of_str(discovery_json),
+                    },
+                },
+                http.StubRoute {
+                    method: .Some(.Get),
+                    matcher: .Exact { path: "/jwks.json" },
+                    reply: .Ok {
+                        status: 200u16,
+                        headers: http.ClientHeaders.new(),
+                        body: std.bytes.of_str(jwks_json),
                     },
                 },
             ],
@@ -139,12 +162,14 @@ test "POST /api/auth/session verifies an ID token and sets a durable cookie" {
             http.SseHub.None,
             std.tasks.PoolTasks,
             PrometheusQueryState.Empty,
+            ApnsDirectTransport.Disabled,
+            OidcCache.Memory,
             TriageExchange(shared),
         } {
             let srv = http.TestServer.new()?
             let created = srv.call(
                 http.TestReq.post("/api/auth/session")
-                    .header("Authorization", "Bearer hdr.payload.sig")
+                    .header("Authorization", "Bearer ${id_tok}")
                     .header("Origin", "https://triage.example.com")
                     .header("Content-Type", "application/json")
                     .body_json("{}")

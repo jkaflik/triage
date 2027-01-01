@@ -14,6 +14,8 @@ import (
 	"sync"
 	"time"
 	"unicode"
+
+	"github.com/jkaflik/triage/watchdog/internal/apns"
 )
 
 // Notifier delivers one watchdog event to an external channel.
@@ -299,31 +301,39 @@ func sleepWithContext(ctx context.Context, d time.Duration) error {
 	}
 }
 
-// APNsConfig configures the APNs relay notifier.
+// APNsConfig configures the APNs notifier. Exactly one of DirectClient or
+// RelayURL must be set.
 type APNsConfig struct {
-	// RelayURL is the apns-relay base URL. /v1/apns/send is appended unless
-	// the URL already ends with that path.
+	// DirectClient sends alerts directly to Apple APNs over HTTP/2 + TLS.
+	// Mutually exclusive with RelayURL.
+	DirectClient *apns.Client
+	// RelayURL is an external APNs push relay base URL (for example, a
+	// Cloudflare push-relay-worker). /v1/apns/send is appended unless the URL
+	// already ends with that path. Mutually exclusive with DirectClient.
 	RelayURL string
 	// DeviceTokens are the iOS device tokens that should receive alerts.
 	DeviceTokens []string
-	// RelayToken is an optional Bearer token for apns-relay.
+	// RelayToken is an optional Bearer token for the external push relay.
 	RelayToken string
 	// Timeout bounds one HTTP request.
 	Timeout time.Duration
 	// HTTPClient optionally overrides the default client (used by tests).
 	HTTPClient *http.Client
+	// AllowInsecureHTTPForTesting permits http:// RelayURL overrides in tests only.
+	AllowInsecureHTTPForTesting bool
 }
 
-// APNsNotifier sends text-only critical alerts and recovery notices through
-// apns-relay.
+// APNsNotifier sends text-only critical alerts and recovery notices either
+// directly to Apple APNs or through an external HTTPS push relay.
 type APNsNotifier struct {
+	directClient *apns.Client
 	endpoint     string
 	deviceTokens []string
 	relayToken   string
 	client       *http.Client
 }
 
-// apnsRelayRequest is the exact JSON contract for apns-relay
+// apnsRelayRequest is the JSON contract for external push relay
 // POST /v1/apns/send: one device token per request, Unix seconds timestamp,
 // and text-only alert fields.
 type apnsRelayRequest struct {
@@ -381,7 +391,7 @@ func (e *APNsDeliveryError) Error() string {
 		}
 		parts = append(parts, fmt.Sprintf("device %d: %s", i+1, detail))
 	}
-	return fmt.Sprintf("apns relay: %d of %d device deliveries failed: %s",
+	return fmt.Sprintf("apns: %d of %d device deliveries failed: %s",
 		e.Failed, len(e.Outcomes), strings.Join(parts, "; "))
 }
 
@@ -406,18 +416,45 @@ func (e *APNsDeliveryError) Unwrap() []error {
 	return errs
 }
 
-// NewAPNsNotifier validates cfg and builds an APNs relay notifier.
+// NewDirectAPNsNotifier builds an APNs notifier that delivers directly to Apple
+// APNs using client.
+func NewDirectAPNsNotifier(client *apns.Client, deviceTokens []string) (*APNsNotifier, error) {
+	if client == nil {
+		return nil, errors.New("APNs client is required")
+	}
+	return NewAPNsNotifier(APNsConfig{
+		DirectClient: client,
+		DeviceTokens: deviceTokens,
+	})
+}
+
+// NewAPNsNotifier validates cfg and builds either a direct APNs notifier or an
+// external push relay notifier.
 func NewAPNsNotifier(cfg APNsConfig) (*APNsNotifier, error) {
-	if strings.TrimSpace(cfg.RelayURL) == "" {
+	hasDirect := cfg.DirectClient != nil
+	hasRelay := strings.TrimSpace(cfg.RelayURL) != ""
+	if hasDirect && hasRelay {
+		return nil, errors.New("cannot configure both DirectClient and RelayURL")
+	}
+	if !hasDirect && !hasRelay {
 		return nil, errors.New("APNs relay URL is required")
 	}
 	tokens := cleanTokens(cfg.DeviceTokens)
 	if len(tokens) == 0 {
 		return nil, errors.New("at least one APNs device token is required")
 	}
-	endpoint, err := relaySendEndpoint(cfg.RelayURL)
+	if hasDirect {
+		return &APNsNotifier{
+			directClient: cfg.DirectClient,
+			deviceTokens: tokens,
+		}, nil
+	}
+	endpoint, err := relaySendEndpoint(cfg.RelayURL, cfg.AllowInsecureHTTPForTesting)
 	if err != nil {
 		return nil, err
+	}
+	if containsControlChars(cfg.RelayToken) {
+		return nil, errors.New("APNs relay token must not contain control characters")
 	}
 	timeout := cfg.Timeout
 	if timeout <= 0 {
@@ -425,7 +462,12 @@ func NewAPNsNotifier(cfg APNsConfig) (*APNsNotifier, error) {
 	}
 	client := cfg.HTTPClient
 	if client == nil {
-		client = &http.Client{Timeout: timeout}
+		client = &http.Client{
+			Timeout: timeout,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
 	}
 	return &APNsNotifier{
 		endpoint:     endpoint,
@@ -438,8 +480,8 @@ func NewAPNsNotifier(cfg APNsConfig) (*APNsNotifier, error) {
 // Name implements Notifier.
 func (n *APNsNotifier) Name() string { return "apns" }
 
-// Notify implements Notifier. It sends one apns-relay request per configured
-// device token and returns an aggregated APNsDeliveryError if any token fails.
+// Notify implements Notifier. It sends one APNs request per configured device
+// token and returns an aggregated APNsDeliveryError if any token fails.
 func (n *APNsNotifier) Notify(ctx context.Context, event Event) error {
 	timestamp := event.Timestamp.Unix()
 	if event.Timestamp.IsZero() {
@@ -509,6 +551,9 @@ func (n *APNsNotifier) Notify(ctx context.Context, event Event) error {
 }
 
 func (n *APNsNotifier) sendOne(ctx context.Context, token string, base apnsRelayRequest) APNsDeviceOutcome {
+	if n.directClient != nil {
+		return n.sendOneDirect(ctx, token, base)
+	}
 	outcome := APNsDeviceOutcome{DeviceToken: token}
 	payload := base
 	payload.DeviceToken = token
@@ -554,7 +599,7 @@ func (n *APNsNotifier) sendOne(ctx context.Context, token string, base apnsRelay
 		} else {
 			outcome.Err = fmt.Errorf("relay returned HTTP %d", resp.StatusCode)
 		}
-		outcome.Retryable = resp.StatusCode >= 500
+		outcome.Retryable = resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500
 		return outcome
 	}
 	if readErr != nil {
@@ -566,24 +611,48 @@ func (n *APNsNotifier) sendOne(ctx context.Context, token string, base apnsRelay
 	var relayResp apnsRelayResponse
 	if err := json.Unmarshal(responseBody, &relayResp); err != nil {
 		outcome.Err = fmt.Errorf("decode relay response: %w", err)
-		outcome.Retryable = false
+		outcome.Retryable = true
 		return outcome
 	}
 	if relayResp.StatusCode != 0 {
 		outcome.StatusCode = relayResp.StatusCode
 	}
 	outcome.Reason = relayResp.Reason
-	outcome.InvalidToken = relayResp.InvalidToken
 
 	if relayResp.OK {
+		if relayResp.InvalidToken || relayResp.Retryable ||
+			(relayResp.StatusCode != 0 && (relayResp.StatusCode < 200 || relayResp.StatusCode >= 300)) {
+			outcome.OK = false
+			outcome.InvalidToken = false
+			outcome.Retryable = true
+			outcome.Err = fmt.Errorf(
+				"relay returned contradictory ok=true response: status_code=%d, reason=%q, retryable=%t, invalid_token=%t",
+				relayResp.StatusCode, relayResp.Reason, relayResp.Retryable, relayResp.InvalidToken,
+			)
+			return outcome
+		}
 		outcome.OK = true
 		outcome.Retryable = false
+		outcome.InvalidToken = false
 		return outcome
 	}
 
-	// ok=false is a delivery error. Retry only when the relay marks it
-	// retryable and it is not a permanent invalid-token failure.
-	outcome.Retryable = relayResp.Retryable && !relayResp.InvalidToken
+	// ok=false is a delivery error. Only accept invalid_token=true when the
+	// relay also marks the failure non-retryable and supplies a known Apple
+	// invalid-token reason; otherwise fail closed as a retryable upstream error.
+	outcome.InvalidToken = relayResp.InvalidToken
+	outcome.Retryable = relayResp.Retryable
+	if relayResp.InvalidToken {
+		if relayResp.Retryable || !apns.IsInvalidTokenReason(relayResp.Reason) {
+			outcome.InvalidToken = false
+			outcome.Retryable = true
+			outcome.Err = fmt.Errorf(
+				"relay returned contradictory invalid_token response: status_code=%d, reason=%q, retryable=%t, invalid_token=true",
+				outcome.StatusCode, relayResp.Reason, relayResp.Retryable,
+			)
+			return outcome
+		}
+	}
 	details := make([]string, 0, 5)
 	if outcome.StatusCode != 0 {
 		details = append(details, fmt.Sprintf("status_code=%d", outcome.StatusCode))
@@ -591,11 +660,50 @@ func (n *APNsNotifier) sendOne(ctx context.Context, token string, base apnsRelay
 	if relayResp.Reason != "" {
 		details = append(details, "reason="+relayResp.Reason)
 	}
-	if relayResp.InvalidToken {
+	if outcome.InvalidToken {
 		details = append(details, "invalid_token=true")
 	}
 	details = append(details, fmt.Sprintf("retryable=%t", outcome.Retryable))
 	outcome.Err = errors.New("relay rejected push: " + strings.Join(details, ", "))
+	return outcome
+}
+
+func (n *APNsNotifier) sendOneDirect(ctx context.Context, token string, base apnsRelayRequest) APNsDeviceOutcome {
+	outcome := APNsDeviceOutcome{DeviceToken: token}
+	result := n.directClient.Send(ctx, apns.SendRequest{
+		DeviceToken:       token,
+		Timestamp:         base.Timestamp,
+		PushType:          base.PushType,
+		InterruptionLevel: base.InterruptionLevel,
+		Title:             base.Title,
+		Body:              base.Body,
+		IncidentID:        base.IncidentID,
+		Severity:          base.Severity,
+		IsTest:            base.IsTest,
+	})
+	outcome.StatusCode = result.StatusCode
+	outcome.Reason = result.Reason
+	outcome.InvalidToken = result.InvalidToken
+
+	if result.OK {
+		outcome.OK = true
+		outcome.Retryable = false
+		return outcome
+	}
+
+	outcome.Retryable = result.Retryable && !result.InvalidToken
+	details := make([]string, 0, 5)
+	if outcome.StatusCode != 0 {
+		details = append(details, fmt.Sprintf("status_code=%d", outcome.StatusCode))
+	}
+	if outcome.Reason != "" {
+		details = append(details, "reason="+outcome.Reason)
+	}
+	if outcome.InvalidToken {
+		details = append(details, "invalid_token=true")
+	}
+	details = append(details, fmt.Sprintf("retryable=%t", outcome.Retryable))
+	outcome.Err = errors.New("APNs rejected push: " + strings.Join(details, ", "))
 	return outcome
 }
 
@@ -719,13 +827,24 @@ func redactURLError(err error) error {
 	return err
 }
 
-func relaySendEndpoint(rawURL string) (string, error) {
-	u, err := url.Parse(strings.TrimSpace(rawURL))
-	if err != nil || u.Scheme == "" || u.Host == "" {
+func relaySendEndpoint(rawURL string, allowInsecureHTTP bool) (string, error) {
+	if containsControlChars(rawURL) {
+		return "", errors.New("APNs relay URL must not contain control characters")
+	}
+	trimmed := strings.TrimSpace(rawURL)
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Scheme == "" || u.Host == "" || u.Hostname() == "" {
 		return "", errors.New("invalid APNs relay URL")
 	}
-	if u.Scheme != "http" && u.Scheme != "https" {
-		return "", errors.New("APNs relay URL must use http or https")
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "https" && !(allowInsecureHTTP && scheme == "http") {
+		return "", errors.New("APNs relay URL must use https")
+	}
+	if u.User != nil {
+		return "", errors.New("APNs relay URL must not contain userinfo")
+	}
+	if u.Fragment != "" {
+		return "", errors.New("APNs relay URL must not contain a fragment")
 	}
 	path := strings.TrimRight(u.Path, "/")
 	if !strings.HasSuffix(path, "/v1/apns/send") {
@@ -733,6 +852,15 @@ func relaySendEndpoint(rawURL string) (string, error) {
 	}
 	u.Path = path
 	return u.String(), nil
+}
+
+func containsControlChars(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return true
+		}
+	}
+	return false
 }
 
 // ParseDeviceTokens parses a comma- or whitespace-separated token list,

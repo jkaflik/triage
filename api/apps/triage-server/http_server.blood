@@ -663,13 +663,12 @@ priv fn auth_request_from_headers(
     proxy_email: Option<str>,
     proxy_groups: Option<str>,
     now_ms: i64,
-) -> Principal needs { std.sys.Fs, http.Client } fails { AuthError } {
-    let (auth_cfg, relay_auth, oauth_principal, ctx) = runtime.with { mut rt =>
+) -> Principal needs { std.sys.Fs, http.Client, OidcCache } fails { AuthError } {
+    let (auth_cfg, oauth_principal, ctx) = runtime.with { mut rt =>
         let cfg = rt.config.auth.clone()
-        let r_tok = rt.config.apns_relay_auth_token.clone()
         let op = auth_lookup_oauth_principal(mut rt, bearer.clone(), now_ms)
         let c = rt.cluster_context()
-        (cfg, r_tok, op, c)
+        (cfg, op, c)
     }
     let resolved_oauth = oauth_principal
     if resolved_oauth is .None {
@@ -701,7 +700,7 @@ priv fn auth_request_from_headers(
     }
     auth_request_from_values(
         auth_cfg,
-        relay_auth,
+        now_ms,
         resolved_oauth,
         bearer,
         proxy_user,
@@ -794,18 +793,18 @@ priv fn auth_lookup_oauth_principal(
 
 priv fn auth_request_from_values(
     auth_cfg: AuthConfig,
-    relay_auth: str,
+    now_ms: i64,
     oauth_principal: Option<Principal>,
     bearer: Option<str>,
     proxy_user: Option<str>,
     proxy_email: Option<str>,
     proxy_groups: Option<str>,
-) -> Principal needs { http.Client } fails { AuthError } {
+) -> Principal needs { http.Client, OidcCache } fails { AuthError } {
     if oauth_principal is .Some(p) {
         return p.clone()
     }
 
-    // Try static tokens & OIDC proxy first; if Bearer is a native OIDC JWT and verify_relay_url is configured, verify via Go relay
+    // Try static tokens & OIDC proxy first; if Bearer is a native OIDC JWT, verify directly via discovery + JWKS.
     let static_res: Option<Principal> = try {
         .Some(authenticate(auth_cfg, bearer, proxy_user, proxy_email, proxy_groups)?)
     } catch {
@@ -819,25 +818,25 @@ priv fn auth_request_from_values(
     }
 
     if bearer is .Some(jwt) {
-        if auth_cfg.oidc.enabled && !jwt.trim().is_empty() && !auth_cfg.oidc.verify_relay_url.trim().is_empty() {
-            if verify_oidc_via_relay(auth_cfg.oidc.verify_relay_url, relay_auth, jwt.trim()) is .Some(vres) {
-                if vres.valid {
-                    let scopes = scopes_from_oidc_groups(auth_cfg.oidc, vres.groups)
-                    if scopes.is_empty() {
-                        fail .Forbidden
-                    }
-                    let actor = if !vres.actor.trim().is_empty() { vres.actor } else { vres.subject }
-                    let stable_sub = oidc_stable_subject(auth_cfg.oidc.issuer_url, vres.subject, actor)
-                    let role = derive_role(scopes)
-                    return Principal {
-                        actor,
-                        subject: stable_sub,
-                        email: vres.email,
-                        groups: vres.groups,
-                        scopes,
-                        role,
-                        auth_method: "oidc_jwt",
-                    }
+        let oidc_native = auth_cfg.oidc.to_native()
+        if auth_cfg.oidc.enabled && !jwt.trim().is_empty() && oidc_native.can_verify() {
+            let vres = verify_oidc_jwt_native(oidc_native, jwt.trim(), "", now_ms)
+            if vres.valid {
+                let scopes = scopes_from_oidc_groups(auth_cfg.oidc, vres.groups)
+                if scopes.is_empty() {
+                    fail .Forbidden
+                }
+                let actor = if !vres.actor.trim().is_empty() { vres.actor } else { vres.subject }
+                let stable_sub = oidc_stable_subject(auth_cfg.oidc.issuer_url, vres.subject, actor)
+                let role = derive_role(scopes)
+                return Principal {
+                    actor,
+                    subject: stable_sub,
+                    email: vres.email,
+                    groups: vres.groups,
+                    scopes,
+                    role,
+                    auth_method: "oidc_jwt",
                 }
             }
         }
@@ -849,12 +848,12 @@ priv fn auth_request_from_values(
 priv fn auth_request_from_snapshot(
     req: http.Request,
     auth_cfg: AuthConfig,
-    relay_auth: str,
+    now_ms: i64,
     oauth_principal: Option<Principal>,
-) -> Principal needs { http.Client } fails { AuthError } {
+) -> Principal needs { http.Client, OidcCache } fails { AuthError } {
     auth_request_from_values(
         auth_cfg,
-        relay_auth,
+        now_ms,
         oauth_principal,
         req.bearer(),
         first_header(req, ["X-Auth-Request-User", "X-Forwarded-User"]),
@@ -864,13 +863,13 @@ priv fn auth_request_from_snapshot(
 }
 
 /// Authenticates a request via static Bearer token, hashed OAuth 2.1 access token in SQLite,
-/// native OIDC JWT (verified via audited Go sidecar `/v1/oidc/verify`), a `triage_session` cookie,
+/// native OIDC JWT (verified via Blood OIDC discovery/JWKS), a `triage_session` cookie,
 /// OIDC proxy headers, or anonymous dev mode. A presented Bearer token is never replaced by the cookie.
 priv fn auth_request_with_runtime(
     runtime: view std.sync.Mutex<Runtime>,
     req: http.Request,
     now_ms: i64,
-) -> Principal needs { std.sys.Fs, http.Client } fails { AuthError } {
+) -> Principal needs { std.sys.Fs, http.Client, OidcCache } fails { AuthError } {
     let bearer = req.bearer()
     let bearer_present = match bearer.clone() {
         .Some(tok) => !tok.trim().is_empty(),
@@ -907,7 +906,7 @@ priv fn auth_forwarded_client(
     runtime: view std.sync.Mutex<Runtime>,
     req: RaftForwardRequest,
     now_ms: i64,
-) -> Principal needs { std.sys.Fs, http.Client } fails { AuthError } {
+) -> Principal needs { std.sys.Fs, http.Client, OidcCache } fails { AuthError } {
     let bearer_present = match req.client_bearer.clone() {
         .Some(tok) => !tok.trim().is_empty(),
         .None => false,
@@ -999,10 +998,10 @@ pub fn register_triage_routes_with_cluster(
     b.add(.Get, "/api/audit", R_AUDIT)?
     b.add(.Get, "/api/auth/config", R_AUTH_CONFIG)?
     add_maybe_worker(mut b, .Get, "/api/auth/me", R_AUTH_ME, cluster_offload)?
-    add_maybe_worker(mut b, .Post, "/api/auth/oidc/exchange", R_AUTH_OIDC_EXCHANGE, cluster_offload)?
-    add_maybe_worker(mut b, .Post, "/api/auth/oidc/refresh", R_AUTH_OIDC_REFRESH, cluster_offload)?
-    add_maybe_worker(mut b, .Post, "/api/auth/oidc/logout", R_AUTH_OIDC_LOGOUT, cluster_offload)?
-    add_maybe_worker(mut b, .Post, "/api/auth/session", R_AUTH_SESSION, cluster_offload)?
+    b.add_with_plan(.Post, "/api/auth/oidc/exchange", R_AUTH_OIDC_EXCHANGE, http.BodyPlan.Worker { max_bytes: .Some(65_536u64) })?
+    b.add_with_plan(.Post, "/api/auth/oidc/refresh", R_AUTH_OIDC_REFRESH, http.BodyPlan.Worker { max_bytes: .Some(65_536u64) })?
+    b.add_with_plan(.Post, "/api/auth/oidc/logout", R_AUTH_OIDC_LOGOUT, http.BodyPlan.Worker { max_bytes: .Some(65_536u64) })?
+    b.add_with_plan(.Post, "/api/auth/session", R_AUTH_SESSION, http.BodyPlan.Worker { max_bytes: .Some(65_536u64) })?
     add_maybe_worker(mut b, .Post, "/api/auth/session/logout", R_AUTH_SESSION_LOGOUT, cluster_offload)?
     b.add_with_plan(
         .Post,
@@ -2265,7 +2264,7 @@ fn process_alertmanager_body(
     body: str,
     cors: str,
     now_ms: i64,
-) -> (u16, str, Option<PendingRaftCommit>) needs { http.Client, http.SseHub, RaftOutboundQueue, std.sys.Fs } {
+) -> (u16, str, Option<PendingRaftCommit>) needs { http.Client, ApnsDirectTransport, http.SseHub, RaftOutboundQueue, std.sys.Fs, std.sys.Dns } {
     let hook = try { std.json.decode<AlertmanagerWebhook>(body)? } catch {
         std.json.Bad { .. } => return (400u16, "{\"error\":\"invalid_webhook\",\"message\":\"Invalid Alertmanager v4 webhook JSON\"}", .None),
     }
@@ -2389,7 +2388,7 @@ fn process_frigate_body(
     body: str,
     cors: str,
     now_ms: i64,
-) -> (u16, str, Option<PendingRaftCommit>) needs { http.Client, http.SseHub, RaftOutboundQueue, std.sys.Fs } {
+) -> (u16, str, Option<PendingRaftCommit>) needs { http.Client, ApnsDirectTransport, http.SseHub, RaftOutboundQueue, std.sys.Fs, std.sys.Dns } {
     let ev_opt: Option<FrigateMqttEvent> = match parse_frigate_mqtt_event(body) {
         .Some(e) => .Some(e),
         .None => try { .Some(std.json.decode<FrigateMqttEvent>(body)?) } catch {
@@ -2517,7 +2516,7 @@ fn process_sms_inbound_body(
     body: str,
     cors: str,
     now_ms: i64,
-) -> (u16, str, Option<PendingRaftCommit>) needs { http.Client, http.SseHub, RaftOutboundQueue, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+) -> (u16, str, Option<PendingRaftCommit>) needs { http.Client, ApnsDirectTransport, http.SseHub, RaftOutboundQueue, std.sys.Fs, std.sys.Dns, std.sys.Clock, std.sys.Random } {
     let sms = try { std.json.decode<InboundSmsInput>(body)? } catch {
         std.json.Bad { .. } => return (400u16, "{\"error\":\"invalid_input\",\"message\":\"Invalid inbound SMS JSON\"}", .None),
     }
@@ -2554,7 +2553,7 @@ fn handle_minority_signals_response(
     ctx: ClusterRequestContext,
     cors: str,
     now_ms: i64,
-) -> http.Response needs { http.Client, http.SseHub, std.sys.Fs } {
+) -> http.Response needs { http.Client, ApnsDirectTransport, http.SseHub, std.sys.Fs, std.sys.Dns } {
     let eligible: Vec<triage.core.Signal> = []
     for s in sigs {
         if is_minority_emergency_signal(s.clone()) {
@@ -2655,7 +2654,7 @@ fn handle_internal_raft_forward(
     req_body: str,
     cors: str,
     now_ms: i64,
-) -> (u16, str, bool, Option<PendingRaftCommit>) needs { http.Client, http.SseHub, RaftOutboundQueue, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+) -> (u16, str, bool, Option<PendingRaftCommit>) needs { http.Client, ApnsDirectTransport, OidcCache, http.SseHub, RaftOutboundQueue, std.sys.Fs, std.sys.Dns, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     let req = try { std.json.decode<RaftForwardRequest>(req_body)? } catch {
         std.json.Bad { .. } => return (400u16, "{\"error\":\"invalid_input\",\"message\":\"Invalid Raft forward JSON\"}", false, .None),
     }
@@ -2890,15 +2889,14 @@ fn handle_internal_raft_forward(
             (st, body, false, .None)
         },
         "oidc_refresh" => {
-            let (enabled, mode, relay_url, relay_auth) = runtime.with { mut rt =>
+            let (enabled, mode, oidc_native) = runtime.with { mut rt =>
                 (
                     rt.config.auth.oidc.enabled,
                     rt.config.auth.oidc.token_exchange_mode.clone(),
-                    rt.config.auth.oidc.verify_relay_url.clone(),
-                    rt.config.apns_relay_auth_token.clone(),
+                    rt.config.auth.oidc.to_native(),
                 )
             }
-            if !enabled || mode != "server" || relay_url.trim().is_empty() {
+            if !enabled || mode != "server" || !oidc_native.can_exchange() {
                 return (503u16, "{\"error\":\"oidc_exchange_disabled\",\"message\":\"Server-side OIDC token refresh is not enabled\"}", false, .None)
             }
             let rf_req = try { std.json.decode<OidcRefreshRequest>(req.payload_json.clone())? } catch {
@@ -2917,7 +2915,7 @@ fn handle_internal_raft_forward(
                 refresh_token: effective_rt.clone(),
                 session_mode: "",
             }
-            let (st, resp_body) = refresh_oidc_via_relay(relay_url, relay_auth, relay_req)
+            let (st, resp_body) = refresh_oidc_token_native(oidc_native, relay_req, now_ms)
             if st == 200u16 {
                 let parsed_payload: Option<OidcRelayTokenPayload> = try {
                     .Some(std.json.decode<OidcRelayTokenPayload>(resp_body.clone())?)
@@ -3373,7 +3371,7 @@ priv fn handle_ai_route_with_runtime(
     principal: Principal,
     cors: str,
     now_ms: i64,
-) -> http.Outcome needs { http.SseHub, http.Client, RaftOutboundQueue, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+) -> http.Outcome needs { http.SseHub, http.Client, ApnsDirectTransport, OidcCache, RaftOutboundQueue, std.sys.Fs, std.sys.Dns, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     let op_id = ai_worker_route_operation_id(route_id) ?? ""
     let payload = ai_worker_route_payload(route_id, req)
     let idem_key = req.header("Idempotency-Key")
@@ -3537,7 +3535,6 @@ pub enum AiBridgeCmd {
 pub enum AiBridgeResponse {
     AuthSnapshot {
         auth_cfg: AuthConfig,
-        relay_auth: str,
         oauth_principal: Option<Principal>,
         public_base_url: str,
     },
@@ -3600,17 +3597,16 @@ priv fn ai_bridge_call(
 priv fn handle_ai_bridge_cmd(
     runtime: view std.sync.Mutex<Runtime>,
     move cmd: AiBridgeCmd,
-) -> AiBridgeResponse needs { http.Client, RaftOutboundQueue, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+) -> AiBridgeResponse needs { http.Client, ApnsDirectTransport, RaftOutboundQueue, std.sys.Fs, std.sys.Dns, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     match cmd {
         .AuthSnapshot { bearer, now_ms } => {
-            let (auth_cfg, relay_auth, oauth_principal, public_base_url) = runtime.with { mut rt =>
+            let (auth_cfg, oauth_principal, public_base_url) = runtime.with { mut rt =>
                 let cfg = rt.config.auth.clone()
-                let r_tok = rt.config.apns_relay_auth_token.clone()
                 let op = auth_lookup_oauth_principal(mut rt, bearer.clone(), now_ms)
                 let base = rt.config.public_base_url.clone()
-                (cfg, r_tok, op, base)
+                (cfg, op, base)
             }
-            AiBridgeResponse.AuthSnapshot { auth_cfg, relay_auth, oauth_principal, public_base_url }
+            AiBridgeResponse.AuthSnapshot { auth_cfg, oauth_principal, public_base_url }
         },
         .Prepare { principal, operation_id, params_json, idempotency_key, now_ms } => {
             let (plan, events) = runtime.with { mut rt =>
@@ -3839,7 +3835,7 @@ pub fn run_ai_bridge_loop(
     runtime: view std.sync.Mutex<Runtime>,
     bridge_ch: std.sync.Channel<AiBridgeRequest>,
     tok: std.tasks.CancelToken,
-) needs { http.Client, RaftOutboundQueue, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+) needs { http.Client, ApnsDirectTransport, RaftOutboundQueue, std.sys.Fs, std.sys.Dns, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     loop {
         if std.tasks.CancelToken.is_cancelled(tok) {
             break ()
@@ -3955,14 +3951,14 @@ priv fn auth_worker_via_bridge(
     sink: std.sync.Sink<AiBridgeRequest>,
     req: http.Request,
     now_ms: i64,
-) -> AuthServiceResult needs { http.Client } {
+) -> AuthServiceResult needs { http.Client, OidcCache } {
     let bearer = req.bearer()
     let snap_resp = ai_bridge_call(sink, AiBridgeCmd.AuthSnapshot {
         bearer: bearer.clone(),
         now_ms,
     })
-    let (auth_cfg, relay_auth, oauth_principal, public_base_url) = match snap_resp {
-        .Some(AiBridgeResponse.AuthSnapshot { auth_cfg, relay_auth, oauth_principal, public_base_url }) => (auth_cfg, relay_auth, oauth_principal, public_base_url),
+    let (auth_cfg, oauth_principal, public_base_url) = match snap_resp {
+        .Some(AiBridgeResponse.AuthSnapshot { auth_cfg, oauth_principal, public_base_url }) => (auth_cfg, oauth_principal, public_base_url),
         _ => return AuthServiceResult {
             principal: .None,
             status: 503u16,
@@ -3971,11 +3967,11 @@ priv fn auth_worker_via_bridge(
             public_base_url: "",
         },
     }
-    // Execute OIDC relay verification directly on the worker thread (off-reactor and off-bridge).
+    // Execute native OIDC JWT verification directly on the worker thread (off-reactor and off-bridge).
     let res: Result<Principal, AuthError> = try {
         auth_request_from_values(
             auth_cfg,
-            relay_auth,
+            now_ms,
             oauth_principal,
             bearer,
             first_header(req, ["X-Auth-Request-User", "X-Forwarded-User"]),
@@ -4483,7 +4479,7 @@ priv fn handle_ai_route_via_bridge(
     principal: Principal,
     cors: str,
     now_ms: i64,
-) -> http.Outcome needs { http.SseHub, http.Client, tls.Tls, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+) -> http.Outcome needs { http.SseHub, http.Client, ApnsDirectTransport, OidcCache, tls.Tls, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
     let op_id = ai_worker_route_operation_id(route_id) ?? ""
     let payload = ai_worker_route_payload(route_id, req)
     let .Some(outcome) = execute_ai_op_outcome_via_bridge(
@@ -4505,7 +4501,7 @@ priv fn handle_generic_op_via_bridge(
     principal: Principal,
     cors: str,
     now_ms: i64,
-) -> http.Outcome needs { http.SseHub, http.Client, tls.Tls, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+) -> http.Outcome needs { http.SseHub, http.Client, ApnsDirectTransport, OidcCache, tls.Tls, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
     let op_id = req.param(0u64) ?? ""
     let payload = req_body_str(req)
     let idem_key = req.header("Idempotency-Key")
@@ -4542,7 +4538,7 @@ priv fn handle_mcp_via_bridge(
     principal: Principal,
     cors: str,
     now_ms: i64,
-) -> http.Outcome needs { http.SseHub, http.Client, tls.Tls, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+) -> http.Outcome needs { http.SseHub, http.Client, ApnsDirectTransport, OidcCache, tls.Tls, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
     let parsed = parse_mcp_request(principal.clone(), req_body_str(req), req.header("Idempotency-Key"))
     match parsed {
         .Immediate { status, body } => .Reply(json_response(status, body, cors)),
@@ -4686,7 +4682,7 @@ pub layer TriageRuntimeWorker(
     frigate_allowed_hosts: Vec<str>,
     prometheus_allowed_hosts: Vec<str>,
     move bridge_sink: std.sync.Sink<AiBridgeRequest>,
-): http.WorkerHandler needs { http.Client, http.SseHub, FrigateMediaState, PrometheusQueryState, std.tasks.Tasks, tls.Tls, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+): http.WorkerHandler needs { http.Client, ApnsDirectTransport, OidcCache, http.SseHub, FrigateMediaState, PrometheusQueryState, std.tasks.Tasks, tls.Tls, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     defer ai_bridge_sink_release(move bridge_sink)
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         if meta.route_id == R_AI_PROFILES_OAUTH_CALLBACK {
@@ -5261,7 +5257,7 @@ priv fn handle_cluster_worker_ai_request(
     meta: http.RequestMeta,
     req: http.Request,
     cors: str,
-) -> Option<http.Outcome> needs { http.SseHub, http.Client, RaftOutboundQueue, AiSseRelayLane, tls.Tls, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+) -> Option<http.Outcome> needs { http.SseHub, http.Client, ApnsDirectTransport, OidcCache, RaftOutboundQueue, AiSseRelayLane, tls.Tls, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
     let now_ms = current_wall_ms()
     if meta.route_id == R_AI_PROFILES_OAUTH_CALLBACK {
         return .Some(.Reply(handle_ai_oauth_callback_request(runtime, req, now_ms)))
@@ -5432,16 +5428,61 @@ priv fn handle_cluster_worker_ai_request(
 /// Handles discovery/media probes AND (when `cluster.enabled == true`) all mutating API,
 /// MCP, webhook, OAuth, and `/internal/raft/forward` requests off the HTTP reactor,
 /// serialized through `ProposalGate` so concurrent proposals never race on pre-apply state (#1/#4).
+priv fn run_worker_preauth_if_needed(
+    runtime: view std.sync.Shared<std.sync.Mutex<Runtime>>,
+    meta: http.RequestMeta,
+    req: http.Request,
+) -> Option<http.Response> needs { http.Client, OidcCache, PrometheusQueryState, std.sys.Fs, std.sys.Clock } {
+    let (is_wc, is_wcr, is_wm) = is_worker_preauth_route(meta.route_id)
+    if !is_wc && !is_wcr && !is_wm {
+        return .None
+    }
+    let oidc_on = std.sync.Shared.with_mutex(runtime, |mut rt| rt.config.auth.oidc.enabled)
+    let has_jwt_bearer = match req.bearer() {
+        .Some(b) => b.contains("."),
+        .None => false,
+    }
+    if !oidc_on || !has_jwt_bearer {
+        return .None
+    }
+    let now_ms = current_wall_ms()
+    let populate_promql = meta.route_id == R_ALERTMANAGER_PROMQL
+    let auth_bearer = req.bearer()
+    let auth_proxy_user = first_header(req, ["X-Auth-Request-User", "X-Forwarded-User"])
+    let auth_proxy_email = first_header(req, ["X-Auth-Request-Email", "X-Forwarded-Email"])
+    let auth_proxy_groups = first_header(req, ["X-Auth-Request-Groups", "X-Forwarded-Groups"])
+    let promql_inc_id = if populate_promql { req.param(0u64) ?? "" } else { "" }
+    let promql_range = if populate_promql { query_param_str(req, "range") ?? "1h" } else { "1h" }
+    std.sync.Shared.with(runtime, |mtx| {
+        enforce_worker_preauth_values(
+            mtx,
+            meta.route_id,
+            meta.request_id,
+            auth_bearer.clone(),
+            auth_proxy_user.clone(),
+            auth_proxy_email.clone(),
+            auth_proxy_groups.clone(),
+            promql_inc_id.clone(),
+            promql_range.clone(),
+            now_ms,
+            populate_promql,
+        )
+    })
+}
+
 pub layer TriageClusterWorker(
     move runtime: std.sync.Shared<std.sync.Mutex<Runtime>>,
     cors: str,
     mqtt_allowed_hosts: Vec<str>,
     frigate_allowed_hosts: Vec<str>,
     prometheus_allowed_hosts: Vec<str>,
-): http.WorkerHandler needs { http.Client, http.SseHub, RaftOutboundQueue, BgIoQueue, AiSseRelayLane, ProposalGate, FrigateMediaState, PrometheusQueryState, std.tasks.Tasks, tls.Tls, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+): http.WorkerHandler needs { http.Client, ApnsDirectTransport, OidcCache, http.SseHub, RaftOutboundQueue, BgIoQueue, AiSseRelayLane, ProposalGate, FrigateMediaState, PrometheusQueryState, std.tasks.Tasks, tls.Tls, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     defer release_shared_runtime(move runtime)
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        if run_worker_preauth_if_needed(runtime, meta, req) is .Some(err_resp) {
+            return .Reply(err_resp)
+        }
         if meta.route_id == R_FRIGATE_MQTT_DISCOVER {
             return execute_frigate_mqtt_discover_body(req_body_str(req), cors, mqtt_allowed_hosts)
         }
@@ -5560,14 +5601,14 @@ pub layer TriageClusterWorker(
                         .with_header("Cache-Control", "no-store")
                 ),
             }
-            let (resolved, relay_url, relay_token) = std.sync.Shared.with(runtime, |mtx| {
+            let resolved = std.sync.Shared.with(runtime, |mtx| {
                 mtx.with { mut rt =>
                     let r: (Option<(str, str, str)>, str) = try {
                         resolve_mikrotik_probe_target(mut rt.store, input.clone())?
                     } catch {
                         triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => (.None, "Failed to read destination configuration"),
                     }
-                    (r, rt.config.apns_relay_url.clone(), rt.config.apns_relay_auth_token.clone())
+                    r
                 }
             })
             let (target_opt, err_msg) = resolved
@@ -5580,8 +5621,6 @@ pub layer TriageClusterWorker(
                 username,
                 secret,
                 input.modem_port.trim().clone(),
-                relay_url,
-                relay_token,
             )
             return .Reply(
                 json_response(200u16, std.json.encode(result), cors)
@@ -5590,10 +5629,7 @@ pub layer TriageClusterWorker(
         }
         if meta.route_id == R_DESTINATIONS_MIKROTIK_PROVISION {
             let body = req_body_str(req)
-            let cfg = std.sync.Shared.with(runtime, |mtx| {
-                mtx.with { rt => (rt.config.apns_relay_url.clone(), rt.config.apns_relay_auth_token.clone()) }
-            })
-            let (status, body_json) = provision_mikrotik_routeros_body(body, cfg.0, cfg.1)
+            let (status, body_json) = provision_mikrotik_routeros_body(body)
             return .Reply(
                 json_response(status, body_json, cors)
                     .with_header("Cache-Control", "no-store")
@@ -5859,80 +5895,204 @@ pub layer TriageClusterWorker(
     }
 }
 
+priv fn is_worker_preauth_route(route_id: u32) -> (bool, bool, bool) {
+    let is_worker_config = route_id == R_FRIGATE_MQTT_DISCOVER
+        || route_id == R_FRIGATE_DISCOVER
+        || route_id == R_OPS_FRIGATE_DISCOVER
+        || route_id == R_ALERTMANAGER_PROM_TEST
+        || route_id == R_OPS_ALERTMANAGER_PROM_TEST
+        || route_id == R_OPS_CLICKHOUSE_TEST
+        || route_id == R_SOURCE_MONITORS_PREVIEW
+        || route_id == R_DESTINATIONS_MIKROTIK_PROBE
+        || route_id == R_DESTINATIONS_MIKROTIK_PROVISION
+    let is_worker_config_read = route_id == R_CLICKHOUSE_SCHEMA
+    let is_worker_media = route_id == R_FRIGATE_CAMERAS
+        || route_id == R_OPS_FRIGATE_CAMERAS
+        || route_id == R_FRIGATE_CAM_SNAPSHOT
+        || route_id == R_FRIGATE_EVENT_SNAPSHOT
+        || route_id == R_ALERTMANAGER_PROMQL
+        || route_id == R_INCIDENTS_CLICKHOUSE
+    (is_worker_config, is_worker_config_read, is_worker_media)
+}
+
+priv fn request_needs_cold_oidc_fetch(
+    runtime: view std.sync.Mutex<Runtime>,
+    req: http.Request,
+    now_ms: i64,
+) -> bool needs { OidcCache } {
+    let .Some(bearer) = req.bearer() else {
+        return false
+    }
+    if !bearer.contains(".") {
+        return false
+    }
+    let (oidc_enabled, issuer, is_static) = runtime.with { mut rt =>
+        let matched_static = false
+        for spec in rt.config.auth.tokens {
+            if constant_time_eq(spec.token, bearer) {
+                matched_static = true
+                break
+            }
+        }
+        (rt.config.auth.oidc.enabled, rt.config.auth.oidc.issuer_url.clone(), matched_static)
+    }
+    if !oidc_enabled || is_static {
+        return false
+    }
+    !oidc_cache_has_fresh_keys(issuer, now_ms)
+}
+
+priv fn enforce_worker_preauth_values(
+    runtime: view std.sync.Mutex<Runtime>,
+    route_id: u32,
+    request_id: u64,
+    bearer: Option<str>,
+    proxy_user: Option<str>,
+    proxy_email: Option<str>,
+    proxy_groups: Option<str>,
+    promql_inc_id: str,
+    promql_range: str,
+    now_ms: i64,
+    populate_promql: bool,
+) -> Option<http.Response> needs { http.Client, OidcCache, PrometheusQueryState, std.sys.Fs, std.sys.Clock } {
+    let (is_worker_config, is_worker_config_read, is_worker_media) = is_worker_preauth_route(route_id)
+    if !is_worker_config && !is_worker_config_read && !is_worker_media {
+        return .None
+    }
+    let cors = runtime.with { mut rt => rt.config.auth.cors_allowed_origin.clone() }
+    let principal = try { auth_request_from_headers(runtime, bearer, proxy_user, proxy_email, proxy_groups, now_ms)? } catch {
+        AuthError.Unauthenticated => return .Some(
+            json_response(401u16, "{\"error\":\"unauthenticated\",\"message\":\"Valid Bearer token or OIDC authentication required\"}", cors)
+                .with_header("Cache-Control", "no-store")
+        ),
+        AuthError.Forbidden => return .Some(
+            json_response(403u16, "{\"error\":\"forbidden\",\"message\":\"Authenticated identity has no permitted Triage scopes\"}", cors)
+                .with_header("Cache-Control", "no-store")
+        ),
+        AuthError.UntrustedOrigin => return .Some(
+            json_response(403u16, "{\"error\":\"forbidden_origin\",\"message\":\"Untrusted request origin for cookie session\"}", cors)
+                .with_header("Cache-Control", "no-store")
+        ),
+        AuthError.Unavailable => return .Some(
+            json_response(503u16, "{\"error\":\"session_unavailable\",\"message\":\"Web session could not be confirmed\"}", cors)
+                .with_header("Cache-Control", "no-store")
+        ),
+    }
+    if is_worker_config && !principal.has_scope(.ConfigWrite) {
+        return .Some(
+            json_response(403u16, "{\"error\":\"forbidden\",\"message\":\"Missing config:write scope\"}", cors)
+                .with_header("Cache-Control", "no-store")
+        )
+    }
+    if is_worker_config_read && !principal.has_scope(.ConfigRead) {
+        return .Some(
+            json_response(403u16, "{\"error\":\"forbidden\",\"message\":\"Missing config:read scope\"}", cors)
+                .with_header("Cache-Control", "no-store")
+        )
+    }
+    if is_worker_media && (!principal.has_scope(.IncidentsRead) || principal.auth_method == "ai_mcp_key") {
+        return .Some(
+            json_response(403u16, "{\"error\":\"forbidden\",\"message\":\"Camera media access is not permitted for this credential\"}", cors)
+                .with_header("Cache-Control", "no-store")
+        )
+    }
+    if populate_promql && route_id == R_ALERTMANAGER_PROMQL {
+        let (st, reply_json, job_opt) = build_promql_pending_job(runtime, promql_inc_id, promql_range, now_ms)
+        let .Some(job) = job_opt else {
+            return .Some(json_response(st, reply_json, cors).with_header("Cache-Control", "no-store"))
+        }
+        if !PrometheusQueryState.put_job(request_id, job, now_ms) {
+            return .Some(
+                json_response(503u16, "{\"error\":\"overloaded\",\"message\":\"PromQL query queue is full; retry shortly\"}", cors)
+                    .with_header("Cache-Control", "no-store")
+                    .with_header("Retry-After", "1")
+            )
+        }
+    }
+    .None
+}
+
+priv fn enforce_worker_preauth(
+    runtime: view std.sync.Mutex<Runtime>,
+    meta: http.RequestMeta,
+    req: http.Request,
+    now_ms: i64,
+    populate_promql: bool,
+) -> Option<http.Response> needs { http.Client, OidcCache, PrometheusQueryState, std.sys.Fs, std.sys.Clock } {
+    let (is_worker_config, is_worker_config_read, is_worker_media) = is_worker_preauth_route(meta.route_id)
+    if !is_worker_config && !is_worker_config_read && !is_worker_media {
+        return .None
+    }
+    let cors = runtime.with { mut rt => rt.config.auth.cors_allowed_origin.clone() }
+    let principal = try { auth_request_with_runtime(runtime, req, now_ms)? } catch {
+        AuthError.Unauthenticated => return .Some(
+            json_response(401u16, "{\"error\":\"unauthenticated\",\"message\":\"Valid Bearer token or OIDC authentication required\"}", cors)
+                .with_header("Cache-Control", "no-store")
+        ),
+        AuthError.Forbidden => return .Some(
+            json_response(403u16, "{\"error\":\"forbidden\",\"message\":\"Authenticated identity has no permitted Triage scopes\"}", cors)
+                .with_header("Cache-Control", "no-store")
+        ),
+        AuthError.UntrustedOrigin => return .Some(
+            json_response(403u16, "{\"error\":\"forbidden_origin\",\"message\":\"Untrusted request origin for cookie session\"}", cors)
+                .with_header("Cache-Control", "no-store")
+        ),
+        AuthError.Unavailable => return .Some(
+            json_response(503u16, "{\"error\":\"session_unavailable\",\"message\":\"Web session could not be confirmed\"}", cors)
+                .with_header("Cache-Control", "no-store")
+        ),
+    }
+    if is_worker_config && !principal.has_scope(.ConfigWrite) {
+        return .Some(
+            json_response(403u16, "{\"error\":\"forbidden\",\"message\":\"Missing config:write scope\"}", cors)
+                .with_header("Cache-Control", "no-store")
+        )
+    }
+    if is_worker_config_read && !principal.has_scope(.ConfigRead) {
+        return .Some(
+            json_response(403u16, "{\"error\":\"forbidden\",\"message\":\"Missing config:read scope\"}", cors)
+                .with_header("Cache-Control", "no-store")
+        )
+    }
+    if is_worker_media && (!principal.has_scope(.IncidentsRead) || principal.auth_method == "ai_mcp_key") {
+        return .Some(
+            json_response(403u16, "{\"error\":\"forbidden\",\"message\":\"Camera media access is not permitted for this credential\"}", cors)
+                .with_header("Cache-Control", "no-store")
+        )
+    }
+    if populate_promql && meta.route_id == R_ALERTMANAGER_PROMQL {
+        let inc_id = req.param(0u64) ?? ""
+        let range_key = query_param_str(req, "range") ?? "1h"
+        let (st, reply_json, job_opt) = build_promql_pending_job(runtime, inc_id, range_key, now_ms)
+        let .Some(job) = job_opt else {
+            return .Some(json_response(st, reply_json, cors).with_header("Cache-Control", "no-store"))
+        }
+        if !PrometheusQueryState.put_job(meta.request_id, job, now_ms) {
+            return .Some(
+                json_response(503u16, "{\"error\":\"overloaded\",\"message\":\"PromQL query queue is full; retry shortly\"}", cors)
+                    .with_header("Cache-Control", "no-store")
+                    .with_header("Retry-After", "1")
+            )
+        }
+    }
+    .None
+}
+
 priv fn triage_check_head(
     runtime: view std.sync.Mutex<Runtime>,
     meta: http.RequestMeta,
     req: http.Request,
-) -> http.ExchangeHeadVerdict needs { http.Client, PrometheusQueryState, std.sys.Fs, std.sys.Clock } {
-    let is_worker_config = meta.route_id == R_FRIGATE_MQTT_DISCOVER
-        || meta.route_id == R_FRIGATE_DISCOVER
-        || meta.route_id == R_OPS_FRIGATE_DISCOVER
-        || meta.route_id == R_ALERTMANAGER_PROM_TEST
-        || meta.route_id == R_OPS_ALERTMANAGER_PROM_TEST
-        || meta.route_id == R_OPS_CLICKHOUSE_TEST
-        || meta.route_id == R_SOURCE_MONITORS_PREVIEW
-        || meta.route_id == R_DESTINATIONS_MIKROTIK_PROBE
-        || meta.route_id == R_DESTINATIONS_MIKROTIK_PROVISION
-    let is_worker_config_read = meta.route_id == R_CLICKHOUSE_SCHEMA
-    let is_worker_media = meta.route_id == R_FRIGATE_CAMERAS
-        || meta.route_id == R_OPS_FRIGATE_CAMERAS
-        || meta.route_id == R_FRIGATE_CAM_SNAPSHOT
-        || meta.route_id == R_FRIGATE_EVENT_SNAPSHOT
-        || meta.route_id == R_ALERTMANAGER_PROMQL
-        || meta.route_id == R_INCIDENTS_CLICKHOUSE
+) -> http.ExchangeHeadVerdict needs { http.Client, OidcCache, PrometheusQueryState, std.sys.Fs, std.sys.Clock } {
+    let (is_worker_config, is_worker_config_read, is_worker_media) = is_worker_preauth_route(meta.route_id)
     if is_worker_config || is_worker_config_read || is_worker_media {
         let now_ms = current_wall_ms()
-        let cors = runtime.with { mut rt => rt.config.auth.cors_allowed_origin.clone() }
-        let principal = try { auth_request_with_runtime(runtime, req, now_ms)? } catch {
-            AuthError.Unauthenticated => return .Reply(
-                json_response(401u16, "{\"error\":\"unauthenticated\",\"message\":\"Valid Bearer token or OIDC authentication required\"}", cors)
-                    .with_header("Cache-Control", "no-store")
-            ),
-            AuthError.Forbidden => return .Reply(
-                json_response(403u16, "{\"error\":\"forbidden\",\"message\":\"Authenticated identity has no permitted Triage scopes\"}", cors)
-                    .with_header("Cache-Control", "no-store")
-            ),
-            AuthError.UntrustedOrigin => return .Reply(
-                json_response(403u16, "{\"error\":\"forbidden_origin\",\"message\":\"Untrusted request origin for cookie session\"}", cors)
-                    .with_header("Cache-Control", "no-store")
-            ),
-            AuthError.Unavailable => return .Reply(
-                json_response(503u16, "{\"error\":\"session_unavailable\",\"message\":\"Web session could not be confirmed\"}", cors)
-                    .with_header("Cache-Control", "no-store")
-            ),
+        // Never stall the HTTP reactor thread on a cold OIDC discovery/JWKS network fetch (M2);
+        // `TriageClusterWorker` performs the identical authentication + scope checks off-reactor.
+        if request_needs_cold_oidc_fetch(runtime, req, now_ms) {
+            return .Proceed
         }
-        if is_worker_config && !principal.has_scope(.ConfigWrite) {
-            return .Reply(
-                json_response(403u16, "{\"error\":\"forbidden\",\"message\":\"Missing config:write scope\"}", cors)
-                    .with_header("Cache-Control", "no-store")
-            )
-        }
-        if is_worker_config_read && !principal.has_scope(.ConfigRead) {
-            return .Reply(
-                json_response(403u16, "{\"error\":\"forbidden\",\"message\":\"Missing config:read scope\"}", cors)
-                    .with_header("Cache-Control", "no-store")
-            )
-        }
-        if is_worker_media && (!principal.has_scope(.IncidentsRead) || principal.auth_method == "ai_mcp_key") {
-            return .Reply(
-                json_response(403u16, "{\"error\":\"forbidden\",\"message\":\"Camera media access is not permitted for this credential\"}", cors)
-                    .with_header("Cache-Control", "no-store")
-            )
-        }
-        if meta.route_id == R_ALERTMANAGER_PROMQL {
-            let inc_id = req.param(0u64) ?? ""
-            let range_key = query_param_str(req, "range") ?? "1h"
-            let (st, reply_json, job_opt) = build_promql_pending_job(runtime, inc_id, range_key, now_ms)
-            let .Some(job) = job_opt else {
-                return .Reply(json_response(st, reply_json, cors).with_header("Cache-Control", "no-store"))
-            }
-            if !PrometheusQueryState.put_job(meta.request_id, job, now_ms) {
-                return .Reply(
-                    json_response(503u16, "{\"error\":\"overloaded\",\"message\":\"PromQL query queue is full; retry shortly\"}", cors)
-                        .with_header("Cache-Control", "no-store")
-                        .with_header("Retry-After", "1")
-                )
-            }
+        if enforce_worker_preauth(runtime, meta, req, now_ms, true) is .Some(resp) {
+            return .Reply(resp)
         }
     }
     .Proceed
@@ -6011,7 +6171,7 @@ priv fn triage_pipe_chunk(
     if done { .Done } else { .More }
 }
 
-pub layer TriageExchange(runtime: view std.sync.Mutex<Runtime>): http.Exchange needs { http.SseHub, http.Client, PrometheusQueryState, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.tasks.Tasks } {
+pub layer TriageExchange(runtime: view std.sync.Mutex<Runtime>): http.Exchange needs { http.SseHub, http.Client, ApnsDirectTransport, OidcCache, PrometheusQueryState, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.tasks.Tasks } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         let cluster_on = runtime.with { mut rt => rt.config.cluster.enabled }
         if cluster_on {
@@ -6058,7 +6218,7 @@ pub layer TriageExchange(runtime: view std.sync.Mutex<Runtime>): http.Exchange n
 }
 
 /// Production HTTP `Exchange` layer wired to the live `RaftOutboundQueue`.
-pub layer TriageClusterExchange(runtime: view std.sync.Shared<std.sync.Mutex<Runtime>>): http.Exchange needs { http.SseHub, http.Client, RaftOutboundQueue, PrometheusQueryState, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.tasks.Tasks } {
+pub layer TriageClusterExchange(runtime: view std.sync.Shared<std.sync.Mutex<Runtime>>): http.Exchange needs { http.SseHub, http.Client, ApnsDirectTransport, OidcCache, RaftOutboundQueue, PrometheusQueryState, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.tasks.Tasks } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         let cluster_on = std.sync.Shared.with_mutex(runtime, |mut rt| rt.config.cluster.enabled)
         if cluster_on {
@@ -6264,7 +6424,7 @@ priv fn handle_raft_internal_http_routes(
     cors: str,
     now_ms: i64,
     mut pending_commit: Option<PendingRaftCommit>,
-) -> http.Outcome needs { http.SseHub, http.Client, RaftOutboundQueue, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+) -> http.Outcome needs { http.SseHub, http.Client, ApnsDirectTransport, OidcCache, RaftOutboundQueue, std.sys.Fs, std.sys.Dns, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
         if meta.route_id == R_RAFT_VOTE
             || meta.route_id == R_RAFT_APPEND
             || meta.route_id == R_RAFT_SNAPSHOT
@@ -6599,24 +6759,23 @@ priv fn handle_unauth_auth_oauth_http_routes(
     cors: str,
     now_ms: i64,
     mut pending_commit: Option<PendingRaftCommit>,
-) -> http.Outcome needs { http.SseHub, http.Client, RaftOutboundQueue, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+) -> http.Outcome needs { http.SseHub, http.Client, OidcCache, RaftOutboundQueue, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
         if meta.route_id == R_AUTH_CONFIG {
             let oidc_pub = runtime.with { mut rt => rt.config.auth.public_oidc() }
             return .Reply(json_response(200u16, std.json.encode(oidc_pub), cors))
         }
 
         if meta.route_id == R_AUTH_OIDC_EXCHANGE {
-            let (enabled, mode, relay_url, relay_auth, public_base, trust_proxy) = runtime.with { mut rt =>
+            let (enabled, mode, oidc_native, public_base, trust_proxy) = runtime.with { mut rt =>
                 (
                     rt.config.auth.oidc.enabled,
                     rt.config.auth.oidc.token_exchange_mode.clone(),
-                    rt.config.auth.oidc.verify_relay_url.clone(),
-                    rt.config.apns_relay_auth_token.clone(),
+                    rt.config.auth.oidc.to_native(),
                     rt.config.public_base_url.clone(),
                     rt.config.auth.trust_proxy_headers,
                 )
             }
-            if !enabled || mode != "server" || relay_url.trim().is_empty() {
+            if !enabled || mode != "server" || !oidc_native.can_exchange() {
                 return .Reply(
                     json_response(503u16, "{\"error\":\"oidc_exchange_disabled\",\"message\":\"Server-side OIDC token exchange is not enabled\"}", cors)
                         .with_header("Cache-Control", "no-store")
@@ -6660,7 +6819,7 @@ priv fn handle_unauth_auth_oauth_http_routes(
                 )
             }
             let secure_cookie = should_use_secure_cookie(req, public_base, trust_proxy)
-            let (st, resp_body) = exchange_oidc_via_relay(relay_url, relay_auth, ex_req)
+            let (st, resp_body) = exchange_oidc_code_native(oidc_native, ex_req, now_ms)
             let issued: Option<str> = if use_cookie && st == 200u16 {
                 issue_web_session_from_relay(runtime, resp_body.clone(), secure_cookie, now_ms)
             } else {
@@ -6675,17 +6834,16 @@ priv fn handle_unauth_auth_oauth_http_routes(
         }
 
         if meta.route_id == R_AUTH_OIDC_REFRESH {
-            let (enabled, mode, relay_url, relay_auth, public_base, trust_proxy) = runtime.with { mut rt =>
+            let (enabled, mode, oidc_native, public_base, trust_proxy) = runtime.with { mut rt =>
                 (
                     rt.config.auth.oidc.enabled,
                     rt.config.auth.oidc.token_exchange_mode.clone(),
-                    rt.config.auth.oidc.verify_relay_url.clone(),
-                    rt.config.apns_relay_auth_token.clone(),
+                    rt.config.auth.oidc.to_native(),
                     rt.config.public_base_url.clone(),
                     rt.config.auth.trust_proxy_headers,
                 )
             }
-            if !enabled || mode != "server" || relay_url.trim().is_empty() {
+            if !enabled || mode != "server" || !oidc_native.can_exchange() {
                 return .Reply(
                     json_response(503u16, "{\"error\":\"oidc_exchange_disabled\",\"message\":\"Server-side OIDC token refresh is not enabled\"}", cors)
                         .with_header("Cache-Control", "no-store")
@@ -6769,7 +6927,7 @@ priv fn handle_unauth_auth_oauth_http_routes(
                                 }
                                 if !valid_payload {
                                     return .Reply(
-                                        json_response(502u16, "{\"error\":\"oidc_relay_malformed\",\"message\":\"Malformed response from OIDC relay\"}", cors)
+                                        json_response(502u16, "{\"error\":\"oidc_relay_malformed\",\"message\":\"Malformed response from OIDC token endpoint\"}", cors)
                                             .with_header("Cache-Control", "no-store")
                                             .with_header("Pragma", "no-cache")
                                     )
@@ -6824,7 +6982,7 @@ priv fn handle_unauth_auth_oauth_http_routes(
                 refresh_token: effective_rt.clone(),
                 session_mode: "",
             }
-            let (st, resp_body) = refresh_oidc_via_relay(relay_url, relay_auth, relay_req)
+            let (st, resp_body) = refresh_oidc_token_native(oidc_native, relay_req, now_ms)
             if st == 200u16 {
                 let parsed_payload: Option<OidcRelayTokenPayload> = try {
                     .Some(std.json.decode<OidcRelayTokenPayload>(resp_body.clone())?)
@@ -6838,7 +6996,7 @@ priv fn handle_unauth_auth_oauth_http_routes(
                     }
                     if !valid_payload {
                         return .Reply(
-                            json_response(502u16, "{\"error\":\"oidc_relay_malformed\",\"message\":\"Malformed response from OIDC relay\"}", cors)
+                            json_response(502u16, "{\"error\":\"oidc_relay_malformed\",\"message\":\"Malformed response from OIDC token endpoint\"}", cors)
                                 .with_header("Cache-Control", "no-store")
                                 .with_header("Pragma", "no-cache")
                         )
@@ -6928,11 +7086,11 @@ priv fn handle_unauth_auth_oauth_http_routes(
         }
 
         if meta.route_id == R_AUTH_SESSION || meta.route_id == R_AUTH_SESSION_LOGOUT {
-            let (public_base, trust_proxy, relay_url, enabled) = runtime.with { mut rt =>
+            let (public_base, trust_proxy, can_verify, enabled) = runtime.with { mut rt =>
                 (
                     rt.config.public_base_url.clone(),
                     rt.config.auth.trust_proxy_headers,
-                    rt.config.auth.oidc.verify_relay_url.clone(),
+                    rt.config.auth.oidc.to_native().can_verify(),
                     rt.config.auth.oidc.enabled,
                 )
             }
@@ -6972,7 +7130,7 @@ priv fn handle_unauth_auth_oauth_http_routes(
                 }
                 return .Reply(web_session_logout_response(revoked, secure_cookie, cors))
             }
-            if !enabled || relay_url.trim().is_empty() {
+            if !enabled || !can_verify {
                 return .Reply(
                     json_response(503u16, "{\"error\":\"oidc_exchange_disabled\",\"message\":\"OIDC verification is not configured\"}", cors)
                         .with_header("Cache-Control", "no-store")
@@ -7126,7 +7284,7 @@ priv fn handle_webhook_http_routes(
     cors: str,
     now_ms: i64,
     mut pending_commit: Option<PendingRaftCommit>,
-) -> http.Outcome needs { http.SseHub, http.Client, RaftOutboundQueue, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+) -> http.Outcome needs { http.SseHub, http.Client, ApnsDirectTransport, OidcCache, RaftOutboundQueue, std.sys.Fs, std.sys.Dns, std.sys.Clock, std.sys.Random } {
         // Source webhooks (Alertmanager, Frigate, local 2-way SMS, MQTT bridge):
         // STRICTLY authenticated via dedicated webhook Bearer secret (fail-closed 401).
         if meta.route_id == R_WH_ALERTMANAGER
@@ -7450,9 +7608,7 @@ priv fn handle_protected_special_http_routes(
             }
             let body = req_body_str(req)
             let (status, body_json) = runtime.with { mut rt =>
-                let relay_url = rt.config.apns_relay_url.clone()
-                let relay_token = rt.config.apns_relay_auth_token.clone()
-                probe_mikrotik_routeros_body(mut rt.store, body, relay_url, relay_token)
+                probe_mikrotik_routeros_body(mut rt.store, body)
             }
             return .Reply(json_response(status, body_json, cors).with_header("Cache-Control", "no-store"))
         }
@@ -7465,10 +7621,7 @@ priv fn handle_protected_special_http_routes(
                 )
             }
             let body = req_body_str(req)
-            let relay = runtime.with { mut rt =>
-                (rt.config.apns_relay_url.clone(), rt.config.apns_relay_auth_token.clone())
-            }
-            let (status, body_json) = provision_mikrotik_routeros_body(body, relay.0, relay.1)
+            let (status, body_json) = provision_mikrotik_routeros_body(body)
             return .Reply(json_response(status, body_json, cors).with_header("Cache-Control", "no-store"))
         }
 
@@ -7703,7 +7856,7 @@ priv fn handle_protected_mcp_and_ops_http_routes(
     cors: str,
     now_ms: i64,
     mut pending_commit: Option<PendingRaftCommit>,
-) -> http.Outcome needs { http.SseHub, http.Client, RaftOutboundQueue, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+) -> http.Outcome needs { http.SseHub, http.Client, ApnsDirectTransport, OidcCache, RaftOutboundQueue, std.sys.Fs, std.sys.Dns, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
         if meta.route_id == R_AUTH_ME {
             let is_admin = principal.has_scope(.Admin)
             let (eligible, watchdog_pub, profile_opt): (Vec<EligibleContact>, Option<WatchdogPublicConfig>, Option<UserProfile>) = runtime.with { mut rt =>
@@ -8204,7 +8357,7 @@ priv fn handle_triage_http_request(
     mut req: http.Request,
     _body: http.CompletedBody,
     mut pending_commit: Option<PendingRaftCommit>,
-) -> http.Outcome needs { http.SseHub, http.Client, RaftOutboundQueue, PrometheusQueryState, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.tasks.Tasks } {
+) -> http.Outcome needs { http.SseHub, http.Client, ApnsDirectTransport, OidcCache, RaftOutboundQueue, PrometheusQueryState, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.tasks.Tasks } {
         let cors = runtime.with { mut rt => rt.config.auth.cors_allowed_origin.clone() }
         let now_ms = current_wall_ms()
         if meta.route_id == R_OPTIONS_PREFLIGHT || meta.route_id == R_OPTIONS_EVENTS || meta.route_id == R_OPTIONS_SOURCES {
@@ -8568,7 +8721,7 @@ pub layer BgIoQueue.Live: BgIoQueue {
 
 pub fn run_bg_io_worker(
     runtime: view std.sync.Shared<std.sync.Mutex<Runtime>>,
-) needs { http.Client, http.SseHub, RaftOutboundQueue, BgIoQueue, std.sys.Fs, std.sys.Clock } {
+) needs { http.Client, ApnsDirectTransport, http.SseHub, RaftOutboundQueue, BgIoQueue, std.sys.Fs, std.sys.Dns, std.sys.Clock } {
     loop {
         let .Some(job) = BgIoQueue.recv() else { break }
         match job {
@@ -8859,7 +9012,7 @@ pub layer TriageTicker(
     sms_poll_rx: view std.sync.Channel<SmsInboxPollBatch>,
     sms_del_tx: view std.sync.Channel<SmsInboxDeleteCmd>,
     sms_cfg_box: view std.sync.Mutex<SmsPollerSnapshot>,
-): http.Ticker needs { http.SseHub, http.Client, RaftOutboundQueue, BgIoQueue, ProposalGate, FrigateMediaState, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+): http.Ticker needs { http.SseHub, http.Client, ApnsDirectTransport, RaftOutboundQueue, BgIoQueue, ProposalGate, FrigateMediaState, std.sys.Fs, std.sys.Dns, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     fn on_tick(_mono_ms: u64) -> http.TickAction {
         let now_ms = current_wall_ms()
         let mono_ms = current_raft_mono_ms()
@@ -9319,8 +9472,6 @@ pub layer TriageTicker(
                 .Some(WatchdogHeartbeatDispatch {
                     watchdog_url: rt.config.watchdog_url.clone(),
                     watchdog_token: rt.config.watchdog_token.clone(),
-                    apns_relay_url: rt.config.apns_relay_url.clone(),
-                    apns_relay_auth_token: rt.config.apns_relay_auth_token.clone(),
                     instance_id: rt.config.watchdog_instance_id.clone(),
                     active_incidents: rt.metrics.active_incidents.get(),
                     apns_device_tokens: sync_tokens,

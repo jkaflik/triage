@@ -251,7 +251,7 @@ pub fn issue_web_session_from_id_token(
     id_token: str,
     secure: bool,
     now_ms: i64,
-) -> WebSessionIssue needs { http.Client, std.sys.Fs, std.sys.Random, std.tasks.Tasks, std.sys.Clock, RaftOutboundQueue } {
+) -> WebSessionIssue needs { http.Client, OidcCache, std.sys.Fs, std.sys.Random, std.tasks.Tasks, std.sys.Clock, RaftOutboundQueue } {
     let token = id_token.trim()
     if token.is_empty() {
         return .Failed
@@ -285,18 +285,22 @@ pub fn issue_web_session_from_id_token(
         }
         return .Failed
     }
-    let (relay_url, relay_auth, oidc_on) = runtime.with { mut rt =>
+    let (oidc_cfg, oidc_on) = runtime.with { mut rt =>
         (
-            rt.config.auth.oidc.verify_relay_url.clone(),
-            rt.config.apns_relay_auth_token.clone(),
+            rt.config.auth.oidc.to_native(),
             rt.config.auth.oidc.enabled,
         )
     }
-    if !oidc_on || relay_url.trim().is_empty() {
+    if !oidc_on || !oidc_cfg.can_verify() {
         return .Failed
     }
-    let verified = verify_oidc_via_relay(relay_url, relay_auth, token)
-    let .Some(vres) = verified else { return .Failed }
+    // OIDC Core 1.0 §3.1.3.7: ID tokens are issued for `client_id`.
+    let id_token_cfg = if !oidc_cfg.client_id.trim().is_empty() {
+        OidcNativeConfig { audience: oidc_cfg.client_id.trim(), ..oidc_cfg }
+    } else {
+        oidc_cfg
+    }
+    let vres = verify_oidc_jwt_native(id_token_cfg, token, "", now_ms)
     if !vres.valid {
         return .Failed
     }
@@ -304,13 +308,13 @@ pub fn issue_web_session_from_id_token(
     issue_web_session(runtime, actor, vres.subject, vres.email, vres.groups, secure, now_ms)
 }
 
-/// Verifies the ID token from a relay exchange and, when the identity has a Triage role, issues a session cookie.
+/// Verifies the ID token from a token exchange and, when the identity has a Triage role, issues a session cookie.
 pub fn issue_web_session_from_relay(
     runtime: view std.sync.Mutex<Runtime>,
     relay_body: str,
     secure: bool,
     now_ms: i64,
-) -> Option<str> needs { http.Client, std.sys.Fs, std.sys.Random, std.tasks.Tasks, std.sys.Clock, RaftOutboundQueue } {
+) -> Option<str> needs { http.Client, OidcCache, std.sys.Fs, std.sys.Random, std.tasks.Tasks, std.sys.Clock, RaftOutboundQueue } {
     let parsed = try { std.json.decode<OidcRelayTokenPayload>(relay_body)? } catch {
         std.json.Bad { .. } => return .None,
     }
@@ -541,7 +545,7 @@ pub fn accept_forwarded_web_session_issue(
     id_token: str,
     payload_json: str,
     now_ms: i64,
-) -> (u16, str) needs { http.Client, std.sys.Fs, std.sys.Random, std.tasks.Tasks, std.sys.Clock, RaftOutboundQueue } {
+) -> (u16, str) needs { http.Client, OidcCache, std.sys.Fs, std.sys.Random, std.tasks.Tasks, std.sys.Clock, RaftOutboundQueue } {
     let secure = payload_json.contains("\"secure\":true")
     match issue_web_session_from_id_token(runtime, id_token, secure, now_ms) {
         .Issued(cookie) => (200u16, std.json.encode(WebSessionIssueReply { set_cookie: cookie })),

@@ -111,7 +111,7 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 }
 
 /* -------------------------------------------------------------------------- */
-/* Privacy-by-Design media firewall (mirrors apns-relay/internal/apns/payload.go) */
+/* Privacy-by-Design media firewall (mirrors triage-server APNs privacy firewall) */
 /* -------------------------------------------------------------------------- */
 
 const forbiddenMediaTokens = new Set([

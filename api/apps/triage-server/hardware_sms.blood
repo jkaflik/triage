@@ -480,7 +480,7 @@ priv fn sms_basic_auth_value(username: str, secret: str) -> str {
 }
 
 /// Unified SMS dispatch applying the hard test guardrail before any transport.
-/// HTTPS targets are routed through the local apns-relay sidecar; HTTP targets use http.Client directly.
+/// HTTP and HTTPS targets are sent directly via `http.Client` (TLS 1.3 via AWS-LC for `https://`).
 priv fn dispatch_sms(
     config: SmsDestinationConfigStored,
     guardrail: triage.core.SmsGuardrailConfig,
@@ -488,9 +488,7 @@ priv fn dispatch_sms(
     destination_phone: str,
     message: str,
     dry_run: bool,
-    apns_relay_url: str,
-    apns_relay_auth_token: str,
-) -> SmsSendOutcome needs { http.Client } fails { triage.core.SmsGuardrailError } {
+) -> SmsSendOutcome needs { http.Client, std.sys.Dns } fails { triage.core.SmsGuardrailError } {
     let mode = config.mode.trim()
     if mode == "hilink" {
         let (plan, xml_body) = format_hilink_send_sms_xml(is_test, destination_phone, message, guardrail)?
@@ -515,8 +513,6 @@ priv fn dispatch_sms(
                 body: xml_body,
                 is_hilink: true,
             },
-            apns_relay_url,
-            apns_relay_auth_token,
         )
         return SmsSendOutcome {
             plan,
@@ -569,8 +565,6 @@ priv fn dispatch_sms(
                 body,
                 is_hilink: false,
             },
-            apns_relay_url,
-            apns_relay_auth_token,
         )
         return SmsSendOutcome {
             plan,
@@ -608,8 +602,6 @@ priv fn dispatch_sms(
                 body,
                 is_hilink: false,
             },
-            apns_relay_url,
-            apns_relay_auth_token,
         )
         return SmsSendOutcome {
             plan,
@@ -635,8 +627,6 @@ priv fn dispatch_sms(
                 body,
                 is_hilink: false,
             },
-            apns_relay_url,
-            apns_relay_auth_token,
         )
         return SmsSendOutcome {
             plan,
@@ -683,8 +673,6 @@ priv fn dispatch_sms(
                 is_hilink: false,
                 timeout_ms: 30_000u64,
             },
-            apns_relay_url,
-            apns_relay_auth_token,
         )
         return SmsSendOutcome {
             plan,
@@ -951,7 +939,7 @@ pub fn handle_inbound_sms(
     mut rt: Runtime,
     input: InboundSmsInput,
     now_ms: i64,
-) -> OperationResult needs { std.sys.Fs, http.Client, std.sys.Clock, std.sys.Random } {
+) -> OperationResult needs { std.sys.Fs, http.Client, ApnsDirectTransport, std.sys.Dns, std.sys.Clock, std.sys.Random } {
     if input.body.trim().is_empty() && !input.pdu.trim().is_empty() {
         let (res, _outcome) = handle_sms_delivery_report(
             mut rt,
@@ -1036,7 +1024,7 @@ pub fn handle_inbound_sms(
 pub fn Runtime.apply_sms_inbox_batch(
     mut rt: Runtime,
     batch: SmsInboxPollBatch,
-) -> Vec<SmsInboxDeleteCmd> needs { std.sys.Fs, http.Client, std.sys.Clock, std.sys.Random } {
+) -> Vec<SmsInboxDeleteCmd> needs { std.sys.Fs, http.Client, ApnsDirectTransport, std.sys.Dns, std.sys.Clock, std.sys.Random } {
     let deletes: Vec<SmsInboxDeleteCmd> = []
     let destination_id = batch.destination_id.clone()
     let dest_rec = try { rt.store.get_destination(destination_id.clone())? } catch {
@@ -1195,16 +1183,12 @@ pub fn probe_mikrotik_routeros_target(
     username: str,
     secret: str,
     draft_modem_port: str,
-    apns_relay_url: str,
-    apns_relay_auth_token: str,
-) -> MikrotikProbeResult needs { http.Client } {
+) -> MikrotikProbeResult needs { http.Client, std.sys.Dns } {
     let auth_value = sms_basic_auth_value(username, secret)
     let (res_ok, res_body, res_err) = fetch_sms_http_get(
         "${base_url}/rest/system/resource",
         "Authorization",
         auth_value.clone(),
-        apns_relay_url.clone(),
-        apns_relay_auth_token.clone(),
     )
     if !res_ok {
         return MikrotikProbeResult {
@@ -1225,8 +1209,6 @@ pub fn probe_mikrotik_routeros_target(
         "${base_url}/rest/interface/lte",
         "Authorization",
         auth_value.clone(),
-        apns_relay_url.clone(),
-        apns_relay_auth_token.clone(),
     )
     let lte_ports: Vec<str> = if lte_ok {
         parse_mikrotik_named_records_json(lte_body)
@@ -1237,8 +1219,6 @@ pub fn probe_mikrotik_routeros_target(
         "${base_url}/rest/port",
         "Authorization",
         auth_value.clone(),
-        apns_relay_url.clone(),
-        apns_relay_auth_token.clone(),
     )
     let port_names: Vec<str> = if ports_ok {
         parse_mikrotik_named_records_json(ports_body)
@@ -1249,8 +1229,6 @@ pub fn probe_mikrotik_routeros_target(
         "${base_url}/rest/tool/sms",
         "Authorization",
         auth_value,
-        apns_relay_url,
-        apns_relay_auth_token,
     )
     let sms_state_opt: Option<MikrotikToolSmsState> = if sms_ok {
         parse_mikrotik_tool_sms_json(sms_body)
@@ -1316,9 +1294,7 @@ pub fn probe_mikrotik_routeros_target(
 pub fn probe_mikrotik_routeros_body(
     mut store: triage.store.Store,
     body: str,
-    apns_relay_url: str,
-    apns_relay_auth_token: str,
-) -> (u16, str) needs { std.sys.Fs, http.Client } {
+) -> (u16, str) needs { std.sys.Fs, http.Client, std.sys.Dns } {
     let input = match decode_mikrotik_probe_input(body) {
         .Some(i) => i,
         .None => return (400u16, "{\"error\":\"invalid_input\",\"message\":\"Invalid JSON for MikroTik RouterOS probe\"}"),
@@ -1337,8 +1313,6 @@ pub fn probe_mikrotik_routeros_body(
         username,
         secret,
         input.modem_port.trim().clone(),
-        apns_relay_url,
-        apns_relay_auth_token,
     )
     (200u16, std.json.encode(result))
 }
@@ -1348,9 +1322,7 @@ pub fn probe_mikrotik_routeros_body(
 /// the new credentials. Admin credentials are used transiently and never stored.
 pub fn provision_mikrotik_routeros_body(
     body: str,
-    apns_relay_url: str,
-    apns_relay_auth_token: str,
-) -> (u16, str) needs { http.Client, std.sys.Random } {
+) -> (u16, str) needs { http.Client, std.sys.Dns, std.sys.Random } {
     let input = try { std.json.decode<MikrotikProvisionInput>(body)? } catch {
         std.json.Bad { .. } => return (400u16, "{\"error\":\"invalid_input\",\"message\":\"Invalid JSON for MikroTik RouterOS provisioning\"}"),
     }
@@ -1406,8 +1378,6 @@ pub fn provision_mikrotik_routeros_body(
         "${base}/rest/system/resource",
         "Authorization",
         admin_auth.clone(),
-        apns_relay_url.clone(),
-        apns_relay_auth_token.clone(),
     )
     if !res_ok {
         return (200u16, std.json.encode(MikrotikProvisionResult {
@@ -1447,8 +1417,6 @@ pub fn provision_mikrotik_routeros_body(
         "${base}/rest/user/group",
         "Authorization",
         admin_auth.clone(),
-        apns_relay_url.clone(),
-        apns_relay_auth_token.clone(),
     )
     if !groups_ok {
         result.error_code = "group_lookup_failed"
@@ -1488,8 +1456,6 @@ pub fn provision_mikrotik_routeros_body(
         "${base}/rest/user",
         "Authorization",
         admin_auth.clone(),
-        apns_relay_url.clone(),
-        apns_relay_auth_token.clone(),
     )
     if !users_ok {
         result.error_code = "user_lookup_failed"
@@ -1522,8 +1488,6 @@ pub fn provision_mikrotik_routeros_body(
                     is_hilink: false,
                     timeout_ms: 30_000u64,
                 },
-                apns_relay_url.clone(),
-                apns_relay_auth_token.clone(),
             )
             if !g_ok {
                 result.error_code = "group_create_failed"
@@ -1551,8 +1515,6 @@ pub fn provision_mikrotik_routeros_body(
                 is_hilink: false,
                 timeout_ms: 30_000u64,
             },
-            apns_relay_url.clone(),
-            apns_relay_auth_token.clone(),
         )
         if !u_ok {
             result.error_code = "user_update_failed"
@@ -1577,8 +1539,6 @@ pub fn provision_mikrotik_routeros_body(
                 is_hilink: false,
                 timeout_ms: 30_000u64,
             },
-            apns_relay_url.clone(),
-            apns_relay_auth_token.clone(),
         )
         if !u_ok {
             result.error_code = "user_create_failed"
@@ -1603,8 +1563,6 @@ pub fn provision_mikrotik_routeros_body(
             "${base}/rest/tool/sms",
             "Authorization",
             admin_auth.clone(),
-            apns_relay_url.clone(),
-            apns_relay_auth_token.clone(),
         )
         let include_auto_erase = if cur_sms_ok {
             match parse_mikrotik_tool_sms_json(cur_sms_body) {
@@ -1632,8 +1590,6 @@ pub fn provision_mikrotik_routeros_body(
                 is_hilink: false,
                 timeout_ms: 30_000u64,
             },
-            apns_relay_url.clone(),
-            apns_relay_auth_token.clone(),
         )
         if !s_ok {
             result.error_code = "sms_config_failed"
@@ -1648,8 +1604,6 @@ pub fn provision_mikrotik_routeros_body(
         "${base}/rest/tool/sms",
         "Authorization",
         new_auth,
-        apns_relay_url,
-        apns_relay_auth_token,
     )
     if !verify_ok {
         result.error_code = "verification_failed"
