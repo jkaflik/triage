@@ -25,6 +25,8 @@ export interface OidcTokens {
   token: string;
   refreshToken?: string;
   refreshCookie?: boolean;
+  /** True when the server set a durable `triage_session` cookie for this sign-in. */
+  webSession?: boolean;
   subject?: string;
   expiresAtMs?: number;
 }
@@ -52,6 +54,7 @@ interface TokenResponse {
   access_token?: string;
   refresh_token?: string;
   refresh_cookie?: boolean;
+  web_session?: boolean;
   expires_in?: number;
   token_type?: string;
   error?: string;
@@ -270,6 +273,7 @@ function extractTokens(
     token,
     refreshToken: refreshCookie === true ? undefined : body.refresh_token || options.fallbackRefreshToken,
     refreshCookie,
+    webSession: body.web_session === true,
     subject: idClaims?.sub,
     expiresAtMs: exp ? exp * 1000 : body.expires_in ? Date.now() + body.expires_in * 1000 : undefined,
   };
@@ -335,6 +339,50 @@ async function requestServerTokens(
   const body = parseJsonBody<TokenResponse>(res.text);
   if (!body) throw new OidcError("transient", fallbackError, res.status);
   return extractTokens(body, config, { ...options, strict: true });
+}
+
+/** Asks the API to mint a durable browser session from an ID token the browser already holds. */
+export async function establishWebSession(origin: string, idToken: string): Promise<boolean> {
+  if (!isSecureUrl(origin) || !idToken.trim()) return false;
+  const cleanOrigin = origin.replace(/\/+$/, "");
+  try {
+    const res = await fetchBodyWithTimeout(`${cleanOrigin}/api/auth/session`, {
+      method: "POST",
+      redirect: "error",
+      credentials: "include",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${idToken.trim()}`,
+      },
+      body: "{}",
+    });
+    if (!res.ok) return false;
+    const body = parseJsonBody<{ web_session?: boolean }>(res.text);
+    return body?.web_session === true;
+  } catch {
+    return false;
+  }
+}
+
+export async function logoutWebSession(origin: string): Promise<boolean> {
+  if (!isSecureUrl(origin)) return false;
+  const cleanOrigin = origin.replace(/\/+$/, "");
+  try {
+    const res = await fetchBodyWithTimeout(
+      `${cleanOrigin}/api/auth/session/logout`,
+      {
+        method: "POST",
+        redirect: "error",
+        credentials: "include",
+        headers: { "Content-Type": "application/json" },
+        body: "{}",
+      },
+      5_000,
+    );
+    return res.ok;
+  } catch {
+    return false;
+  }
 }
 
 export async function logoutServerSession(origin: string): Promise<boolean> {

@@ -1,0 +1,87 @@
+namespace triage.store
+
+test "web sessions migrate, round-trip, revoke, slide, and restore from a logical snapshot" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-web-session-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let src = Store.open(dir.join("src.db")?)?
+        defer { Store.close(move src) }
+        assert src.applied_schema_version()? == CURRENT_SCHEMA_VERSION
+        assert CURRENT_SCHEMA_VERSION >= 16
+
+        let rec = WebSessionRecord {
+            session_hash: "hash-1",
+            actor: "ada",
+            subject: "https://idp.example.com|user-1",
+            email: "ada@example.com",
+            groups: ["admins"],
+            scopes: ["admin"],
+            auth_method: "oidc_session",
+            oidc_issuer: "https://idp.example.com",
+            oidc_client_id: "triage",
+            created_at_ms: 1_000,
+            last_seen_at_ms: 1_000,
+            expires_at_ms: 50_000,
+            absolute_expires_at_ms: 90_000,
+            revoked: false,
+        }
+        src.upsert_web_session(rec)?
+        let .Some(loaded) = src.get_web_session("hash-1")? else { assert false; return }
+        assert loaded.actor == "ada"
+        assert loaded.groups == ["admins"]
+        assert !loaded.revoked
+
+        assert !src.touch_web_session("hash-1", 500, 40_000)?
+        assert src.touch_web_session("hash-1", 10_000, 70_000)?
+        let .Some(slid) = src.get_web_session("hash-1")? else { assert false; return }
+        assert slid.last_seen_at_ms == 10_000
+        assert slid.expires_at_ms == 70_000
+
+        src.revoke_web_session("hash-1")?
+        let .Some(revoked) = src.get_web_session("hash-1")? else { assert false; return }
+        assert revoked.revoked
+        assert !src.touch_web_session("hash-1", 11_000, 80_000)?
+
+        let dst = Store.open(dir.join("dst.db")?)?
+        defer { Store.close(move dst) }
+        assert src.apply_raft_entry(1u64, TxnPlan {
+            kind: "web_session_create",
+            web_session: .Some(WebSessionRecord {
+                session_hash: "hash-2",
+                actor: "bea",
+                subject: "https://idp.example.com|user-2",
+                email: "bea@example.com",
+                groups: ["viewers"],
+                scopes: ["incidents:read"],
+                auth_method: "oidc_session",
+                oidc_issuer: "https://idp.example.com",
+                oidc_client_id: "triage",
+                created_at_ms: 2_000,
+                last_seen_at_ms: 2_000,
+                expires_at_ms: 60_000,
+                absolute_expires_at_ms: 100_000,
+                revoked: false,
+            }),
+            ..TxnPlan {}
+        })?
+        assert src.apply_raft_entry(2u64, TxnPlan {
+            kind: "web_session_revoke",
+            delete_entity: .Some("web_session"),
+            delete_id: .Some("hash-2"),
+            ..TxnPlan {}
+        })?
+        let .Some(rafted) = src.get_web_session("hash-2")? else { assert false; return }
+        assert rafted.revoked
+        assert rafted.actor == "bea"
+
+        let snap = src.export_logical_snapshot(2u64, 1u64, 3_000)?
+        dst.install_logical_snapshot(snap)?
+        let .Some(restored) = dst.get_web_session("hash-2")? else { assert false; return }
+        assert restored.revoked
+        assert restored.email == "bea@example.com"
+        assert restored.absolute_expires_at_ms == 100_000
+        let .Some(restored_ada) = dst.get_web_session("hash-1")? else { assert false; return }
+        assert restored_ada.revoked
+        assert restored_ada.expires_at_ms == 70_000
+    }
+}

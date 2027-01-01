@@ -7,15 +7,19 @@ import {
   currentToken,
   isCredentialCompatible,
   isSignedOut,
+  noteWebSession,
   readCredentials,
   saveSignIn,
+  SIGNED_OUT_KEY,
   signOutCredentials,
   TOKEN_REFRESH_MARGIN_MS,
+  WEB_SESSION_KEY,
+  webSessionRef,
   withCrossTabRefreshLock,
   type Credentials,
 } from "./credentials";
 import { ApiClient, ApiError, HttpTransport, type ConnectionState } from "./http";
-import { exchangeModeOf, finishSignIn, isCallback, logoutServerSession, normalizeIssuer, refreshTokens, startSignIn } from "./oidc";
+import { establishWebSession, exchangeModeOf, finishSignIn, isCallback, logoutServerSession, logoutWebSession, normalizeIssuer, refreshTokens, startSignIn } from "./oidc";
 import { getRole, hasScope, isAdmin, scopeName, type Scope } from "./permissions";
 import type { AuthConfig, Principal, PrincipalRole } from "./types";
 
@@ -63,7 +67,7 @@ function canSpeculateMe(saved: Credentials | null): saved is Credentials {
   return saved.expiresAtMs !== undefined && saved.expiresAtMs - Date.now() >= TOKEN_REFRESH_MARGIN_MS;
 }
 
-export type SignInProblem = "unreachable" | "expired" | "rejected" | "sso";
+export type SignInProblem = "unreachable" | "expired" | "rejected" | "sso" | "logout";
 
 export type SessionState =
   | { phase: "boot" }
@@ -85,6 +89,10 @@ interface SessionActions {
 const SessionContext = createContext<(SessionActions & { state: SessionState }) | null>(null);
 
 /** Stable identity fingerprint used to detect actor/role/permission changes across refreshes or tabs. */
+export function cookieSessionId(me: Pick<Principal, "session_ref">): string {
+  return `cookie:${me.session_ref?.trim() || "1"}`;
+}
+
 export function identityKey(me: Principal): string {
   const role = getRole(me);
   const scopes = [...me.scopes].map(scopeName).sort().join(",");
@@ -320,15 +328,24 @@ export function SessionProvider({ children }: { children: ReactNode }) {
           const tokens = await finishSignIn(config, origin);
           if (isStale()) return;
           queryClient.clear();
-          saveSignIn({
-            ...tokens,
-            kind: "oidc",
-            origin,
-            issuer: normalizeIssuer(config.issuer_url),
-            clientId: config.client_id,
-            exchangeMode: exchangeModeOf(config),
-            remember: true,
-          });
+          const durable =
+            tokens.webSession ||
+            (exchangeModeOf(config) === "direct" && (await establishWebSession(origin, tokens.token)));
+          if (durable) {
+            // The HttpOnly session cookie is the credential. Do not keep the short-lived ID token.
+            clearCredentials();
+            noteWebSession();
+          } else {
+            saveSignIn({
+              ...tokens,
+              kind: "oidc",
+              origin,
+              issuer: normalizeIssuer(config.issuer_url),
+              clientId: config.client_id,
+              exchangeMode: exchangeModeOf(config),
+              remember: true,
+            });
+          }
         } catch (error) {
           if (!isStale()) setState({ phase: "signin", config, problem: "sso", detail: (error as Error).message });
           return;
@@ -339,39 +356,64 @@ export function SessionProvider({ children }: { children: ReactNode }) {
         saveSignIn({ ...bearer, kind: "bearer", origin });
       }
 
-      // Cold-boot recovery: if localStorage was cleared (or a fresh profile/tab has no ID token)
-      // and the user did not explicitly sign out, try restoring the session under the cross-tab lock.
-      if (
-        !bearer &&
-        !isSsoReturn &&
-        !suppressAutoSsoRef.current &&
-        !isSignedOut() &&
-        !readCredentials(origin) &&
-        config.enabled &&
-        exchangeModeOf(config) === "server"
-      ) {
-        try {
-          await withCrossTabRefreshLock(origin, async () => {
-            if (isStale() || isSignedOut() || readCredentials(origin)) return;
-            const tokens = await refreshTokens(config!, undefined, origin, "server");
-            if (isStale() || isSignedOut()) return;
-            saveSignIn({
-              ...tokens,
-              kind: "oidc",
-              origin,
-              issuer: normalizeIssuer(config!.issuer_url),
-              clientId: config!.client_id,
-              exchangeMode: "server",
-              remember: true,
-            });
+      // An explicit sign-out wins over a cookie that the server has not cleared yet.
+      if (!bearer && !isSsoReturn && (isSignedOut() || suppressAutoSsoRef.current)) {
+        if (!isStale()) {
+          setState({
+            phase: "signin",
+            config,
+            manualSignOut: true,
+            problem: undefined,
           });
-        } catch {
-          // No valid cookie session — proceed to normal /api/auth/me probe or sign-in screen.
+        }
+        return;
+      }
+
+      // Cookie first. Legacy refresh recovery runs only after a definitive missing-session response,
+      // so a short-lived ID token is not written back over a durable browser session.
+      let cookieMe: Principal | null = null;
+      if (!bearer && !isSsoReturn && (!readCredentials(origin) || webSessionRef())) {
+        try {
+          const cookieProbe = new ApiClient(new HttpTransport(url, async () => null), () => {});
+          cookieMe = await cookieProbe.query<Principal>("/api/auth/me");
+          if (isStale()) return;
+          if (cookieMe.auth_method !== "oidc_session") {
+            cookieMe = null;
+          } else {
+            clearCredentials();
+          }
+        } catch (error) {
+          if (isStale()) return;
+          const status = error instanceof ApiError ? error.status : 0;
+          if (status !== 401 && !readCredentials(origin)) {
+            setState({ phase: "signin", config, problem: status === 403 ? "rejected" : "unreachable", detail: (error as Error).message });
+            return;
+          }
+          if (!readCredentials(origin) && !webSessionRef() && config.enabled && exchangeModeOf(config) === "server") {
+            try {
+              await withCrossTabRefreshLock(origin, async () => {
+                if (isStale() || isSignedOut() || readCredentials(origin)) return;
+                const tokens = await refreshTokens(config!, undefined, origin, "server");
+                if (isStale() || isSignedOut()) return;
+                saveSignIn({
+                  ...tokens,
+                  kind: "oidc",
+                  origin,
+                  issuer: normalizeIssuer(config!.issuer_url),
+                  clientId: config!.client_id,
+                  exchangeMode: "server",
+                  remember: true,
+                });
+              });
+            } catch {
+              // No refresh cookie either. The probe below shows the sign-in screen.
+            }
+          }
         }
       }
 
       const activeCreds = readCredentials(origin);
-      const sessionId = activeCreds?.session ?? null;
+      let sessionId = activeCreds?.session ?? (cookieMe ? cookieSessionId(cookieMe) : null);
 
       try {
         let speculativeMe: Principal | null = null;
@@ -395,8 +437,13 @@ export function SessionProvider({ children }: { children: ReactNode }) {
             speculativeMe = candidate;
           }
         }
-        const me = speculativeMe ?? (await probe.query<Principal>("/api/auth/me"));
+        const me = speculativeMe ?? cookieMe ?? (await probe.query<Principal>("/api/auth/me"));
         if (isStale()) return;
+        if (me.auth_method === "oidc_session" && !isSignedOut()) {
+          sessionId = sessionId ?? cookieSessionId(me);
+          const ref = me.session_ref?.trim() || "1";
+          if (webSessionRef() !== ref) noteWebSession(ref);
+        }
         const onDenied = (status: number) => {
           if (isStale()) return;
           bootId.current++;
@@ -422,7 +469,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
         let revalidator: IdentityRevalidator | null = null;
         const getSessionToken = async (rejectedToken?: string) => {
           const token = await currentToken(origin, config, undefined, {
-            expectedSession: sessionId ?? undefined,
+            expectedSession: sessionId && !sessionId.startsWith("cookie:") ? sessionId : undefined,
             onSessionChanged,
             rejectedToken,
             onRefreshed: (refreshedSession) => {
@@ -488,10 +535,54 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     return disposeRevalidator;
   }, [boot, disposeRevalidator]);
 
+  // A cookie session has no local token refresh. Touch `/api/auth/me` often enough to slide its lifetime.
+  useEffect(() => {
+    if (state.phase !== "ready" || !state.sessionId?.startsWith("cookie:")) return;
+    const { client, sessionId } = state;
+    if (!sessionId) return;
+    let last = 0;
+    const renew = () => {
+      const now = Date.now();
+      if (now - last < 30 * 60 * 1000) return;
+      last = now;
+      void client.query<Principal>("/api/auth/me").then((me) => {
+        const nextId = cookieSessionId(me);
+        if (nextId !== sessionId) {
+          noteWebSession(me.session_ref);
+          bootId.current++;
+          disposeRevalidator();
+          activeRef.current = { sessionId: null, identity: null, origin: null };
+          queryClient.clear();
+          void boot();
+          return;
+        }
+        const result = reconcileIdentity(activeRef.current, { sessionId, me }, queryClient);
+        activeRef.current = { sessionId, identity: result.identity, origin: activeRef.current.origin };
+        if (result.changed) {
+          setState((prev) => (prev.phase === "ready" && prev.sessionId === sessionId ? { ...prev, me } : prev));
+        }
+      }).catch(() => {});
+    };
+    const timer = window.setInterval(renew, 12 * 60 * 60 * 1000);
+    window.addEventListener("focus", renew);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener("focus", renew);
+    };
+  }, [state, boot, disposeRevalidator, queryClient]);
+
   // Synchronize sign-in, sign-out, or identity switches across browser tabs immediately.
   useEffect(() => {
     const onStorage = (event: StorageEvent) => {
-      if (event.key !== null && event.key !== CREDENTIALS_KEY && event.key !== BASE_URL_KEY) return;
+      if (
+        event.key !== null &&
+        event.key !== CREDENTIALS_KEY &&
+        event.key !== BASE_URL_KEY &&
+        event.key !== WEB_SESSION_KEY &&
+        event.key !== SIGNED_OUT_KEY
+      ) {
+        return;
+      }
       const nextBaseUrl = readBaseUrl();
       const nextOrigin = apiOrigin(nextBaseUrl);
       const nextCreds = readCredentials(nextOrigin);
@@ -542,12 +633,28 @@ export function SessionProvider({ children }: { children: ReactNode }) {
         disposeRevalidator();
         const cfg = lastConfigRef.current;
         const origin = apiOrigin(readBaseUrl());
-        const serverLogout = cfg?.enabled && exchangeModeOf(cfg) === "server" ? () => logoutServerSession(origin) : undefined;
+        const serverLogout = async () => {
+          // Refresh-cookie logout must run first so it can still evict the grace cache.
+          if (cfg?.enabled && exchangeModeOf(cfg) === "server") {
+            const cleared = await logoutServerSession(origin);
+            if (!cleared) return false;
+          }
+          return logoutWebSession(origin);
+        };
         activeRef.current = { sessionId: null, identity: null, origin: null };
         setState(nextStateForStorageChange(null, lastConfigRef.current));
         queryClient.clear();
         if (window.location.search) window.history.replaceState(null, "", window.location.pathname + window.location.hash);
-        void signOutCredentials(origin, serverLogout).finally(() => {
+        void signOutCredentials(origin, serverLogout).then((confirmed) => {
+          if (!confirmed) {
+            setState({
+              phase: "signin",
+              config: lastConfigRef.current,
+              problem: "logout",
+              manualSignOut: true,
+            });
+            return;
+          }
           void boot();
         });
       },

@@ -176,6 +176,10 @@ pub struct TxnPlan {
     pub oauth_auth_code: Option<OAuthCodeRecord> = .None,
     pub oauth_access_token: Option<OAuthAccessTokenRecord> = .None,
     pub oauth_refresh_token: Option<OAuthRefreshTokenRecord> = .None,
+    pub web_session: Option<WebSessionRecord> = .None,
+    /// When true, `web_session` only slides last_seen/expires and cannot clear `revoked`.
+    pub web_session_touch: bool = false,
+    /// When true, `web_session` only slides `last_seen_at_ms` / `expires_at_ms` and cannot un-revoke.
     pub minority_record: Option<MinorityEmergencyRecord> = .None,
     pub minority_reconcile_id: Option<str> = .None,
     pub delete_entity: Option<str> = .None,
@@ -228,6 +232,7 @@ pub struct LogicalSnapshotPayload {
     pub oauth_auth_codes: Vec<OAuthCodeRecord> = [],
     pub oauth_access_tokens: Vec<OAuthAccessTokenRecord> = [],
     pub oauth_refresh_tokens: Vec<OAuthRefreshTokenRecord> = [],
+    pub web_sessions: Vec<WebSessionRecord> = [],
     pub reconciled_minority_emergencies: Vec<MinorityEmergencyRecord> = [],
 }
 
@@ -1746,6 +1751,13 @@ priv fn apply_plan_in_tx(mut tx: bsqlite.Database, idx: u64, plan: TxnPlan) -> A
     } else if plan.oauth_refresh_token.clone() is .Some(rtok) {
         upsert_oauth_refresh_token_tx(mut tx, rtok)?
     }
+    if plan.web_session.clone() is .Some(sess) {
+        if plan.web_session_touch {
+            let _ = touch_web_session_tx(mut tx, sess.session_hash, sess.last_seen_at_ms, sess.expires_at_ms)?
+        } else {
+            upsert_web_session_tx(mut tx, sess)?
+        }
+    }
     if plan.minority_record.clone() is .Some(rec) {
         upsert_minority_emergency_tx(mut tx, rec)?
     }
@@ -1804,6 +1816,8 @@ priv fn apply_plan_in_tx(mut tx: bsqlite.Database, idx: u64, plan: TxnPlan) -> A
                 }
             } else if entity == "oauth_refresh_family" {
                 let _ = tx.exec_params("UPDATE oauth_refresh_tokens SET revoked = 1 WHERE family_id = ?", [val_text(id)])?
+            } else if entity == "web_session" {
+                revoke_web_session_tx(mut tx, id)?
             } else if entity == "source_config" {
                 if plan.delete_secondary_id.clone() is .Some(sid) {
                     let _ = tx.exec_params(
@@ -2769,6 +2783,7 @@ pub fn Store.export_logical_snapshot(
     let oauth_auth_codes = load_oauth_auth_codes_for_snapshot(mut store.db)?
     let oauth_access_tokens = load_oauth_access_tokens_for_snapshot(mut store.db)?
     let oauth_refresh_tokens = load_oauth_refresh_tokens_for_snapshot(mut store.db)?
+    let web_sessions = load_web_sessions_for_snapshot(mut store.db)?
     let reconciled_minority_emergencies = load_reconciled_minority_for_snapshot(mut store.db)?
 
     let payload = LogicalSnapshotPayload {
@@ -2805,6 +2820,7 @@ pub fn Store.export_logical_snapshot(
         oauth_auth_codes,
         oauth_access_tokens,
         oauth_refresh_tokens,
+        web_sessions,
         reconciled_minority_emergencies,
     }
     let data_json = std.json.encode(payload)
@@ -2895,6 +2911,7 @@ pub fn Store.install_logical_snapshot_checked(
             let _ = tx.exec("DELETE FROM oauth_codes")?
             let _ = tx.exec("DELETE FROM oauth_access_tokens")?
             let _ = tx.exec("DELETE FROM oauth_refresh_tokens")?
+            let _ = tx.exec("DELETE FROM web_sessions")?
             // Preserve unreconciled local minority emergencies while replacing
             // canonical reconciled history from the snapshot.
             let _ = tx.exec("DELETE FROM minority_emergency_log WHERE reconciled = 1")?
@@ -3029,6 +3046,10 @@ pub fn Store.install_logical_snapshot_checked(
             for i in 0..payload.oauth_refresh_tokens.len() {
                 let rtok = payload.oauth_refresh_tokens[i].clone()
                 upsert_oauth_refresh_token_tx(mut tx, rtok)?
+            }
+            for i in 0..payload.web_sessions.len() {
+                let sess = payload.web_sessions[i].clone()
+                upsert_web_session_tx(mut tx, sess)?
             }
             for i in 0..payload.reconciled_minority_emergencies.len() {
                 let rec = payload.reconciled_minority_emergencies[i].clone()

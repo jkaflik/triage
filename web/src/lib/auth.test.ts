@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { apiOrigin, clearCredentials, currentToken, isCredentialCompatible, isSignedOut, readCredentials, saveSignIn, signOutCredentials, type SignIn } from "./credentials";
 import { ApiError } from "./http";
 import { setActiveLocale } from "./i18n";
-import { finishSignIn, fetchBodyWithTimeout, logoutServerSession, OidcError, refreshTokens, startSignIn, type OidcTokens } from "./oidc";
+import { establishWebSession, finishSignIn, fetchBodyWithTimeout, logoutServerSession, logoutWebSession, OidcError, refreshTokens, startSignIn, type OidcTokens } from "./oidc";
 import { createIdentityRevalidator, nextStateForStorageChange, reconcileIdentity, shouldIgnoreSameSessionStorageEvent } from "./session";
 import type { AuthConfig, Principal } from "./types";
 
@@ -540,6 +540,42 @@ describe("OIDC", () => {
       );
       const refreshed = await refreshTokens(serverConfig, "old-refresh", API, "server");
       expect(refreshed.refreshToken).toBe("rotated-refresh");
+    });
+
+    it("records a durable web session from the exchange response and can establish one from an ID token", async () => {
+      const calls: { url: string; credentials?: RequestCredentials; authorization?: string }[] = [];
+      vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+        const headers = new Headers(init?.headers);
+        calls.push({ url, credentials: init?.credentials, authorization: headers.get("Authorization") ?? undefined });
+        if (url.includes(".well-known")) {
+          return new Response(
+            JSON.stringify({ issuer: ISSUER, authorization_endpoint: `${ISSUER}/auth`, token_endpoint: `${ISSUER}/token` }),
+          );
+        }
+        if (url.endsWith("/api/auth/oidc/exchange")) {
+          const parsed = JSON.parse(String(init?.body)) as { nonce?: string };
+          return new Response(
+            JSON.stringify({
+              id_token: jwt({ iss: ISSUER, aud: "triage", nonce: parsed.nonce, exp: futureExp }),
+              web_session: true,
+              refresh_cookie: true,
+            }),
+          );
+        }
+        if (url.endsWith("/api/auth/session")) {
+          return new Response(JSON.stringify({ ok: true, web_session: true }));
+        }
+        if (url.endsWith("/api/auth/session/logout")) {
+          return new Response(JSON.stringify({ ok: true }));
+        }
+        return new Response("no", { status: 404 });
+      });
+      const issued = await roundTrip(serverConfig);
+      expect(issued.webSession).toBe(true);
+      expect(issued.refreshToken).toBeUndefined();
+      await expect(establishWebSession(API, "id-token")).resolves.toBe(true);
+      expect(calls.some((call) => call.url.endsWith("/api/auth/session") && call.authorization === "Bearer id-token" && call.credentials === "include")).toBe(true);
+      await expect(logoutWebSession(API)).resolves.toBe(true);
     });
 
     it("supports HttpOnly cookie sessions across tabs without storing any refresh token in JS storage", async () => {

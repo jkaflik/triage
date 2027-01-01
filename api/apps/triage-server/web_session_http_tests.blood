@@ -1,0 +1,167 @@
+namespace triage.server
+
+test "web session cookie authenticates /api/auth/me, rejects cross-site mutations, and logout revokes it" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-web-session-http-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let db_path = dir.join("triage.db")?
+        let cfg = test_config(db_path)
+        let rt = Runtime.open(cfg)?
+        let now_ms = current_wall_ms()
+        let raw = "ts_exampletokenvalue"
+        let hash = sha256_base64url(raw)
+        let saved = try {
+            rt.store.upsert_web_session(triage.store.WebSessionRecord {
+                session_hash: hash.clone(),
+                actor: "ada",
+                subject: "https://idp.example.com/application/o/triage|user-1",
+                email: "ada@example.com",
+                groups: ["triage-admins"],
+                scopes: ["admin"],
+                auth_method: "oidc_session",
+                oidc_issuer: "https://idp.example.com/application/o/triage",
+                oidc_client_id: "triage-web",
+                created_at_ms: now_ms,
+                last_seen_at_ms: now_ms,
+                expires_at_ms: now_ms + 86_400_000,
+                absolute_expires_at_ms: now_ms + 172_800_000,
+                revoked: false,
+            })?
+            true
+        } catch {
+            triage.store.Error.Db(_) | triage.store.Error.Decode(_) | triage.store.Error.NotFound(_) | triage.store.Error.Conflict(_) => false,
+        }
+        if !saved {
+            Runtime.close(move rt)
+            assert false
+            return
+        }
+        let shared = std.sync.Mutex.new(move rt)
+        defer {
+            let inner = std.sync.Mutex.into_inner(move shared)
+            Runtime.close(move inner)
+        }
+
+        provide {
+            http.Client.Stub(http.ClientStubConfig { routes: [], chunk_size: 0u64, default_reply: .None }),
+            http.SseHub.None,
+            std.tasks.PoolTasks,
+            PrometheusQueryState.Empty,
+            TriageExchange(shared),
+        } {
+            let srv = http.TestServer.new()?
+            let r_me = srv.call(
+                http.TestReq.get("/api/auth/me")
+                    .header("Cookie", "triage_session=${raw}")
+            )
+            assert r_me.status == 200u16
+            assert body_str(r_me).contains("\"actor\":\"ada\"")
+            assert body_str(r_me).contains("\"auth_method\":\"oidc_session\"")
+            assert body_str(r_me).contains("\"session_ref\"")
+            assert (header_val(r_me, "Set-Cookie") ?? "").contains("triage_session=${raw}")
+
+            let r_evil = srv.call(
+                http.TestReq.post("/api/incidents/missing/ack")
+                    .header("Cookie", "triage_session=${raw}")
+                    .header("Origin", "https://evil.example.com")
+                    .header("Content-Type", "application/json")
+                    .body_json("{}")
+            )
+            assert r_evil.status == 403u16
+            assert body_str(r_evil).contains("forbidden_origin")
+            let r_same = srv.call(
+                http.TestReq.post("/api/incidents/missing/ack")
+                    .header("Cookie", "triage_session=${raw}")
+                    .header("Origin", "https://triage.example.com")
+                    .header("Content-Type", "application/json")
+                    .body_json("{}")
+            )
+            assert r_same.status != 403u16
+
+            let r_missing_origin = srv.call(
+                http.TestReq.post("/api/auth/session/logout")
+                    .header("Cookie", "triage_session=${raw}")
+                    .header("Content-Type", "application/json")
+                    .body_json("{}")
+            )
+            assert r_missing_origin.status == 403u16
+            assert body_str(r_missing_origin).contains("forbidden_origin")
+
+            let r_out = srv.call(
+                http.TestReq.post("/api/auth/session/logout")
+                    .header("Cookie", "triage_session=${raw}")
+                    .header("Origin", "https://triage.example.com")
+                    .header("Content-Type", "application/json")
+                    .body_json("{}")
+            )
+            assert r_out.status == 200u16
+            assert header_has(r_out, "Set-Cookie", "triage_session=;")
+
+            let r_after = srv.call(
+                http.TestReq.get("/api/auth/me")
+                    .header("Cookie", "triage_session=${raw}")
+            )
+            assert r_after.status == 401u16
+        }
+    }
+}
+
+test "POST /api/auth/session verifies an ID token and sets a durable cookie" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("triage-web-session-issue-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let cfg = test_config(dir.join("triage.db")?)
+        cfg.auth.oidc.verify_relay_url = "http://127.0.0.1:8091"
+        cfg.apns_relay_auth_token = "relay-secret"
+        let rt = Runtime.open(cfg)?
+        let shared = std.sync.Mutex.new(move rt)
+        defer {
+            let inner = std.sync.Mutex.into_inner(move shared)
+            Runtime.close(move inner)
+        }
+        let stub = http.ClientStubConfig {
+            routes: [
+                http.StubRoute {
+                    method: .Some(.Post),
+                    matcher: .Exact { path: "/v1/oidc/verify" },
+                    reply: .Ok {
+                        status: 200u16,
+                        headers: http.ClientHeaders.new(),
+                        body: std.bytes.of_str("{\"valid\":true,\"subject\":\"user-1\",\"actor\":\"ada\",\"email\":\"ada@example.com\",\"groups\":[\"triage-admins\"],\"error\":\"\"}"),
+                    },
+                },
+            ],
+            chunk_size: 0u64,
+            default_reply: .None,
+        }
+        provide {
+            http.Client.Stub(move stub),
+            http.SseHub.None,
+            std.tasks.PoolTasks,
+            PrometheusQueryState.Empty,
+            TriageExchange(shared),
+        } {
+            let srv = http.TestServer.new()?
+            let created = srv.call(
+                http.TestReq.post("/api/auth/session")
+                    .header("Authorization", "Bearer hdr.payload.sig")
+                    .header("Origin", "https://triage.example.com")
+                    .header("Content-Type", "application/json")
+                    .body_json("{}")
+            )
+            assert created.status == 200u16
+            assert body_str(created).contains("\"web_session\":true")
+            let set_cookie = header_val(created, "Set-Cookie") ?? ""
+            assert set_cookie.contains("triage_session=")
+            assert set_cookie.contains("HttpOnly")
+            assert set_cookie.contains("Path=/")
+
+            let r_me = srv.call(
+                http.TestReq.get("/api/auth/me")
+                    .header("Cookie", set_cookie)
+            )
+            assert r_me.status == 200u16
+            assert body_str(r_me).contains("\"actor\":\"ada\"")
+        }
+    }
+}

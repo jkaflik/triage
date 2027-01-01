@@ -29,6 +29,11 @@ pub struct RaftNode {
     votes: Set<u64>,
     election_responses: Set<u64>,
     last_leader_heard_ms: Option<i64>,
+    /// Last AppendEntries or InstallSnapshot that matched this log. Unlike `last_leader_heard_ms`,
+    /// a rejected heartbeat or a restart holdoff does not refresh it.
+    last_matched_leader_ms: Option<i64>,
+    /// Commit index advertised by that matched contact. Reads are stale until `last_applied` covers it.
+    leader_commit_seen: u64,
     last_quorum_contact_ms: i64,
     heartbeat_due_ms: i64,
     heartbeat_round: u64,
@@ -243,6 +248,8 @@ pub fn RaftNode.new(config: RaftConfig, now_ms: i64) -> RaftNode {
         votes: Set.new(),
         election_responses: Set.new(),
         last_leader_heard_ms: .None,
+        last_matched_leader_ms: .None,
+        leader_commit_seen: 0u64,
         last_quorum_contact_ms: now_ms,
         heartbeat_due_ms: now_ms,
         heartbeat_round: 0u64,
@@ -1036,6 +1043,7 @@ priv fn handle_append_entries(mut node: RaftNode, req: AppendEntriesReq, mut eff
     } else {
         req.prev_log_index
     }
+    note_matched_leader(mut node, req.leader_commit)
     let capped_commit = if req.leader_commit > reply_match { reply_match } else { req.leader_commit }
     if capped_commit > node.commit_index {
         commit_to(mut node, capped_commit, mut effects)
@@ -1188,6 +1196,7 @@ priv fn handle_install_snapshot(mut node: RaftNode, req: InstallSnapshotReq, mut
     }
     let applied_bound = max_index(node.commit_index, node.last_applied)
     if req.last_included_index <= node.commit_index || req.last_included_index <= node.last_applied {
+        note_matched_leader(mut node, req.last_included_index)
         effects.push(.Send {
             to: req.leader_id,
             msg: .InstallSnapshotReply(InstallSnapshotResp {
@@ -1219,6 +1228,7 @@ priv fn handle_install_snapshot(mut node: RaftNode, req: InstallSnapshotReq, mut
     node.snapshot_term = req.last_included_term
     node.snapshot_hash = req.state_hash.clone()
     node.log = suffix
+    note_matched_leader(mut node, req.last_included_index)
     if node.commit_index < node.snapshot_index {
         node.commit_index = node.snapshot_index
     }
@@ -1595,6 +1605,29 @@ pub fn RaftNode.status(node: RaftNode) -> RaftStatus {
         fence_epoch: node.fence_epoch,
         leader_committed_current_term: node.leader_has_committed_current_term(),
         fresh_quorum_ack: fresh_quorum_ack(node),
+        leader_lease_fresh: election_lease_active(node),
+        read_lease_fresh: read_lease_fresh(node),
+        leader_commit_seen: node.leader_commit_seen,
+    }
+}
+
+priv fn read_lease_fresh(node: RaftNode) -> bool {
+    if node.role == .Leader {
+        return fresh_quorum_ack(node)
+    }
+    if node.leader_id is .None {
+        return false
+    }
+    match node.last_matched_leader_ms {
+        .Some(t) => node.now_ms >= t && (node.now_ms - t) < node.config.election_timeout_ms.to_i64(),
+        .None => false,
+    }
+}
+
+priv fn note_matched_leader(mut node: RaftNode, leader_commit: u64) {
+    node.last_matched_leader_ms = .Some(node.now_ms)
+    if leader_commit > node.leader_commit_seen {
+        node.leader_commit_seen = leader_commit
     }
 }
 

@@ -53,6 +53,15 @@ priv fn header_val(res: http.TestRes, name: str) -> Option<str> {
     .None
 }
 
+priv fn header_has(res: http.TestRes, name: str, needle: str) -> bool {
+    for h in res.headers {
+        if h.0 == name && h.1.contains(needle) {
+            return true
+        }
+    }
+    false
+}
+
 test "HTTP and MCP OperationRegistry parity, actor-scoped idempotency, webhook auth, and OIDC fail-closed RBAC" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("triage-srv-parity-")?
@@ -1562,8 +1571,9 @@ test "OIDC HttpOnly cookie session mode hides refresh_token from JS, supports 30
             assert body_str(r_rf_grace_json).contains("\"refresh_token\":\"rt-cookie-2\"")
             assert header_val(r_rf_grace_json, "Set-Cookie") is .None
 
-            // Only 2 upstream relay calls total so far (1 exchange + 1 refresh; 2 grace hits avoided relay)
-            assert http.ClientStubCtrl.requests().len() == 2u64
+            // Exchange also asks the relay to verify the ID token before minting a browser session.
+            // Grace hits still avoid the relay: 1 exchange + 1 verify + 1 refresh.
+            assert http.ClientStubCtrl.requests().len() == 3u64
 
             // 5. Logout with the ACTUAL rotated cookie (rt-cookie-2) clears the cookie AND transitively evicts rt-cookie-1 -> rt-cookie-2 from grace cache!
             let r_logout = srv.call(
@@ -1574,20 +1584,19 @@ test "OIDC HttpOnly cookie session mode hides refresh_token from JS, supports 30
                     .body_json("{}")
             )
             assert r_logout.status == 200u16
-            let clear_hdr = header_val(r_logout, "Set-Cookie") ?? ""
-            assert clear_hdr.contains("triage_refresh=;")
-            assert clear_hdr.contains("Max-Age=0")
-            assert clear_hdr.contains("HttpOnly")
-            assert clear_hdr.contains("Secure")
+            assert header_has(r_logout, "Set-Cookie", "triage_refresh=;")
+            assert header_has(r_logout, "Set-Cookie", "Max-Age=0")
+            assert header_has(r_logout, "Set-Cookie", "HttpOnly")
+            assert header_has(r_logout, "Set-Cookie", "Secure")
 
-            // Retrying rt-cookie-1 after logout of rt-cookie-2 must miss grace cache and hit relay (3rd call)
+            // Retrying rt-cookie-1 after logout of rt-cookie-2 must miss grace cache and hit relay (4th call)
             let r_after_logout = srv.call(
                 http.TestReq.post("/api/auth/oidc/refresh")
                     .header("Content-Type", "application/json")
                     .body_json("{\"refresh_token\":\"rt-cookie-1\"}")
             )
             assert r_after_logout.status == 200u16
-            assert http.ClientStubCtrl.requests().len() == 3u64
+            assert http.ClientStubCtrl.requests().len() == 4u64
 
             // 6. Secure flag stays true even with spoofed X-Forwarded-Proto: http when public_base_url is HTTPS
             let r_spoofed = srv.call(

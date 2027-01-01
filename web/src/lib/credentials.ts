@@ -5,9 +5,11 @@ import { exchangeModeOf, isTerminalOidcError, normalizeIssuer, refreshTokens } f
 import type { AuthConfig, TokenExchangeMode } from "./types";
 
 export const CREDENTIALS_KEY = "triage.credentials";
+/** Cross-tab signal that a cookie session is active. The value is a non-secret generation, not a credential. */
+export const WEB_SESSION_KEY = "triage.webSession";
+export const SIGNED_OUT_KEY = "triage.signedOut";
 export const TOKEN_REFRESH_MARGIN_MS = 60_000;
 const REFRESH_KEY = "triage.refresh";
-const SIGNED_OUT_KEY = "triage.signedOut";
 
 export interface SignIn {
   kind: "bearer" | "oidc";
@@ -78,8 +80,13 @@ function erase() {
 }
 
 function store({ refreshToken, ...saved }: Credentials) {
-  erase();
-  (saved.remember ? localStorage : sessionStorage).setItem(CREDENTIALS_KEY, JSON.stringify(saved));
+  const primary = saved.remember ? localStorage : sessionStorage;
+  const secondary = saved.remember ? sessionStorage : localStorage;
+  // Write the new value before removing the other copy. Removing localStorage first emits a
+  // cross-tab `storage` event with a null value and signs the other tab out mid-refresh.
+  primary.setItem(CREDENTIALS_KEY, JSON.stringify(saved));
+  secondary.removeItem(CREDENTIALS_KEY);
+  sessionStorage.removeItem(REFRESH_KEY);
   // A refresh token outlives the session it came from, so it is never written to localStorage.
   if (refreshToken) sessionStorage.setItem(REFRESH_KEY, JSON.stringify({ session: saved.session, refreshToken }));
 }
@@ -87,6 +94,7 @@ function store({ refreshToken, ...saved }: Credentials) {
 export function saveSignIn(signIn: SignIn): string {
   epoch++;
   localStorage.removeItem(SIGNED_OUT_KEY);
+  localStorage.removeItem(WEB_SESSION_KEY);
   const session = uuid();
   store({ ...signIn, session });
   return session;
@@ -99,6 +107,18 @@ export function clearCredentials() {
 
 export function markSignedOut() {
   localStorage.setItem(SIGNED_OUT_KEY, "1");
+  localStorage.removeItem(WEB_SESSION_KEY);
+}
+
+/** Records a durable cookie session and clears an explicit sign-out so the next tab can restore it. */
+export function noteWebSession(ref = "1") {
+  const next = ref.trim() || "1";
+  localStorage.setItem(WEB_SESSION_KEY, next);
+  localStorage.removeItem(SIGNED_OUT_KEY);
+}
+
+export function webSessionRef(): string | null {
+  return localStorage.getItem(WEB_SESSION_KEY);
 }
 
 export function isSignedOut(): boolean {
@@ -110,14 +130,12 @@ export function isSignedOut(): boolean {
  * silently log the user back in) and serializes server-side cookie clearing under the cross-tab
  * refresh lock so an in-flight refresh cannot race and re-issue a cookie afterwards.
  */
-export async function signOutCredentials(origin: string, serverLogout?: () => Promise<boolean>): Promise<void> {
+export async function signOutCredentials(origin: string, serverLogout?: () => Promise<boolean>): Promise<boolean> {
   epoch++;
   markSignedOut();
   erase();
-  if (!serverLogout) return;
-  await withCrossTabRefreshLock(origin, async () => {
-    await serverLogout();
-  });
+  if (!serverLogout) return true;
+  return withCrossTabRefreshLock(origin, async () => serverLogout());
 }
 
 let refreshing: { session: string; result: Promise<string | null> } | null = null;

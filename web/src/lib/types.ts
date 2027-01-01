@@ -676,6 +676,8 @@ export interface Principal {
   scopes: string[];
   role?: PrincipalRole;
   auth_method: string;
+  /** Non-secret browser-session generation. Empty for every other credential. */
+  session_ref?: string;
   profile?: Maybe<UserProfile>;
 }
 
