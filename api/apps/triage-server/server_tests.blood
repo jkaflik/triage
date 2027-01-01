@@ -8891,3 +8891,96 @@ test "RouterOS probe and provisioning HTTP endpoints" {
         }
     }
 }
+
+priv fn participant_incident(id: str, path_id: Option<str>, updated_at_ms: i64) -> triage.core.Incident {
+    triage.core.Incident {
+        id: id.clone(),
+        source_type: "frigate",
+        correlation_key: id.clone(),
+        title: id.clone(),
+        severity: .High,
+        status: .New,
+        activity_state: .Live,
+        escalation_path_id: path_id.clone(),
+        created_at_ms: updated_at_ms,
+        updated_at_ms: updated_at_ms,
+        last_signal_at_ms: updated_at_ms,
+    }
+}
+
+priv fn listed_ids(mut rt: Runtime, p: Principal, params: str) -> Vec<str> needs { std.sys.Fs, http.Client, std.sys.Clock, std.sys.Random } {
+    let res = execute_operation(mut rt, p, "incidents_list", params, .None, 1_767_200_000_000)
+    let items: Vec<triage.core.Incident> = try { std.json.decode<Vec<triage.core.Incident>>(res.body_json)? } catch {
+        std.json.Bad { .. } => [],
+    }
+    let out: Vec<str> = []
+    for i in items { out.push(i.id.clone()) }
+    out
+}
+
+test "incidents_list mine covers the escalation path, deliveries, and own actions, and is limited after filtering" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}) } {
+        let dir = std.r#test.TempDir.with_prefix("triage-mine-")?
+        defer { std.r#test.TempDir.close(move dir)? }
+        let rt = Runtime.open(test_config(dir.join("triage.db")?))?
+        defer { Runtime.close(move rt) }
+        let t: i64 = 1_767_200_000_000
+        for id in ["alice", "bob", "carol"] {
+            rt.store.upsert_contact(triage.core.Contact { id: id.clone(), name: id.clone() }, t)?
+        }
+        rt.store.upsert_contact_group(triage.core.ContactGroup { id: "ops", name: "Ops", member_contact_ids: ["bob"] }, t)?
+        rt.store.upsert_escalation_path(triage.core.EscalationPath {
+            id: "to-alice",
+            name: "To Alice",
+            steps: [triage.core.EscalationStep { step_index: 0u32, delay_sec: 0u64, channel: .IosPush, target_contact_ids: ["alice"], template_id: "push" }],
+        }, t)?
+        // Bob is paged only by a later step, through a group. He still takes part from the start.
+        rt.store.upsert_escalation_path(triage.core.EscalationPath {
+            id: "to-ops",
+            name: "To Ops",
+            steps: [
+                triage.core.EscalationStep { step_index: 0u32, delay_sec: 0u64, channel: .IosPush, target_contact_ids: ["carol"], template_id: "push" },
+                triage.core.EscalationStep { step_index: 1u32, delay_sec: 600u64, channel: .IosPush, target_group_ids: ["ops"], template_id: "push" },
+            ],
+        }, t)?
+        rt.store.save_incident(participant_incident("i-alice", .Some("to-alice"), t + 1))?
+        rt.store.save_incident(participant_incident("i-ops", .Some("to-ops"), t + 2))?
+        rt.store.save_incident(participant_incident("i-nobody", .None, t + 3))?
+        rt.store.save_incident(triage.core.Incident { status: .Acked, acked_by: .Some("alice"), ..participant_incident("i-acked", .None, t + 4) })?
+        rt.store.save_incident(participant_incident("i-noted", .None, t + 5))?
+        rt.store.append_incident_event(triage.core.IncidentEvent {
+            id: "ev-note", incident_id: "i-noted", event_type: "operator_note", actor: "alice", message: "Looking", created_at_ms: t + 5,
+        })?
+
+        let alice = Principal { actor: "alice", scopes: [.IncidentsRead], auth_method: "token" }
+        let bob = Principal { actor: "bob", scopes: [.IncidentsRead], auth_method: "token" }
+        let phone_admin = Principal { actor: "console", scopes: [.Admin], auth_method: "token" }
+
+        assert listed_ids(mut rt, alice, "{}").len() == 5u64
+        assert listed_ids(mut rt, alice, "{\"mine\":true}") == ["i-noted", "i-acked", "i-alice"]
+        assert listed_ids(mut rt, alice, "{\"mine\":true,\"status\":\"new\"}") == ["i-noted", "i-alice"]
+        assert listed_ids(mut rt, bob, "{\"mine\":true}") == ["i-ops"]
+        // The newest incidents are not Bob's, and must not use up his limit.
+        assert listed_ids(mut rt, bob, "{\"mine\":true,\"limit\":1}") == ["i-ops"]
+
+        // A message that reached Bob counts. One that failed does not.
+        for (incident_id, status) in [("i-nobody", triage.core.DeliveryStatus.Sent), ("i-alice", triage.core.DeliveryStatus.Failed)] {
+            rt.store.record_delivery_attempt(triage.core.DeliveryAttempt {
+                id: "d-${incident_id}", incident_id: incident_id.clone(), escalation_run_id: "", step_index: 0u32, channel: .IosPush,
+                contact_id: "bob", destination: "phone", template_id: "push", status: status, rendered_text: "", created_at_ms: t,
+            })?
+        }
+        assert listed_ids(mut rt, bob, "{\"mine\":true}") == ["i-nobody", "i-ops"]
+        // So does escalating by hand, which only the audit log attributes to him.
+        rt.store.append_audit(triage.store.AuditEntry {
+            id: "a-1", operation_id: "incidents_escalate_now", actor: "bob", scope: "incidents:write", target_id: "i-acked", created_at_ms: t,
+        })?
+        assert listed_ids(mut rt, bob, "{\"mine\":true}") == ["i-acked", "i-nobody", "i-ops"]
+
+        // An account without a contact of its own takes part in nothing until it names one.
+        assert listed_ids(mut rt, phone_admin, "{\"mine\":true}").is_empty()
+        assert listed_ids(mut rt, phone_admin, "{\"mine\":true,\"contact_id\":\"alice\"}") == ["i-alice"]
+        let denied = execute_operation(mut rt, bob, "incidents_list", "{\"mine\":true,\"contact_id\":\"alice\"}", .None, t)
+        assert denied.status == 403u16
+    }
+}

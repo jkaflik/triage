@@ -150,9 +150,9 @@ function Actions({ detail }: { detail: IncidentDetail }) {
         : t("incident.falseAlarmToast"),
     onDone: (r) => settle(r.incident),
   });
-  const escalate = useCommand((c, note: string) => c.command<Incident>("POST", `${path}/escalate`, { note }), {
+  const escalate = useCommand((c, note: string) => c.command<IncidentDetail>("POST", `${path}/escalate`, { note }), {
     success: () => t("incident.escalatedToast"),
-    onDone: settle,
+    onDone: (r) => settle(r.incident),
   });
   const silence = useCommand(
     (c, comment: string) =>

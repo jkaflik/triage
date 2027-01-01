@@ -170,6 +170,23 @@ import Testing
         #expect(incident.snapshotEvidence.map(\.id) == ["other-still", "1798417759.920268-vel5tb"])
     }
 
+    @Test func readsTimeAndCameraOfEventSnapshotsAndSortsByTime() {
+        func ref(_ id: String, _ label: String) -> EvidenceRef {
+            EvidenceRef(kind: "camera_snapshot", id: id, label: label, localPath: "/sources/frigate/events/\(id)/snapshot.jpg")
+        }
+        let late = ref("1767200030.5-b", "Camera front_gate snapshot"), early = ref("1767200001.25-a", "Camera driveway snapshot")
+        #expect(early.eventStartedAt == Date(timeIntervalSince1970: 1_767_200_001.25))
+        #expect(late.snapshotCamera == CameraInfo(id: "front_gate"))
+        for id in ["evt-20417", "12345-a", "17672000011.5-a", "1767200001.5"] { #expect(ref(id, "").eventStartedAt == nil, "\(id)") }
+        for label in ["", "Best frame", "Camera a/b snapshot", "Camera front gate snapshot"] { #expect(ref("1", label).snapshotCamera == nil, "\(label)") }
+
+        func order(_ refs: [EvidenceRef]) -> [String] {
+            Incident(id: "i", sourceType: "frigate", title: "t", severity: .high, evidenceRefs: refs, createdAtMs: 0).snapshotsInOrder.map(\.id)
+        }
+        #expect(order([late, early]) == [early.id, late.id])
+        #expect(order([late, ref("evt-1", ""), early]) == [late.id, "evt-1", early.id])
+    }
+
     @Test func decodesAutoResolveOnClearWithLegacyDefault() throws {
         #expect(try decode(Fixtures.ackedIncident, as: Incident.self).autoResolveOnClear == false)
         let enabled = Fixtures.ackedIncident.replacingOccurrences(

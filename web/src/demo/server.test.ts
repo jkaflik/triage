@@ -796,3 +796,20 @@ describe("demo server profile and destination support", () => {
     expect(reset.advisor.enabled).toBe(true);
   });
 });
+
+describe("incidents that involve the operator", () => {
+  it("follows escalation paths and own actions, and is a part of the full list", async () => {
+    const server = new ApiClient(new DemoTransport(), () => {});
+    const list = (query = "") => server.query<Incident[]>(`/api/incidents?include_test=false${query}`);
+    const all = await list();
+    const mine = await list("&mine=true");
+    expect(mine.length).toBeGreaterThan(0);
+    expect(mine.length).toBeLessThan(all.length);
+    const ids = new Set(all.map((i) => i.id));
+    expect(mine.every((i) => ids.has(i.id))).toBe(true);
+
+    const other = all.find((i) => !mine.some((m) => m.id === i.id))!;
+    await server.command("POST", `/api/incidents/${other.id}/notes`, { note: "Having a look" });
+    expect((await list("&mine=true")).some((i) => i.id === other.id)).toBe(true);
+  });
+});

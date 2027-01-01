@@ -1,4 +1,8 @@
+import CoreGraphics
+import os
 import CryptoKit
+import CoreGraphics
+import os
 import Foundation
 import Testing
 @testable import TriageKit
@@ -215,6 +219,140 @@ private func makeStore(_ server: FakeServer) throws -> IncidentStore {
         #expect(await store.perform(.split, on: "a"))
         #expect(server.body("POST /api/ops/incidents_ungroup")?["incident_id"] as? String == "a")
         #expect(store.incidents(matching: .active).map(\.id) == ["a"])
+    }
+
+    // MARK: Involvement
+
+    @Test func incidentsOfOthersAreLeftOutOnlyOnceTheServerSaysSo() async throws {
+        server.set("GET /api/incidents", 200, try json([incident("mine"), incident("theirs"), incident("closed", .resolved)]))
+        server.set("GET /api/incidents", query: "mine=true&contact_id=alice", 200, try json([incident("mine")]))
+        let store = try makeStore(server)
+        store.contactID = { "alice" }
+        await store.reload()
+        await eventually("the server has answered") { store.othersIDs.count == 2 }
+        #expect(store.incidents(matching: .active, scope: .mine).map(\.id) == ["mine"])
+        #expect(store.incidents(matching: .all, scope: .mine).map(\.id) == ["mine"])
+        #expect(store.incidents(matching: .active, scope: .everyone).count == 2)
+        #expect(store.openCount(.active, scope: .mine) == 1 && store.othersOpenCount == 1)
+
+        // A new one shows at once, and leaves when the server answers that it is someone else's.
+        server.set("GET /api/incidents", 200, try json([incident("mine"), incident("theirs"), incident("new")]))
+        await store.apply(.incidentCreated(incident("new")))
+        #expect(Set(store.incidents(matching: .active, scope: .mine).map(\.id)) == ["mine", "new"])
+        await eventually("the server is asked") { store.othersIDs.contains("new") }
+
+        // Acting on an incident is taking part in it.
+        server.set("POST /api/incidents/theirs/ack", 200, try json(incident("theirs", .acked, updated: 2_000)))
+        #expect(await store.perform(.acknowledge, on: "theirs"))
+        #expect(Set(store.incidents(matching: .active, scope: .mine).map(\.id)) == ["mine", "theirs"])
+    }
+
+    @Test func withoutAnAnswerAboutInvolvementEverythingShows() async throws {
+        server.set("GET /api/incidents", 200, try json([incident("a"), incident("b")]))
+        server.set("GET /api/incidents", query: "mine=true", 500, "")
+        let store = try makeStore(server)
+        #expect(await store.reload())
+        #expect(store.incidents(matching: .active, scope: .mine).count == 2 && store.othersOpenCount == 0)
+        #expect(store.loadError == nil && store.connection == .live)
+    }
+
+    @Test func anAnswerFromBeforeAnActionDoesNotHideTheIncidentAgain() async throws {
+        server.set("GET /api/incidents", 200, try json([incident("theirs")]))
+        server.set("GET /api/incidents", query: "mine=true", 200, "[]")
+        server.set("POST /api/incidents/theirs/ack", 200, try json(incident("theirs", .acked, updated: 2_000)))
+        let store = try makeStore(server)
+        await store.reload()
+        await eventually("it is someone else's") { store.othersIDs == ["theirs"] }
+
+        let gate = Gate()
+        server.hold("GET /api/incidents", query: "mine=true", gate)
+        let asked = Task { await store.refreshInvolvement() }
+        await Task.yield()
+        #expect(await store.perform(.acknowledge, on: "theirs"))
+        gate.open()
+        await asked.value
+        #expect(store.incidents(matching: .active, scope: .mine).map(\.id) == ["theirs"])
+    }
+
+    @Test func anIncidentFoundByAReloadShowsUntilTheServerIsAskedAboutIt() async throws {
+        server.set("GET /api/incidents", 200, try json([incident("old")]))
+        server.set("GET /api/incidents", query: "mine=true", 200, "[]")
+        let store = try makeStore(server)
+        await store.reload()
+        await eventually("it is someone else's") { store.othersIDs == ["old"] }
+
+        server.set("GET /api/incidents", 200, try json([incident("old"), incident("fresh")]))
+        #expect(await store.reload())
+        #expect(store.incidents(matching: .active, scope: .mine).map(\.id) == ["fresh"])
+        await eventually("the server is asked again") { store.othersIDs == ["old", "fresh"] }
+    }
+
+    @Test func aChangedContactForgetsWhatWasAnOthersIncident() async throws {
+        server.set("GET /api/incidents", 200, try json([incident("bobs")]))
+        server.set("GET /api/incidents", query: "contact_id=alice", 200, "[]")
+        server.set("GET /api/incidents", query: "contact_id=bob", 500, "")
+        let store = try makeStore(server)
+        store.contactID = { "alice" }
+        await store.reload()
+        await eventually("it is someone else's") { store.othersIDs == ["bobs"] }
+        store.contactID = { "bob" }
+        await store.refreshInvolvement()
+        #expect(store.othersIDs.isEmpty && store.incidents(matching: .active, scope: .mine).count == 1)
+    }
+
+    @Test func ownIncidentsBeyondTheEndOfTheGeneralListsShow() async throws {
+        let closed = incident("old", .resolved), open = incident("over")
+        server.set("GET /api/incidents", 200, "[]")
+        server.set("GET /api/incidents", query: "mine=true", 200, try json([closed, open]))
+        let store = try makeStore(server)
+        await store.reload()
+        await store.refreshInvolvement()
+        // Nothing newer says that the open one is over.
+        #expect(store.incidents(matching: .all, scope: .mine).map(\.id) == ["over", "old"])
+        // A later complete list of open incidents does.
+        server.set("GET /api/incidents", query: "mine=true", 500, "")
+        await store.reload()
+        #expect(store.incidents(matching: .all, scope: .mine).map(\.id) == ["old"])
+        #expect(store.incidents.isEmpty)
+    }
+
+    @Test func thumbnailsShareOneQueueAndABoundedCache() async throws {
+        let pixel = try #require(CGContext(
+            data: nil, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        )?.makeImage())
+        let active = OSAllocatedUnfairLock(initialState: (now: 0, peak: 0))
+        let thumbnails = SnapshotThumbnails { ref in
+            active.withLock { $0.now += 1; $0.peak = max($0.peak, $0.now) }
+            await Task.yield()
+            active.withLock { $0.now -= 1 }
+            return ref.id == "broken" ? nil : pixel
+        }
+        let refs = (0..<150).map { EvidenceRef(kind: "camera_snapshot", id: "\($0)", label: "") }
+        thumbnails.pin(Array(refs[..<5]))
+        await eventually("the pinned ones load") { thumbnails.images.count == 5 }
+        for ref in refs { thumbnails.request([ref]) }
+        thumbnails.forget(refs[10])
+        thumbnails.request([EvidenceRef(kind: "camera_snapshot", id: "broken", label: "")])
+        await eventually("all are done") { active.withLock { $0.now } == 0 && thumbnails.images.count == SnapshotThumbnails.maximumImages && thumbnails.failed == ["broken"] && thumbnails.images["9"] != nil }
+        #expect(thumbnails.images["10"] == nil)
+        #expect(refs[..<5].allSatisfy { thumbnails.images[$0.id] != nil })
+        #expect(active.withLock { $0.peak } <= SnapshotThumbnails.maximumConcurrent)
+    }
+
+    @Test func scrubberFitsAnyNumberOfSnapshots() {
+        #expect(ScrubberLayout(count: 0, width: 360).slices == [] && ScrubberLayout(count: 3, width: 0).slices == [])
+        #expect(ScrubberLayout(count: 3, width: 360).slices == [0, 1, 2])
+        for count in [1, 2, 15, 22, 400] {
+            let layout = ScrubberLayout(count: count, width: 360), slices = layout.slices
+            #expect(CGFloat(slices.count) * ScrubberLayout.minimumSlice <= 360)
+            #expect(slices.first == 0 && slices.last == count - 1 && Set(slices).count == slices.count)
+            #expect(layout.index(at: -5) == 0 && layout.index(at: 999) == count - 1)
+            for index in 0..<count {
+                #expect(layout.index(at: (CGFloat(index) + 0.5) / CGFloat(count) * 360) == index)
+                #expect((33...327).contains(layout.center(of: index, markerWidth: 66)))
+            }
+        }
     }
 
     @Test func aProblemThatIsOverLeavesTheLockScreen() async throws {
@@ -574,10 +712,10 @@ private func makeStore(_ server: FakeServer) throws -> IncidentStore {
         server.stream(["event: heartbeat\ndata: {}\n\n", "event: heartbeat\ndata: {}\n\n"])
         let store = try makeStore(server)
         let running = Task { await store.run() }
-        // Once at the start and once when the stream connects, three requests each.
-        await eventually("both reloads finish") { server.count("GET /api/incidents") == 6 }
+        // Once at the start and once when the stream connects, three requests each and three about involvement.
+        await eventually("both reloads finish") { server.count("GET /api/incidents") == 12 }
         try await Task.sleep(for: .milliseconds(30))
-        #expect(server.count("GET /api/incidents") == 6)
+        #expect(server.count("GET /api/incidents") == 12)
         #expect(store.connection == .live && Array(store.incidents.keys) == ["a"])
         running.cancel()
         await running.value
@@ -1772,15 +1910,15 @@ private func makeStore(_ server: FakeServer) throws -> IncidentStore {
 
     @Test func speaksBothLanguages() {
         let expected = [
-            "en": ["Needs response", "Critical", "Responder", "Active", "Step 1: SMS failed"],
-            "pl": ["Wymaga reakcji", "Krytyczny", "Dyżurny", "Aktywne", "Krok 1: SMS – błąd"],
+            "en": ["Needs response", "Critical", "Responder", "My incidents", "Step 1: SMS failed"],
+            "pl": ["Wymaga reakcji", "Krytyczny", "Dyżurny", "Moje incydenty", "Krok 1: SMS – błąd"],
         ]
         // A step index no server should send, which must not crash either.
         let step = IncidentEvent(id: "1", incidentID: "i", eventType: "escalation_step_executed", actor: "a", message: "raw", payloadJSON: #"{"step_index":\#(Int.min),"channel":"hardware_sms","failed":true}"#, createdAtMs: 0)
         for (language, texts) in expected {
             Localization.$override.withValue(language) {
                 #expect([
-                    IncidentStatus.new.label, IncidentSeverity.critical.label, PrincipalRole.responder.label, IncidentFilter.active.label,
+                    IncidentStatus.new.label, IncidentSeverity.critical.label, PrincipalRole.responder.label, IncidentScope.mine.label,
                     TimelineSection.style(step).title,
                 ] == texts)
             }

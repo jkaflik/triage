@@ -6,18 +6,31 @@ public enum IncidentFilter: CaseIterable, Identifiable, Sendable {
     case active, all
     public var id: Self { self }
 
-    var label: String {
-        switch self {
-        case .active: L("Active")
-        case .all: L("All")
-        }
-    }
-
     func includes(_ incident: Incident) -> Bool {
         guard !incident.isTest else { return false }
         return switch self {
         case .active: incident.isActive
         case .all: true
+        }
+    }
+}
+
+/// Whose incidents a list shows.
+public enum IncidentScope: CaseIterable, Identifiable, Sendable {
+    case mine, everyone
+    public var id: Self { self }
+
+    var label: String {
+        switch self {
+        case .mine: L("My incidents")
+        case .everyone: L("Team incidents")
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .mine: "person.fill"
+        case .everyone: "person.2.fill"
         }
     }
 }
@@ -133,6 +146,17 @@ public final class IncidentStore {
     /// this empty without disturbing anything else.
     public private(set) var profiles: [UserProfile] = []
 
+    /// Incidents the server has said do not involve this person. One it has said nothing about is never in here,
+    /// so that nothing new stays hidden for lack of an answer.
+    public private(set) var othersIDs: Set<String> = []
+    /// What the server last listed as this person's own.
+    private var ownIncidents: [Incident] = []
+    /// When the lists of one's own and of all open incidents were asked for, counted in ``changeCount``.
+    private var ownAskedAt = 0
+    private var openListAskedAt = 0
+    /// Who this phone rings for.
+    @ObservationIgnored var contactID: () -> String? = { nil }
+
     @ObservationIgnored public var onUnauthenticated: () -> Void = {}
     /// The server has answered, or an event stream has proven itself.
     @ObservationIgnored var onContact: () -> Void = {}
@@ -153,6 +177,11 @@ public final class IncidentStore {
     @ObservationIgnored private var changeCount = 0
     @ObservationIgnored private var lastChange: [String: Int] = [:]
     @ObservationIgnored private var reloads = AnswerOrder()
+    @ObservationIgnored private var involvementLoads = AnswerOrder()
+    @ObservationIgnored private var involvement: (answer: Involvement, contactID: String?, askedAt: Int)?
+    /// When each incident first showed up here or was last acted on from here, counted in ``changeCount``.
+    @ObservationIgnored private var learnedAt: [String: Int] = [:]
+    @ObservationIgnored private var involvementQuestion: Task<Void, Never>?
     @ObservationIgnored private var contextLoads: [String: AnswerOrder] = [:]
     @ObservationIgnored private var isInvalidated = false
     @ObservationIgnored private var resync: Task<Void, Never>?
@@ -212,8 +241,30 @@ public final class IncidentStore {
 
     /// Open incidents by urgency, real ones before drills, then everything else by recency. Alerts covered by
     /// another incident appear only there.
-    public func incidents(matching filter: IncidentFilter) -> [Incident] {
-        incidents.values.filter { filter.includes($0) && !$0.group.isSilent }.sorted(by: Self.isMoreUrgent)
+    public func incidents(matching filter: IncidentFilter, scope: IncidentScope = .everyone) -> [Incident] {
+        listed(filter, scope).sorted(by: Self.isMoreUrgent)
+    }
+
+    private func listed(_ filter: IncidentFilter, _ scope: IncidentScope) -> [Incident] {
+        var result = incidents
+        if scope == .mine {
+            result = result.filter { !othersIDs.contains($0.key) }
+            // The general lists are cut off at some point, and one's own incidents may lie beyond it or have
+            // changed there. An open one that a later complete list lacks is over, though.
+            for own in ownIncidents {
+                if let known = incidents[own.id] {
+                    if own.updatedAtMs > known.updatedAtMs { result[own.id] = own }
+                } else if !(own.isActive && isOpenListComplete && openListAskedAt > ownAskedAt) {
+                    result[own.id] = own
+                }
+            }
+        }
+        return result.values.filter { filter.includes($0) && !$0.group.isSilent }
+    }
+
+    /// Open incidents that the list of one's own leaves out.
+    public var othersOpenCount: Int {
+        incidents.values.count { IncidentFilter.active.includes($0) && !$0.group.isSilent && othersIDs.contains($0.id) }
     }
 
     private static func isMoreUrgent(_ a: Incident, _ b: Incident) -> Bool {
@@ -223,8 +274,8 @@ public final class IncidentStore {
         return (a.createdAtMs, a.id) > (b.createdAtMs, b.id)
     }
 
-    public func openCount(_ filter: IncidentFilter) -> Int {
-        incidents.values.count { filter.includes($0) && $0.status == .new && !$0.group.isSilent }
+    public func openCount(_ filter: IncidentFilter, scope: IncidentScope = .everyone) -> Int {
+        listed(filter, scope).count { $0.status == .new }
     }
 
     /// Whether an empty list means that there is nothing, and not merely that nobody knows.
@@ -373,7 +424,9 @@ public final class IncidentStore {
     @discardableResult
     public func reload() async -> Bool {
         let request = reloads.begin()
+        changeCount += 1 // so that incidents first seen in this answer are newer than earlier questions
         let requestedAt = changeCount
+        Task { await refreshInvolvement() } // on its own, so that it never holds up real incidents
         async let recent = try? api.with(retry: .background, timeout: 8).fetchIncidents()
         do {
             let open = try await api.fetchOpenIncidents()
@@ -383,6 +436,7 @@ public final class IncidentStore {
             guard isNews else { return false }
             let gone = merge(open, requestedAt: requestedAt)
             isOpenListComplete = open.isComplete
+            openListAskedAt = requestedAt
             hasLoaded = true
             if isLatest {
                 isReachable = true
@@ -417,6 +471,53 @@ public final class IncidentStore {
         return false
     }
 
+    /// Sorts out the incidents that someone else handles, using the newest answer. One that was learned of or
+    /// acted on after the question stays visible, because the answer could not have taken that into account.
+    private func classify() {
+        guard let (answer, _, askedAt) = involvement else {
+            othersIDs = []
+            ownIncidents = []
+            return
+        }
+        ownIncidents = answer.incidents
+        ownAskedAt = askedAt
+        learnedAt = learnedAt.filter { incidents[$0.key] != nil }
+        othersIDs = Set(incidents.values.lazy.filter { incident in
+            !answer.incidentIDs.contains(incident.id) && (answer.isComplete || !incident.isActive)
+                && self.learnedAt[incident.id, default: 0] <= askedAt
+        }.map(\.id))
+    }
+
+    /// Notes an incident that no answer so far can have covered, and asks about it.
+    private func discover(_ id: String) {
+        changeCount += 1
+        learnedAt[id] = changeCount
+        askAboutInvolvementSoon()
+    }
+
+    /// One question for however many incidents arrive at once.
+    private func askAboutInvolvementSoon() {
+        guard involvementQuestion == nil else { return }
+        involvementQuestion = Task {
+            try? await Task.sleep(for: .milliseconds(200))
+            involvementQuestion = nil
+            await refreshInvolvement()
+        }
+    }
+
+    /// Asks which incidents involve this person. Failure is quiet, since it only leaves more of them visible.
+    func refreshInvolvement() async {
+        let contact = contactID(), request = involvementLoads.begin(), askedAt = changeCount
+        if let known = involvement, known.contactID != contact {
+            involvement = nil // it was about someone else
+            classify()
+        }
+        guard let answer = try? await api.with(retry: .none, timeout: 8).fetchInvolvement(contactID: contact) else { return }
+        guard !isInvalidated, contact == contactID(), involvementLoads.succeed(request).isNews else { return }
+        involvement = (answer, contact, askedAt)
+        classify()
+    }
+
     private func isStillCurrent(_ request: Int) -> Bool {
         !isInvalidated && !Task.isCancelled && reloads.isCurrent(request)
     }
@@ -435,8 +536,14 @@ public final class IncidentStore {
         let listed = Dictionary(open.incidents.map { ($0.id, $0) }) { $0.updatedAtMs > $1.updatedAtMs ? $0 : $1 }
         for (id, incident) in listed {
             if hasChanged(id, since: requestedAt), let known = incidents[id], known.updatedAtMs >= incident.updatedAtMs { continue }
+            if incidents[id] == nil {
+                // What is there from the start is old news, unless it is so recent that it may have come after
+                // the question whose it is.
+                if hasLoaded || incident.createdAt.timeIntervalSinceNow > -60 { discover(id) } else { learnedAt[id] = requestedAt }
+            }
             incidents[id] = incident
         }
+        classify()
         guard open.isComplete else { return [] }
         return Set(incidents.values.lazy
             .filter { $0.isActive && !$0.isTest && listed[$0.id] == nil && !self.hasChanged($0.id, since: requestedAt) && !self.isOpenedMember($0) }
@@ -445,10 +552,15 @@ public final class IncidentStore {
 
     private func merge(history: [Incident], requestedAt: Int) {
         for incident in history where incidents[incident.id].map({ $0.updatedAtMs < incident.updatedAtMs }) ?? true {
+            if incidents[incident.id] == nil {
+                if incident.isActive { discover(incident.id) } else { learnedAt[incident.id] = requestedAt }
+            }
             incidents[incident.id] = incident
         }
+        classify()
         // Closed incidents are kept only as far back as the history goes.
-        let listed = Set(history.map(\.id))
+        // One's own that are open on screen stay, or their screen would lose them.
+        let listed = Set(history.map(\.id)).union(ownIncidents.lazy.map(\.id).filter { self.contexts[$0] != nil })
         incidents = incidents.filter { $1.isActive || listed.contains($0) || hasChanged($0, since: requestedAt) || isOpenedMember($1) }
     }
 
@@ -510,6 +622,7 @@ public final class IncidentStore {
             merge(incident)
             if !incident.needsResponse { await mirror(incident, run: nil) }
         }
+        if case .incidentCreated(let incident) = event, !incident.isTest { askAboutInvolvementSoon() }
         switch event {
         case .unknown: await reload()
         case .incidentCreated(let incident) where activitySink != nil: await loadContext(incident.id)
@@ -525,6 +638,7 @@ public final class IncidentStore {
         if let current = incidents[incident.id], current.updatedAtMs > incident.updatedAtMs { return }
         changeCount += 1
         lastChange[incident.id] = changeCount
+        if incidents[incident.id] == nil { learnedAt[incident.id] = changeCount }
         incidents[incident.id] = incident
     }
 
@@ -567,6 +681,9 @@ public final class IncidentStore {
             onContact()
             completedActions += 1
             actionError = nil
+            changeCount += 1
+            learnedAt[id] = changeCount // acting on it is taking part
+            othersIDs.remove(id)
             if contexts[id] != nil { await loadContext(id) }
             else if let incident = incidents[id], incident.status != .new { await activitySink?.sync(incident, run: nil, account: account) }
             return true

@@ -60,6 +60,11 @@ struct EvidenceSection: View {
     @ViewState private var selectedCameraID: String?
     @ViewState private var selectedSnapshotID: String?
     @ViewState private var showingLatestImage = false
+    /// Narrows the snapshots to one camera. `nil` shows them all.
+    @ViewState private var snapshotCameraID: String?
+    @ViewState private var showsGrid = false
+    @ViewState private var catalogs = SnapshotCatalog.Cache()
+    @ViewState private var thumbnails: SnapshotThumbnails
     @ViewState private var extraCameras: [CameraInfo] = []
     @ViewState private var feed: CameraFeed
     @Environment(\.scenePhase) private var scenePhase
@@ -69,6 +74,7 @@ struct EvidenceSection: View {
         self.media = media
         self.open = open
         _feed = ViewState(initialValue: CameraFeed(media: media))
+        _thumbnails = ViewState(initialValue: SnapshotThumbnails(media: media))
     }
 
     var body: some View {
@@ -98,17 +104,52 @@ struct EvidenceSection: View {
         return choices.first?.camera
     }
 
-    private var eventSnapshots: [EvidenceRef] {
-        incident.snapshotEvidence.filter(Self.isEventSnapshot)
+    private var catalog: SnapshotCatalog {
+        catalogs.catalog(for: incident.evidenceRefs) {
+            // Correlated event snapshots win; camera snapshots are the fallback when no event frame exists.
+            let events = incident.snapshotsInOrder.filter(Self.isEventSnapshot)
+            return events.isEmpty ? incident.snapshotEvidence.filter { !Self.isEventSnapshot($0) } : events
+        }
     }
 
-    private var cameraStills: [EvidenceRef] {
-        incident.snapshotEvidence.filter { !Self.isEventSnapshot($0) }
-    }
+    private var allSnapshots: [EvidenceRef] { catalog.refs }
 
-    /// Correlated event snapshots win; camera snapshots are the fallback when no event frame exists.
     private var snapshotOptions: [EvidenceRef] {
-        eventSnapshots.isEmpty ? cameraStills : eventSnapshots
+        let catalog = catalog
+        guard let snapshotCameraID else { return catalog.refs }
+        let narrowed = catalog.refs.filter { catalog.camera(of: $0)?.id == snapshotCameraID }
+        return narrowed.isEmpty ? catalog.refs : narrowed
+    }
+
+    private func select(_ still: EvidenceRef) {
+        selectedSnapshotID = still.id
+        showingLatestImage = false
+    }
+
+    private func step(by offset: Int) {
+        let options = snapshotOptions, selectedID = selectedStill?.id
+        guard let current = options.firstIndex(where: { $0.id == selectedID }), options.indices.contains(current + offset) else { return }
+        select(options[current + offset])
+    }
+
+    private func caption(_ still: EvidenceRef) -> (title: String, time: String?) {
+        let catalog = catalog
+        let style = Date.FormatStyle(locale: Localization.locale).hour().minute().second()
+        return (
+            catalog.camera(of: still)?.name ?? Self.stillLabel(still),
+            catalog.time(of: still).map { $0.formatted(catalog.isOneDay ? style : style.day().month(.abbreviated)) }
+        )
+    }
+
+    private func describe(_ still: EvidenceRef) -> String {
+        let text = caption(still)
+        return [text.title, text.time].compactMap(\.self).joined(separator: " · ")
+    }
+
+    private var position: String? {
+        let options = snapshotOptions, selectedID = selectedStill?.id
+        guard options.count > 1, let index = options.firstIndex(where: { $0.id == selectedID }) else { return nil }
+        return L("\(index + 1) of \(options.count)")
     }
 
     private var selectedStill: EvidenceRef? {
@@ -135,9 +176,7 @@ struct EvidenceSection: View {
     private var captionTitle: String {
         if displayedMode == .live { return selectedCamera?.name ?? L("Camera") }
         if isShowingLatestImage { return L("Latest camera image") }
-        if let selectedStill {
-            return selectedStill.label.isEmpty ? L("Snapshot") : selectedStill.label
-        }
+        if let selectedStill { return describe(selectedStill) }
         return selectedCamera?.name ?? L("Snapshot")
     }
 
@@ -167,7 +206,7 @@ struct EvidenceSection: View {
                 .overlay(alignment: .bottom) { captionOverlay }
             if displayedMode == .live {
                 if cameraChoices.count > 1 { cameraPicker }
-            } else if snapshotOptions.count > 1 {
+            } else if allSnapshots.count > 1 {
                 snapshotPicker
             }
         }
@@ -187,20 +226,33 @@ struct EvidenceSection: View {
         } else if isShowingLatestImage, let camera = selectedCamera {
             SnapshotStage(key: "latest:\(camera.id)") { try await media.fetchSnapshot(camera: camera.id) }
         } else if let still = selectedStill {
-            let canShowLatest = Self.isEventSnapshot(still) && selectedCamera != nil
-            SnapshotStage(
-                key: still.localPath,
-                load: { try await media.fetchEvidence(still) },
-                fallbackTitle: canShowLatest ? L("Latest camera image") : nil,
-                onFallback: canShowLatest ? {
-                    withAnimation(.snappy(duration: 0.2)) { showingLatestImage = true }
-                } : nil
-            )
+            snapshotStage(still)
         } else if let camera = selectedCamera {
             SnapshotStage(key: "camera:\(camera.id)") { try await media.fetchSnapshot(camera: camera.id) }
         } else {
             Color.black.aspectRatio(16 / 9, contentMode: .fit)
         }
+    }
+
+    @ViewBuilder
+    private func snapshotStage(_ still: EvidenceRef) -> some View {
+        let canShowLatest = Self.isEventSnapshot(still) && selectedCamera != nil
+        SnapshotStage(
+            key: still.localPath,
+            load: { try await media.fetchEvidence(still) },
+            placeholder: thumbnails.images[still.id],
+            fallbackTitle: canShowLatest ? L("Latest camera image") : nil,
+            onFallback: canShowLatest ? {
+                withAnimation(.snappy(duration: 0.2)) { showingLatestImage = true }
+            } : nil
+        )
+        .contentShape(.rect)
+        .simultaneousGesture(
+            DragGesture(minimumDistance: 24).onEnded { drag in
+                guard abs(drag.translation.width) > 2 * abs(drag.translation.height) else { return }
+                step(by: drag.translation.width < 0 ? 1 : -1)
+            }
+        )
     }
 
     private func liveStage(_ camera: CameraInfo) -> some View {
@@ -308,7 +360,9 @@ struct EvidenceSection: View {
             Text(selectedCamera?.name ?? L("Camera"))
                 .font(.caption)
                 .foregroundStyle(.white.opacity(0.7))
-        } else if displayedMode == .live {
+        } else if displayedMode == .snapshot {
+            if let position { Text(position).font(.caption.weight(.medium)).monospacedDigit().foregroundStyle(.white.opacity(0.8)) }
+        } else {
             switch feed.state {
             case .connecting:
                 Text(L("Connecting…")).font(.caption).foregroundStyle(.white.opacity(0.7))
@@ -331,36 +385,59 @@ struct EvidenceSection: View {
     }
 
     private var snapshotPicker: some View {
-        ScrollView(.horizontal) {
-            HStack(spacing: 8) {
-                ForEach(snapshotOptions) { still in
-                    let isSelected = selectedStill?.id == still.id
-                    Button {
-                        selectedSnapshotID = still.id
-                        showingLatestImage = false
-                    } label: {
-                        Text(Self.stillLabel(still))
-                            .font(.subheadline.weight(.semibold))
-                            .lineLimit(1)
-                            .padding(.horizontal, 14)
-                            .frame(minHeight: 40)
-                            .foregroundStyle(isSelected ? Color.black : Color.white)
-                            .background(isSelected ? Color.white : Color.white.opacity(0.14), in: .capsule)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityAddTraits(isSelected ? .isSelected : [])
+        VStack(spacing: 6) {
+            SnapshotScrubber(
+                snapshots: snapshotOptions, selectedID: isShowingLatestImage ? nil : selectedStill?.id, thumbnails: thumbnails,
+                description: [selectedStill.map(describe), position].compactMap(\.self).joined(separator: ", "), select: select
+            )
+            HStack {
+                if catalog.cameras.count > 1 { cameraFilter }
+                Spacer(minLength: 8)
+                Button { showsGrid = true } label: {
+                    Label(L("Show all"), systemImage: "square.grid.2x2").frame(minHeight: 40).contentShape(.rect)
                 }
+                .buttonStyle(.plain)
             }
-            .padding(.horizontal, 12)
+            .font(.subheadline.weight(.semibold))
+            .foregroundStyle(.white.opacity(0.9))
         }
-        .scrollIndicators(.hidden)
-        .padding(.vertical, 10)
+        .padding(.horizontal, 12)
+        .padding(.top, 10)
+        .padding(.bottom, 4)
+        .onChange(of: snapshotCameraID) { showingLatestImage = false }
+        .sheet(isPresented: $showsGrid) {
+            SnapshotGrid(
+                snapshots: snapshotOptions, selectedID: selectedStill?.id, thumbnails: thumbnails, caption: caption, select: select
+            )
+        }
+    }
+
+    private var cameraFilter: some View {
+        let cameras = catalog.cameras
+        let current = cameras.first { $0.camera.id == snapshotCameraID }
+        return Menu {
+            Picker(L("Camera"), selection: $snapshotCameraID) {
+                Text(verbatim: "\(L("All cameras")) (\(allSnapshots.count))").tag(String?.none)
+                ForEach(cameras, id: \.camera.id) { Text(verbatim: "\($0.camera.name) (\($0.count))").tag(String?.some($0.camera.id)) }
+            }
+        } label: {
+            HStack(spacing: 6) {
+                Text(current?.camera.name ?? L("All cameras")).lineLimit(1)
+                Image(systemName: "chevron.down").imageScale(.small).foregroundStyle(.white.opacity(0.6))
+            }
+            .frame(minHeight: 40)
+            .contentShape(.rect)
+        }
+        .accessibilityLabel(L("Camera"))
+        .accessibilityValue(current?.camera.name ?? L("All cameras"))
     }
 }
 
 private struct SnapshotStage: View {
     let key: String
     let load: @Sendable () async throws -> Data
+    /// Stands in until the full picture is there, so that moving between snapshots never flashes black.
+    var placeholder: CGImage? = nil
     var fallbackTitle: String? = nil
     var onFallback: (() -> Void)? = nil
     @ViewState private var image: CGImage?
@@ -371,7 +448,7 @@ private struct SnapshotStage: View {
             Color.black
             if let image {
                 Image(decorative: image, scale: 1).resizable().scaledToFill()
-            } else if didFail {
+            } else if didFail, placeholder == nil {
                 VStack(spacing: 10) {
                     Image(systemName: "video.slash").font(.title2)
                     Text(L("Can’t load a preview from here")).font(.footnote).multilineTextAlignment(.center)
@@ -392,6 +469,8 @@ private struct SnapshotStage: View {
                 }
                 .foregroundStyle(.white.opacity(0.75))
                 .padding(.horizontal, 24)
+            } else if let placeholder {
+                Image(decorative: placeholder, scale: 1).resizable().scaledToFill()
             } else {
                 ProgressView().tint(.white)
             }
@@ -401,6 +480,9 @@ private struct SnapshotStage: View {
         .task(id: key) {
             image = nil
             didFail = false
+            // Scrubbing passes many snapshots. Only the one it rests on is worth the full picture.
+            if placeholder != nil { try? await Task.sleep(for: .milliseconds(120)) }
+            guard !Task.isCancelled else { return }
             let loaded: CGImage?
             do { loaded = await decodeImage(try await load(), maxPixels: 1400) } catch { loaded = nil }
             guard !Task.isCancelled else { return }

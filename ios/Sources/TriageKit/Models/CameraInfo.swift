@@ -57,4 +57,33 @@ extension Incident {
             }
         }
     }
+
+    /// ``snapshotEvidence``, oldest first when every one has a time, otherwise in incident order. They are attached
+    /// once Frigate has saved them, which is not the order things happened in.
+    public var snapshotsInOrder: [EvidenceRef] {
+        let snapshots = snapshotEvidence
+        let times = snapshots.compactMap(\.eventStartedAt)
+        guard times.count == snapshots.count else { return snapshots }
+        return zip(snapshots, times).enumerated()
+            .sorted { ($0.element.1, $0.offset) < ($1.element.1, $1.offset) }
+            .map(\.element.0)
+    }
+}
+
+extension EvidenceRef {
+    /// When the Frigate event behind this snapshot began. Its ID starts with that: `1767200001.123456-abc12`.
+    public var eventStartedAt: Date? {
+        guard case .eventSnapshot(let id) = CameraMediaClient.proxyPath(localPath),
+              let match = id.prefixMatch(of: /(\d{10}(?:\.\d{1,9})?)-/), let seconds = Double(match.1)
+        else { return nil }
+        return Date(timeIntervalSince1970: seconds)
+    }
+
+    /// The camera in the server's own label, `Camera driveway snapshot`, or in the path of a camera still.
+    public var snapshotCamera: CameraInfo? {
+        if case .camera(let id, _) = CameraMediaClient.proxyPath(localPath) { return CameraInfo(id: id) }
+        guard let match = label.wholeMatch(of: /Camera (\S+) snapshot/) else { return nil }
+        let id = String(match.1)
+        return CameraMediaClient.isValidCameraID(id) ? CameraInfo(id: id) : nil
+    }
 }

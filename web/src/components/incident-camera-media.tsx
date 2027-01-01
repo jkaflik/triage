@@ -1,6 +1,7 @@
 import { cn } from "cn";
-import { CameraIcon, ImageOffIcon, Loader2Icon, Maximize2Icon, RefreshCwIcon, VideoIcon } from "lucide-react";
-import { useEffect, useMemo, useReducer, useRef, useState } from "react";
+import { CameraIcon, ChevronLeftIcon, ChevronRightIcon, ImageOffIcon, Loader2Icon, Maximize2Icon, RefreshCwIcon, VideoIcon } from "lucide-react";
+import { useCallback, useEffect, useMemo, useReducer, useRef, useState, type KeyboardEvent } from "react";
+import { SnapshotStrip, snapshotTitle, spansDays, type LoadThumbnail } from "@/components/incident-snapshot-strip";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
@@ -49,6 +50,32 @@ export interface IncidentCameraMediaViewProps {
   onFrameLoad?: () => void;
   onFrameError?: () => void;
   onViewLatestImage?: () => void;
+  loadThumbnail?: LoadThumbnail;
+}
+
+/** Previous and next on top of the picture. At either end the button stays, so the keyboard keeps its place. */
+function StepButtons({ onPrevious, onNext }: { onPrevious?: () => void; onNext?: () => void }) {
+  const { t } = useI18n();
+  if (!onPrevious && !onNext) return null;
+  return [
+    { key: "previous", label: t("camera.previousSnapshot"), go: onPrevious, icon: ChevronLeftIcon, side: "left-3" },
+    { key: "next", label: t("camera.nextSnapshot"), go: onNext, icon: ChevronRightIcon, side: "right-3" },
+  ].map(({ key, label, go, icon: Icon, side }) => (
+    <button
+      key={key}
+      type="button"
+      onClick={go}
+      aria-label={label}
+      aria-disabled={!go}
+      className={cn(
+        "absolute top-1/2 z-10 grid size-9 -translate-y-1/2 place-items-center rounded-full bg-black/55 text-white/90 backdrop-blur transition outline-none focus-visible:ring-2 focus-visible:ring-white",
+        go ? "hover:bg-black/80" : "cursor-default opacity-35",
+        side,
+      )}
+    >
+      <Icon className="size-5" aria-hidden="true" />
+    </button>
+  ));
 }
 
 function StatusBadge({
@@ -124,18 +151,43 @@ export function IncidentCameraMediaView({
   onFrameLoad,
   onFrameError,
   onViewLatestImage,
+  loadThumbnail,
 }: IncidentCameraMediaViewProps) {
-  const { t } = useI18n();
+  const { locale, t } = useI18n();
+  const [cameraFilter, setCameraFilter] = useState("");
   const activeCamera = selectedCamera || cameras[0]?.name || "";
   const activeSnapshot = latestImage ? undefined : snapshots.find((snapshot) => snapshot.path === selectedSnapshotPath);
   const selectedMedia = latestImage ? null : parseSafeFrigateMediaPath(selectedSnapshotPath);
   const showingEventSnapshot = Boolean(activeSnapshot) || selectedMedia?.kind === "event_snapshot";
   const showingLatestImage = mode === "snapshot" && !showingEventSnapshot && Boolean(activeCamera);
+  const withDay = useMemo(() => spansDays(snapshots), [snapshots]);
+  const activeTitle = activeSnapshot ? snapshotTitle(activeSnapshot, withDay, locale) : t("camera.eventSnapshot");
+  const browsable = cameraFilter ? snapshots.filter((s) => s.camera === cameraFilter) : snapshots;
+  const position = browsable.findIndex((s) => s.path === selectedSnapshotPath);
+  const canBrowse = mode === "snapshot" && snapshots.length > 1;
+  const step = (by: number) => {
+    const target = canBrowse && position >= 0 ? browsable[position + by] : undefined;
+    return target && (() => onSelectSnapshot(target.path));
+  };
+  const onArrowKey = (e: KeyboardEvent) => {
+    if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+    const move = e.key === "ArrowLeft" ? step(-1) : e.key === "ArrowRight" ? step(1) : undefined;
+    if (!move) return;
+    e.preventDefault();
+    move();
+  };
+  const selectCameraFilter = (camera: string) => {
+    setCameraFilter(camera);
+    const first = snapshots.find((s) => s.camera === camera);
+    if (camera && first && activeSnapshot?.camera !== camera) onSelectSnapshot(first.path);
+  };
   const subtitle =
     mode === "live"
       ? activeCamera || t("camera.noCamera")
       : showingEventSnapshot
-        ? activeSnapshot?.label || t("camera.eventSnapshot")
+        ? [activeTitle, canBrowse && position >= 0 && t("camera.snapshotPosition", { index: position + 1, total: browsable.length })]
+            .filter(Boolean)
+            .join(" · ")
         : showingLatestImage
           ? t("camera.latestCameraImage", { camera: activeCamera })
           : t("camera.noCamera");
@@ -143,7 +195,7 @@ export function IncidentCameraMediaView({
     mode === "live" && activeCamera
       ? t("camera.altLive", { camera: activeCamera })
       : showingEventSnapshot
-        ? t("camera.altEvent", { label: activeSnapshot?.label || t("camera.eventSnapshot") })
+        ? t("camera.altEvent", { label: activeTitle })
         : activeCamera
           ? t("camera.altLatest", { camera: activeCamera })
           : t("camera.altEvent", { label: t("camera.eventSnapshot") });
@@ -197,7 +249,10 @@ export function IncidentCameraMediaView({
                 <Maximize2Icon />
               </Button>
             </DialogTrigger>
-            <DialogContent className="max-w-[min(94vw,72rem)] gap-0 overflow-hidden border-0 bg-black p-1 sm:max-w-[min(94vw,72rem)]">
+            <DialogContent
+              onKeyDown={onArrowKey}
+              className="max-w-[min(94vw,72rem)] gap-0 overflow-hidden border-0 bg-black p-1 sm:max-w-[min(94vw,72rem)]"
+            >
               <DialogTitle className="sr-only">{t("camera.title")}</DialogTitle>
               <div className="relative aspect-video w-full overflow-hidden rounded-md bg-black">
                 {frameUrl ? (
@@ -212,6 +267,12 @@ export function IncidentCameraMediaView({
                     {status === "error" ? errorLabel : loadingLabel}
                   </div>
                 )}
+                <StepButtons onPrevious={step(-1)} onNext={step(1)} />
+                {canBrowse && !latestImage && (
+                  <span className="pointer-events-none absolute bottom-3 left-3 rounded-full bg-black/60 px-2.5 py-1 text-xs text-white/90 backdrop-blur">
+                    {subtitle}
+                  </span>
+                )}
                 <div className="absolute top-3 left-3">
                   <StatusBadge mode={mode} status={status} hasFrame={Boolean(frameUrl)} />
                 </div>
@@ -221,136 +282,119 @@ export function IncidentCameraMediaView({
         </div>
       </div>
 
-      <div className="relative aspect-video w-full overflow-hidden bg-black">
-        {frameUrl ? (
-          <img
-            src={frameUrl}
-            alt={alt}
-            onLoad={onFrameLoad}
-            onError={onFrameError}
-            data-camera-frame
-            className={cn("size-full object-contain", status === "stale" && "opacity-40")}
-          />
-        ) : status === "error" || status === "stale" ? null : (
-          <div className="absolute inset-0 grid place-items-center text-white/75">
-            <div role="status" className="flex flex-col items-center gap-2 text-sm">
-              <Loader2Icon className="size-5 animate-spin" aria-hidden="true" />
-              {loadingLabel}
+      <div onKeyDown={onArrowKey}>
+        <div className="relative aspect-video w-full overflow-hidden bg-black">
+          <StepButtons onPrevious={step(-1)} onNext={step(1)} />
+          {frameUrl ? (
+            <img
+              src={frameUrl}
+              alt={alt}
+              onLoad={onFrameLoad}
+              onError={onFrameError}
+              data-camera-frame
+              className={cn("size-full object-contain", status === "stale" && "opacity-40")}
+            />
+          ) : status === "error" || status === "stale" ? null : (
+            <div className="absolute inset-0 grid place-items-center text-white/75">
+              <div role="status" className="flex flex-col items-center gap-2 text-sm">
+                <Loader2Icon className="size-5 animate-spin" aria-hidden="true" />
+                {loadingLabel}
+              </div>
             </div>
-          </div>
-        )}
-        {status === "error" && (
-          <div className="absolute inset-0 grid place-items-center bg-black/80 p-6 text-center text-white">
-            <div role="alert" className="flex max-w-sm flex-col items-center gap-2.5">
-              <ImageOffIcon className="size-6 text-white/70" aria-hidden="true" />
-              <p className="text-sm font-medium">
-                {eventSnapshotFailed ? t("camera.eventSnapshotUnavailable") : errorLabel}
-              </p>
-              <div className="flex flex-wrap justify-center gap-2">
-                {eventSnapshotFailed && activeCamera && (
-                  <Button
-                    type="button"
-                    variant="secondary"
-                    size="sm"
-                    onClick={() => (onViewLatestImage ? onViewLatestImage() : onModeChange("live"))}
-                  >
-                    <CameraIcon data-icon="inline-start" />
-                    {t("camera.viewLatestImage")}
+          )}
+          {status === "error" && (
+            <div className="absolute inset-0 grid place-items-center bg-black/80 p-6 text-center text-white">
+              <div role="alert" className="flex max-w-sm flex-col items-center gap-2.5">
+                <ImageOffIcon className="size-6 text-white/70" aria-hidden="true" />
+                <p className="text-sm font-medium">
+                  {eventSnapshotFailed ? t("camera.eventSnapshotUnavailable") : errorLabel}
+                </p>
+                <div className="flex flex-wrap justify-center gap-2">
+                  {eventSnapshotFailed && activeCamera && (
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      size="sm"
+                      onClick={() => (onViewLatestImage ? onViewLatestImage() : onModeChange("live"))}
+                    >
+                      <CameraIcon data-icon="inline-start" />
+                      {t("camera.viewLatestImage")}
+                    </Button>
+                  )}
+                  <Button type="button" variant="secondary" size="sm" onClick={onRetry}>
+                    <RefreshCwIcon data-icon="inline-start" />
+                    {t("common.tryAgain")}
                   </Button>
-                )}
+                </div>
+              </div>
+            </div>
+          )}
+          {status === "stale" && (
+            <div className="absolute inset-0 grid place-items-center bg-black/50 p-6 text-center text-white">
+              <div role="alert" className="flex max-w-sm flex-col items-center gap-2.5">
+                <ImageOffIcon className="size-6 text-white/70" aria-hidden="true" />
+                <p className="text-sm font-medium">{t("camera.streamInterrupted")}</p>
                 <Button type="button" variant="secondary" size="sm" onClick={onRetry}>
                   <RefreshCwIcon data-icon="inline-start" />
                   {t("common.tryAgain")}
                 </Button>
               </div>
             </div>
+          )}
+          {mode === "live" && activeCamera && frameUrl && (
+            <span className="pointer-events-none absolute bottom-3 left-3 rounded-full bg-black/55 px-2.5 py-1 font-mono text-[11px] text-white/90 backdrop-blur">
+              {activeCamera}
+            </span>
+          )}
+          {mode === "snapshot" && showingLatestImage && frameUrl && (
+            <span className="pointer-events-none absolute right-3 bottom-3 rounded-full bg-black/55 px-2.5 py-1 text-[11px] font-medium text-white/90 backdrop-blur">
+              {t("camera.currentImageBadge")}
+            </span>
+          )}
+        </div>
+
+        {showSwitcher && (
+          <div
+            role="group"
+            aria-label={t("camera.camerasAria")}
+            className="flex flex-wrap items-center gap-1.5 border-t bg-card px-4 py-2.5"
+          >
+            {cameras.map((camera) => {
+              const active = camera.name === activeCamera;
+              return (
+                <button
+                  key={camera.name}
+                  type="button"
+                  aria-label={t("camera.cameraButtonAria", { camera: camera.name })}
+                  aria-pressed={active}
+                  title={camera.pinned ? t("camera.pinnedHint") : undefined}
+                  onClick={() => onSelectCamera(camera.name)}
+                  className={cn(
+                    "inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 font-mono text-xs transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                    active
+                      ? "border-primary/45 bg-primary/10 text-foreground"
+                      : "border-border bg-background text-muted-foreground hover:bg-muted hover:text-foreground",
+                  )}
+                >
+                  {camera.pinned && <span className="size-1.5 shrink-0 rounded-full bg-primary" aria-hidden="true" />}
+                  {camera.name}
+                </button>
+              );
+            })}
           </div>
         )}
-        {status === "stale" && (
-          <div className="absolute inset-0 grid place-items-center bg-black/50 p-6 text-center text-white">
-            <div role="alert" className="flex max-w-sm flex-col items-center gap-2.5">
-              <ImageOffIcon className="size-6 text-white/70" aria-hidden="true" />
-              <p className="text-sm font-medium">{t("camera.streamInterrupted")}</p>
-              <Button type="button" variant="secondary" size="sm" onClick={onRetry}>
-                <RefreshCwIcon data-icon="inline-start" />
-                {t("common.tryAgain")}
-              </Button>
-            </div>
-          </div>
-        )}
-        {mode === "live" && activeCamera && frameUrl && (
-          <span className="pointer-events-none absolute bottom-3 left-3 rounded-full bg-black/55 px-2.5 py-1 font-mono text-[11px] text-white/90 backdrop-blur">
-            {activeCamera}
-          </span>
-        )}
-        {mode === "snapshot" && showingLatestImage && frameUrl && (
-          <span className="pointer-events-none absolute right-3 bottom-3 rounded-full bg-black/55 px-2.5 py-1 text-[11px] font-medium text-white/90 backdrop-blur">
-            {t("camera.currentImageBadge")}
-          </span>
+
+        {canBrowse && (
+          <SnapshotStrip
+            snapshots={snapshots}
+            selectedPath={latestImage ? null : selectedSnapshotPath}
+            camera={cameraFilter}
+            onSelectCamera={selectCameraFilter}
+            onSelect={onSelectSnapshot}
+            loadThumbnail={loadThumbnail}
+          />
         )}
       </div>
-
-      {showSwitcher && (
-        <div
-          role="group"
-          aria-label={t("camera.camerasAria")}
-          className="flex flex-wrap items-center gap-1.5 border-t bg-card px-4 py-2.5"
-        >
-          {cameras.map((camera) => {
-            const active = camera.name === activeCamera;
-            return (
-              <button
-                key={camera.name}
-                type="button"
-                aria-label={t("camera.cameraButtonAria", { camera: camera.name })}
-                aria-pressed={active}
-                title={camera.pinned ? t("camera.pinnedHint") : undefined}
-                onClick={() => onSelectCamera(camera.name)}
-                className={cn(
-                  "inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 font-mono text-xs transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring",
-                  active
-                    ? "border-primary/45 bg-primary/10 text-foreground"
-                    : "border-border bg-background text-muted-foreground hover:bg-muted hover:text-foreground",
-                )}
-              >
-                {camera.pinned && <span className="size-1.5 shrink-0 rounded-full bg-primary" aria-hidden="true" />}
-                {camera.name}
-              </button>
-            );
-          })}
-        </div>
-      )}
-
-      {mode === "snapshot" && snapshots.length > 1 && (
-        <div
-          role="group"
-          aria-label={t("camera.eventSnapshotsAria")}
-          className="flex flex-wrap items-center gap-1.5 border-t bg-card px-4 py-2.5"
-        >
-          {snapshots.map((snapshot, index) => {
-            const active =
-              !latestImage && (selectedSnapshotPath === snapshot.path || (!selectedSnapshotPath && index === 0));
-            return (
-              <button
-                key={snapshot.path}
-                type="button"
-                aria-label={t("camera.snapshotFrameButtonAria", { label: snapshot.label })}
-                aria-pressed={active}
-                onClick={() => onSelectSnapshot(snapshot.path)}
-                className={cn(
-                  "inline-flex max-w-full items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring",
-                  active
-                    ? "border-primary/45 bg-primary/10 text-foreground"
-                    : "border-border bg-background text-muted-foreground hover:bg-muted hover:text-foreground",
-                )}
-              >
-                <CameraIcon className="size-3 shrink-0" aria-hidden="true" />
-                <span className="max-w-44 truncate">{snapshot.label}</span>
-              </button>
-            );
-          })}
-        </div>
-      )}
     </section>
   );
 }
@@ -604,6 +648,15 @@ export function IncidentCameraMedia({ incident }: { incident: Incident }) {
     };
   }, [state.mode, liveCamera, retryNonce, client, pool, t]);
 
+  const loadThumbnail = useCallback<LoadThumbnail>(
+    async (path, signal) => {
+      const res = await client.fetchRaw(path, { accept: "image/*", signal });
+      if (!res.ok) throw new Error("thumbnail failed");
+      return readBoundedBlob(res);
+    },
+    [client],
+  );
+
   const handleFrameError = () => {
     if (state.mode === "snapshot") {
       setFrameUrl(null);
@@ -645,6 +698,7 @@ export function IncidentCameraMedia({ incident }: { incident: Incident }) {
       onRetry={() => setRetryNonce((n) => n + 1)}
       onFrameLoad={() => pool.markLoaded(frameUrl ?? undefined)}
       onFrameError={handleFrameError}
+      loadThumbnail={loadThumbnail}
     />
   );
 }
